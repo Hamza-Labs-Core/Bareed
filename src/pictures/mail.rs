@@ -8,11 +8,11 @@
 //!
 //! Nothing here loads anything. Pictures arrive from the picture worker
 //! after the policy has decided, attached to the blocks this module made.
+mod assist;
 pub(crate) mod css;
 mod engine;
 #[cfg(test)]
 pub(crate) mod gate;
-mod assist;
 mod select;
 #[cfg(test)]
 mod tests;

@@ -187,6 +187,18 @@ fn card_uses_active_mailbox_and_prefills_contact_and_meeting() {
     )
     .unwrap();
     let (mut w, ui) = workspace(s.clone());
+    w.navigate("Mail", &ui).unwrap();
+    w.settle_loading_for_test();
+    w.detail_account = "a".into();
+    w.thread = vec![
+        json!({"sender":"Ann","address":"ann@x.test"}),
+        json!({"sender":"Bo","address":"bo@x.test"}),
+    ];
+    w.thread.reverse();
+    w.sender_card(2, &ui).unwrap();
+    assert!(ui.get_form_message().contains("This mailbox"));
+    assert!(!ui.get_form_message().contains("Private"));
+    w.close_form(&ui);
     for action in ["Mail", "Find mail", "Meeting", "Save contact"] {
         w.navigate("Mail", &ui).unwrap();
         w.settle_loading_for_test();

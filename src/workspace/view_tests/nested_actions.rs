@@ -7,6 +7,7 @@ fn recent_move_keeps_the_clicked_row_and_rejects_reordered_folders() {
     v.w.remember_move("a", "Archive");
     let roots = v.w.begin_message_menu(1, false, &v.ui);
     assert!(roots.iter().any(|s| s == ">file"));
+    assert!(roots.iter().any(|s| s == "Open in new window"));
     assert!(!roots.iter().any(|s| s == "Move"));
     assert!(v
         .w
@@ -133,6 +134,7 @@ fn thread_overflow_opens_the_card_menu_and_rejects_a_replaced_card() {
     let card = v.ui.get_thread_before().row_data(0).unwrap();
     let menu = v.w.begin_message_menu(0, true, &v.ui);
     assert!(menu.iter().any(|s| s == ">read"));
+    assert!(menu.iter().any(|s| s == "Open in new window"));
     assert!(v
         .w
         .message_children(">read")
