@@ -587,6 +587,8 @@ pub(crate) struct PendingKeyChange {
 pub struct DraftSession {
     pub id: u64,
     pub account: String,
+    // Quotes and forwarded files still belong to the receiving mailbox after a From change.
+    source_account: String,
     pub account_gen: u64,
     pub account_label: String,
     pub provider: String,
@@ -756,6 +758,7 @@ impl DraftSession {
 
         let mut s = Self {
             id,
+            source_account: init.account.clone(),
             account: init.account,
             account_gen: 0,
             account_label: init.account_label,
@@ -1165,6 +1168,19 @@ impl DraftSession {
             "edited": self.draft_base["deliveryNote"].is_string(),
             "body": d,
         });
+        if self.source_account != self.account
+            && [
+                "quoteSource",
+                "forwardSource",
+                "replySource",
+                "attachedMessage",
+                "attachedMessages",
+            ]
+            .iter()
+            .any(|key| !self.draft_base[*key].is_null())
+        {
+            req["sourceAccount"] = json!(self.source_account);
+        }
         if autosave {
             req["autosave"] = json!(true);
         }
@@ -1415,7 +1431,7 @@ impl DraftSession {
         }
     }
 
-    /// Switches the `From` account on a new unsaved non-reply draft, locked during
+    /// Switches the `From` account on an unsaved draft, locked during
     /// any active save/send (N2) or account removal (Q1), validating signature size
     /// through the unified projected-size gate (R6), and invalidating both layout
     /// and accessibility caches when swapping signature (N16 & Q7).
@@ -1577,6 +1593,39 @@ thread_local! {
 /// True while a `remove-account` job is currently in flight for `account` (Q1).
 pub fn is_account_removing(account: &str) -> bool {
     REMOVING_ACCOUNTS.with(|r| r.borrow().contains(account))
+}
+
+/// Keep open From pickers in sync without changing a draft's chosen identity.
+pub(crate) fn update_mailboxes(choices: &[ComposeAccountChoice]) {
+    let ids = SESSIONS.with(|sessions| {
+        let mut ids = vec![];
+        for draft in sessions
+            .borrow_mut()
+            .iter_mut()
+            .filter(|d| !d.accounts.is_empty())
+        {
+            draft.accounts.sort_by_key(|a| {
+                choices
+                    .iter()
+                    .position(|c| c.id == a.id)
+                    .unwrap_or(usize::MAX)
+            });
+            for account in &mut draft.accounts {
+                if let Some(choice) = choices.iter().find(|c| c.id == account.id) {
+                    account.label.clone_from(&choice.label);
+                    if account.id == draft.account {
+                        draft.account_label.clone_from(&choice.label);
+                    }
+                }
+            }
+            draft.static_models_rev = draft.static_models_rev.wrapping_add(1);
+            ids.push(draft.id);
+        }
+        ids
+    });
+    for id in ids {
+        refresh_session(id);
+    }
 }
 
 /// Freezes all open compose sessions for `account` before dispatching `remove-account`

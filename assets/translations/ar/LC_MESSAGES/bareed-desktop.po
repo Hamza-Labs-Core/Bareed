@@ -10046,3 +10046,36 @@ msgstr "وضع علامة بلا تاريخ"
 
 msgid "Microsoft did not return a task list ID."
 msgstr "لم تُرجع Microsoft معرّف قائمة المهام."
+
+msgid "Account actions for {}"
+msgstr "إجراءات الحساب {}"
+
+msgid "Rename mailbox"
+msgstr "تغيير اسم صندوق البريد"
+
+msgid "Move {} up"
+msgstr "نقل {} لأعلى"
+
+msgid "Move {} down"
+msgstr "نقل {} لأسفل"
+
+msgid "Default sender"
+msgstr "المرسل الافتراضي"
+
+msgid "Use {} as default sender"
+msgstr "استخدام {} كمرسل افتراضي"
+
+msgid "Mailbox name"
+msgstr "اسم صندوق البريد"
+
+msgid "Leave blank to show only {}."
+msgstr "اترك الحقل فارغًا لعرض {} فقط."
+
+msgid "Use a single line of up to 80 characters."
+msgstr "استخدم سطرًا واحدًا لا يتجاوز 80 حرفًا."
+
+msgid "Mailbox settings saved."
+msgstr "تم حفظ إعدادات صندوق البريد."
+
+msgid "Mark all messages in {} as read, except junk and trash?"
+msgstr "هل تريد وضع علامة مقروءة على كل الرسائل في {} باستثناء البريد العشوائي والمحذوفات؟"

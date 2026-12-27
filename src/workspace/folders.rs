@@ -369,8 +369,24 @@ impl Workspace {
     /// The menu of a folder of the pane, or of the account (`account`).
     pub fn folder_context(&mut self, target: &str) -> Vec<FolderAction> {
         self.folder_menu = None;
+        self.menu_mailbox = None;
         if !self.connected() || self.section == "Settings" {
             return vec![];
+        }
+        if target == "account" || target.starts_with("mailbox:") {
+            let index = if target == "account" {
+                self.account
+            } else if let Ok(i) = target["mailbox:".len()..].parse::<usize>() {
+                i
+            } else {
+                return vec![];
+            };
+            let Some(acc) = self.accounts.get(index) else {
+                return vec![];
+            };
+            self.menu_mailbox = Some(acc.id.clone());
+            self.folder_menu = Some(String::new());
+            return self.account_menu(&acc.id);
         }
         if let Some(menu) = self.saved_search_menu(target) {
             return menu;
@@ -388,21 +404,31 @@ impl Workspace {
             }
         }
         let Some(id) = self.folder_target(target) else { return vec![] };
-        let menu = if id.is_empty() { self.account_menu() } else { self.folder_menu_items(&id, target.starts_with("favorite:")) };
+        let menu = if id.is_empty() { self.account_menu(&self.current().id) } else { self.folder_menu_items(&id, target.starts_with("favorite:")) };
         if !menu.is_empty() {
             self.folder_menu = Some(id);
         }
         menu
     }
 
-    fn account_menu(&self) -> Vec<FolderAction> {
-        let sorted = self.folder_sort.get(&self.current().id).is_some_and(|s| s.iter().any(|p| p.is_empty()));
+    fn account_menu(&self, account: &str) -> Vec<FolderAction> {
+        let sorted = self
+            .folder_sort
+            .get(account)
+            .is_some_and(|s| s.iter().any(|p| p.is_empty()));
         let mut sort = item(SORT_ALL, None);
         sort.checkable = true;
         sort.checked = sorted;
         let mut settings = item(ACCOUNT_SETTINGS, None);
         settings.divider = true;
-        vec![item(NEW_FOLDER, None), sort, item(MARK_READ, None), settings]
+        vec![
+            item("Sync now", None),
+            item(NEW_FOLDER, None),
+            sort,
+            item(MARK_READ, None),
+            settings,
+            item("Remove account", None),
+        ]
     }
 
     fn folder_menu_items(&self, id: &str, in_favorites: bool) -> Vec<FolderAction> {
@@ -513,6 +539,27 @@ impl Workspace {
     /// Takes a command of the menu last built by [`Self::folder_context`].
     pub fn folder_command(&mut self, action: &str, ui: &Desktop) -> Result<FolderOutcome> {
         let Some(id) = self.folder_menu.take() else { return Ok(FolderOutcome::default()) };
+        if let Some(account) = self.menu_mailbox.take() {
+            let Some(i) = self.accounts.iter().position(|a| a.id == account) else {
+                return Err(crate::i18n::tr("Account not found").into());
+            };
+            if action == "Remove account" {
+                let job = self.account_setting(action, i, ui)?;
+                return Ok(FolderOutcome {
+                    job,
+                    ..Default::default()
+                });
+            }
+            if action == "Sync now" {
+                return Ok(FolderOutcome {
+                    job: Some(json!({"op":"sync","account":account})),
+                    ..Default::default()
+                });
+            }
+            if i != self.account {
+                self.switch_account(i, ui)?;
+            }
+        }
         if let Some(done) = self.saved_search_command(&id, action, ui) {
             return done;
         }
@@ -528,7 +575,11 @@ impl Workspace {
             }
             return Ok(out);
         }
-        let menu = if id.is_empty() { self.account_menu() } else { self.folder_menu_items(&id, true) };
+        let menu = if id.is_empty() {
+            self.account_menu(&self.current().id)
+        } else {
+            self.folder_menu_items(&id, true)
+        };
         let Some(entry) = menu.iter().find(|m| m.id == action) else {
             tracing::debug!("Ignoring stale folder menu");
             return Ok(FolderOutcome::default());
@@ -554,20 +605,23 @@ impl Workspace {
                 self.refresh(ui)?;
                 out.save = serde_json::to_string(&(acc.id, list)).ok().map(|p| format!("folder-sort:{p}"));
             }
+            MARK_READ if id.is_empty() => {
+                self.dialog(ui, MARK_READ, vec![], None, &["Cancel", MARK_READ]);
+                self.settings_account = acc.id.clone();
+                ui.set_form_message(
+                    crate::i18n::tr1(
+                        "Mark all messages in {} as read, except junk and trash?",
+                        &acc.mailbox_name(),
+                    )
+                    .into(),
+                );
+            }
             MARK_READ => {
-                let folders: Vec<&String> = if id.is_empty() {
-                    acc.folders
-                        .iter()
-                        .filter(|f| crate::store::physical_folder(&f.2, f.3) && !matches!(f.2.as_str(), "trash" | "junk" | "spam"))
-                        .map(|f| &f.0)
-                        .collect()
-                } else {
-                    vec![&id]
-                };
-                out.job = Some(json!({"op":"mark-folder-read","body":{"folders":folders}}));
+                out.job = Some(json!({"op":"mark-folder-read","body":{"folders":[id]}}));
             }
             ACCOUNT_SETTINGS => {
                 self.navigate("Settings", ui)?;
+                ui.set_manage_mailboxes(true);
             }
             NEW_SUBFOLDER => {
                 self.dialog(ui, NEW_SUBFOLDER_FORM, vec![field("Name", String::new())], None, &["Cancel", "Create"]);
