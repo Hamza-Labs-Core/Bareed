@@ -1,4 +1,4 @@
-//! Automatic replies (out of office) for Microsoft accounts: Microsoft
+//! Automatic replies for Microsoft and ManageSieve accounts: Microsoft
 //! Graph's mailboxSettings.automaticRepliesSetting, the settings form's
 //! values, and the banner the mail view shows while replies are on.
 //!
@@ -16,8 +16,23 @@ pub const AUDIENCES: [&str; 3] = ["none", "contactsOnly", "all"];
 /// The form's names for the statuses and audiences, in the same order.
 pub const STATUS_CHOICES: [&str; 3] = ["Off", "On", "On during a time range"];
 pub const AUDIENCE_CHOICES: [&str; 3] = ["No", "My contacts only", "Everyone outside"];
-/// Background checks: once when Bareed first sees a Microsoft mailbox, then
-/// every 30 minutes (the timer ticks every 2 s).
+pub const BLOCK: &str = "Block time on my calendar";
+pub const DECLINE: &str = "Decline invitations on my calendar";
+pub const CANCEL: &str = "Cancel meetings I organize";
+pub const RANGE: &str = "Choose a time range with a recognized time zone for calendar changes.";
+pub fn interval(setting: &Value) -> Result<(DateTime<Utc>, DateTime<Utc>)> {
+    if let (Some(start), Some(end)) = (
+        pair_instant(&setting["scheduledStartDateTime"]),
+        pair_instant(&setting["scheduledEndDateTime"]),
+    ) {
+        if setting["status"] == "scheduled" && start < end {
+            return Ok((start, end));
+        }
+    }
+    Err(crate::i18n::tr(RANGE).into())
+}
+
+/// Check Microsoft mailboxes every 30 minutes (the timer ticks every 2 s).
 pub const CHECK_TICKS: u32 = 900;
 pub const NOT_AVAILABLE: &str = "Automatic replies aren't available for this account type in Bareed. Set them up on your email provider's website.";
 pub const NEEDS_CONSENT: &str = "Bareed needs your permission to manage automatic replies. Reconnect this account (Settings → Add account) and allow it, then try again.";
@@ -34,7 +49,7 @@ pub fn value(values: &[&'static str; 3], labels: &[&str; 3], choice: &str) -> &'
 /// A reply message as Microsoft keeps it (usually HTML) made plain text.
 fn plain(message: &str) -> String {
     if message.contains('<') {
-        crate::rich::plain(&crate::provider::mime::safe_html(message)).trim().to_owned()
+        crate::rich::plain(&crate::provider::mime::safe_html(&message.replace("<strong>", "**").replace("</strong>", "**"))).trim().to_owned()
     } else {
         message.replace("\r\n", "\n").trim().to_owned()
     }
@@ -47,7 +62,19 @@ pub fn html(text: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;");
-    format!("<html><body>{}</body></html>", escaped.replace('\n', "<br>"))
+    // Only paired emphasis markers generate markup, after escaping all input.
+    let mut rest = escaped.as_str();
+    let mut body = String::new();
+    while let Some((before, tail)) = rest.split_once("**") {
+        let Some((bold, after)) = tail.split_once("**") else { break };
+        body.push_str(before);
+        body.push_str("<strong>");
+        body.push_str(bold);
+        body.push_str("</strong>");
+        rest = after;
+    }
+    body.push_str(rest);
+    format!("<html><body>{}</body></html>", body.replace('\n', "<br>"))
 }
 
 /// Microsoft's mailboxSettings (as GET or PATCH returns them) in Bareed's shape.

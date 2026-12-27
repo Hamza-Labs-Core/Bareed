@@ -852,7 +852,18 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
             if matches!(op.as_str(), "auto-replies" | "set-auto-replies") {
                 io.refresh(&mut config, true, |c| oauth::settings_access(c, env, crate::autoreply::NEEDS_CONSENT))?;
                 let g = graph::Graph::new(&val(&config, "/oauth/accessToken"), env);
-                let setting = if op == "auto-replies" { g.auto_replies()? } else { g.set_auto_replies(&data["setting"])? };
+                let setting = if op == "auto-replies" {
+                    g.auto_replies()?
+                } else if data["setting"]["calendar"].is_object() {
+                    let change = &data["setting"];
+                    let plan = g.vacation_plan(change)?;
+                    if !change["preview"].is_array() {
+                        return io.emit(&json!({"preview": plan}));
+                    }
+                    g.apply_vacation(change, &plan)?
+                } else {
+                    g.set_auto_replies(&data["setting"])?
+                };
                 return io.emit(&json!({"autoReplies":setting}));
             }
             if op == "server-rules" && data["change"]["kind"] != "list" {
@@ -1303,7 +1314,12 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                 return Err("Answering meeting invitations needs a Microsoft account.".into());
             }
             if matches!(op.as_str(), "auto-replies" | "set-auto-replies") {
-                return Err(crate::autoreply::NOT_AVAILABLE.into());
+                if config["provider"] != "imap" || data["setting"]["calendar"].is_object() {
+                    return Err(crate::i18n::tr(crate::autoreply::NOT_AVAILABLE).into());
+                }
+                let change = (op == "set-auto-replies").then_some(&data["setting"]);
+                let setting = server::manage::vacation(&mut config,change,io,env)?;
+                return io.emit(&json!({"autoReplies":setting}));
             }
             if matches!(op.as_str(), "list-organizer" | "organizer") {
                 return Err("Calendar, contacts and tasks sync with Microsoft accounts only.".into());

@@ -9537,6 +9537,63 @@ msgstr "أدخل اسمًا غير مستخدم للقائمة."
 msgid "List saved"
 msgstr "تم حفظ القائمة"
 
+msgid "Block time on my calendar"
+msgstr "حجز وقت في تقويمي"
+
+msgid "Decline invitations on my calendar"
+msgstr "رفض الدعوات في تقويمي"
+
+msgid "Cancel meetings I organize"
+msgstr "إلغاء الاجتماعات التي أنظّمها"
+
+msgid "Choose a time range with a recognized time zone for calendar changes."
+msgstr "اختر فترة زمنية بمنطقة زمنية معروفة لتغيير التقويم."
+
+msgid "Could not preview calendar changes."
+msgstr "تعذّرت معاينة تغييرات التقويم."
+
+msgid "Your calendar changed. Preview the absence again."
+msgstr "تغيّر تقويمك. عاين فترة الغياب مجددًا."
+
+msgid "Replies were saved, but calendar changes may be incomplete. Check your calendar before trying again."
+msgstr "حُفظت الردود، لكن قد تكون تغييرات التقويم غير مكتملة. راجع تقويمك قبل المحاولة مجددًا."
+
+msgid "Another filter script is in use. Manage vacation replies on your provider's website."
+msgstr "هناك برنامج تصفية آخر قيد الاستخدام. أدِر ردود الإجازة من موقع مزوّد البريد."
+
+msgid "This server supports automatic replies without a schedule only."
+msgstr "يدعم هذا الخادم الردود التلقائية دون جدولة فقط."
+
+msgid "Preview canceled. No changes were made."
+msgstr "أُلغيت المعاينة. لم تُجرَ أي تغييرات."
+
+msgid "Use **bold** in replies. Save previews selected calendar changes before applying them. Only existing events on your primary calendar are included."
+msgstr "استخدم **نصًا عريضًا** في الردود. يعرض زر الحفظ معاينة لتغييرات التقويم المحددة قبل تطبيقها. تشمل المعاينة الأحداث الموجودة في تقويمك الأساسي فقط."
+
+msgid "Use **bold** in replies to all senders. Scheduling and calendar changes are unavailable on this server."
+msgstr "استخدم **نصًا عريضًا** في الردود لجميع المرسلين. لا يدعم هذا الخادم الجدولة أو تغيير التقويم."
+
+msgid "Use **bold** in replies to all senders. Calendar changes are unavailable on this server."
+msgstr "استخدم **نصًا عريضًا** في الردود لجميع المرسلين. لا يدعم هذا الخادم تغيير التقويم."
+
+msgid "No subject"
+msgstr "بلا موضوع"
+
+msgid "Decline invitation"
+msgstr "رفض الدعوة"
+
+msgid "Affected meetings and invitations: {}. Apply saves replies and sends the listed notifications. This cannot be undone."
+msgstr "عدد الاجتماعات والدعوات المتأثرة: {}. يحفظ زر التطبيق الردود ويرسل الإشعارات المدرجة. لا يمكن التراجع عن ذلك."
+
+msgid "Review calendar changes"
+msgstr "مراجعة تغييرات التقويم"
+
+msgid "Automatic replies aren't available for this account type in Bareed. Set them up on your email provider's website."
+msgstr "لا تتوفر الردود التلقائية لهذا النوع من الحسابات في بريد. اضبطها من موقع مزوّد البريد الإلكتروني."
+
+msgid "{} · {} · {}"
+msgstr "{} · {} · {}"
+
 msgid "Working offline"
 msgstr "العمل دون اتصال"
 
