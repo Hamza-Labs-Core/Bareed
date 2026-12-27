@@ -548,3 +548,51 @@ fn detached_readers_keep_their_mailbox_even_with_identical_message_ids() {
     assert_eq!(v.store.record("z", "Mail", "a").unwrap()["isRead"], true);
     assert_eq!(v.store.record("a", "Mail", "a").unwrap()["isRead"], false);
 }
+
+#[test]
+fn scope_keys_people_and_partial_results_follow_the_current_search() {
+    for lang in [crate::i18n::Lang::En, crate::i18n::Lang::Ar] {
+        let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+        let mut v = two_mailboxes();
+        let account = v.w.current().id.clone();
+        v.store
+            .save_item(
+                "z",
+                "people",
+                json!({"displayName":"سارة 42", "emailAddresses":[{"address":"sara42@example.test"}]}),
+            )
+            .unwrap();
+        find(&mut v, "This folder", "سارة");
+        assert!(v.ui.get_search_partial());
+        assert_eq!(v.ui.get_search_people().row_count(), 0);
+        for scope in ["With subfolders", "All folders", "All mailboxes"] {
+            v.w.shortcut("Next search scope", &v.ui).unwrap();
+            v.run(Lane::List);
+            v.run(Lane::Detail);
+            assert_eq!(v.ui.get_search_scope(), scope);
+            assert_eq!(v.ui.get_search(), "سارة");
+        }
+        assert!(v.ui.get_search_partial());
+        assert_eq!(v.ui.get_search_people().row_count(), 1);
+        let label = v.ui.get_search_people().row_data(0).unwrap();
+        assert!(label.contains("سارة 42") && label.contains("sara42@example.test"));
+        v.w.filter_choice("Person:sara42@example.test", &v.ui).unwrap();
+        v.run(Lane::List);
+        assert_eq!(v.ui.get_search(), "participants:sara42@example.test");
+        assert_eq!(v.ui.get_search_people().row_count(), 0);
+        v.store
+            .folder_coverage(&account, "Inbox", &json!({"read":true}))
+            .unwrap();
+        find(&mut v, "This folder", "launch");
+        assert!(!v.ui.get_search_partial());
+        assert!(v
+            .store
+            .set_scan_if_gen(&account, "Inbox", &json!({"remaining":42}), 0)
+            .unwrap());
+        find(&mut v, "This folder", "plan");
+        assert!(v.ui.get_search_partial());
+        assert_eq!(v.command("Refresh").unwrap().unwrap(), json!({"op":"sync"}));
+        v.w.shortcut("Save search", &v.ui).unwrap();
+        assert_eq!(v.ui.get_form(), "Save search");
+    }
+}
