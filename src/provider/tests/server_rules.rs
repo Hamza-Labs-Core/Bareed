@@ -200,6 +200,85 @@ fn sieve(script: &'static str, kind: &str) -> Result<Value> {
     result
 }
 #[test]
+fn imap_vacation_uses_an_isolated_script_and_clears_it() {
+    let cert = cert();
+    let stored = Arc::new(Mutex::new(None::<String>));
+    let server = stored.clone();
+    let port = serve(cert.server.clone(), false, move |mut c| {
+        c.say("\"STARTTLS\"");
+        c.say("OK");
+        if c.line().unwrap_or_default().trim() != "STARTTLS" {
+            return;
+        }
+        c.say("OK");
+        c.secure();
+        c.say("\"SASL\" \"PLAIN\"");
+        c.say("\"SIEVE\" \"vacation\"");
+        c.say("OK");
+        while let Some(line) = c.line() {
+            let mut script = server.lock().unwrap();
+            match line.split_whitespace().next().unwrap_or_default() {
+                "AUTHENTICATE" | "SETACTIVE" => {}
+                "LISTSCRIPTS" => {
+                    if script.is_some() {
+                        c.say("\"Bareed-vacation\" ACTIVE");
+                    }
+                }
+                "PUTSCRIPT" => {
+                    let n = line
+                        .trim()
+                        .rsplit_once('{')
+                        .unwrap()
+                        .1
+                        .trim_end_matches("+}")
+                        .parse()
+                        .unwrap();
+                    *script = Some(String::from_utf8(c.read_exact(n)).unwrap());
+                    c.line();
+                }
+                "GETSCRIPT" => {
+                    let body = script.as_ref().unwrap();
+                    c.say(&format!("{{{}}}", body.len()));
+                    c.say(body);
+                }
+                "DELETESCRIPT" => *script = None,
+                _ => break,
+            }
+            c.say("OK");
+        }
+    });
+    let mut config = proton(&cert, port, port);
+    config["provider"] = json!("imap");
+    config["testPinnedTls"] = json!(true);
+    config["testEnv"] = json!({"sievePort":port});
+    let run = |op: &str, setting: Value| {
+        let (events, result) = run_with(json!({"op":op,"config":config,"setting":setting}), &[]);
+        result.unwrap();
+        events.last().unwrap()["autoReplies"].clone()
+    };
+    assert_eq!(run("auto-replies", Value::Null)["canSchedule"], false);
+    run(
+        "set-auto-replies",
+        json!({"status":"alwaysEnabled","internalReplyMessage":"**Away**"}),
+    );
+    assert!(stored
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .contains("vacation :days"));
+    assert_eq!(
+        run("auto-replies", Value::Null)["internalReplyMessage"],
+        "**Away**"
+    );
+    assert_eq!(
+        run("set-auto-replies", json!({"status":"disabled"}))["status"],
+        "disabled"
+    );
+    assert!(stored.lock().unwrap().is_none());
+}
+
+#[test]
 fn sieve_roundtrip() {
     let v = sieve(SIMPLE, "list").unwrap();
     let r = &v["rules"][0];

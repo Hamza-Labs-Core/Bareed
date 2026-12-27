@@ -816,6 +816,7 @@ pub struct Workspace {
     /// The automatic replies version each account's shown setting came from
     /// (see `Store::store_auto_replies`): an older answer arriving late is dropped.
     auto_reply_versions: std::collections::HashMap<String, u64>,
+    vacation_draft: Option<VacationDraft>,
     /// When the banner next changes on its own (a schedule starting or ending).
     auto_reply_due: std::cell::Cell<Option<chrono::DateTime<chrono::Utc>>>,
     /// Optimistic category toggle awaiting dispatch, for rollback on rejection/failure.
@@ -1115,6 +1116,7 @@ impl Workspace {
             unsubscribe_review: None,
             junk_saving: Default::default(),
             junk_versions,
+            vacation_draft: None,
             auto_reply_versions: Default::default(),
             auto_reply_due: Default::default(),
             last_category_toggle: None,
@@ -7433,6 +7435,7 @@ impl Workspace {
         ui.set_alias_input("".into());
     }
     pub fn close_form(&mut self, ui: &Desktop) {
+        self.vacation_draft = None;
         self.unsubscribe_review = None;
         if matches!(ui.get_form().as_str(), "View message source" | "Message details") {
             crate::message_view::clear(ui);
@@ -8250,6 +8253,10 @@ impl Workspace {
     }
 
     pub fn command(&mut self, action: &str, ui: &Desktop) -> Result<Option<Value>> {
+        if self.section == "People" && matches!(action, "import-contacts" | "export-csv" | "export-vcf" | "people-directory" | "sync-contacts") {
+            let op = if action == "sync-contacts" { "refresh-organizer" } else { action };
+            return Ok(Some(json!({"op":op,"kind":"people","query":ui.get_search().as_str()})));
+        }
         if action == "All inboxes" && self.section == "Mail" {
             if self.accounts.len() > 1 {
                 let combined = !ui.get_combined_inbox();
@@ -8811,8 +8818,8 @@ impl Workspace {
                 return self.open_account_setting(kind, &target, ui);
             }
             "Turn off automatic replies" => {
-                if self.current().provider != "outlook" {
-                    return Err(crate::autoreply::NOT_AVAILABLE.into());
+                if !matches!(self.current().provider.as_str(),"outlook"|"imap") {
+                    return Err(crate::i18n::tr(crate::autoreply::NOT_AVAILABLE).into());
                 }
                 ui.set_status(crate::i18n::tr("Turning off automatic replies...").into());
                 return Ok(Some(json!({"op":"auto-replies","account":self.current().id,"body":{"status":"disabled"}})));
@@ -9506,6 +9513,18 @@ impl Workspace {
                 let _ = self.cancel_sign_in(ui);
                 return Ok(None);
             }
+            if ui.get_form() == "Review calendar changes" {
+                if let Some(draft) = self.vacation_draft.take() {
+                    self.dialog(ui, "Automatic replies", draft.fields, Some(draft.body), &["Cancel", "Save"]);
+                    self.draft_base = draft.base;
+                    ui.set_form_title(draft.title.into());
+                    ui.set_form_message(draft.hint.into());
+                    ui.set_form_focus_target("first-field".into());
+                    ui.set_form_focus_tick(1);
+                    ui.set_status(crate::i18n::tr("Preview canceled. No changes were made.").into());
+                    return Ok(None);
+                }
+            }
             if ui.get_form().as_str() == "Recipient key changed" {
                 if let Some(saved) = self.proton_key_change_compose.take() {
                     self.restore_compose(saved, ui);
@@ -10171,8 +10190,13 @@ impl Workspace {
                     }
                 }
             }
+            "Review calendar changes" if action == "Apply" => {
+                ui.set_form_lock_dismiss(true);
+                return Ok(Some(json!({"op":"auto-replies","account":self.settings_account,"body":self.draft_base})));
+            }
             "Automatic replies" => {
                 let change = auto_reply_change(&self.fields, ui.get_editor_body().as_str(), &self.draft_base)?;
+                ui.set_form_lock_dismiss(!change["calendar"].is_object());
                 return Ok(Some(json!({"op":"auto-replies","account":self.settings_account,"body":change})));
             }
             "Add account" => {
@@ -10897,14 +10921,14 @@ impl Workspace {
             return Err(crate::i18n::tr("Select an account first.").into());
         };
         if action == "Automatic replies" {
-            if acc.provider != "outlook" {
+            if !matches!(acc.provider.as_str(),"outlook"|"imap") {
                 return Err(crate::i18n::tr1(
                     "Automatic replies aren't available for {} accounts in Bareed. Set them up on your email provider's website.",
                     &provider_label(&acc.provider),
                 )
                 .into());
             }
-            // Microsoft has the setting: read it first, off the UI thread;
+            // Read the provider setting first, off the UI thread;
             // the form opens when it arrives.
             ui.set_status(
                 crate::i18n::tr1("Reading automatic replies for {}...", &crate::bidi::safe_address(&acc.email)).into(),
@@ -11219,17 +11243,29 @@ impl Workspace {
         };
         let statuses = first(&STATUS_CHOICES, label(&STATUSES, &STATUS_CHOICES, &status));
         let audiences = first(&AUDIENCE_CHOICES, label(&AUDIENCES, &AUDIENCE_CHOICES, &val(setting, "/externalAudience")));
-        self.dialog(
-            ui,
-            "Automatic replies",
-            vec![
-                choose("Automatic replies", &statuses),
+        let mut fields = vec![choose("Automatic replies", &statuses)];
+        if setting["canSchedule"] != false {
+            fields.extend([
                 field(AUTO_START, start.clone()),
                 field(AUTO_END, end.clone()),
                 field(AUTO_ZONE, zone.clone()),
+            ]);
+        } else {
+            fields[0] = choose_value("Automatic replies", &STATUS_CHOICES[..2], label(&STATUSES,&STATUS_CHOICES,&status).into());
+        }
+        if acc.provider == "outlook" {
+            fields.extend([
                 choose("Send replies outside your organization", &audiences),
                 field(AUTO_EXTERNAL, if external == internal { String::new() } else { external.clone() }),
-            ],
+                choose(BLOCK,&["No","Yes"]),
+                choose(DECLINE,&["No","Yes"]),
+                choose(CANCEL,&["No","Yes"]),
+            ]);
+        }
+        self.dialog(
+            ui,
+            "Automatic replies",
+            fields,
             Some(internal.clone()),
             &["Cancel", "Save"],
         );
@@ -11243,8 +11279,85 @@ impl Workspace {
         ui.set_form_title(
             crate::i18n::tr1("Automatic replies for {}", &crate::bidi::safe_address(&acc.email)).into(),
         );
-        ui.set_status(crate::i18n::tr("Write the reply people in your organization get in the box below. Times are in the time zone shown, unless a time names its own zone in brackets.").into());
+        let hint = if acc.provider == "outlook" {
+            crate::i18n::tr("Use **bold** in replies. Save previews selected calendar changes before applying them. Only existing events on your primary calendar are included.")
+        } else if setting["canSchedule"] == false {
+            crate::i18n::tr("Use **bold** in replies to all senders. Scheduling and calendar changes are unavailable on this server.")
+        } else {
+            crate::i18n::tr("Use **bold** in replies to all senders. Calendar changes are unavailable on this server.")
+        };
+        ui.set_form_message(hint.into());
+        ui.set_status(hint.into());
+        ui.set_form_focus_target("first-field".into());
+        ui.set_form_focus_tick(1);
     }
+
+    pub fn vacation_preview(&mut self, account: &str, result: &Value, ui: &Desktop) {
+        use crate::{bidi, i18n};
+        let Some(items) = result["preview"].as_array() else {
+            return;
+        };
+        let mut change = result["change"].clone();
+        let mut lines = Vec::new();
+        for key in ["scheduledStartDateTime", "scheduledEndDateTime"] {
+            let time = &change[key];
+            lines.push(bidi::isolate_ltr(&format!(
+                "{} ({})",
+                val(time, "/dateTime"),
+                val(time, "/timeZone")
+            )));
+        }
+        if change["calendar"]["block"] == true {
+            lines.push(i18n::tr(crate::autoreply::BLOCK).to_owned());
+        }
+        for item in items {
+            let subject = val(item, "/subject").replace(['\r', '\n'], " ");
+            let title = if subject.trim().is_empty() {
+                i18n::tr("No subject")
+            } else {
+                subject.as_str()
+            };
+            let action = if item["action"] == "cancel" {
+                i18n::tr("Cancel meeting")
+            } else {
+                i18n::tr("Decline invitation")
+            };
+            lines.push(i18n::tr_fmt(
+                "{} · {} · {}",
+                &[
+                    &action,
+                    &bidi::isolate_ltr(&val(item, "/start")),
+                    &bidi::isolate_auto(title),
+                ],
+            ));
+        }
+        let summary = i18n::tr_fmt(
+            "Affected meetings and invitations: {}. Apply saves replies and sends the listed notifications. This cannot be undone.",
+            &[&items.len()],
+        );
+        self.vacation_draft = Some(VacationDraft {
+            fields: self.fields.clone(),
+            body: ui.get_editor_body().to_string(),
+            base: self.draft_base.clone(),
+            title: ui.get_form_title().to_string(),
+            hint: ui.get_form_message().to_string(),
+        });
+        self.dialog(
+            ui,
+            "Review calendar changes",
+            vec![],
+            Some(lines.join("\n")),
+            &["Cancel", "Apply"],
+        );
+        change["preview"] = result["preview"].clone();
+        self.draft_base = change;
+        self.settings_account = account.to_owned();
+        ui.set_form_message(summary.clone().into());
+        ui.set_form_focus_target("Cancel".into());
+        ui.set_form_focus_tick(1);
+        ui.set_status(summary.into());
+    }
+
     /// A signature, automatic replies or master categories setting was saved or
     /// read: the account list (and any open banner/dialog) use it at once.
     pub fn account_setting_saved(&mut self, account: &str, op: &str, v: &Value, ui: &Desktop) {
@@ -11548,7 +11661,7 @@ impl Workspace {
     fn show_auto_replies(&self, ui: &Desktop) {
         let acc = self.current();
         let now = chrono::Utc::now();
-        let (text, due) = if matches!(self.section.as_str(), "Mail" | "Drafts") && self.connected() && acc.provider == "outlook" {
+        let (text, due) = if matches!(self.section.as_str(), "Mail" | "Drafts") && self.connected() && matches!(acc.provider.as_str(),"outlook"|"imap") {
             (crate::autoreply::banner(&acc.email, &acc.auto_replies, now), crate::autoreply::next_change(&acc.auto_replies, now))
         } else {
             (String::new(), None)
@@ -15266,6 +15379,11 @@ fn auto_reply_change(fields: &[Field], internal: &str, original: &Value) -> Resu
         change["scheduledStartDateTime"] = start;
         change["scheduledEndDateTime"] = end;
     }
+    let (block,decline,cancel)=(get(BLOCK)=="Yes",get(DECLINE)=="Yes",get(CANCEL)=="Yes");
+    if block || decline || cancel {
+        interval(&change)?;
+        change["calendar"]=json!({"block":block,"decline":decline,"cancel":cancel});
+    }
     if internal != val(original, "/internal") {
         change["internalReplyMessage"] = json!(internal);
     }
@@ -15274,6 +15392,15 @@ fn auto_reply_change(fields: &[Field], internal: &str, original: &Value) -> Resu
     }
     Ok(change)
 }
+/// Kept only while reviewing calendar notifications, so Escape can restore every edit.
+struct VacationDraft {
+    fields: Vec<Field>,
+    body: String,
+    base: Value,
+    title: String,
+    hint: String,
+}
+
 /// Whether `folder` is a virtual view (`@star`, Proton All Mail / Starred,
 /// or a Proton Bridge label) where `Block sender` cannot move mail out of that view.
 pub(crate) fn is_virtual_folder(folder: &str, folders: &[(String, String, String, bool)]) -> bool {
@@ -17545,6 +17672,46 @@ mod view_tests {
         fn create_window_adapter(&self) -> std::result::Result<std::rc::Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
             Ok(MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer))
         }
+    }
+
+    #[test]
+    fn vacation_preview_keyboard_order_and_cancel_restore_the_arabic_draft() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::Ar);
+        let mut v = View::new(false, &[]);
+        crate::i18n::apply_ui_lang(&v.ui);
+        assert!(v.ui.get_rtl());
+        v.w.accounts[0].provider = "outlook".into();
+        let setting = json!({"status":"scheduled","internalReplyMessage":"**Away**",
+            "scheduledStartDateTime":{"dateTime":"2027-02-01T10:00:00","timeZone":"UTC"},
+            "scheduledEndDateTime":{"dateTime":"2027-02-02T10:00:00","timeZone":"UTC"}});
+        v.w.auto_replies_form("a", &setting, &v.ui);
+        assert_eq!(v.ui.get_form_focus_target(), "first-field");
+        for (field, key) in v.w.fields[6..].iter_mut().zip([
+            crate::autoreply::BLOCK,
+            crate::autoreply::DECLINE,
+            crate::autoreply::CANCEL,
+        ]) {
+            assert_eq!(field.key, key);
+            assert_ne!(field.label, key);
+            *field = choose(key, &["Yes", "No"]);
+        }
+        let request = v.w.submit("Save", &v.ui).unwrap().unwrap();
+        assert_eq!(
+            request["body"]["calendar"],
+            json!({"block":true,"decline":true,"cancel":true})
+        );
+        let preview = json!({"change":request["body"],"preview":[{"action":"decline","start":"2027-02-01 12:00 UTC","subject":"ABC 12"}]});
+        v.w.vacation_preview("a", &preview, &v.ui);
+        assert_eq!(v.ui.get_form_focus_target(), "Cancel");
+        assert!(v.ui.get_editor_body().contains("\u{2066}2027-02-01 12:00 UTC\u{2069}"));
+        assert!(v.w.submit("Cancel", &v.ui).unwrap().is_none());
+        assert_eq!(v.ui.get_editor_body(), "**Away**");
+        assert_eq!(v.w.submit("Save", &v.ui).unwrap().unwrap(), request);
+        v.w.vacation_preview("a", &preview, &v.ui);
+        assert_eq!(
+            v.w.submit("Apply", &v.ui).unwrap().unwrap()["body"]["preview"],
+            preview["preview"]
+        );
     }
 
     struct View {

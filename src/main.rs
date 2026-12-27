@@ -3,6 +3,7 @@ mod attachments;
 mod message_view;
 mod autoreply;
 mod avatar;
+mod contacts;
 mod backup;
 mod bidi;
 mod bimi;
@@ -1510,7 +1511,7 @@ fn workers(
             let calendar_save = op == "item" && work.request["kind"] == "calendar";
             let cancelled_meeting = op == "remove-item" && work.request["body"]["cancelNote"].is_string();
             let calendar_refresh = op == "refresh-organizer" && work.request["kind"] == "calendar";
-            let people_change = matches!(op.as_str(), "item" | "remove-item" | "refresh-organizer")
+            let people_change = matches!(op.as_str(), "import-contacts" | "item" | "remove-item" | "refresh-organizer")
                 && work.request["kind"] == "people";
             // A panicking job still reports back, so its in-flight marks
             // (due timers, pending draft writes) are always released.
@@ -1924,7 +1925,15 @@ fn workers(
                         w.autoconfig_done(result, &ui);
                         return;
                     }
-                    // Read before the form opens, so it shows what Microsoft has now.
+                    if op == "auto-replies" {
+                        if let Ok(v) = &result {
+                            if v["preview"].is_array() {
+                                w.vacation_preview(&account, v, &ui);
+                                return;
+                            }
+                        }
+                    }
+                    // Read before the form opens, so it shows the current setting.
                     if op == "auto-replies-read" {
                         match result {
                             Ok(v) => w.auto_replies_form(&account, &v["autoReplies"], &ui),
@@ -2141,6 +2150,7 @@ fn workers(
                                     "signature" => i18n::tr("Signature saved.").to_owned(),
                                     "aliases" => i18n::tr("Aliases saved.").to_owned(),
                                     "unsubscribe" | "junk-senders" | "sender" | "placement" => i18n::tr_str(&store::val(&v, "/status")),
+                                    "auto-replies" if v["autoReplies"]["calendarIncomplete"] == true => i18n::tr("Replies were saved, but calendar changes may be incomplete. Check your calendar before trying again.").to_owned(),
                                     "auto-replies" => match v["autoReplies"]["status"].as_str() {
                                         Some("disabled") => i18n::tr("Automatic replies are off.").to_owned(),
                                         _ => i18n::tr("Automatic replies saved.").to_owned(),
