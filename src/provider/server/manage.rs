@@ -104,6 +104,137 @@ pub(in crate::provider) fn run(
     };
     execute(&mut s, change)
 }
+const VACATION_NAME: &str = "Bareed-vacation";
+const MARKER: &str = "# Bareed vacation v1 ";
+const CONFLICT: &str =
+    "Another filter script is in use. Manage vacation replies on your provider's website.";
+
+fn vacation_script(setting: &Value) -> Result<String> {
+    use crate::{autoreply, i18n::tr};
+    let message = val(setting, "/internalReplyMessage");
+    if message.trim().is_empty() {
+        return Err(tr("Write the automatic reply.").into());
+    }
+    let scheduled = setting["status"] == "scheduled";
+    let mut script = format!("{MARKER}{}\r\n", STANDARD.encode(setting.to_string()));
+    if scheduled {
+        let (start, end) = autoreply::interval(setting)?;
+        let iso =
+            |t: chrono::DateTime<chrono::Utc>| t.format("%Y-%m-%dT%H:%M:%S+00:00").to_string();
+        script.push_str(&format!("require [\"vacation\", \"date\", \"relational\"];\r\nif allof (currentdate :zone \"+0000\" :value \"ge\" \"iso8601\" \"{}\", currentdate :zone \"+0000\" :value \"lt\" \"iso8601\" \"{}\") {{\r\n",iso(start),iso(end)));
+    } else {
+        script.push_str("require \"vacation\";\r\n");
+    }
+    // MIME base64 cannot terminate the Sieve literal, even for a line containing just a dot.
+    script.push_str("vacation :days 1 :mime text:\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n");
+    for chunk in STANDARD
+        .encode(autoreply::html(&message))
+        .as_bytes()
+        .chunks(76)
+    {
+        script.push_str(&String::from_utf8_lossy(chunk));
+        script.push_str("\r\n");
+    }
+    script.push_str(".\r\n;\r\n");
+    if scheduled {
+        script.push_str("}\r\n");
+    }
+    Ok(script)
+}
+
+fn read_vacation(script: &str) -> Result<Value> {
+    let conflict = crate::i18n::tr(CONFLICT);
+    let setting: Value = script
+        .lines()
+        .next()
+        .and_then(|l| l.strip_prefix(MARKER))
+        .and_then(|s| STANDARD.decode(s).ok())
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .ok_or(conflict)?;
+    if vacation_script(&setting)? != script {
+        return Err(conflict.into());
+    }
+    Ok(setting)
+}
+
+pub(in crate::provider) fn vacation(
+    c: &mut Value,
+    change: Option<&Value>,
+    io: &mut super::super::Io,
+    env: &super::super::Env,
+) -> Result<Value> {
+    use crate::{autoreply, i18n::tr};
+    let unavailable = tr(autoreply::NOT_AVAILABLE);
+    let mut session = open_session(c, io, env)
+        .map_err(|_| unavailable)?
+        .ok_or(unavailable)?;
+    let supports = |ext: &str| session.extensions.split_whitespace().any(|e| e == ext);
+    if !supports("vacation") {
+        return Err(unavailable.into());
+    }
+    let schedule = supports("date") && supports("relational");
+    let names = session.names()?;
+    if names
+        .iter()
+        .any(|(name, active)| *active && name != VACATION_NAME)
+    {
+        return Err(tr(CONFLICT).into());
+    }
+    let active = names
+        .iter()
+        .find(|(name, _)| name == VACATION_NAME)
+        .map(|(_, on)| *on);
+    let mut current = json!({"status":"disabled","mailboxTimeZone":"UTC"});
+    if let Some(on) = active {
+        let existing = session.read(VACATION_NAME, on, LIMIT)?;
+        current = read_vacation(&val(&existing, "/script"))?;
+        if !on {
+            current["status"] = json!("disabled");
+        }
+    }
+    if let Some(change) = change {
+        if change["status"] == "disabled" {
+            if active == Some(true) {
+                session.set_enabled(VACATION_NAME, false)?;
+            }
+            if active.is_some() {
+                session.delete(VACATION_NAME)?;
+            }
+            current = json!({"status":"disabled","mailboxTimeZone":"UTC"});
+        } else {
+            if change["status"] == "scheduled" && !schedule {
+                return Err(
+                    tr("This server supports automatic replies without a schedule only.").into(),
+                );
+            }
+            current = json!({"status":change["status"],"mailboxTimeZone":"UTC",
+                "internalReplyMessage":change.get("internalReplyMessage").unwrap_or(&current["internalReplyMessage"]),
+                "scheduledStartDateTime":change["scheduledStartDateTime"],"scheduledEndDateTime":change["scheduledEndDateTime"]});
+            session.put(VACATION_NAME, &vacation_script(&current)?)?;
+            if active != Some(true) {
+                session.set_enabled(VACATION_NAME, true)?;
+            }
+        }
+        tracing::info!(
+            event = "vacation.sieve.saved",
+            enabled = current["status"] != "disabled"
+        );
+    }
+    current["canSchedule"] = json!(schedule);
+    Ok(current)
+}
+
+#[test]
+fn vacation_round_trip_refuses_modified_scripts() {
+    let setting = json!({"status":"scheduled","internalReplyMessage":"**Away**\r\n.\r\nstop;",
+        "scheduledStartDateTime":{"dateTime":"2027-01-01T00:00:00","timeZone":"UTC"},
+        "scheduledEndDateTime":{"dateTime":"2027-01-03T00:00:00","timeZone":"UTC"}});
+    let script = vacation_script(&setting).unwrap();
+    assert!(script.contains("currentdate") && !script.contains("stop;"));
+    assert_eq!(read_vacation(&script).unwrap(), setting);
+    assert!(read_vacation(&(script + "stop;")).is_err());
+}
+
 fn open_session(
     c: &mut Value,
     io: &mut super::super::Io,

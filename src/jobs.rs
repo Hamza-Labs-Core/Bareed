@@ -1376,7 +1376,7 @@ fn mark_folders_read(s: &Store, account: &str, b: &Value, now: DateTime<Utc>) ->
     }
     Ok(result)
 }
-fn call(s: &Store, c: &Value, req: Value) -> Result<Value> {
+pub(crate) fn call(s: &Store, c: &Value, req: Value) -> Result<Value> {
     let mut t = Transport::open(s, c, req)?;
     checked(t.read()?)
 }
@@ -3671,6 +3671,10 @@ fn refresh_organizer_range(s: &Store, account: &str, kind: &str, range: Option<&
     }
     let _guard = AccountSync::claim(s, &format!("{account}/{kind}"))?;
     let config = s.config(account)?;
+    let dav = kind == "people" && crate::contacts::dav(&config);
+    if kind == "people" && !dav && config["provider"] != "outlook" {
+        return Err(crate::i18n::tr("Configure a CardDAV address book or use a Microsoft account.").into());
+    }
     let cal_queue_result = if kind == "calendar" {
         drain_calendar_queue(s, account, &config)
     } else {
@@ -3748,6 +3752,9 @@ fn refresh_organizer_range(s: &Store, account: &str, kind: &str, range: Option<&
         })
     };
     let covered = |v: &Value| {
+        if dav {
+            return val(v, "/id").starts_with("dav:");
+        }
         if kind != "calendar" {
             return true;
         }
@@ -4675,6 +4682,8 @@ pub(crate) fn run_with_clock(
         }
         "calendar-range" => refresh_organizer_range(s, account, "calendar", Some(&req))?,
         "calendar-master" => return calendar_master(s, account, &id, &req["calendar"]),
+        "import-contacts" | "export-csv" | "export-vcf" => return crate::contacts::transfer(s, account, &op),
+        "people-directory" => return crate::contacts::show_directory(s, account, &val(&req, "/query")),
         "refresh-organizer" => refresh_organizer(s, account, &kind)?,
         "sync" => return sync(s, account, now),
         "save-step" => {
@@ -6468,8 +6477,15 @@ pub(crate) fn run_with_clock(
         }
         "auto-replies-read" | "auto-replies" => {
             let config = s.config(account)?;
-            if config["provider"] != "outlook" {
-                return Err(crate::autoreply::NOT_AVAILABLE.into());
+            if !matches!(config["provider"].as_str(), Some("outlook" | "imap")) || config["google"] == true {
+                return Err(crate::i18n::tr(crate::autoreply::NOT_AVAILABLE).into());
+            }
+            if op == "auto-replies" && b["calendar"].is_object() && !b["preview"].is_array() {
+                let result = call(s, &config, json!({"op":"set-auto-replies","setting":b}))?;
+                if !result["preview"].is_array() {
+                    return Err(crate::i18n::tr("Could not preview calendar changes.").into());
+                }
+                return Ok(json!({"ok":true,"preview":result["preview"],"change":b}));
             }
             let (request, read_at) = if op == "auto-replies" {
                 crate::autoreply::to_graph(b)?;
@@ -6616,20 +6632,10 @@ pub(crate) fn run_with_clock(
                         json!({"displayName":required(b,"/name")?,"emailAddresses":[{"address":required(b,"/email")?}],"companyName":b["company"]})
                     }
                     "calendar" => {
-                        let start = DateTime::parse_from_rfc3339(&required(b, "/start")?)?;
-                        let end = DateTime::parse_from_rfc3339(&required(b, "/end")?)?;
-                        if end <= start {
-                            return Err(crate::i18n::tr("End must follow start.").into());
+                        for path in ["/title", "/start", "/end"] {
+                            required(b, path)?;
                         }
-                        // All-day events keep their written dates, as Microsoft Graph stores them.
-                        let all_day = b["allDay"] == true;
-                        let at = |t: DateTime<chrono::FixedOffset>| {
-                            if all_day { t.naive_local() } else { t.with_timezone(&Utc).naive_utc() }
-                                .format("%Y-%m-%dT%H:%M:%S")
-                                .to_string()
-                        };
-                        let mut value = json!({"subject":required(b,"/title")?,"isAllDay":all_day,"start":{"dateTime":at(start),"timeZone":"UTC"},
-                        "end":{"dateTime":at(end),"timeZone":"UTC"},"location":{"displayName":b["location"]}});
+                        let mut value = crate::calendar::editor::patch(b, &previous, outlook)?;
                         if b["teams"] == true {
                             if !outlook
                                 || !val(b, "/id").is_empty()
@@ -6643,70 +6649,8 @@ pub(crate) fn run_with_clock(
                             value["isOnlineMeeting"] = json!(true);
                             value["onlineMeetingProvider"] = json!("teamsForBusiness");
                         }
-                        if b["recurrence"].is_object() {
-                            if !outlook || b["keepSchedule"] != true {
-                                value["recurrence"] = b["recurrence"].clone();
-                                if !all_day && value["recurrence"]["range"]["recurrenceTimeZone"].is_null() {
-                                    if let Ok(zone) = iana_time_zone::get_timezone() {
-                                        value["recurrence"]["range"]["recurrenceTimeZone"] = json!(zone);
-                                        for (key, at) in [("start", start), ("end", end)] {
-                                            if let Some(local) = crate::zones::wall_clock(at.with_timezone(&Utc), &zone) {
-                                                value[key] = json!({"dateTime":local.format("%Y-%m-%dT%H:%M:%S").to_string(),"timeZone":zone});
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            if !outlook {
-                                value["type"] = json!("seriesMaster");
-                            }
-                        } else if b["seriesMasterId"].is_string() && !outlook {
-                            value["type"] = json!("exception");
-                            value["seriesMasterId"] = b["seriesMasterId"].clone();
-                            value["originalStart"] = b["originalStart"].clone();
-                        }
-                        for (key, allowed) in [
-                            ("showAs", &["free", "tentative", "busy", "oof", "workingElsewhere"][..]),
-                            ("sensitivity", &["normal", "personal", "private", "confidential"][..]),
-                        ] {
-                            if b[key].as_str().is_some_and(|s| allowed.contains(&s)) {
-                                value[key] = b[key].clone();
-                            } else if !outlook && previous[key].is_string() {
-                                value[key] = previous[key].clone();
-                            }
-                        }
-                        // Minutes before the start; a negative value turns the reminder off.
-                        match b["reminder"].as_i64() {
-                            Some(m) if m >= 0 => {
-                                value["isReminderOn"] = json!(true);
-                                value["reminderMinutesBeforeStart"] = json!(m);
-                            }
-                            Some(_) => value["isReminderOn"] = json!(false),
-                            None => {}
-                        }
-                        // Microsoft sends the invitations when the event is saved with attendees.
-                        if let Some(line) = b["attendees"].as_str() {
-                            let typed = crate::provider::mime::graph_recipients(line)
-                                .map_err(|e| crate::i18n::tr1("Check the invited addresses. {}", &e))?;
-                            // People already invited keep their attendee type and response.
-                            let existing = match b["id"].as_str() {
-                                Some(id) => s.record(account, "calendar", id).unwrap_or_default(),
-                                None => Value::Null,
-                            };
-                            let people = crate::calendar::merge_attendees(&typed, &existing);
-                            if people.as_array().is_some_and(|a| !a.is_empty()) && provider.is_none() {
-                                return Err(crate::i18n::tr("Inviting people needs a connected mailbox to send the invitations from.").into());
-                            }
-                            value["attendees"] = people;
-                        }
-                        if !outlook {
-                            if let Some(id) = b["id"].as_str() {
-                                if let Ok(existing) = s.record(account, "calendar", id) {
-                                    if existing["categories"].is_array() {
-                                        value["categories"] = existing["categories"].clone();
-                                    }
-                                }
-                            }
+                        if b["attendees"].is_string() && value["attendees"].as_array().is_some_and(|a| !a.is_empty()) && provider.is_none() {
+                            return Err(crate::i18n::tr("Inviting people needs a connected mailbox to send the invitations from.").into());
                         }
                         value
                     }
@@ -6716,10 +6660,21 @@ pub(crate) fn run_with_clock(
                     v["id"] = b["id"].clone();
                 }
             }
-            if let Some(c) = provider.as_ref().filter(|_| outlook) {
+            let contact_id = if op == "item" { val(&v, "/id") } else { id.clone() };
+            let dav = kind == "people" && provider.as_ref().is_some_and(crate::contacts::dav)
+                && (contact_id.is_empty() || contact_id.starts_with("dav:"));
+            if kind == "people" && contact_id.starts_with("dav:") && !dav {
+                return Err(crate::i18n::tr("Configure a CardDAV address book or use a Microsoft account.").into());
+            }
+            if let Some(c) = provider.as_ref().filter(|_| outlook || dav) {
                 let mut request = json!({"op":"organizer","kind":kind,"id":if op=="item"{val(&v,"/id")}else{id.clone()},"remove":op=="remove-item","body":v});
                 if !calendar.is_empty() {
                     request["calendar"] = json!(calendar);
+                }
+                if dav && !contact_id.is_empty() {
+                    let saved = s.record(account, "people", &contact_id)?;
+                    request["davCard"] = saved["davCard"].clone();
+                    request["davEtag"] = saved["davEtag"].clone();
                 }
                 // Patching the schedule or start unnecessarily can reset exceptions.
                 if kind == "calendar" && b["keepSchedule"] == true {
@@ -6749,6 +6704,15 @@ pub(crate) fn run_with_clock(
                     if v["originalStart"].is_null() {
                         v["originalStart"] = b["originalStart"].clone();
                     }
+                }
+            }
+            // A partial PATCH response (including an empty 204) must not
+            // discard fields we deliberately left off the wire.
+            if outlook && kind == "calendar" && op == "item" && !existing_event_id.is_empty() {
+                let mut old = previous;
+                if let (Some(record), Some(changes)) = (old.as_object_mut(), v.as_object()) {
+                    record.extend(changes.clone());
+                    v = old;
                 }
             }
             // Every other mailbox tells the people invited by mail.

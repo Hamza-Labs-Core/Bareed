@@ -670,6 +670,7 @@ dependencies = [
  "pgp",
  "png 0.17.16",
  "psl",
+ "pulldown-cmark",
  "rand 0.10.5",
  "raw-window-handle",
  "rcgen",
