@@ -3,6 +3,7 @@ mod attachments;
 mod message_view;
 mod autoreply;
 mod avatar;
+mod contacts;
 mod backup;
 mod bidi;
 mod bimi;
@@ -1510,7 +1511,7 @@ fn workers(
             let calendar_save = op == "item" && work.request["kind"] == "calendar";
             let cancelled_meeting = op == "remove-item" && work.request["body"]["cancelNote"].is_string();
             let calendar_refresh = op == "refresh-organizer" && work.request["kind"] == "calendar";
-            let people_change = matches!(op.as_str(), "item" | "remove-item" | "refresh-organizer")
+            let people_change = matches!(op.as_str(), "import-contacts" | "item" | "remove-item" | "refresh-organizer")
                 && work.request["kind"] == "people";
             // A panicking job still reports back, so its in-flight marks
             // (due timers, pending draft writes) are always released.

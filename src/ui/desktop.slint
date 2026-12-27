@@ -3340,6 +3340,14 @@ export component Desktop inherits Window {
             Rectangle { horizontal-stretch: 1; }
         }
         Rectangle { height: 1px;background: Colors.edge; }
+        if root.mode == "People": FlexboxLayout {
+            flex-direction: Dir.row; flex-wrap: wrap; padding: 4px; alignment: start;
+            Action { text: @tr("Open or import"); hint: @tr("Open or import CSV or vCard contacts"); height: 30px; trigger => { root.cmd("import-contacts"); } }
+            Action { text: @tr("Export CSV"); hint: @tr("Export CSV"); height: 30px; trigger => { root.cmd("export-csv"); } }
+            Action { text: @tr("Export vCard"); hint: @tr("Export vCard"); height: 30px; trigger => { root.cmd("export-vcf"); } }
+            if root.has-account: Action { text: @tr("Sync contacts"); hint: @tr("Sync contacts"); height: 30px; trigger => { root.cmd("sync-contacts"); } }
+            if root.has-account: Action { text: @tr("Search directory"); hint: @tr("Find read-only directory matches for the search text"); height: 30px; trigger => { root.cmd("people-directory"); } }
+        }
         if root.mode == "Mail" && root.has-account: Rectangle {
             height: 44px; background: Colors.toolbar; clip: true;
             FlexboxLayout {
