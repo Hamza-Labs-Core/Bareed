@@ -236,7 +236,7 @@ fn an_invitation_one_address_refuses_is_kept_with_the_id_the_others_got() {
     // The address no server takes can be left out of the next one.
     let mut again = review(11, "ann@example.test");
     again["id"] = events[0]["id"].clone();
-    let done = item(&b, again).unwrap();
+    let done = item(&b, again.clone()).unwrap();
     assert!(val(&done, "/note").contains("refused@example.test"), "{done}");
     let (_, update) = b.sent();
     assert_eq!((update.method.as_str(), update.uid == first.uid, update.sequence), ("REQUEST", true, 2));
@@ -244,6 +244,11 @@ fn an_invitation_one_address_refuses_is_kept_with_the_id_the_others_got() {
     assert_eq!((events.len(), val(&events[0], "/iCalUId") == first.uid, events[0]["sequence"].clone()), (1, true, json!(2)));
     assert!(events[0]["unclear"].is_null());
     assert_eq!(events[0]["attendees"].as_array().unwrap().len(), 1);
+
+    // Once the remaining attendee has been notified, a plain save must not resend.
+    let sent = b.count();
+    item(&b, again).unwrap();
+    assert_eq!(b.count(), sent);
 }
 
 #[test]

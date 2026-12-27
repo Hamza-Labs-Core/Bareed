@@ -1212,6 +1212,7 @@ fn outlook_calendar_round_trips_local_times_all_day_and_recurring_occurrences() 
             ("GET", "/v1.0/me/calendars") => (200, json!({"value":[{"id":"cal-1","name":"Calendar","color":"auto","hexColor":"","isDefaultCalendar":true,"canEdit":true}]})),
             ("GET", "/v1.0/me/calendars/cal-1/calendarView") => {
                 assert!(query.contains("$select=id,subject,start,end,isAllDay,location,recurrence,seriesMasterId,organizer,attendees"), "{query}");
+                assert!(query.contains("body,showAs,sensitivity,originalStartTimeZone,originalEndTimeZone,isOnlineMeeting,onlineMeetingProvider,onlineMeeting"), "{query}");
                 assert!(query.contains(",type,originalStart"), "{query}");
                 assert!(query.contains("startDateTime=") && query.contains("endDateTime=") && query.contains("$top=200"), "{query}");
                 let value: Vec<Value> = events.values().cloned().collect();
@@ -2079,6 +2080,31 @@ fn outlook_calendars_sync_from_every_calendar_and_edits_go_to_the_events_own_cal
     )
     .is_err());
     assert!(writes(&log).is_empty());
+    // The two wall clocks span the US spring transition. London is still on GMT.
+    log.lock().unwrap().clear();
+    jobs::execute(&s, &id, json!({"op":"item","kind":"calendar","body":{"title":"Review",
+        "start":"2026-03-08T06:30:00Z","end":"2026-03-08T07:30:00Z","calendar":"fam",
+        "startZone":"America/New_York","endZone":"Europe/London",
+        "agenda":"**Plan** [Join](https://example.org/join)\nDial +1 555 0100",
+        "showAs":"workingElsewhere","sensitivity":"private","attendees":"","optional":"bo@y.test"}})).unwrap();
+    let sent = writes(&log);
+    let saved = &sent[0].2;
+    assert_eq!(saved["start"], json!({"dateTime":"2026-03-08T01:30:00","timeZone":"America/New_York"}));
+    assert_eq!(saved["end"], json!({"dateTime":"2026-03-08T07:30:00","timeZone":"Europe/London"}));
+    assert_eq!(saved["attendees"][0]["type"], "optional");
+    assert_eq!(saved["sensitivity"], "private");
+    assert_eq!(saved["showAs"], "workingElsewhere");
+    let agenda = crate::calendar::editor::agenda(saved);
+    assert!(agenda.contains("**Plan**") && agenda.contains("https://example.org/join") && agenda.contains("555 0100"));
+    let original = s.record(&id, "calendar", "new-fam").unwrap();
+    jobs::execute(&s, &id, json!({"op":"item","kind":"calendar","body":{"id":"new-fam",
+        "title":"Updated review","start":"2026-03-08T06:30:00Z","end":"2026-03-08T07:30:00Z",
+        "keepTimes":true,"attendees":"bo@y.test","optional":""}})).unwrap();
+    let reopened = s.record(&id, "calendar", "new-fam").unwrap();
+    assert_eq!(reopened["attendees"][0]["type"], "required");
+    for key in ["start", "end", "body", "showAs", "sensitivity"] {
+        assert_eq!(reopened[key], original[key], "{key}");
+    }
     // A reminder can be switched off.
     log.lock().unwrap().clear();
     jobs::execute(&s, &id, json!({"op":"item","kind":"calendar","body":{"title":"Quiet","start":"2026-12-19T09:00:00Z",
@@ -2737,6 +2763,65 @@ fn reminders_due_together_each_get_a_banner_dismissed_on_its_own() {
     assert_eq!(list.row_count(), 2);
     crate::dismiss_banners(&list);
     assert_eq!(list.row_count(), 0);
+}
+
+#[test]
+fn vacation_preview_is_read_only_and_apply_rechecks_the_plan() {
+    let (url, log) = graph_fixture(|method, path, _, body, _| match (method, path) {
+        ("POST", "/token") => (
+            200,
+            json!({"access_token":"settings-token","refresh_token":"r2","expires_in":3600}),
+        ),
+        ("GET", "/v1.0/me/calendarView") => {
+            let mut invite = json!({"id":"invite","subject":"Standup","isOrganizer":false,"isCancelled":false,
+                "responseStatus":{"response":"notResponded"},"attendees":[{}],
+                "start":{"dateTime":"2027-02-01T12:00:00","timeZone":"UTC"},
+                "end":{"dateTime":"2027-02-01T13:00:00","timeZone":"UTC"}});
+            let first = invite.clone();
+            invite["isOrganizer"] = json!(true);
+            invite["id"] = json!("owned");
+            (200, json!({"value":[first,invite]}))
+        }
+        ("PATCH", "/v1.0/me/mailboxSettings") => (200, body.clone()),
+        ("POST", "/v1.0/me/events") => (201, json!({"id":"block"})),
+        ("POST", "/v1.0/me/events/invite/decline" | "/v1.0/me/events/owned/cancel") => (202, json!({})),
+        _ => graph_error(404, "ErrorItemNotFound"),
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let id = outlook_account(&store, &url);
+    let mut change = json!({"status":"scheduled","internalReplyMessage":"**Away** <x>",
+        "scheduledStartDateTime":{"dateTime":"2027-02-01T10:00:00","timeZone":"UTC"},
+        "scheduledEndDateTime":{"dateTime":"2027-02-02T10:00:00","timeZone":"UTC"},
+        "calendar":{"block":true,"decline":true,"cancel":true}});
+    let execute = |body: &Value| jobs::execute(&store, &id, json!({"op":"auto-replies","body":body}));
+    let result = execute(&change).unwrap();
+    assert_eq!(result["preview"].as_array().unwrap().len(), 2);
+    change["preview"] = json!([]);
+    assert!(execute(&change).is_err());
+    assert!(log
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|r| r.method == "GET" || r.path == "/token"));
+    assert_eq!(store.auto_replies(&id).unwrap(), Value::Null);
+    change["preview"] = result["preview"].clone();
+    execute(&change).unwrap();
+    let requests = log.lock().unwrap();
+    let writes: Vec<_> = requests
+        .iter()
+        .filter(|r| r.method != "GET" && r.path != "/token")
+        .collect();
+    assert_eq!(
+        writes.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
+        [
+            "/v1.0/me/mailboxSettings",
+            "/v1.0/me/events",
+            "/v1.0/me/events/invite/decline",
+            "/v1.0/me/events/owned/cancel"
+        ]
+    );
+    assert!(crate::autoreply::html("**Away** <x>").contains("<strong>Away</strong> &lt;x&gt;"));
 }
 
 #[test]

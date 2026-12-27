@@ -9282,6 +9282,135 @@ msgstr "تعذّر فتح نافذة القراءة."
 msgid "Reading and export"
 msgstr "القراءة والتصدير"
 
+msgid "Calendar settings"
+msgstr "إعدادات التقويم"
+
+msgid "Required attendees (separate addresses with commas)"
+msgstr "الحضور المطلوبون (افصل بين العناوين بفواصل)"
+
+msgid "Optional attendees"
+msgstr "الحضور الاختياريون"
+
+msgid "Start time zone"
+msgstr "المنطقة الزمنية للبدء"
+
+msgid "End time zone"
+msgstr "المنطقة الزمنية للانتهاء"
+
+msgid "Agenda (Markdown: **bold**, [link](https://…))"
+msgstr "جدول الأعمال (ماركداون: **عريض**، [رابط](https://…))"
+
+msgid "Away"
+msgstr "بالخارج"
+
+msgid "Start date"
+msgstr "تاريخ البدء"
+
+msgid "Start time"
+msgstr "وقت البدء"
+
+msgid "End date"
+msgstr "تاريخ الانتهاء"
+
+msgid "End time"
+msgstr "وقت الانتهاء"
+
+msgid "Week starts on"
+msgstr "يبدأ الأسبوع يوم"
+
+msgid "Monday"
+msgstr "الاثنين"
+
+msgid "Tuesday"
+msgstr "الثلاثاء"
+
+msgid "Wednesday"
+msgstr "الأربعاء"
+
+msgid "Thursday"
+msgstr "الخميس"
+
+msgid "Friday"
+msgstr "الجمعة"
+
+msgid "Saturday"
+msgstr "السبت"
+
+msgid "Sunday"
+msgstr "الأحد"
+
+msgid "Work day starts"
+msgstr "بداية يوم العمل"
+
+msgid "Work day ends"
+msgstr "نهاية يوم العمل"
+
+msgid "Week numbers"
+msgstr "أرقام الأسابيع"
+
+msgid "Default reminder"
+msgstr "التذكير الافتراضي"
+
+msgid "Default duration"
+msgstr "المدة الافتراضية"
+
+msgid "Time scale"
+msgstr "الفاصل الزمني"
+
+msgid "Clock format"
+msgstr "تنسيق الساعة"
+
+msgid "24-hour"
+msgstr "٢٤ ساعة"
+
+msgid "12-hour"
+msgstr "١٢ ساعة"
+
+msgid "Date style"
+msgstr "تنسيق التاريخ"
+
+msgid "Default time zone"
+msgstr "المنطقة الزمنية الافتراضية"
+
+msgid "Second time zone"
+msgstr "المنطقة الزمنية الثانية"
+
+msgid "System time zone"
+msgstr "المنطقة الزمنية للنظام"
+
+msgid "Work hours must end after they start."
+msgstr "يجب أن تكون نهاية ساعات العمل بعد بدايتها."
+
+msgid "Calendar settings are unavailable."
+msgstr "إعدادات التقويم غير متاحة."
+
+msgid "List each attendee only once."
+msgstr "أدرج كل مدعو مرة واحدة فقط."
+
+msgid "Choose a valid time zone."
+msgstr "اختر منطقة زمنية صالحة."
+
+msgid "Starts {}"
+msgstr "يبدأ {}"
+
+msgid "Ends {}"
+msgstr "ينتهي {}"
+
+msgid "{} minutes"
+msgstr "{} دقيقة"
+
+msgid "W{}"
+msgstr "أ{}"
+
+msgid "AM"
+msgstr "ص"
+
+msgid "PM"
+msgstr "م"
+
+msgid "Week {}"
+msgstr "الأسبوع {}"
+
 msgid "Contact list"
 msgstr "قائمة جهات الاتصال"
 
@@ -9408,6 +9537,63 @@ msgstr "أدخل اسمًا غير مستخدم للقائمة."
 msgid "List saved"
 msgstr "تم حفظ القائمة"
 
+msgid "Block time on my calendar"
+msgstr "حجز وقت في تقويمي"
+
+msgid "Decline invitations on my calendar"
+msgstr "رفض الدعوات في تقويمي"
+
+msgid "Cancel meetings I organize"
+msgstr "إلغاء الاجتماعات التي أنظّمها"
+
+msgid "Choose a time range with a recognized time zone for calendar changes."
+msgstr "اختر فترة زمنية بمنطقة زمنية معروفة لتغيير التقويم."
+
+msgid "Could not preview calendar changes."
+msgstr "تعذّرت معاينة تغييرات التقويم."
+
+msgid "Your calendar changed. Preview the absence again."
+msgstr "تغيّر تقويمك. عاين فترة الغياب مجددًا."
+
+msgid "Replies were saved, but calendar changes may be incomplete. Check your calendar before trying again."
+msgstr "حُفظت الردود، لكن قد تكون تغييرات التقويم غير مكتملة. راجع تقويمك قبل المحاولة مجددًا."
+
+msgid "Another filter script is in use. Manage vacation replies on your provider's website."
+msgstr "هناك برنامج تصفية آخر قيد الاستخدام. أدِر ردود الإجازة من موقع مزوّد البريد."
+
+msgid "This server supports automatic replies without a schedule only."
+msgstr "يدعم هذا الخادم الردود التلقائية دون جدولة فقط."
+
+msgid "Preview canceled. No changes were made."
+msgstr "أُلغيت المعاينة. لم تُجرَ أي تغييرات."
+
+msgid "Use **bold** in replies. Save previews selected calendar changes before applying them. Only existing events on your primary calendar are included."
+msgstr "استخدم **نصًا عريضًا** في الردود. يعرض زر الحفظ معاينة لتغييرات التقويم المحددة قبل تطبيقها. تشمل المعاينة الأحداث الموجودة في تقويمك الأساسي فقط."
+
+msgid "Use **bold** in replies to all senders. Scheduling and calendar changes are unavailable on this server."
+msgstr "استخدم **نصًا عريضًا** في الردود لجميع المرسلين. لا يدعم هذا الخادم الجدولة أو تغيير التقويم."
+
+msgid "Use **bold** in replies to all senders. Calendar changes are unavailable on this server."
+msgstr "استخدم **نصًا عريضًا** في الردود لجميع المرسلين. لا يدعم هذا الخادم تغيير التقويم."
+
+msgid "No subject"
+msgstr "بلا موضوع"
+
+msgid "Decline invitation"
+msgstr "رفض الدعوة"
+
+msgid "Affected meetings and invitations: {}. Apply saves replies and sends the listed notifications. This cannot be undone."
+msgstr "عدد الاجتماعات والدعوات المتأثرة: {}. يحفظ زر التطبيق الردود ويرسل الإشعارات المدرجة. لا يمكن التراجع عن ذلك."
+
+msgid "Review calendar changes"
+msgstr "مراجعة تغييرات التقويم"
+
+msgid "Automatic replies aren't available for this account type in Bareed. Set them up on your email provider's website."
+msgstr "لا تتوفر الردود التلقائية لهذا النوع من الحسابات في بريد. اضبطها من موقع مزوّد البريد الإلكتروني."
+
+msgid "{} · {} · {}"
+msgstr "{} · {} · {}"
+
 msgid "Working offline"
 msgstr "العمل دون اتصال"
 
@@ -9461,6 +9647,84 @@ msgstr "١٢ شهرًا"
 
 msgid "How often Bareed checks your mailboxes for new mail in the background. Refresh syncs right away when online."
 msgstr "وتيرة تحقق بريد من وصول رسائل جديدة في الخلفية. يبدأ التحديث المزامنة فورًا عند الاتصال."
+
+msgid "Directory search needs a Microsoft work or school account and directory permission."
+msgstr "يتطلب البحث في الدليل حساب عمل أو مدرسة من Microsoft وإذن الوصول إلى الدليل."
+
+msgid "Enter at least two characters in Search."
+msgstr "أدخل حرفين على الأقل في حقل البحث."
+
+msgid "Directory (read-only) · {}"
+msgstr "الدليل (للقراءة فقط) · {}"
+
+msgid "Read-only directory matches: {}"
+msgstr "نتائج الدليل المطابقة (للقراءة فقط): {}"
+
+msgid "Organization directory (read-only)"
+msgstr "دليل المؤسسة (للقراءة فقط)"
+
+msgid "Check the contact file. Each contact needs a name and an email address."
+msgstr "تحقق من ملف جهات الاتصال. تحتاج كل جهة اتصال إلى اسم وعنوان بريد إلكتروني."
+
+msgid "Contact transfer cancelled."
+msgstr "أُلغي نقل جهات الاتصال."
+
+msgid "Could not write the contact file."
+msgstr "تعذّرت كتابة ملف جهات الاتصال."
+
+msgid "Contacts exported: {}"
+msgstr "جهات الاتصال المُصدّرة: {}"
+
+msgid "Contact files"
+msgstr "ملفات جهات الاتصال"
+
+msgid "Could not read the contact file as UTF-8."
+msgstr "تعذّرت قراءة ملف جهات الاتصال بترميز UTF-8."
+
+msgid "Import {} contacts into this account? Duplicates skipped: {}"
+msgstr "هل تريد استيراد {} من جهات الاتصال إلى هذا الحساب؟ عدد التكرارات التي سيجري تخطيها: {}"
+
+msgid "New contacts"
+msgstr "جهات الاتصال الجديدة"
+
+msgid "Duplicates"
+msgstr "جهات الاتصال المكررة"
+
+msgid "Preview contacts"
+msgstr "معاينة جهات الاتصال"
+
+msgid "Import stopped after {} contacts. Check the account and try again."
+msgstr "توقف الاستيراد بعد {} من جهات الاتصال. تحقق من الحساب وحاول مرة أخرى."
+
+msgid "Contacts imported: {}"
+msgstr "جهات الاتصال المستوردة: {}"
+
+msgid "CardDAV sync failed. Check the address book URL and refresh before editing."
+msgstr "فشلت مزامنة CardDAV. تحقق من رابط دفتر العناوين وحدّث البيانات قبل التعديل."
+
+msgid "Configure a CardDAV address book or use a Microsoft account."
+msgstr "أعدّ دفتر عناوين CardDAV أو استخدم حساب Microsoft."
+
+msgid "Open or import"
+msgstr "فتح أو استيراد"
+
+msgid "Open or import CSV or vCard contacts"
+msgstr "فتح جهات اتصال بصيغة CSV أو vCard أو استيرادها"
+
+msgid "Export CSV"
+msgstr "تصدير بصيغة CSV"
+
+msgid "Export vCard"
+msgstr "تصدير بصيغة vCard"
+
+msgid "Sync contacts"
+msgstr "مزامنة جهات الاتصال"
+
+msgid "Search directory"
+msgstr "البحث في الدليل"
+
+msgid "Find read-only directory matches for the search text"
+msgstr "العثور على نتائج مطابقة لنص البحث في الدليل للقراءة فقط"
 
 msgid "Invalid mail link."
 msgstr "رابط البريد غير صالح."
