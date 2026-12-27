@@ -1272,6 +1272,7 @@ pub(crate) fn physical_id(config: &Value, id: &str) -> bool {
     !id.is_empty() && config["folders"].as_array().is_some_and(|folders| folders.iter().any(|f|
         f["id"] == id && physical_folder(&val(f, "/role"), f["virtual"] == true)))
 }
+mod contacts;
 mod file_text;
 pub use file_text::{FileText, Waiting, WaitingFile};
 mod folders;
@@ -2360,7 +2361,7 @@ impl Store {
         let v2_done = store.db.get(&search)?.is_some()
             && store.rows(key(&["reindex"])).next().is_none();
         store.search_v2_ready.store(v2_done, Ordering::Release);
-        let body_search = key(&["settings", "search-body-index-v2"]);
+        let body_search = key(&["settings", "search-body-index-v3"]);
         if store.db.get(&body_search)?.is_none()
             && store.rows(key(&["brief"])).next().is_none()
             && store.rows(key(&["body-reindex"])).next().is_none()
@@ -5774,7 +5775,7 @@ impl Store {
         cancelled: &dyn Fn() -> bool,
     ) -> Result<bool> {
         let mut indexed = self.index_bodies_set_aside(cancelled)?;
-        let done = key(&["settings", "search-body-index-v2"]);
+        let done = key(&["settings", "search-body-index-v3"]);
         if self.db.get(&done)?.is_some() {
             let mut audited = false;
             if !self.body_audit_done.load(Ordering::Acquire) {
@@ -5804,7 +5805,7 @@ impl Store {
             self.db.delete(&legacy_done)?;
             self.db.delete(&legacy_cp)?;
         }
-        let checkpoint = key(&["settings", "search-body-index-v2-at"]);
+        let checkpoint = key(&["settings", "search-body-index-v3-at"]);
         let resume = self.db.get(&checkpoint)?;
         let prefix = key(&["brief"]);
         let mut bounds = ReadOptions::default();
@@ -9094,7 +9095,9 @@ impl Store {
             filter
         };
         let mine;
-        let filter = if filter.asks_for_me() && filter.own.is_empty() {
+        let filter = if filter.own.is_empty() && (filter.asks_for_me()
+            || (filter.searches_words() || !filter.bcc.is_empty() || !filter.participants.is_empty())
+                && self.try_config(account)?.is_some()) {
             let own: Vec<String> = self.own_addresses(account)?.iter().map(|a| crate::search::normalize(a)).collect();
             let mut asked = filter.clone();
             asked.sent_from(&own);
@@ -9848,11 +9851,17 @@ impl Store {
                         ok = false;
                     } else {
                         let body = crate::search::normalize(&crate::body_index::extract_body_text(m));
+                        let own = f.own.is_empty() || f.own.contains(&address);
+                        let fields: Vec<_> = crate::body_index::mail_fields(m, own)
+                            .iter()
+                            .map(|field| crate::search::normalize(field))
+                            .collect();
                         ok = f.words.iter().all(|w| {
                             title.contains(w)
                                 || sender.contains(w)
                                 || address.contains(w)
                                 || body.contains(w)
+                                || fields.iter().any(|field| field.contains(w))
                                 || in_files(&files, w)
                         }) && f.body.iter().all(|w| body.contains(w));
                     }
@@ -10503,6 +10512,20 @@ impl Store {
             vec![account, crate::calendar::LOCAL]
         };
         for scope in scopes {
+            for list in self.contact_lists(scope)? {
+                let name = val(&list, "/displayName");
+                if name.to_lowercase().contains(&q) {
+                    let members = val(&list, "/members");
+                    out.push((
+                        format!("{} · {}", name, crate::i18n::tr("Contact list")),
+                        format!("⟦{members}⟧"),
+                        false,
+                    ));
+                    if out.len() >= limit {
+                        return Ok(out);
+                    }
+                }
+            }
             for hit in self.rows(key(&["record", scope, "people"])) {
                 let v = self.unpack(&hit?.1)?;
                 let name = val(&v, "/displayName");
@@ -10551,7 +10574,8 @@ impl Store {
                 }
                 let addr = val(&v, "/address").trim().to_owned();
                 let norm = crate::avatar::normalize_email(&addr);
-                if norm.is_empty() || seen.contains(&norm) {
+                // A sender cannot masquerade as a local list suggestion.
+                if addr.starts_with('⟦') || norm.is_empty() || seen.contains(&norm) {
                     continue;
                 }
                 if self.is_blocked_sender(account, &norm).unwrap_or(false) {
@@ -12050,7 +12074,14 @@ impl Store {
                 "drafts" if scheduled => (val(&v, "/subject"), crate::timed::schedule_label(&v)),
                 "drafts" if waiting => (val(&v, "/subject"), crate::timed::outbox_label(&v)),
                 "people" => (
-                    val(&v, "/displayName"),
+                    if v["categories"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|c| c == "Bareed Favorite"))
+                    {
+                        format!("★ {}", val(&v, "/displayName"))
+                    } else {
+                        val(&v, "/displayName")
+                    },
                     val(&v, "/emailAddresses/0/address"),
                 ),
                 "tasks" => (val(&v, "/title"), val(&v, "/status")),
@@ -14255,8 +14286,8 @@ impl Store {
         }
         self.db.delete(key(&["settings", "search-body-index"]))?;
         self.db.delete(key(&["settings", "search-body-index-at"]))?;
-        self.db.delete(key(&["settings", "search-body-index-v2"]))?;
-        self.db.delete(key(&["settings", "search-body-index-v2-at"]))?;
+        self.db.delete(key(&["settings", "search-body-index-v3"]))?;
+        self.db.delete(key(&["settings", "search-body-index-v3-at"]))?;
         self.search_body_ready.store(false, Ordering::Release);
         Ok(())
     }

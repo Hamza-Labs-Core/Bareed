@@ -77,7 +77,14 @@ pub enum Query {
 }
 pub enum Data {
     /// Last, the picked messages no longer in the list.
-    List(Vec<Entry>, Vec<Account>, Vec<crate::categories::Category>, (u64, u64), crate::store::Missing, Vec<String>),
+    List(
+        Vec<Entry>,
+        Vec<Account>,
+        Vec<crate::categories::Category>,
+        (u64, u64),
+        search::Summary,
+        Vec<String>,
+    ),
     Detail(usize, Value, Option<Vec<crate::pictures::Block>>),
     PeekDetail(String, Value),
     EditDraft(Value),
@@ -809,7 +816,7 @@ fn read_selected(
                 "Mail" if !query.trim().is_empty() || reach == crate::search::Reach::Inboxes => {
                     let ask = search::Ask { account: &account, folder: &folder, query: &query, label, reach, page, sort };
                     let (rows, why) = search::mail(store, &accounts, &ask, start, &cancelled)?;
-                    missing = why;
+                    missing = search::summary(store, &accounts, &ask, why, &cancelled)?;
                     rows
                 }
                 "Mail" => store.mail_sorted(

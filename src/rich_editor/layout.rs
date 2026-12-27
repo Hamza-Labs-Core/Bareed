@@ -473,7 +473,9 @@ impl EditorLayout {
         }
 
         self.last_rebuilt_blocks = rebuilt_count;
-        self.content_height = (y + PAD_Y).max(120.0);
+        // Compose expands the canvas to the visible viewport. A second minimum
+        // here makes even an empty body scroll when the toolbars wrap.
+        self.content_height = y + PAD_Y;
     }
 
     // -----------------------------------------------------------------------

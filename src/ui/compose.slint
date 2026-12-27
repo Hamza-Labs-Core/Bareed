@@ -1870,6 +1870,8 @@ export component ComposePane inherits Rectangle {
 
         // Rich text editing surface (formatted while typing!).
         editor-box := Rectangle {
+            // Keep a line available for typing when recipient suggestions open.
+            min-height: 50px;
             vertical-stretch: 1;
             background: Colors.paper;
             clip: true;
