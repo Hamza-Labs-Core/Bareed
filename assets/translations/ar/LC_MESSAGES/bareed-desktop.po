@@ -9282,6 +9282,138 @@ msgstr "تعذّر فتح نافذة القراءة."
 msgid "Reading and export"
 msgstr "القراءة والتصدير"
 
+msgid "Add a subject."
+msgstr "أضف موضوعًا."
+
+msgid "Alternative text"
+msgstr "النص البديل"
+
+msgid "Apply fix"
+msgstr "تطبيق التصحيح"
+
+msgid "Apply format"
+msgstr "تطبيق التنسيق"
+
+msgid "Check accessibility"
+msgstr "التحقق من إمكانية الوصول"
+
+msgid "Choose a proofing language first."
+msgstr "اختر لغة التدقيق أولًا."
+
+msgid "Contrast corrected."
+msgstr "صُحّح التباين."
+
+msgid "Copy a format first."
+msgstr "انسخ تنسيقًا أولًا."
+
+msgid "Copy format"
+msgstr "نسخ التنسيق"
+
+msgid "Describe this image"
+msgstr "صِف هذه الصورة"
+
+msgid "Edit alt text"
+msgstr "تحرير النص البديل"
+
+msgid "Edit the selected image description."
+msgstr "حرّر وصف الصورة المحددة."
+
+msgid "Format and review"
+msgstr "التنسيق والمراجعة"
+
+msgid "Format applied."
+msgstr "طُبّق التنسيق."
+
+msgid "Format copied. Select text and choose Apply format."
+msgstr "نُسخ التنسيق. حدّد نصًا واختر تطبيق التنسيق."
+
+msgid "Formatted message is too large."
+msgstr "حجم الرسالة المنسّقة كبير جدًا."
+
+msgid "Header row added."
+msgstr "أُضيف صف العناوين."
+
+msgid "Heading 1"
+msgstr "عنوان ١"
+
+msgid "Heading 2"
+msgstr "عنوان ٢"
+
+msgid "Heading 3"
+msgstr "عنوان ٣"
+
+msgid "Ignore suggestion"
+msgstr "تجاهل الاقتراح"
+
+msgid "Image description saved."
+msgstr "حُفظ وصف الصورة."
+
+msgid "Insert table"
+msgstr "إدراج جدول"
+
+msgid "Low contrast. Apply to use black on white."
+msgstr "التباين منخفض. طبّق التصحيح لاستخدام الأسود على الأبيض."
+
+msgid "Missing table header. Apply to mark the first row."
+msgstr "الجدول بلا عناوين. طبّق التصحيح لتعيين الصف الأول للعناوين."
+
+msgid "Next grammar suggestion"
+msgstr "الاقتراح النحوي التالي"
+
+msgid "No accessibility issues found."
+msgstr "لم نعثر على مشاكل في إمكانية الوصول."
+
+msgid "No grammar suggestions."
+msgstr "لا توجد اقتراحات نحوية."
+
+msgid "No inline images."
+msgstr "لا توجد صور مضمّنة."
+
+msgid "No spelling suggestions."
+msgstr "لا توجد اقتراحات إملائية."
+
+msgid "Paragraph style"
+msgstr "نمط الفقرة"
+
+msgid "Remove the repeated word or extra space."
+msgstr "احذف الكلمة المكررة أو المسافة الزائدة."
+
+msgid "Replace with {}."
+msgstr "استبدل النص بـ {}."
+
+msgid "Run the review again."
+msgstr "أعِد المراجعة."
+
+msgid "Spelling (F7)"
+msgstr "التدقيق الإملائي (F7)"
+
+msgid "Style applied."
+msgstr "طُبّق النمط."
+
+msgid "Suggestion applied."
+msgstr "طُبّق الاقتراح."
+
+msgid "Table header"
+msgstr "صف عناوين الجدول"
+
+msgid "Table inserted. Separate cells with | and rows with Enter."
+msgstr "أُدرج الجدول. افصل الخلايا بعلامة | والصفوف بمفتاح الإدخال."
+
+msgid "Table row"
+msgstr "صف جدول"
+
+msgid "Type a heading in the selected cell."
+msgstr "اكتب عنوانًا في الخلية المحددة."
+
+msgid "Use one space here."
+msgstr "استخدم مسافة واحدة هنا."
+
+msgid "{} of {}. {}"
+msgstr "{} من {}. {}"
+
+msgid "Format painter"
+msgstr "نسخ التنسيق"
+
 msgid "Calendar settings"
 msgstr "إعدادات التقويم"
 

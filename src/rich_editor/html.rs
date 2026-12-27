@@ -230,7 +230,7 @@ impl RichDocument {
                 }
                 render_inline_html(block, &mut out)?;
                 if out.len() > MAX_HTML_BYTES {
-                    return Err("Formatted message is too large.".into());
+                    return Err(crate::i18n::tr("Formatted message is too large.").into());
                 }
             }
             let wrapped = if any_rtl {
@@ -258,7 +258,13 @@ impl RichDocument {
         let mut out = String::new();
         let mut open_list: Option<(&'static str, u8)> = None;
 
+        let mut table = false;
         for block in &blocks {
+            let row = matches!(block.kind, BlockKind::TableHeader | BlockKind::TableRow);
+            if table && (!row || block.kind == BlockKind::TableHeader) {
+                out.push_str("</table>");
+                table = false;
+            }
             let want_list = match block.kind {
                 BlockKind::BulletItem => Some(("ul", block.indent)),
                 BlockKind::NumberedItem => Some(("ol", block.indent)),
@@ -287,6 +293,31 @@ impl RichDocument {
             let dir_attr = block_dir_attr(block);
             let block_style = block_style_attr(block, open_list.is_some());
             let mut inner = String::new();
+            if row {
+                if !table {
+                    out.push_str("<table border=\"1\">");
+                    table = true;
+                }
+                let tag = if block.kind == BlockKind::TableHeader {
+                    "th"
+                } else {
+                    "td"
+                };
+                out.push_str(&format!("<tr{dir_attr}>"));
+                let mut start = 0;
+                for cell in block.text.split('|') {
+                    let part = block.slice(start, start + cell.len());
+                    out.push_str(&format!("<{tag}{block_style}>"));
+                    render_inline_html(&part, &mut out)?;
+                    out.push_str(&format!("</{tag}>"));
+                    start += cell.len() + 1;
+                    if out.len() > MAX_HTML_BYTES {
+                        return Err(crate::i18n::tr("Formatted message is too large.").into());
+                    }
+                }
+                out.push_str("</tr>");
+                continue;
+            }
             render_inline_html(block, &mut inner)?;
             if inner.is_empty() {
                 inner.push_str("<br>");
@@ -309,12 +340,15 @@ impl RichDocument {
                 BlockKind::Paragraph => {
                     out.push_str(&format!("<div{dir_attr}{block_style}>{inner}</div>"));
                 }
-                BlockKind::HorizontalRule => {}
+                BlockKind::HorizontalRule | BlockKind::TableHeader | BlockKind::TableRow => {}
             }
 
             if out.len() > MAX_HTML_BYTES {
-                return Err("Formatted message is too large.".into());
+                return Err(crate::i18n::tr("Formatted message is too large.").into());
             }
+        }
+        if table {
+            out.push_str("</table>");
         }
         if let Some((tag, _)) = open_list {
             out.push_str(&format!("</{tag}>"));
@@ -552,7 +586,7 @@ fn render_inline_html(block: &Block, out: &mut String) -> Result<()> {
             out.push_str(tag);
         }
         if out.len() > MAX_HTML_BYTES {
-            return Err("Formatted message is too large.".into());
+            return Err(crate::i18n::tr("Formatted message is too large.").into());
         }
     }
     Ok(())
