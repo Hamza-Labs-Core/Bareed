@@ -156,6 +156,14 @@ pub fn command(p: Press, c: &Context) -> Option<&'static str> {
             _ if is(t, Key::F1) || norm == "?" => Some("Help"),
             _ if is(t, Key::F3) && shiftless => Some("Search"),
             _ if (is(t, Key::F5) || is(t, Key::F9)) && shiftless => Some("Refresh"),
+            _ if mail && p.shift && is(t, Key::Delete) => Some("Delete permanently"),
+            _ if mail && shiftless && (is(t, Key::LeftArrow) || is(t, Key::RightArrow)) => {
+                Some(if is(t, Key::LeftArrow) == crate::i18n::is_rtl() {
+                    "Expand conversation"
+                } else {
+                    "Collapse conversation"
+                })
+            }
             _ if is(t, Key::Insert) && shiftless => only_mail("Toggle star"),
             _ if (is(t, Key::Delete) || (c.mac && is(t, Key::Backspace))) && shiftless => delete(c.mode),
             // Outlook for Windows archives with Backspace.
@@ -198,6 +206,14 @@ pub fn command(p: Press, c: &Context) -> Option<&'static str> {
     // Shift may turn a letter upper case; caps lock may too, without shift.
     // Arabic keyboard letters/digits map back to their physical QWERTY key.
     let letter = crate::keyboard_layout::normalize_shortcut_key(p.text);
+    // Shifted Arabic 101 keys that produce punctuation rather than letters.
+    let letter = match (p.shift, p.text) {
+        (true, "÷") => "i".to_owned(),
+        (true, "×") => "o".to_owned(),
+        (true, ">") => "m".to_owned(),
+        (true, "}") => "c".to_owned(),
+        _ => letter,
+    };
     let (s, a) = (p.shift, p.alt);
     if calendar && a && !s {
         // Outlook's Ctrl+Alt+1..5 calendar views (Ctrl+1..4 stays section switching).
@@ -227,9 +243,15 @@ pub fn command(p: Press, c: &Context) -> Option<&'static str> {
         }
     }
     if a {
+        if !s && letter == "j" {
+            return only_mail("Junk");
+        }
         return None;
     }
     if mail && !s {
+        if is(p.text, Key::Delete) {
+            return Some("Ignore conversation");
+        }
         if is(p.text, Key::UpArrow) {
             return Some("Move selection cursor up");
         }
@@ -258,7 +280,17 @@ pub fn command(p: Press, c: &Context) -> Option<&'static str> {
         ("p", _) if matches!(c.mode, "Mail" | "Drafts" | "Calendar") => Some("Print"),
         ("q", false) => only_mail("Mark read"),
         ("u", false) => only_mail("Mark unread"),
-        ("i", true) => only_mail("All inboxes"),
+        ("i", true) => Some("Inbox"),
+        ("o", true) => Some("Outbox"),
+        ("m", true) => Some("Compose"),
+        ("a", true) => Some("New event"),
+        ("c", true) => Some("New contact"),
+        ("k", true) => Some("New task"),
+        ("6", false) => Some("Folders"),
+        ("y", false) => Some("Go to folder"),
+        ("y", true) => only_mail("Copy to"),
+        (".", false) => only_mail("Next item"),
+        (",", false) => only_mail("Previous item"),
         ("v", true) => only_mail("Move"),
         ("g", true) => only_mail("Toggle star"),
         ("z", false) => only_mail("Undo"),
@@ -269,9 +301,59 @@ pub fn command(p: Press, c: &Context) -> Option<&'static str> {
         _ => None,
     }
 }
+// The presets add familiar single-key mail bindings to the common commands.
+// Keep labels with the bindings so F1 always describes the active preset.
+fn aliases(scheme: i32) -> &'static [(&'static str, &'static str)] {
+    match scheme {
+        1 => &[
+            ("n", "Compose"),
+            ("r", "Reply"),
+            ("a", "Reply all"),
+            ("f", "Forward"),
+            ("e", "Archive"),
+            ("/", "Search"),
+        ],
+        2 => &[
+            ("c", "Compose"),
+            ("r", "Reply"),
+            ("a", "Reply all"),
+            ("f", "Forward"),
+            ("e", "Archive"),
+            ("j", "Next item"),
+            ("k", "Previous item"),
+            ("s", "Toggle star"),
+            ("/", "Search"),
+        ],
+        3 => &[
+            ("m", "Compose"),
+            ("r", "Reply"),
+            ("a", "Reply all"),
+            ("f", "Forward"),
+            ("k", "Mark read"),
+            ("u", "Mark unread"),
+            ("/", "Search"),
+        ],
+        _ => &[],
+    }
+}
+
 /// Like [`command`], suppressing list-level `Undo` (`Ctrl+Z`) whenever the
 /// reading pane or a popup menu is active instead of the mail list.
-pub fn command_on_surface(p: Press, c: &Context, reading_or_menu: bool) -> Option<&'static str> {
+pub fn for_scheme(scheme: i32, p: Press, c: &Context, reading_or_menu: bool) -> Option<&'static str> {
+    if c.mode == "Mail"
+        && !c.help
+        && !c.typing
+        && c.form.is_empty()
+        && !p.ctrl
+        && !p.shift
+        && !p.alt
+        && !reading_or_menu
+    {
+        let letter = crate::keyboard_layout::normalize_shortcut_key(p.text);
+        if let Some((_, cmd)) = aliases(scheme).iter().find(|(k, _)| *k == letter) {
+            return Some(*cmd);
+        }
+    }
     let cmd = command(p, c)?;
     if cmd == "Undo" && reading_or_menu {
         return None;
@@ -324,12 +406,35 @@ pub fn step(current: Option<usize>, len: usize, command: &str) -> Option<usize> 
 }
 
 /// The shortcuts list shown from Settings or with F1 / "?": keys and what they do.
+pub fn scheme_help(mac: bool, scheme: i32) -> Vec<(String, &'static str)> {
+    let mut rows: Vec<_> = aliases(scheme)
+        .iter()
+        .map(|&(key, action)| (key.to_uppercase(), crate::i18n::tr(action)))
+        .collect();
+    rows.extend(help(mac));
+    rows
+}
+
 pub fn help(mac: bool) -> Vec<(String, &'static str)> {
     use crate::i18n::tr;
     let k = |s: &str| if mac { s.replace("Ctrl+", "⌘").replace("Shift+", "⇧").replace("Alt+", "⌥") } else { s.to_owned() };
     let mut rows: Vec<(String, &'static str)> = vec![
         (k("Ctrl+N"), tr("New message (new event, contact or task in those views)")),
-        (k("Ctrl+Shift+I"), tr("All inboxes")),
+        (k("Ctrl+Shift+I"), tr("Inbox")),
+        (k("Ctrl+Shift+O"), tr("Outbox")),
+        (k("Ctrl+6"), tr("Folders")),
+        (k("Ctrl+Y"), tr("Go to folder")),
+        (k("Ctrl+Shift+Y"), tr("Copy to")),
+        (k("Ctrl+Alt+J"), tr("Junk")),
+        (k("Ctrl+Delete"), tr("Ignore conversation")),
+        (k("Shift+Delete"), tr("Delete permanently")),
+        (k("Ctrl+Shift+A"), tr("New event")),
+        (k("Ctrl+Shift+C"), tr("New contact")),
+        (k("Ctrl+Shift+K"), tr("New task")),
+        (k("Ctrl+."), tr("Next item")),
+        (k("Ctrl+,"), tr("Previous item")),
+        ((if crate::i18n::is_rtl() { "←" } else { "→" }).into(), tr("Expand conversation")),
+        ((if crate::i18n::is_rtl() { "→" } else { "←" }).into(), tr("Collapse conversation")),
         (k("Ctrl+R"), tr("Reply")),
         (k("Ctrl+Shift+R"), tr("Reply all")),
         (k(if mac { "Ctrl+J" } else { "Ctrl+F" }), tr("Forward")),
@@ -370,6 +475,9 @@ pub fn help(mac: bool) -> Vec<(String, &'static str)> {
         (if mac { k("Ctrl+K") } else { "F5 or F9".into() }, tr("Sync now")),
         (if mac { "?".into() } else { "F1 or ?".into() }, tr("This list")),
     ];
+    if !mac {
+        rows.insert(1, (k("Ctrl+Shift+M"), tr("New message")));
+    }
     // Outlook for Windows archives with Backspace; on a Mac it deletes, so ⇧⌘E archives.
     if mac {
         rows.insert(7, (k("Ctrl+Shift+E"), tr("Archive the message")));
@@ -393,6 +501,80 @@ mod tests {
     fn press(text: &str, ctrl: bool, shift: bool) -> Press<'_> {
         Press { text, ctrl, shift, alt: false }
     }
+    #[test]
+    fn presets_only_add_single_keys_while_the_mail_list_has_focus() {
+        for scheme in 1..4 {
+            for &(text, expected) in aliases(scheme) {
+                let p = press(text, false, false);
+                assert_eq!(for_scheme(scheme, p, &mail(), false), Some(expected));
+                assert_eq!(for_scheme(scheme, p, &mail(), true), None);
+                assert_eq!(for_scheme(scheme, p, &Context { typing: true, ..mail() }, false), None);
+                assert_eq!(
+                    for_scheme(
+                        scheme,
+                        p,
+                        &Context {
+                            form: COMPOSE,
+                            ..mail()
+                        },
+                        false
+                    ),
+                    None
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn navigation_and_filing_respect_focus_in_every_scheme() {
+        let delete = key(Key::Delete);
+        for scheme in 0..4 {
+            for (p, expected) in [
+                (press(&delete, false, true), "Delete permanently"),
+                (press(&delete, true, false), "Ignore conversation"),
+                (
+                    Press {
+                        alt: true,
+                        ..press("j", true, false)
+                    },
+                    "Junk",
+                ),
+                (press("y", true, true), "Copy to"),
+                (press("غ", true, false), "Go to folder"),
+                (press("٦", true, false), "Folders"),
+                (press("خ", true, true), "Outbox"),
+                (press("×", true, true), "Outbox"),
+                (press("÷", true, true), "Inbox"),
+                (press("ز", true, false), "Next item"),
+                (press("و", true, false), "Previous item"),
+            ] {
+                assert_eq!(for_scheme(scheme, p, &mail(), false), Some(expected));
+                for c in [
+                    Context { typing: true, ..mail() },
+                    Context {
+                        form: COMPOSE,
+                        ..mail()
+                    },
+                ] {
+                    assert_eq!(for_scheme(scheme, p, &c, false), None);
+                }
+            }
+            for mode in ["Mail", "Drafts", "Calendar", "People", "Tasks", "Rules", "Settings"] {
+                for (text, cmd) in [
+                    ("M", "Compose"),
+                    ("A", "New event"),
+                    ("C", "New contact"),
+                    ("K", "New task"),
+                ] {
+                    assert_eq!(
+                        for_scheme(scheme, press(text, true, true), &Context { mode, ..mail() }, false),
+                        Some(cmd)
+                    );
+                }
+            }
+        }
+    }
+
     fn mail() -> Context<'static> {
         Context { mode: "Mail", ..Default::default() }
     }
@@ -445,12 +627,15 @@ mod tests {
         for mode in ["Mail", "Drafts", "Calendar", "People", "Tasks", "Rules"] {
             for mac in [false, true] {
                 let c = Context { mode, mac, ..Default::default() };
+                if mac {
+                    assert!(command(press("m", true, true), &c).is_none_or(|name| !fits_a_draft(name)));
+                }
                 let list = [Key::Backspace, Key::Delete, Key::Insert, Key::PageUp, Key::PageDown, Key::UpArrow, Key::Return];
                 for k in list.map(key) {
                     let command = command(press(&k, false, false), &c);
                     assert!(command.is_none_or(|name| !fits_a_draft(name)), "{mode} {mac} {command:?}");
                 }
-                for (text, shift) in [("q", false), ("u", false), ("t", false), ("t", true), ("v", true), ("m", true), ("g", true), ("e", true), ("a", false), ("z", false)] {
+                for (text, shift) in [("q", false), ("u", false), ("t", false), ("t", true), ("v", true), ("g", true), ("e", true), ("a", false), ("z", false)] {
                     let command = command(press(text, true, shift), &c);
                     assert!(command.is_none_or(|name| !fits_a_draft(name)), "{mode} {mac} Ctrl+{text} {command:?}");
                 }
@@ -459,11 +644,11 @@ mod tests {
         assert!(fits_a_draft("Help") && fits_a_draft("Reply") && fits_a_draft("Search"));
     }
     #[test]
-    fn combined_inbox_shortcut_works_in_both_layouts() {
+    fn inbox_shortcut_works_in_both_layouts() {
         for key in ["I", "\u{647}"] {
             assert_eq!(
                 command(press(key, true, true), &mail()),
-                Some("All inboxes")
+                Some("Inbox")
             );
         }
     }

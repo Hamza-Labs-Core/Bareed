@@ -33,6 +33,7 @@ mod keyboard_layout;
 mod list_sort;
 mod login;
 mod lookalike;
+mod mail_files;
 mod message_view;
 mod message_window;
 mod physical_key;

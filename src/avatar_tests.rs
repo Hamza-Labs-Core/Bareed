@@ -14980,6 +14980,7 @@ fn r14_01_inflight_alias_save_and_disabled_chip_contrast() {
             folder: String::new(),
             query: String::new(),
             page: 0,
+            window: Default::default(),
             label: false,
             conversations: false,
             expanded: String::new(),

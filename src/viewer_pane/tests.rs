@@ -409,6 +409,9 @@ fn the_attachment_menu_lists_outlooks_items_in_outlooks_order() {
     for name in ["notes.txt", "mail.eml", "mail.msg"] {
         assert_eq!(menu(name, false), ["Preview", "Open", "Quick print", "Print", "Save as", "Save all", "Copy"]);
     }
+    for name in ["mail.EML", "mail.MSG"] {
+        assert_eq!(menu(name, true), ["Preview", "Open", "Quick print", "Print", "Save as", "Save all"]);
+    }
     // A web page is shown here, cleaned, but never handed to another program.
     assert_eq!(menu("page.html", true), ["Preview", "Quick print", "Print", "Save as", "Save all"]);
     // A program: saved on purpose or not at all.

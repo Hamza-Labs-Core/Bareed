@@ -685,6 +685,7 @@ export component ComposePane inherits Rectangle {
     callback editor-set-value(string);
     callback editor-set-selection(int, int);
     callback remove-file(string);
+    private property <string> confirm-file;
     callback apply-spell(string);
 
     property <bool> color-picker-open: false;
@@ -2355,12 +2356,15 @@ export component ComposePane inherits Rectangle {
                             fname := Label { text: f.name; font-size: 12px; horizontal-stretch: 1; }
                             fsize := Label { text: f.size; horizontal-stretch: 0; font-size: 11px; color: Colors.muted; }
                             Action {
-                                text: "×";
+                                text: root.confirm-file == f.id ? @tr("Remove") : "×";
                                 height: 20px;
                                 min-btn-width: 20px;
                                 enabled: !root.locked;
-                                hint: @tr("Remove {}", f.name);
-                                trigger => { root.remove-file(f.id); }
+                                hint: root.confirm-file == f.id ? @tr("Confirm removal of {}", f.name) : @tr("Remove {}", f.name);
+                                trigger => {
+                                    if (root.confirm-file == f.id) { root.confirm-file = ""; root.remove-file(f.id); }
+                                    else { root.confirm-file = f.id; }
+                                }
                             }
                         }
                     }

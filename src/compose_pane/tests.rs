@@ -4725,3 +4725,23 @@ fn onedrive_review_keyboard_cancel_and_rtl_do_not_send() {
         assert!(jobs.borrow().is_empty());
     }
 }
+
+#[test]
+fn explicit_from_change_preserves_the_source_for_quotes_and_forwarded_files() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    for key in ["replySource", "forwardSource", "attachedMessage"] {
+        let mut init = sample_init("receiving", "imap");
+        init.draft_base = json!({"quoteSource":"original"});
+        init.draft_base[key] = json!("original");
+        let mut session = DraftSession::from_init(1, init);
+        assert!(session.switch_account(1));
+        let (job, _) = session.build_job("draft", false, None);
+        assert_eq!(session.account, "acct2");
+        assert_eq!(job["sourceAccount"], "receiving");
+        assert_eq!(job["body"][key], "original");
+        assert!(session.switch_account(0));
+        let (job, _) = session.build_job("send", false, None);
+        assert!(job["sourceAccount"].is_null());
+    }
+}
