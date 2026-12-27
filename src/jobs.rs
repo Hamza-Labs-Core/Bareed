@@ -23,6 +23,7 @@ pub(crate) mod live;
 mod rule_effects;
 /// Meetings by mail: invitations, answers and the user's own meetings.
 pub(crate) mod meetings;
+mod caldav;
 
 static ACTIVE: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 /// One lifecycle lock per mailbox. Every job for an account holds it shared;
@@ -2868,6 +2869,12 @@ fn sync(s: &Store, account: &str, now: DateTime<Utc>) -> Result<Value> {
             let _ = fetch_headers_for_files(s, account);
         }
     }
+    if s.dav_settings(account)?.is_some() && refresh_organizer(s, account, "calendar").is_err() {
+        tracing::warn!(provider="caldav","Background calendar refresh failed");
+        if synced.is_ok() {
+            return Err(crate::i18n::tr("Mail synced. CalDAV refresh failed. Check the calendar connection.").into());
+        }
+    }
     synced
 }
 /// Sizes asked for after one sync, so the next one is not held up.
@@ -3671,6 +3678,12 @@ fn refresh_organizer_range(s: &Store, account: &str, kind: &str, range: Option<&
     }
     let _guard = AccountSync::claim(s, &format!("{account}/{kind}"))?;
     let config = s.config(account)?;
+    if kind == "calendar" && config["provider"] != "outlook" {
+        if let Some(settings) = s.dav_settings(account)? {
+            return caldav::refresh(s, account, &settings);
+        }
+        return Ok(());
+    }
     let dav = kind == "people" && crate::contacts::dav(&config);
     if kind == "people" && !dav && config["provider"] != "outlook" {
         return Err(crate::i18n::tr("Configure a CardDAV address book or use a Microsoft account.").into());
@@ -4679,6 +4692,38 @@ pub(crate) fn run_with_clock(
                 &json!({"provider":"lookup"}),
                 json!({"op":"autoconfig","email":email}),
             );
+        }
+        "calendar-source" => {
+            let config = s.config(account)?;
+            let action = val(&req, "/action");
+            let graph = config["provider"] == "outlook";
+            if action == "connect" && !graph {
+                let _guard = AccountSync::claim(s, &format!("{account}/calendar"))?;
+                caldav::refresh(s, account, b)?;
+                s.save_dav_settings(account, b)?;
+            } else {
+                let list = s.calendars(account)?;
+                let existing = list.iter().find(|c| c["id"] == id);
+                if action != "create" && existing.is_none_or(|c| c["canEdit"] != true || (action == "remove" && c["isDefaultCalendar"] == true)) {
+                    return Err(crate::i18n::tr("This calendar cannot be changed.").into());
+                }
+                let props = &req["properties"];
+                if req["confirmed"] != true || !matches!(action.as_str(), "create" | "update" | "remove")
+                    || (action != "remove" && val(props,"/name").trim().is_empty() && crate::calendar::color(&val(props,"/color"),"").is_none()) {
+                    return Err(crate::i18n::tr("Confirm the calendar change.").into());
+                }
+                if graph {
+                    call(s, &config, json!({"op":"calendar-source","id":id,"action":action,"properties":props}))?;
+                } else {
+                    let settings = s.dav_settings(account)?.ok_or(crate::i18n::tr("Connect CalDAV first."))?;
+                    caldav::change(&settings,&id,&action,props)?;
+                }
+                tracing::info!(graph, "Calendar source changed");
+                if refresh_organizer(s, account, "calendar").is_err() {
+                    return Ok(json!({"note":crate::i18n::tr("Calendar changed. Refresh to reload your calendars.")}));
+                }
+            }
+            return Ok(json!({"note":crate::i18n::tr("Calendars refreshed.")}));
         }
         "calendar-range" => refresh_organizer_range(s, account, "calendar", Some(&req))?,
         "calendar-master" => return calendar_master(s, account, &id, &req["calendar"]),
@@ -6549,7 +6594,10 @@ pub(crate) fn run_with_clock(
                 } else {
                     s.record(account, "calendar", &existing_event_id)?
                 };
-                if s.calendars(account)?
+                if b.get("etag").is_some() && b["etag"] != crate::calendar::revision(&old) {
+                    return Err(crate::i18n::tr("This event changed remotely. Refresh and reopen it before editing.").into());
+                }
+                if old["davReadOnly"] == true || s.calendars(account)?
                     .iter()
                     .any(|c| c["id"] == old["calendarId"] && c["canEdit"] == false)
                     || (op == "item" || b["cancelNote"].is_string())
@@ -6583,7 +6631,11 @@ pub(crate) fn run_with_clock(
                     // ID so switching that calendar off hides it and its reminder.
                     let mut picked = val(b, "/calendar");
                     if picked.is_empty() {
-                        picked = default_calendar(&s.calendars(account)?);
+                        let list = s.calendars(account)?;
+                        picked = default_calendar(&list);
+                        if !list.is_empty() && list.iter().all(|c| c["canEdit"] == false) {
+                            return Err(crate::i18n::tr("You can't add events to that calendar.").into());
+                        }
                     } else {
                         let list = s.calendars(account)?;
                         let c = list.iter().find(|c| val(c, "/id") == picked).ok_or(crate::i18n::tr("That calendar is no longer available."))?;
@@ -6660,18 +6712,32 @@ pub(crate) fn run_with_clock(
                     v["id"] = b["id"].clone();
                 }
             }
+            let caldav_event = kind == "calendar" && !outlook && calendar.starts_with("dav:");
+            if caldav_event {
+                let settings = s.dav_settings(account)?.ok_or(crate::i18n::tr("Connect CalDAV first."))?;
+                let list = s.calendars(account)?;
+                let source = list.iter().find(|c| c["id"] == calendar && c["canEdit"] == true)
+                    .ok_or(crate::i18n::tr("This calendar cannot be changed."))?;
+                caldav::write(&settings, source, &previous, &mut v, op == "remove-item")?;
+            }
             let contact_id = if op == "item" { val(&v, "/id") } else { id.clone() };
-            let dav = kind == "people" && provider.as_ref().is_some_and(crate::contacts::dav)
+            let carddav_contact = kind == "people" && provider.as_ref().is_some_and(crate::contacts::dav)
                 && (contact_id.is_empty() || contact_id.starts_with("dav:"));
-            if kind == "people" && contact_id.starts_with("dav:") && !dav {
+            if kind == "people" && contact_id.starts_with("dav:") && !carddav_contact {
                 return Err(crate::i18n::tr("Configure a CardDAV address book or use a Microsoft account.").into());
             }
-            if let Some(c) = provider.as_ref().filter(|_| outlook || dav) {
+            if let Some(c) = provider.as_ref().filter(|_| outlook || carddav_contact) {
                 let mut request = json!({"op":"organizer","kind":kind,"id":if op=="item"{val(&v,"/id")}else{id.clone()},"remove":op=="remove-item","body":v});
                 if !calendar.is_empty() {
                     request["calendar"] = json!(calendar);
                 }
-                if dav && !contact_id.is_empty() {
+                if kind == "calendar" && !previous.is_null() {
+                    if b.get("etag").is_some() && crate::calendar::revision(&previous).is_null() {
+                        return Err(crate::i18n::tr("This event changed remotely. Refresh and reopen it before editing.").into());
+                    }
+                    request["etag"] = crate::calendar::revision(&previous);
+                }
+                if carddav_contact && !contact_id.is_empty() {
                     let saved = s.record(account, "people", &contact_id)?;
                     request["davCard"] = saved["davCard"].clone();
                     request["davEtag"] = saved["davEtag"].clone();
@@ -6717,7 +6783,7 @@ pub(crate) fn run_with_clock(
             }
             // Every other mailbox tells the people invited by mail.
             let mut warning = None;
-            if let Some(c) = provider.as_ref().filter(|_| !outlook && kind == "calendar") {
+            if let Some(c) = provider.as_ref().filter(|_| !outlook && !caldav_event && kind == "calendar") {
                 warning = meetings::organize(s, account, c, &if op == "item" { val(&v, "/id") } else { id.clone() }, op == "remove-item", &mut v)?;
             }
             // Microsoft names the calendar it chose when Bareed had none to name.
@@ -6731,7 +6797,7 @@ pub(crate) fn run_with_clock(
                 }
             }
             if op == "remove-item" {
-                let own = kind == "calendar" && !outlook;
+                let own = kind == "calendar" && !outlook && !caldav_event;
                 if own {
                     meetings::drop_occurrences(s, account, &id)?;
                 }

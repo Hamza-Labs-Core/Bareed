@@ -20,6 +20,103 @@ msgstr "فتح بريد"
 msgid "Exit"
 msgstr "خروج"
 
+# Mail alerts and quiet hours
+msgid "Focused only"
+msgstr "المركّز عليه فقط"
+
+msgid "Information"
+msgstr "معلومات"
+
+msgid "End hour"
+msgstr "ساعة الانتهاء"
+
+msgid "Mail chime"
+msgstr "نغمة البريد"
+
+msgid "Mail alerts"
+msgstr "تنبيهات البريد"
+
+msgid "Reminder sound"
+msgstr "صوت التذكير"
+
+msgid "Warning"
+msgstr "تحذير"
+
+msgid "Save senders"
+msgstr "حفظ المرسلين"
+
+msgid "Mail action queued."
+msgstr "أُضيف إجراء البريد إلى قائمة الانتظار."
+
+msgid "No folders"
+msgstr "لا توجد مجلدات"
+
+msgid "Favorite sender addresses"
+msgstr "عناوين المرسلين المفضلين"
+
+msgid "Favorite senders only"
+msgstr "المرسلون المفضلون فقط"
+
+msgid "All mailboxes and reminders"
+msgstr "كل علب البريد والتذكيرات"
+
+msgid "Alerts active"
+msgstr "التنبيهات مفعّلة"
+
+msgid "Close the dialog before opening mail."
+msgstr "أغلق مربع الحوار قبل فتح البريد."
+
+msgid "Silent"
+msgstr "صامت"
+
+msgid "Start hour"
+msgstr "ساعة البدء"
+
+msgid "Alert settings updated. {}"
+msgstr "حُدّثت إعدادات التنبيهات. {}"
+
+msgid "Mailbox alerts"
+msgstr "تنبيهات علبة البريد"
+
+msgid "Enter two different hours from 0 to 23."
+msgstr "أدخل ساعتين مختلفتين من ٠ إلى ٢٣."
+
+msgid "Quiet hours"
+msgstr "ساعات الهدوء"
+
+msgid "Favorite addresses separated by commas"
+msgstr "عناوين المفضلين مفصولة بفواصل"
+
+msgid "Bareed · {} unread"
+msgstr "بريد · {} غير مقروءة"
+
+msgid "Paused until {}"
+msgstr "متوقفة مؤقتًا حتى {}"
+
+msgid "Set hours"
+msgstr "تعيين الساعات"
+
+msgid "Quiet hours (0–23)"
+msgstr "ساعات الهدوء (٠–٢٣)"
+
+msgid "Alert for this folder"
+msgstr "تنبيهات هذا المجلد"
+
+msgid "Pause alerts"
+msgstr "إيقاف التنبيهات مؤقتًا"
+
+msgid "Next folder"
+msgstr "المجلد التالي"
+
+msgid "Mail sound"
+msgstr "صوت البريد"
+
+msgid "Windows window required"
+msgstr "يلزم وجود نافذة ويندوز"
+
+msgid "Unable to install tray icon"
+msgstr "تعذّر إضافة أيقونة علبة النظام"
+
 msgid "Quit Bareed"
 msgstr "إنهاء بريد"
 
@@ -9282,6 +9379,138 @@ msgstr "تعذّر فتح نافذة القراءة."
 msgid "Reading and export"
 msgstr "القراءة والتصدير"
 
+msgid "Add a subject."
+msgstr "أضف موضوعًا."
+
+msgid "Alternative text"
+msgstr "النص البديل"
+
+msgid "Apply fix"
+msgstr "تطبيق التصحيح"
+
+msgid "Apply format"
+msgstr "تطبيق التنسيق"
+
+msgid "Check accessibility"
+msgstr "التحقق من إمكانية الوصول"
+
+msgid "Choose a proofing language first."
+msgstr "اختر لغة التدقيق أولًا."
+
+msgid "Contrast corrected."
+msgstr "صُحّح التباين."
+
+msgid "Copy a format first."
+msgstr "انسخ تنسيقًا أولًا."
+
+msgid "Copy format"
+msgstr "نسخ التنسيق"
+
+msgid "Describe this image"
+msgstr "صِف هذه الصورة"
+
+msgid "Edit alt text"
+msgstr "تحرير النص البديل"
+
+msgid "Edit the selected image description."
+msgstr "حرّر وصف الصورة المحددة."
+
+msgid "Format and review"
+msgstr "التنسيق والمراجعة"
+
+msgid "Format applied."
+msgstr "طُبّق التنسيق."
+
+msgid "Format copied. Select text and choose Apply format."
+msgstr "نُسخ التنسيق. حدّد نصًا واختر تطبيق التنسيق."
+
+msgid "Formatted message is too large."
+msgstr "حجم الرسالة المنسّقة كبير جدًا."
+
+msgid "Header row added."
+msgstr "أُضيف صف العناوين."
+
+msgid "Heading 1"
+msgstr "عنوان ١"
+
+msgid "Heading 2"
+msgstr "عنوان ٢"
+
+msgid "Heading 3"
+msgstr "عنوان ٣"
+
+msgid "Ignore suggestion"
+msgstr "تجاهل الاقتراح"
+
+msgid "Image description saved."
+msgstr "حُفظ وصف الصورة."
+
+msgid "Insert table"
+msgstr "إدراج جدول"
+
+msgid "Low contrast. Apply to use black on white."
+msgstr "التباين منخفض. طبّق التصحيح لاستخدام الأسود على الأبيض."
+
+msgid "Missing table header. Apply to mark the first row."
+msgstr "الجدول بلا عناوين. طبّق التصحيح لتعيين الصف الأول للعناوين."
+
+msgid "Next grammar suggestion"
+msgstr "الاقتراح النحوي التالي"
+
+msgid "No accessibility issues found."
+msgstr "لم نعثر على مشاكل في إمكانية الوصول."
+
+msgid "No grammar suggestions."
+msgstr "لا توجد اقتراحات نحوية."
+
+msgid "No inline images."
+msgstr "لا توجد صور مضمّنة."
+
+msgid "No spelling suggestions."
+msgstr "لا توجد اقتراحات إملائية."
+
+msgid "Paragraph style"
+msgstr "نمط الفقرة"
+
+msgid "Remove the repeated word or extra space."
+msgstr "احذف الكلمة المكررة أو المسافة الزائدة."
+
+msgid "Replace with {}."
+msgstr "استبدل النص بـ {}."
+
+msgid "Run the review again."
+msgstr "أعِد المراجعة."
+
+msgid "Spelling (F7)"
+msgstr "التدقيق الإملائي (F7)"
+
+msgid "Style applied."
+msgstr "طُبّق النمط."
+
+msgid "Suggestion applied."
+msgstr "طُبّق الاقتراح."
+
+msgid "Table header"
+msgstr "صف عناوين الجدول"
+
+msgid "Table inserted. Separate cells with | and rows with Enter."
+msgstr "أُدرج الجدول. افصل الخلايا بعلامة | والصفوف بمفتاح الإدخال."
+
+msgid "Table row"
+msgstr "صف جدول"
+
+msgid "Type a heading in the selected cell."
+msgstr "اكتب عنوانًا في الخلية المحددة."
+
+msgid "Use one space here."
+msgstr "استخدم مسافة واحدة هنا."
+
+msgid "{} of {}. {}"
+msgstr "{} من {}. {}"
+
+msgid "Format painter"
+msgstr "نسخ التنسيق"
+
 msgid "Calendar settings"
 msgstr "إعدادات التقويم"
 
@@ -9726,98 +9955,89 @@ msgstr "البحث في الدليل"
 msgid "Find read-only directory matches for the search text"
 msgstr "العثور على نتائج مطابقة لنص البحث في الدليل للقراءة فقط"
 
-msgid "Focused only"
-msgstr "المركّز عليه فقط"
+msgid "Manage calendars"
+msgstr "إدارة التقويمات"
 
-msgid "Information"
-msgstr "معلومات"
+msgid "Connect CalDAV"
+msgstr "الاتصال بخدمة CalDAV"
 
-msgid "End hour"
-msgstr "ساعة الانتهاء"
+msgid "Create calendar"
+msgstr "إنشاء تقويم"
 
-msgid "Mail chime"
-msgstr "نغمة البريد"
+msgid "Rename {}"
+msgstr "إعادة تسمية {}"
 
-msgid "Mail alerts"
-msgstr "تنبيهات البريد"
+msgid "Recolor {}"
+msgstr "تغيير لون {}"
 
-msgid "Reminder sound"
-msgstr "صوت التذكير"
+msgid "Calendar action"
+msgstr "إجراء التقويم"
 
-msgid "Warning"
-msgstr "تحذير"
+msgid "Calendar home URL (HTTPS)"
+msgstr "رابط مجلد التقويمات الرئيسي (HTTPS)"
 
-msgid "Save senders"
-msgstr "حفظ المرسلين"
+msgid "App password"
+msgstr "كلمة مرور التطبيق"
 
-msgid "Mail action queued."
-msgstr "أُضيف إجراء البريد إلى قائمة الانتظار."
+msgid "Use the calendar home URL from your provider. Connecting replaces this mailbox’s previous CalDAV connection."
+msgstr "استخدم رابط مجلد التقويمات الرئيسي من مزوّد الخدمة. سيحل هذا الاتصال محل اتصال CalDAV السابق لصندوق البريد هذا."
 
-msgid "No folders"
-msgstr "لا توجد مجلدات"
+msgid "Remove {} and all its events from the server?"
+msgstr "هل تريد إزالة {} وجميع أحداثه من الخادم؟"
 
-msgid "Favorite sender addresses"
-msgstr "عناوين المرسلين المفضلين"
+msgid "Calendar name"
+msgstr "اسم التقويم"
 
-msgid "Favorite senders only"
-msgstr "المرسلون المفضلون فقط"
+msgid "Color"
+msgstr "اللون"
 
-msgid "All mailboxes and reminders"
-msgstr "كل علب البريد والتذكيرات"
+msgid "Calendar details"
+msgstr "تفاصيل التقويم"
 
-msgid "Alerts active"
-msgstr "التنبيهات مفعّلة"
+msgid "Enter a calendar name."
+msgstr "أدخل اسم التقويم."
 
-msgid "Close the dialog before opening mail."
-msgstr "أغلق مربع الحوار قبل فتح البريد."
+msgid "Rename {} to {}?"
+msgstr "هل تريد تغيير اسم {} إلى {}؟"
 
-msgid "Silent"
-msgstr "صامت"
+msgid "Change the color of {} to {}?"
+msgstr "هل تريد تغيير لون {} إلى {}؟"
 
-msgid "Start hour"
-msgstr "ساعة البدء"
+msgid "Create calendar {} in {}?"
+msgstr "هل تريد إنشاء التقويم {} باللون {}؟"
 
-msgid "Alert settings updated. {}"
-msgstr "حُدّثت إعدادات التنبيهات. {}"
+msgid "Confirm calendar change"
+msgstr "تأكيد تغيير التقويم"
 
-msgid "Mailbox alerts"
-msgstr "تنبيهات علبة البريد"
+msgid "{} (read-only)"
+msgstr "{} (للقراءة فقط)"
 
-msgid "Enter two different hours from 0 to 23."
-msgstr "أدخل ساعتين مختلفتين من ٠ إلى ٢٣."
+msgid "CalDAV request failed. Check the calendar home URL, credentials and permissions."
+msgstr "تعذّر طلب CalDAV. تحقّق من رابط مجلد التقويمات الرئيسي وبيانات الدخول والأذونات."
 
-msgid "Quiet hours"
-msgstr "ساعات الهدوء"
+msgid "This event changed remotely. Refresh and reopen it before editing."
+msgstr "تغيّر هذا الحدث على الخادم. حدّث التقويم وأعد فتح الحدث قبل تعديله."
 
-msgid "Favorite addresses separated by commas"
-msgstr "عناوين المفضلين مفصولة بفواصل"
+msgid "Use the CalDAV provider to edit invitations or recurring events."
+msgstr "استخدم خدمة CalDAV لتعديل الدعوات أو الأحداث المتكررة."
 
-msgid "Bareed · {} unread"
-msgstr "بريد · {} غير مقروءة"
+msgid "Mail synced. CalDAV refresh failed. Check the calendar connection."
+msgstr "تمت مزامنة البريد وتعذّر تحديث CalDAV. تحقّق من اتصال التقويم."
 
-msgid "Paused until {}"
-msgstr "متوقفة مؤقتًا حتى {}"
+msgid "This calendar cannot be changed."
+msgstr "لا يمكن تغيير هذا التقويم."
 
-msgid "Set hours"
-msgstr "تعيين الساعات"
+msgid "Confirm the calendar change."
+msgstr "أكّد تغيير التقويم."
 
-msgid "Quiet hours (0–23)"
-msgstr "ساعات الهدوء (٠–٢٣)"
+msgid "Connect CalDAV first."
+msgstr "اتصل بخدمة CalDAV أولًا."
 
-msgid "Alert for this folder"
-msgstr "تنبيهات هذا المجلد"
+msgid "Calendar changed. Refresh to reload your calendars."
+msgstr "تغيّر التقويم. حدّث العرض لإعادة تحميل تقويماتك."
 
-msgid "Pause alerts"
-msgstr "إيقاف التنبيهات مؤقتًا"
+msgid "Calendars refreshed."
+msgstr "تم تحديث التقويمات."
 
-msgid "Next folder"
-msgstr "المجلد التالي"
-
-msgid "Mail sound"
-msgstr "صوت البريد"
-
-msgid "Windows window required"
-msgstr "يلزم وجود نافذة ويندوز"
-
-msgid "Unable to install tray icon"
-msgstr "تعذّر إضافة أيقونة علبة النظام"
+msgid "Event saved. Refresh to reload the server copy."
+msgstr "تم حفظ الحدث. حدّث التقويم لتحميل نسخة الخادم."

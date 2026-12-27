@@ -143,6 +143,12 @@ export struct ComposeView {
     send-guard-open: bool,
     send-guard-prompt: string,
     drop-hover: bool,
+    review-subject: bool,
+    can-apply-fix: bool,
+    can-ignore-grammar: bool,
+    image-alt: string,
+    alt-open: bool,
+    table-style: int,
     link-open: bool,
     link-url: string,
     spell-word: string,
@@ -689,6 +695,13 @@ export component ComposePane inherits Rectangle {
     property <bool> subject-focused: false;
     property <bool> schedule-focused: false;
     property <bool> link-focused: false;
+    property <bool> alt-focused: false;
+    property <bool> more-tools: false;
+    function review(command: string) {
+        root.action(command, "");
+        if (command == "check-access" && root.view.review-subject) { subject-line.focus(); }
+        else { root.focus-body(); }
+    }
     // Another draft in the same pane: typing doesn't go on in its recipients.
     property <int> shown-draft: root.view.session-id;
     changed shown-draft => {
@@ -783,7 +796,7 @@ export component ComposePane inherits Rectangle {
 
     // One of the fields has the keyboard, not a button.
     property <bool> in-a-field: root.editor-focused || root.focused-recipient >= 0
-        || root.subject-focused
+        || root.subject-focused || (root.view.alt-open && root.alt-focused)
         || (root.view.link-open && root.link-focused) || (root.view.scheduling && root.schedule-focused);
 
     // Nothing changes while the message is on its way, nor behind the question
@@ -926,6 +939,13 @@ export component ComposePane inherits Rectangle {
                     && !e.modifiers.control && !e.modifiers.alt) {
                     if (root.in-a-field) { root.question-focus += 1; return accept; }
                     return reject;
+                }
+                return accept;
+            }
+            if (e.text == Key.F7 && !root.locked && !e.modifiers.alt) {
+                if (!e.repeat) {
+                    root.more-tools = true;
+                    root.review(e.modifiers.control ? "check-access" : e.modifiers.shift ? "grammar" : "next-spelling");
                 }
                 return accept;
             }
@@ -1516,6 +1536,22 @@ export component ComposePane inherits Rectangle {
                         trigger => { root.action("redo", ""); }
                     }
 
+                    DropDown {
+                        width: 122px;
+                        height: 26px;
+                        enabled: !root.locked && !root.view.fmt.plain-text;
+                        label: @tr("Paragraph style");
+                        model: [@tr("Normal"), @tr("Heading 1"), @tr("Heading 2"), @tr("Heading 3"), @tr("Quote"), @tr("Table header"), @tr("Table row")];
+                        index: root.view.fmt.quote ? 4 : root.view.table-style > 0 ? root.view.table-style : root.view.fmt.heading;
+                        picked(at, _) => { root.action("style", "" + at); }
+                        done => { root.back-to-text(); }
+                    }
+                    Action {
+                        text: @tr("Format and review"); height: 26px;
+                        enabled: !root.locked;
+                        trigger => { root.more-tools = !root.more-tools; }
+                    }
+
                     // Font family & size pickers
                     DropDown {
                         width: 118px;
@@ -1754,6 +1790,35 @@ export component ComposePane inherits Rectangle {
                     }
                 }
 
+                if root.more-tools: FlexboxLayout {
+                    flex-direction: Dir.row; flex-wrap: wrap; alignment: start; cross-axis-alignment: center; spacing: 4px;
+                    Action { text: @tr("Insert table"); height: 26px; enabled: !root.locked && !root.view.fmt.plain-text; trigger => { root.review("insert-table"); } }
+                    Action { hint: @tr("Format painter"); text: @tr("Copy format"); height: 26px; enabled: !root.locked && !root.view.fmt.plain-text; trigger => { root.review("copy-format"); } }
+                    Action { text: @tr("Apply format"); height: 26px; enabled: !root.locked && !root.view.fmt.plain-text; trigger => { root.review("apply-format"); } }
+                    Action { text: @tr("Edit alt text"); height: 26px; enabled: !root.locked && !root.view.fmt.plain-text; trigger => { root.review("edit-alt"); } }
+                    Action { text: @tr("Spelling (F7)"); height: 26px; enabled: !root.locked; trigger => { root.review("next-spelling"); } }
+                    Action { hint: @tr("Next grammar suggestion") + " (Shift+F7)"; text: @tr("Next grammar suggestion"); height: 26px; enabled: !root.locked; trigger => { root.review("grammar"); } }
+                    Action { text: @tr("Ignore suggestion"); height: 26px; enabled: !root.locked && root.view.can-ignore-grammar; trigger => { root.review("grammar-ignore"); } }
+                    Action { hint: @tr("Check accessibility") + " (Ctrl+F7)"; text: @tr("Check accessibility"); height: 26px; enabled: !root.locked; trigger => { root.review("check-access"); } }
+                    Action { text: @tr("Apply fix"); height: 26px; enabled: !root.locked && root.view.can-apply-fix; trigger => { root.review("review-fix"); } }
+                }
+                if root.view.alt-open && !root.view.fmt.plain-text: FlexboxLayout {
+                    flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; spacing: 4px; height: 30px;
+                    alt-input := LineEdit {
+                        horizontal-stretch: 1;
+                        enabled: !root.locked;
+                        text: root.view.image-alt;
+                        property <int> target: root.view.accessible-tick;
+                        changed target => { self.text = root.view.image-alt; self.focus(); }
+                        init => { self.focus(); }
+                        placeholder-text: @tr("Describe this image");
+                        accessible-label: @tr("Alternative text");
+                        changed has-focus => { root.alt-focused = self.has-focus; }
+                        accepted(s) => { root.action("save-alt", s); root.focus-body(); }
+                    }
+                    Action { text: @tr("Apply"); enabled: !root.locked; height: 26px; trigger => { root.action("save-alt", alt-input.text); root.focus-body(); } }
+                    Action { text: @tr("Close"); height: 26px; trigger => { root.action("close-alt", ""); root.focus-body(); } }
+                }
                 // Inline colour palette strip when opened.
                 if root.color-picker-open: FlexboxLayout {
                     flex-direction: Dir.row; flex-wrap: wrap; alignment: start; cross-axis-alignment: center; spacing: 5px;
@@ -1805,6 +1870,8 @@ export component ComposePane inherits Rectangle {
 
         // Rich text editing surface (formatted while typing!).
         editor-box := Rectangle {
+            // Keep a line available for typing when recipient suggestions open.
+            min-height: 50px;
             vertical-stretch: 1;
             background: Colors.paper;
             clip: true;
@@ -2034,7 +2101,7 @@ export component ComposePane inherits Rectangle {
                     // Spellcheck suggestion popup anchored near clicked misspelled word.
                     if root.view.spell-word != "": Rectangle {
                         x: clamp(root.view.spell-popup-x, 8px, max(8px, body-canvas.width - self.width - 8px));
-                        y: clamp(root.view.spell-popup-y, 8px, max(8px, body-canvas.height - self.height - 8px));
+                        y: clamp(root.view.spell-popup-y, 8px - body-scroll.content-y, max(8px, body-scroll.visible-height - self.height - 8px) - body-scroll.content-y);
                         width: 196px;
                         background: Colors.paper;
                         border-width: 1px;

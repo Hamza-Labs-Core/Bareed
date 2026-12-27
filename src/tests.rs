@@ -1211,7 +1211,7 @@ fn outlook_calendar_round_trips_local_times_all_day_and_recurring_occurrences() 
             }
             ("GET", "/v1.0/me/calendars") => (200, json!({"value":[{"id":"cal-1","name":"Calendar","color":"auto","hexColor":"","isDefaultCalendar":true,"canEdit":true}]})),
             ("GET", "/v1.0/me/calendars/cal-1/calendarView") => {
-                assert!(query.contains("$select=id,subject,start,end,isAllDay,location,recurrence,seriesMasterId,organizer,attendees"), "{query}");
+                assert!(query.contains("$select=id,changeKey,subject,start,end,isAllDay,location,recurrence,seriesMasterId,organizer,attendees"), "{query}");
                 assert!(query.contains("body,showAs,sensitivity,originalStartTimeZone,originalEndTimeZone,isOnlineMeeting,onlineMeetingProvider,onlineMeeting"), "{query}");
                 assert!(query.contains(",type,originalStart"), "{query}");
                 assert!(query.contains("startDateTime=") && query.contains("endDateTime=") && query.contains("$top=200"), "{query}");
@@ -1934,6 +1934,57 @@ fn compose_attachments_reach_smtp_and_drafts_keep_them() {
         ("notes.txt".to_owned(), "text/plain".to_owned(), b"hi".to_vec()),
     ]);
     assert!(s.items(&id, "drafts", "", 0, &|| false).unwrap().is_empty(), "a sent draft is gone");
+}
+
+#[test]
+fn calendar_source_lifecycle_and_conditional_edits() {
+    let state = std::sync::Mutex::new(json!([]));
+    let (url, log) = graph_fixture(move |method, path, _, body, _| {
+        let mut calendars = state.lock().unwrap();
+        match (method, path) {
+            ("POST", "/v1.0/me/calendars") => {
+                *calendars = json!([{"id":"work","name":body["name"],"color":body["color"],"canEdit":true}]);
+                (201, calendars[0].clone())
+            }
+            ("GET", "/v1.0/me/calendars") => (200,json!({"value":calendars.clone()})),
+            ("GET", "/v1.0/me/calendars/work/calendarView") => (200,json!({"value":[{"id":"e","subject":"Remote","changeKey":"v2",
+                "start":{"dateTime":"2026-12-01T08:00:00","timeZone":"UTC"},"end":{"dateTime":"2026-12-01T09:00:00","timeZone":"UTC"}}]})),
+            ("PATCH", "/v1.0/me/calendars/work") => {
+                for key in ["name","color"] {
+                    if body[key].is_string() { calendars[0][key] = body[key].clone(); }
+                }
+                (200,calendars[0].clone())
+            }
+            ("PATCH", "/v1.0/me/calendars/work/events/e") => graph_error(412,"ErrorIrresolvableConflict"),
+            ("DELETE", "/v1.0/me/calendars/work") => {
+                *calendars = json!([]);
+                (204,Value::Null)
+            }
+            _ => graph_error(404,"ErrorItemNotFound"),
+        }
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let a = outlook_account(&s,&url);
+    let change = |action:&str, props:Value, confirmed:bool| jobs::execute(&s,&a,json!({
+        "op":"calendar-source","action":action,"id":if action=="create"{""}else{"work"},"properties":props,"confirmed":confirmed
+    }));
+    change("create",json!({"name":"Work","color":"lightBlue"}),true).unwrap();
+    change("update",json!({"name":"Team"}),true).unwrap();
+    change("update",json!({"color":"lightRed"}),true).unwrap();
+    let list = s.calendars(&a).unwrap();
+    assert_eq!(list[0]["name"],"Team");
+    assert_eq!(list[0]["color"],"lightRed");
+    let edit = |tag:&str| jobs::execute(&s,&a,json!({"op":"item","kind":"calendar","body":{"id":"e","etag":tag,"title":"Mine",
+        "start":"2026-12-01T08:00:00Z","end":"2026-12-01T09:00:00Z"}}));
+    assert!(edit("W/\"v1\"").is_err());
+    assert!(edit("W/\"v2\"").is_err());
+    assert_eq!(log.lock().unwrap().iter().filter(|r|r.headers.to_lowercase().contains("if-match: w/\"v2\"")).count(),1);
+    assert_eq!(s.record(&a,"calendar","e").unwrap()["subject"],"Remote");
+    assert!(change("remove",Value::Null,false).is_err());
+    change("remove",Value::Null,true).unwrap();
+    assert!(s.calendars(&a).unwrap().is_empty());
+    assert!(s.record_if_present(&a,"calendar","e").unwrap().is_none());
 }
 
 #[test]
