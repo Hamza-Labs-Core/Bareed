@@ -10801,6 +10801,15 @@ impl Store {
         self.db.put(key(&["settings", "calendar-view"]), view.as_str().as_bytes())?;
         Ok(())
     }
+    pub fn classic_ribbon(&self) -> Result<bool> {
+        Ok(self.db.get(key(&["settings", "classic-ribbon"]))?.as_deref() == Some(&b"1"[..]))
+    }
+
+    pub fn set_classic_ribbon(&self, classic: bool) -> Result<()> {
+        self.db.put(key(&["settings", "classic-ribbon"]), if classic { b"1" } else { b"0" })?;
+        Ok(())
+    }
+
     /// The ribbon commands the user unpinned, comma-separated.
     pub fn ribbon_hidden(&self) -> Result<String> {
         Ok(self.db.get(key(&["settings", "ribbon-hidden"]))?
