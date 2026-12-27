@@ -72,7 +72,10 @@ pub(super) fn run(io: &mut Io, config: &Value, env: &Env, data: &Value) -> Resul
     })
     .map_err(|_| failure())?;
     let target = if !raw.contains("://") || raw.ends_with("/.well-known/carddav") {
-        discover_carddav(raw, &user, &pass, env).ok_or_else(failure)?
+        match super::discover_carddav_addressbook(raw, &user, &pass, env)? {
+            CardDavDiscovery::AddressBook(url) => url,
+            _ => return Err(failure().into()),
+        }
     } else {
         raw.to_owned()
     };
