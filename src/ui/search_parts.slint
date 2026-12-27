@@ -88,6 +88,7 @@ export component MarkedLine inherits Rectangle {
     callback pointed(PointerEvent, length, length);
     callback moved(bool, bool, length, length);
     callback clicked();
+    callback double-clicked();
     // 1 when the pointer comes, -1 when it leaves.
     callback hovered(int);
     height: root.size * 1.4;
@@ -107,6 +108,7 @@ export component MarkedLine inherits Rectangle {
                 self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
         }
         clicked => { root.clicked(); }
+        double-clicked => { root.double-clicked(); }
         changed has-hover => { root.hovered(self.has-hover ? 1 : -1); }
     }
 }

@@ -5805,8 +5805,11 @@ impl Workspace {
         if self.section == "Rules" {
             return self.rule_row_context(i);
         }
-        if self.section != "Mail" || self.loading.rows_stale() || self.elsewhere(i) {
+        if self.section != "Mail" || self.loading.rows_stale() {
             return vec![];
+        }
+        if self.elsewhere(i) {
+            return vec!["Open in new window"];
         }
         let Some(row) = self.entries.get(i) else {
             return vec![];
@@ -5924,13 +5927,37 @@ impl Workspace {
             }
             // Thread membership does not depend on having a subject.
             items.push(finding::RELATED);
+            items.push("Open in new window");
             items.push("Print");
             items.push("View message source");
         }
         items
     }
 
+    fn window_target(&self, i: usize) -> Option<crate::message_window::Target> {
+        let row = self.entries.get(i)?;
+        let (account, id) = if row.mailbox.is_empty() {
+            (&self.current().id, row.id.as_str())
+        } else {
+            (&row.mailbox, crate::reader::search::message_id(&row.id))
+        };
+        Some(crate::message_window::Target {
+            account: account.clone(), id: id.to_owned(), thread: row.conversation.clone(),
+        })
+    }
+
+    pub fn detach_row(&self, i: usize, ui: &Desktop) -> Result<()> {
+        let target = self.window_target(i)
+            .filter(|_| self.section == "Mail" && (!self.loading.rows_stale() || self.picked_row() == Some(i)))
+            .ok_or(crate::i18n::tr("Select an item first."))?;
+        crate::message_window::open(ui, target)
+    }
+
     pub fn row_command(&mut self, i: usize, action: &str, ui: &Desktop) -> Result<Option<Value>> {
+        if action == "Open in new window" && self.section == "Mail" {
+            self.detach_row(i, ui)?;
+            return Ok(None);
+        }
         if !self.row_context(i).contains(&action) {
             tracing::debug!("Ignoring stale message menu");
             return Ok(None);
@@ -6486,6 +6513,8 @@ impl Workspace {
         *self.bimi_detail_shown.borrow_mut() = None;
         self.prune_bimi_shown();
         ui.set_info("".into());
+        ui.set_history_preview("".into());
+        ui.set_history_open(false);
         ui.set_body("".into());
         self.reading_avatar_account.clear();
         self.reading_avatar_addr.clear();
@@ -6731,7 +6760,7 @@ impl Workspace {
         // `install_with_banner` updates the InfoBar and atomically replaces
         // blocks if the decision tightened.
         let same_content = same_record
-            && ["body", "richBody", "textPart", "moreText", "pictureKey", "from"]
+            && ["body", "richBody", "historyPreview", "textPart", "moreText", "pictureKey", "from"]
                 .iter()
                 .all(|key| v[*key] == self.selected[*key]);
         let words = self.sought(ui).text;
@@ -7111,6 +7140,14 @@ impl Workspace {
         ui.set_sender(sender.clone().into());
         self.apply_detail_sender_avatar(&sender, ui);
         ui.set_info(info.into());
+        if !same_body {
+            let preview = (self.kind() == "Mail" && self.selected["protonRefused"].is_null())
+                .then(|| self.selected["historyPreview"].as_str().map(str::to_owned)
+                    .or_else(|| crate::message_window::preview(&body, self.selected["html"].as_str())))
+                .flatten().unwrap_or_default();
+            ui.set_history_preview(preview.into());
+            ui.set_history_open(false);
+        }
         ui.set_body(body.clone().into());
         // Update reading-pane / People detail header avatar.
         let (show_reading_avatar, detail_name, detail_addr) = if has_target {
@@ -15148,7 +15185,10 @@ impl Workspace {
         self.show_thread_inner(tag, shown, ui, true);
     }
     fn show_thread_inner(&mut self, tag: &str, shown: &Value, ui: &Desktop, queue_avatars: bool) {
-        let items = shown["thread"].as_array().cloned().unwrap_or_default();
+        let mut items = shown["thread"].as_array().cloned().unwrap_or_default();
+        if ui.get_oldest_first() {
+            items.reverse();
+        }
         if tag != self.thread_tag {
             self.thread_open.clear();
             self.focus_open = true;
@@ -15194,6 +15234,10 @@ impl Workspace {
                     .take(140)
                     .collect::<String>()
                     .into(),
+                history_preview: crate::message_window::preview(&text, None).unwrap_or_default().into(),
+                changing: false,
+                flagged: m["flagged"] == true,
+                text_rtl: crate::bidi::is_rtl_paragraph(&text, ui.get_rtl()),
                 text: text.into(),
                 open: self.thread_open.contains(&val(m, "/id")),
                 unread: m["read"] != true,
@@ -15215,6 +15259,34 @@ impl Workspace {
             self.request_visible_avatars();
         }
     }
+    pub fn conversation_action(&mut self, action: &str, ui: &Desktop) {
+        if self.thread.len() < 2 || ui.get_thread_focus() < 0 {
+            return;
+        }
+        let status = match action {
+            "reverse" => {
+                ui.set_oldest_first(!ui.get_oldest_first());
+                if ui.get_oldest_first() { crate::i18n::tr("Oldest first") }
+                else { crate::i18n::tr("Newest first") }
+            }
+            "expand" | "collapse" => {
+                self.thread_open.clear();
+                self.focus_open = action == "expand";
+                if self.focus_open {
+                    self.thread_open.extend(self.thread.iter().map(|m| val(m, "/id")));
+                    self.read_open_message(ui);
+                    crate::i18n::tr("Conversation expanded")
+                } else {
+                    crate::i18n::tr("Conversation collapsed")
+                }
+            }
+            _ => return,
+        };
+        tracing::debug!(count = self.thread.len(), oldest_first = ui.get_oldest_first(), "Updated conversation");
+        self.show_thread(&self.thread_tag.clone(), &self.selected.clone(), ui);
+        ui.set_status(status.into());
+    }
+
     /// A click on message `j` of the conversation in the reading pane: the
     /// message shown in full folds or unfolds; another one opens, the first
     /// click shows it in full and makes it the one replies answer.
@@ -15234,7 +15306,7 @@ impl Workspace {
         if self.thread_open.contains(&id) {
             self.thread_open.remove(&id);
             let shown = self.selected.clone();
-            self.show_thread(&self.thread_tag.clone(), &json!({"id":shown["id"],"thread":self.thread}), ui);
+            self.show_thread(&self.thread_tag.clone(), &shown, ui);
             return Ok(());
         }
         // The message shown before stays open above or below.
@@ -18038,6 +18110,7 @@ mod view_tests {
                 "Report phishing",
                 "Find from sender",
                 "Find related",
+                "Open in new window",
                 "Print",
                 "View message source"
             ]
@@ -19444,6 +19517,10 @@ mod view_tests {
         for name in ["seventh-04-receipt", "seventh-01-gmail"] {
             let html = std::fs::read_to_string(format!("docs/design/rendering/corpus/{name}.html")).unwrap();
             let v = reading(&html, (1500, 1400));
+            // This clipboard probe needs the full original, including quoted runs.
+            v.ui.set_history_open(true);
+            slint::platform::update_timers_and_animations();
+            v.ui.window().take_snapshot().unwrap();
             let (origin, items) = canvas(&v);
             let squeezed = |s: &str| s.split_whitespace().collect::<String>();
             let (mut runs, mut silent) = (0, vec![]);
@@ -33905,6 +33982,39 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
         press("x".into());
         assert_eq!(count.get(), 2);
         ui.hide().unwrap();
+    }
+
+    #[test]
+    fn reading_controls_keep_selection_and_reverse_the_displayed_indices() {
+        let mut reply = message("Re: Trip", "Bo", "2026-12-10T09:00:00Z", "<m3@x>", "<m2@x>");
+        reply["body"]["content"] = json!("Today 12:30\n> Yesterday");
+        let mut v = View::new(true, &[
+            ("m2", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<m2@x>", "")),
+            ("m3", reply),
+        ]);
+        v.w.pick(0, &v.ui).unwrap();
+        assert!(v.run(Lane::List) && v.run(Lane::Detail));
+        let picked = v.ui.get_picked();
+        assert_eq!(v.ui.get_history_preview(), "Today 12:30");
+        assert!(!v.ui.get_history_open());
+        v.ui.set_history_open(true);
+        assert!(v.ui.get_body().contains("Yesterday"));
+        assert_eq!(v.ui.get_thread_focus(), 0);
+        v.w.conversation_action("expand", &v.ui);
+        assert!(v.ui.get_thread_after().row_data(0).unwrap().open && v.ui.get_focus_open());
+        v.w.conversation_action("reverse", &v.ui);
+        assert_eq!(v.ui.get_thread_focus(), 1);
+        assert!(v.ui.get_thread_before().row_data(0).unwrap().open);
+        assert!(v.ui.get_history_open());
+        assert_eq!(v.ui.get_picked(), picked);
+        assert_eq!(v.w.selected_id(), "m3");
+        v.w.conversation_action("collapse", &v.ui);
+        assert!(!v.ui.get_thread_before().row_data(0).unwrap().open && !v.ui.get_focus_open());
+        v.w.thread_pick(0, &v.ui).unwrap();
+        assert!(v.run(Lane::Detail));
+        assert_eq!(v.w.selected_id(), "m2");
+        assert_eq!(v.ui.get_thread_focus(), 0);
+        assert!(!v.ui.get_history_open());
     }
 
     #[test]
