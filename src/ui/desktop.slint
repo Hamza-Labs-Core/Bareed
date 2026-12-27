@@ -1153,6 +1153,49 @@ export component FileWindow inherits Window {
     }
 }
 
+component ReadingChoice inherits VerticalLayout {
+    in property <string> title;
+    in property <[string]> options;
+    in property <int> value;
+    callback choose(int);
+    spacing: 4px;
+    Label {
+        text: root.title; height: 22px;
+        accessible-role: text; accessible-live-region: polite;
+        accessible-label: root.value >= 0 && root.value < root.options.length
+            ? root.title + " " + root.options[root.value] : root.title;
+    }
+    FlexboxLayout {
+        flex-direction: Dir.row; flex-wrap: wrap; alignment: start; spacing: 6px;
+        for option[i] in root.options: Action {
+            text: option; description: root.title; height: 32px;
+            primary: i == root.value; checkable: true; checked: i == root.value;
+            trigger => { root.choose(i); }
+        }
+    }
+}
+
+component ReadingStep inherits VerticalLayout {
+    in property <string> title;
+    in property <string> suffix;
+    in property <int> value;
+    in property <int> low;
+    in property <int> high;
+    in property <int> step: 1;
+    callback choose(int);
+    spacing: 4px;
+    Label { text: root.title; height: 22px; }
+    FlexboxLayout {
+        flex-direction: Dir.row; alignment: start; cross-axis-alignment: center; spacing: 8px; height: 32px;
+        Action { text: "−"; hint: @tr("Decrease {}", root.title); enabled: root.value > root.low;
+            trigger => { root.choose(max(root.low, root.value - root.step)); } }
+        Label { text: root.value + root.suffix; accessible-role: text; accessible-live-region: polite;
+            accessible-label: root.title + " " + self.text; horizontal-alignment: center; width: 92px; }
+        Action { text: "+"; hint: @tr("Increase {}", root.title); enabled: root.value < root.high;
+            trigger => { root.choose(min(root.high, root.value + root.step)); } }
+    }
+}
+
 export component Desktop inherits Window {
     // The app menu of macOS. Without one, Slint adds its own, and its Quit
     // asks nothing.
@@ -1413,7 +1456,7 @@ export component Desktop inherits Window {
     public pure function row-height(mail: bool, child: bool, has-chips: bool) -> length {
         return mail
             ? ((child ? root.row-height-child : root.row-height-mail)
-                + (has-chips ? (Dir.rtl ? 26px : 22px) : 0px))
+                + (has-chips ? root.row-height-chips : 0px))
             : (Dir.rtl ? 68px : 60px);
     }
     in property <[RecipientChip]> recipient-chips;
@@ -1445,7 +1488,51 @@ export component Desktop inherits Window {
     in property <bool> writing-own-window;
     callback change-writing(string, string);
     in-out property <bool> auto-read: true;
+    in-out property <bool> alert-enabled;
+    in-out property <bool> alert-focused;
+    in-out property <bool> alert-favorites;
+    in-out property <bool> alert-folder-on;
+    in-out property <bool> alert-quiet;
+    in-out property <string> alert-folder;
+    in-out property <string> alert-folder-id;
+    in-out property <string> alert-addresses;
+    in-out property <string> alert-sound;
+    in-out property <string> reminder-sound;
+    in-out property <string> alert-start;
+    in-out property <string> alert-end;
+    in-out property <string> alert-status;
+    callback change-alert(string);
     callback toggle-auto-read(bool);
+    callback read-due();
+    callback save-reading();
+    in-out property <int> reading-layout: 0;
+    in-out property <int> list-width: 324;
+    in-out property <int> row-density: 1;
+    in-out property <bool> list-avatars: true;
+    in-out property <int> preview-lines: 1;
+    in-out property <int> read-seconds: 0;
+    in-out property <bool> read-on-change: false;
+    in-out property <int> text-percent: 100;
+    in-out property <int> app-density: 1;
+    property <length> app-gap: 4px + 4px * root.app-density;
+    property <float> ui-scale: root.text-percent / 100;
+    property <bool> stacked: root.mode == "Mail" && root.reading-layout == 1 && !root.draft-shown && !root.file-view.open;
+    property <bool> reader-hidden: root.mode == "Mail" && root.reading-layout == 2 && !root.draft-shown && !root.file-view.open;
+    property <length> preview-height: Dir.rtl ? 21px : 16px;
+    property <length> row-extra: (root.preview-lines - 1) * root.preview-height + (root.row-density - 1) * 10px;
+    changed reader-hidden => {
+        if (root.reader-hidden && root.active-pane == 3) {
+            root.active-pane = 2;
+            root.mail-active = false;
+        }
+    }
+    property <[string]> densities: [@tr("Compact"), @tr("Medium"), @tr("Roomy")];
+    function set-timing(seconds: int, on-change: bool) {
+        root.read-seconds = seconds;
+        root.read-on-change = on-change;
+        root.toggle-auto-read(true);
+        root.save-reading();
+    }
     callback dialog-drag(bool);
     in property <int> dialog-generation;
     callback queue-read(string, string) -> bool;
@@ -1529,7 +1616,7 @@ export component Desktop inherits Window {
     in property <int> mail-found-doc;
     // Text is selected in the message; the pointer last worked in it.
     in property <bool> mail-chosen;
-    in property <bool> mail-active;
+    in-out property <bool> mail-active;
     in-out property <[string]> mail-menu;
     out property <int> row-menu-index: -1;
     callback row-context(int) -> [string];
@@ -1925,7 +2012,6 @@ export component Desktop inherits Window {
     callback save-ribbon-mode(bool);
     in-out property <int> ribbon-tab;
     property <int> tab-focus-tick;
-    in-out property <bool> spacious-mail;
     in-out property <bool> reader-first;
     in-out property <bool> folders-hidden;
     out property <bool> grouping-read: mail-sort-field == "read" && !searches-everywhere;
@@ -2815,8 +2901,8 @@ export component Desktop inherits Window {
     changed other-modal => { if (root.other-modal) { root.close-picker(); } }
     property <bool> modal-open: root.other-modal || root.form != "" || root.flyout.length > 0 || root.mail-menu-open || root.file-menu-open || root.folder-menu-open;
     // Single source of truth for list row heights (used by both row layout and Rust reveal()).
-    out property <length> row-height-mail: (Dir.rtl ? 96px : 76px) + (root.spacious-mail ? 16px : 0px);
-    out property <length> row-height-child: (Dir.rtl ? 70px : 58px) + (root.spacious-mail ? 16px : 0px);
+    out property <length> row-height-mail: (Dir.rtl ? 96px : 76px) + root.row-extra;
+    out property <length> row-height-child: max(36px, (Dir.rtl ? 70px : 58px) + root.row-extra);
     out property <length> row-height-chips: Dir.rtl ? 26px : 22px;
     out property <length> row-height-other: Dir.rtl ? 68px : 60px;
     in-out property <bool> show-undo;
@@ -3120,7 +3206,7 @@ export component Desktop inherits Window {
     property <int> form-return-tick;
     pure function pane-visible(p: int) -> bool {
         return p == 0 ? search-input.enabled : p == 1 ? root.folders-visible
-            : p == 2 ? root.list-view : !root.draft-shown && (root.mode == "Mail" || root.mode == "Drafts");
+            : p == 2 ? root.list-view : !root.reader-hidden && !root.draft-shown && (root.mode == "Mail" || root.mode == "Drafts");
     }
     function focus-pane() {
         root.kb-nav = root.active-pane == 2;
@@ -3143,9 +3229,23 @@ export component Desktop inherits Window {
         root.status = root.active-pane == 0 ? @tr("Search") : root.active-pane == 1 ? @tr("Folders")
             : root.active-pane == 2 ? @tr("Message list") : @tr("Reading pane");
     }
+    public function pan-surface(dx: length, dy: length) {
+        surface.content-x = clamp(surface.content-x + dx, surface.width - surface.content-width, 0px);
+        surface.content-y = clamp(surface.content-y + dy, surface.height - surface.content-height, 0px);
+    }
     shortcuts := FocusScope {
         enabled: !Modal.open;
         capture-key-pressed(e) => {
+            if (root.text-percent > 100 && e.modifiers.control && e.modifiers.alt) {
+                if (e.text == Key.LeftArrow || e.text == Key.RightArrow) {
+                    root.pan-surface(e.text == Key.LeftArrow ? 120px : -120px, 0px);
+                    return accept;
+                }
+                if (e.text == Key.UpArrow || e.text == Key.DownArrow) {
+                    root.pan-surface(0px, e.text == Key.UpArrow ? 100px : -100px);
+                    return accept;
+                }
+            }
             // Alt with another key is not Alt on its own, whoever uses that key.
             if (e.text != Key.Alt) { root.key-tips-armed = false; }
             // The ribbon letters are on screen: a letter is for them, also
@@ -3361,6 +3461,27 @@ export component Desktop inherits Window {
         if (root.key-result == "Clear search") { self.focus(); }
         return accept;
     }
+    // Keep logical control sizes and pointer targets together when enlarging text.
+    // At the minimum window size the outer scrollbars give access to the full surface.
+    surface := ScrollView {
+        // Before a backend reports its initial size, use the preferred window
+        // dimensions so the accessibility tree has a nonempty viewport.
+        x: 0px; y: 0px;
+        width: root.width > 0px ? root.width : 1180px;
+        height: root.height > 0px ? root.height : 740px;
+        // At normal size even a compositor-constrained window must reflow
+        // instead of pushing the RTL end of the Undo bar out of view.
+        content-width: root.text-percent == 100 ? self.width : max(self.width, 870px * root.ui-scale);
+        content-height: root.text-percent == 100 ? self.height : max(self.height, 510px * root.ui-scale);
+        property <bool> rtl: Dir.rtl;
+        changed rtl => { self.content-x = Dir.rtl ? self.width - self.content-width : 0px; }
+        changed content-width => { self.content-x = Dir.rtl ? self.width - self.content-width : 0px; }
+        changed content-height => { self.content-y = clamp(self.content-y, self.height - self.content-height, 0px); }
+        Rectangle {
+            x: 0px; y: 0px;
+            width: surface.content-width / root.ui-scale; height: surface.content-height / root.ui-scale;
+            transform-origin: { x: 0px, y: 0px };
+            transform-scale: root.ui-scale;
     VerticalLayout {
         x: 0px; width: parent.width; height: parent.height;
         // The kit's title bar: the logo, the name and the window buttons are
@@ -3441,10 +3562,10 @@ export component Desktop inherits Window {
                 show-tip: true; trigger => { root.toggle-ribbon-mode(); } }
             Action { text: @tr("Folder pane"); checkable: true; checked: !root.folders-hidden; selected: self.checked;
                 trigger => { root.folders-hidden = !root.folders-hidden; root.status = root.folders-hidden ? @tr("Folder pane hidden") : @tr("Folder pane shown"); } }
-            Action { text: root.spacious-mail ? @tr("Roomy") : @tr("Standard"); hint: @tr("Message density"); description: self.text;
-                trigger => { root.spacious-mail = !root.spacious-mail; root.status = self.hint + " " + self.text; } }
-            Action { text: root.reader-first != Dir.rtl ? @tr("Pane on left") : @tr("Pane on right"); hint: @tr("Reading pane position"); description: self.text;
-                trigger => { root.reader-first = !root.reader-first; root.status = self.hint + " " + self.text; } }
+            Action { text: root.densities[root.row-density]; hint: @tr("Message density"); description: self.text;
+                trigger => { root.row-density = mod(root.row-density + 1, 3); root.save-reading(); root.status = self.hint + " " + self.text; } }
+            Action { text: root.reading-layout == 2 ? @tr("Off") : root.reading-layout == 1 ? @tr("Bottom") : root.reader-first != Dir.rtl ? @tr("Pane on left") : @tr("Pane on right"); hint: @tr("Reading pane position"); description: self.text;
+                trigger => { root.reader-first = root.reading-layout == 0 && !root.reader-first; root.reading-layout = 0; root.save-reading(); root.status = self.hint + " " + self.text; } }
             Action { text: @tr("Sort messages"); enabled: !Modal.open && !root.searches-everywhere;
                 trigger => {
                     root.open-menu("Mail sort", root.menu-start(self.absolute-position.x, self.width));
@@ -3622,7 +3743,7 @@ export component Desktop inherits Window {
         }
         if root.profile-loaded: HorizontalLayout {
             Rectangle { width: 52px; layout-order: Dir.rtl ? 6 : 0; background: Colors.rail;
-                VerticalLayout { padding: 8px; padding-top: 12px; spacing: 8px;
+                VerticalLayout { padding: 8px; padding-top: 12px; spacing: root.app-gap;
                     Action { preserve-focus: root.keys-in-draft; icon: Icons.compose; round: true; primary: true; height: 36px; hint: root.mode == "Mail" || root.mode == "Drafts" ? Toolbar.lookup("Compose").hint : @tr("Compose"); trigger => {root.cmd("Compose");} }
                     for name[i] in root.pages: Action { preserve-focus: root.keys-in-draft; icon: root.icons[i]; hint: root.tr-action(name) + (i < 4 ? (Toolbar.mac ? " (Cmd+" : " (Ctrl+") + (i + 1) + ")" : ""); round: true; selected:root.mode==name; height:34px; trigger=>{root.cmd(name);} }
                     Rectangle { }
@@ -3630,7 +3751,7 @@ export component Desktop inherits Window {
                 }
             }
             if root.folders-visible: Rectangle { width: 216px; layout-order: Dir.rtl ? 5 : 1; background: Colors.sidebar;
-                VerticalLayout { padding: 12px; spacing: 5px;
+                VerticalLayout { padding: 12px; spacing: root.app-gap - 3px;
                     // The account: its menu is Outlook's account menu, and a
                     // folder dropped on it goes to the top of the mailbox.
                     acct := Rectangle { height: 52px; border-radius: 6px;
@@ -3888,8 +4009,17 @@ export component Desktop inherits Window {
                     }
                 }
             }
-            Rectangle { width:10px; layout-order: Dir.rtl ? 4 : 2; background:Colors.paper; }
-            if root.list-view: Rectangle { width:324px; layout-order: root.reader-leading ? (Dir.rtl ? 0 : 6) : 3; background:Colors.list;border-color:root.list-focused ? Colors.accent : Colors.edge;border-width:root.list-focused ? 3px : 1px;border-radius:6px;
+            Rectangle { width:root.app-gap + 2px; layout-order: Dir.rtl ? 4 : 2; background:Colors.paper; }
+            panes := Rectangle {
+                layout-order: 3; horizontal-stretch: 1; min-width: 0px; min-height: 0px;
+                property <length> side: !root.list-view || root.stacked || root.reader-hidden ? 0px
+                    : root.mode != "Mail" ? 324px : min(root.list-width * 1px, max(280px, self.width - 258px - self.gap));
+                property <length> gap: !root.list-view || root.stacked || root.reader-hidden ? 0px : root.app-gap + 2px;
+                property <length> above: root.stacked ? round(self.height * 0.45 / 1px) * 1px : 0px;
+            if root.list-view: message-list := Rectangle {
+                width: panes.side > 0px ? panes.side : panes.width;
+                height: root.stacked ? panes.above : panes.height;
+                x: Dir.rtl != root.reader-leading ? panes.width - self.width : 0px; y: 0px; background:Colors.list;border-color:root.list-focused ? Colors.accent : Colors.edge;border-width:root.list-focused ? 3px : 1px;border-radius:6px;
                 accessible-role: list;
                 accessible-label: @tr("Message list");
                 VerticalLayout {
@@ -4220,13 +4350,13 @@ export component Desktop inherits Window {
                                     clicked => { root.row-clicked(mailrow.i); }
                                 }
                                 HorizontalLayout {
-                                    padding-left: Dir.rtl ? 10px : (r.child ? 32px : 11px);
-                                    padding-right: Dir.rtl ? (r.child ? 32px : 11px) : 10px;
-                                    padding-top: 9px;
-                                    padding-bottom: 9px;
+                                    padding-left: Dir.rtl ? 10px : (r.child ? 32px : 11px) + (root.mode == "Mail" && !root.list-avatars ? 22px : 0px);
+                                    padding-right: Dir.rtl ? (r.child ? 32px : 11px) + (root.mode == "Mail" && !root.list-avatars ? 22px : 0px) : 10px;
+                                    padding-top: root.mode == "Mail" ? 4px + root.row-density * 5px : 9px;
+                                    padding-bottom: root.mode == "Mail" ? 4px + root.row-density * 5px : 9px;
                                     spacing: 10px;
-                                    if !Dir.rtl && (r.show-avatar || root.mode == "Mail"): VerticalLayout { alignment: center;
-                                        Rectangle {
+                                    if !Dir.rtl && (root.mode == "Mail" ? root.list-avatars : r.show-avatar): VerticalLayout { alignment: center;
+                                        list-picture := Rectangle {
                                             width: r.child ? 28px : 36px;
                                             height: r.child ? 28px : 36px;
                                             if root.mode == "Mail" && r.has-logo && !r.has-avatar-photo: SenderAvatar {
@@ -4431,8 +4561,13 @@ export component Desktop inherits Window {
                                         }
                                         if r.marked && !r.child: MarkedLine { text: r.title-marked; ink: r.unread ? Colors.ink : Colors.body; size: 12px; pointed(e, x, y) => { root.row-pointer(mailrow.i, e, x, y); } moved(down, far, x, y) => { root.row-moved(mailrow.i, down, far, x, y); } clicked => { root.row-clicked(mailrow.i); } hovered(by) => { mailrow.over-marks += by; } }
                                         if !r.marked && !r.child && !(root.mode == "Rules" && r.rule-source): Label{text:root.mode=="Rules" ? r.subtitle : r.title;color:root.mode=="Rules" ? Colors.muted : (r.unread && root.mode == "Mail" ? Colors.ink : Colors.body);font-size:12px;font-weight: (root.mode == "Mail" && r.unread) ? 700 : 400;horizontal-alignment:root.mode=="Rules" ? (root.rtl ? right : left) : Dir.start;}
-                                        if r.marked: MarkedLine { text: r.preview-marked; ink: Colors.muted; size: 11px; pointed(e, x, y) => { root.row-pointer(mailrow.i, e, x, y); } moved(down, far, x, y) => { root.row-moved(mailrow.i, down, far, x, y); } clicked => { root.row-clicked(mailrow.i); } hovered(by) => { mailrow.over-marks += by; } }
-                                        if root.mode=="Mail" && !r.marked: Label{text:r.preview;color:Colors.muted;font-size:11px;}
+                                        if r.marked && root.preview-lines > 0: MarkedLine { height: root.preview-lines * root.preview-height; text: r.preview-marked; ink: Colors.muted; size: 11px; pointed(e, x, y) => { root.row-pointer(mailrow.i, e, x, y); } moved(down, far, x, y) => { root.row-moved(mailrow.i, down, far, x, y); } clicked => { root.row-clicked(mailrow.i); } hovered(by) => { mailrow.over-marks += by; } }
+                                        if root.mode=="Mail" && !r.marked && root.preview-lines > 0: list-preview := Text {
+                                            text: r.preview; color: Colors.muted; font-size: 11px;
+                                            wrap: word-wrap; overflow: elide; horizontal-alignment: Dir.start;
+                                            height: root.preview-lines * root.preview-height;
+                                            max-lines: root.preview-lines;
+                                        }
                                         if root.mode=="Mail" && r.chips.length > 0: FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; spacing:4px; alignment:start; height:18px;
                                             for c in r.chips: Rectangle {
                                                 height:18px; border-radius:9px;
@@ -4447,8 +4582,8 @@ export component Desktop inherits Window {
                                             }
                                         }
                                     }
-                                    if Dir.rtl && (r.show-avatar || root.mode == "Mail"): VerticalLayout { alignment: center;
-                                        Rectangle {
+                                    if Dir.rtl && (root.mode == "Mail" ? root.list-avatars : r.show-avatar): VerticalLayout { alignment: center;
+                                        list-picture-rtl := Rectangle {
                                             width: r.child ? 28px : 36px;
                                             height: r.child ? 28px : 36px;
                                             if root.mode == "Mail" && r.has-logo && !r.has-avatar-photo: SenderAvatar {
@@ -4545,8 +4680,7 @@ export component Desktop inherits Window {
                     }
                 }
             }
-            if root.list-view: Rectangle {width:10px; layout-order: Dir.rtl ? 2 : 4; background:Colors.paper;}
-            if root.mode=="Calendar": calendar := HorizontalLayout { layout-order: Dir.rtl ? 1 : 5; horizontal-stretch:1; spacing:8px;
+            if root.mode=="Calendar": calendar := HorizontalLayout { x: 0px; y: 0px; width: panes.width; height: panes.height; spacing:8px;
                 // Left pane (rightmost in RTL): mini-month calendar (with year picker) + calendar visibility list.
                 Rectangle { width: 196px; layout-order: Dir.rtl ? 3 : 0; background:Colors.sidebar; border-width:1px; border-color:Colors.edge; border-radius:6px; clip:true;
                     VerticalLayout { padding:8px; spacing:8px;
@@ -5158,7 +5292,11 @@ export component Desktop inherits Window {
                     }
                 }
             }
-            if root.mode != "Calendar": Rectangle { layout-order: root.reader-leading ? 3 : (Dir.rtl ? 0 : 6); horizontal-stretch:1;background:Colors.paper;border-width:root.reader-focused ? 3px : 1px;border-color:root.reader-focused ? Colors.accent : Colors.edge;border-radius:6px;
+            if root.mode != "Calendar" && !root.reader-hidden: reading-panel := Rectangle {
+                x: Dir.rtl != root.reader-leading ? 0px : panes.side + panes.gap;
+                y: root.stacked ? panes.above + root.app-gap - 2px : 0px;
+                width: panes.width - panes.side - panes.gap; height: max(0px, panes.height - self.y);
+                background:Colors.paper;border-width:root.reader-focused ? 3px : 1px;border-color:root.reader-focused ? Colors.accent : Colors.edge;border-radius:6px;
                 if root.mode != "Settings": VerticalLayout {
                     // Same height as the list header beside it, so the two line up.
                     // Rules and Accounts name every action: their actions have no
@@ -6113,8 +6251,8 @@ export component Desktop inherits Window {
                         }
                     }
                 }
-                if root.mode=="Settings": ScrollView { content-width:self.width;
-                    VerticalLayout {padding:28px;spacing:22px;alignment:start;
+                if root.mode=="Settings": settings-scroll := ScrollView { content-width:self.width;
+                    VerticalLayout {padding:28px;spacing:14px + root.app-gap;alignment:start;
                         // The title row keeps its height: the page below it does not move.
                         FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; height:34px;spacing:8px;
                             Label{text:@tr("Settings");font-size:22px;font-weight:600;height:34px;horizontal-stretch:1;}
@@ -6556,15 +6694,74 @@ export component Desktop inherits Window {
                             }
                         }
                         Rectangle{height:1px;background:Colors.edge;}
-                        Section { title:@tr("Reading pane"); note:@tr("Automatically mark messages as read when opened");
-                            FlexboxLayout { flex-direction: Dir.row; alignment: start; spacing: 6px; height: 32px;
-                                Action { text:@tr("Off"); primary:!root.auto-read; checkable:true; checked:!root.auto-read;
-                                    description:@tr("Automatically mark messages as read when opened");
-                                    trigger => { root.toggle-auto-read(false); } }
-                                Action { text:@tr("On"); primary:root.auto-read; checkable:true; checked:root.auto-read;
-                                    description:@tr("Automatically mark messages as read when opened");
-                                    trigger => { root.toggle-auto-read(true); } }
+                        Section { title: @tr("Mail alerts"); note: root.account-name;
+                            FlexboxLayout { flex-direction: Dir.row; alignment: start; spacing: 6px; height: 34px;
+                                Action { text: @tr("Mailbox alerts"); checkable: true; checked: root.alert-enabled; primary: root.alert-enabled; trigger => { root.change-alert("enabled"); } }
+                                Action { text: @tr("Focused only"); checkable: true; checked: root.alert-focused; primary: root.alert-focused; trigger => { root.change-alert("focused"); } }
+                                Action { text: @tr("Favorite senders only"); checkable: true; checked: root.alert-favorites; primary: root.alert-favorites; trigger => { root.change-alert("favorites"); } }
                             }
+                            FlexboxLayout { flex-direction: Dir.row; alignment: start; spacing: 6px; height: 34px;
+                                Action { text: root.alert-folder; description: @tr("Next folder"); trigger => { root.change-alert("folder"); } }
+                                Action { text: @tr("Alert for this folder"); checkable: true; checked: root.alert-folder-on; primary: root.alert-folder-on; trigger => { root.change-alert("toggle"); } }
+                            }
+                            FlexboxLayout { flex-direction: Dir.row; alignment: start; spacing: 6px; height: 34px;
+                                LineEdit { text <=> root.alert-addresses; accessible-label: @tr("Favorite sender addresses"); placeholder-text: @tr("Favorite addresses separated by commas"); horizontal-stretch: 1; }
+                                Action { text: @tr("Save senders");  trigger => { root.change-alert("addresses"); } }
+                            }
+                            FlexboxLayout { flex-direction: Dir.row; alignment: start; spacing: 6px; height: 34px;
+                                Label { text: @tr("Mail sound"); color: Colors.body; }
+                                Action { text: root.alert-sound; description: @tr("Mail sound"); trigger => { root.change-alert("mail"); } }
+                                Action { text: @tr("Preview"); description: @tr("Mail sound"); trigger => { root.change-alert("preview-mail"); } }
+                            }
+                        }
+                        Section { title: @tr("All mailboxes and reminders"); note: root.alert-status;
+                            FlexboxLayout { flex-direction: Dir.row; alignment: start; spacing: 6px; height: 34px;
+                                Label { text: @tr("Reminder sound"); color: Colors.body; }
+                                Action { text: root.reminder-sound; description: @tr("Reminder sound"); trigger => { root.change-alert("reminder"); } }
+                                Action { text: @tr("Preview"); description: @tr("Reminder sound"); trigger => { root.change-alert("preview-reminder"); } }
+                            }
+                            FlexboxLayout { flex-direction: Dir.row; alignment: start; spacing: 6px; height: 34px;
+                                Label { text: @tr("Quiet hours (0–23)"); color: Colors.body; }
+                                LineEdit { width: 56px; text <=> root.alert-start; accessible-label: @tr("Start hour"); }
+                                LineEdit { width: 56px; text <=> root.alert-end; accessible-label: @tr("End hour"); }
+                                Action { text: @tr("Set hours"); checkable: true; checked: root.alert-quiet; primary: root.alert-quiet; trigger => { root.change-alert("quiet"); } }
+                                Action { text: @tr("Off"); description: @tr("Quiet hours"); trigger => { root.change-alert("off"); } }
+                            }
+                            FlexboxLayout { flex-direction: Dir.row; alignment: start; spacing: 6px; height: 34px;
+                                Label { text: @tr("Pause alerts"); color: Colors.body; }
+                                Action { text: @tr("15 minutes");  trigger => { root.change-alert("15"); } }
+                                Action { text: @tr("1 hour");  trigger => { root.change-alert("60"); } }
+                                Action { text: @tr("4 hours");  trigger => { root.change-alert("240"); } }
+                                Action { text: @tr("Resume");  trigger => { root.change-alert("resume"); } }
+                            }
+                        }
+                        Rectangle{height:1px;background:Colors.edge;}
+                        Section { title:@tr("Reading pane");
+                            ReadingChoice { title: @tr("Reading layout"); options: [Dir.rtl ? @tr("Left") : @tr("Right"), @tr("Bottom"), @tr("Off"), Dir.rtl ? @tr("Right") : @tr("Left")];
+                                value: root.reader-first && root.reading-layout == 0 ? 3 : root.reading-layout; choose(i) => { root.reader-first = i == 3; root.reading-layout = i == 3 ? 0 : i; root.save-reading(); } }
+                            ReadingStep { title: @tr("Message list width"); value: root.list-width; suffix: " px"; low: 280; high: 640; step: 20;
+                                choose(i) => { root.list-width = i; root.save-reading(); } }
+                            ReadingChoice { title: @tr("Row density"); options: root.densities; value: root.row-density;
+                                choose(i) => { root.row-density = i; root.save-reading(); } }
+                            ReadingChoice { title: @tr("Sender pictures"); options: [@tr("Off"), @tr("On")]; value: root.list-avatars ? 1 : 0;
+                                choose(i) => { root.list-avatars = i == 1; root.save-reading(); } }
+                            ReadingChoice { title: @tr("Preview lines"); options: ["0", "1", "2", "3"]; value: root.preview-lines;
+                                choose(i) => { root.preview-lines = i; root.save-reading(); } }
+                            ReadingChoice { title: @tr("Mark as read"); options: [@tr("Immediately"), @tr("After 3 seconds"), @tr("After 5 seconds"), @tr("On selection change"), @tr("Off")];
+                                value: !root.auto-read ? 4 : root.read-on-change ? 3 : root.read-seconds == 0 ? 0 : root.read-seconds == 3 ? 1 : root.read-seconds == 5 ? 2 : -1;
+                                choose(i) => {
+                                    if (i == 4) { root.toggle-auto-read(false); }
+                                    else { root.set-timing(i == 1 ? 3 : i == 2 ? 5 : 0, i == 3); }
+                                }
+                            }
+                            ReadingStep { title: @tr("Delay in seconds"); value: root.read-seconds; low: 0; high: 300;
+                                choose(i) => { root.set-timing(i, false); } }
+                            Text { text: @tr("When enlarged, use Ctrl+Alt+arrow keys to scroll the window.");
+                                color: Colors.muted; font-size: 12px; wrap: word-wrap; horizontal-alignment: Dir.start; }
+                            ReadingStep { title: @tr("Application text size"); value: root.text-percent; suffix: "%"; low: 100; high: 200; step: 10;
+                                choose(i) => { root.text-percent = i; root.save-reading(); } }
+                            ReadingChoice { title: @tr("Application density"); options: root.densities; value: root.app-density;
+                                choose(i) => { root.app-density = i; root.save-reading(); } }
                             FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: start; cross-axis-alignment: center; spacing: 6px; height: 32px;
                                 Label { text:@tr("Text size"); color:Colors.body; }
                                 Action { text:@tr("Small"); primary:root.mail-zoom == 90; checkable:true; checked:root.mail-zoom == 90;
@@ -6683,6 +6880,7 @@ export component Desktop inherits Window {
                     resized(w, h) => { root.file-resized(w, h); }
                 }
             }
+            }
         }
         if root.profile-loaded && root.undo-send-visible && root.form=="" && !root.cat-manage-open: Rectangle {
             background: Colors.toolbar;
@@ -6751,7 +6949,7 @@ export component Desktop inherits Window {
                 }
             }
         }
-    } }
+    } } } }
     // A click anywhere puts the key letters away, as in Outlook. The click
     // only does that: it never lands on something the user was not looking
     // at while the letters covered the ribbon.

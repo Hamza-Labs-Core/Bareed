@@ -1,4 +1,5 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+mod alerts;
 mod attachments;
 mod message_view;
 mod autoreply;
@@ -41,6 +42,7 @@ mod proton_keys;
 mod proton_prompt;
 mod provider;
 mod reader;
+mod reading;
 mod reminders;
 mod rich;
 mod rich_editor;
@@ -1595,6 +1597,24 @@ fn workers(
             let sync_busy = op == "sync"
                 && (result.as_ref().is_err_and(|e| e.downcast_ref::<jobs::SyncBusy>().is_some())
                     || result.as_ref().is_ok_and(|v| v["busy"] == true));
+            #[cfg(windows)]
+            if matches!(
+                op.as_str(),
+                "mail" | "sync" | "folder-step" | "ribbon-delete" | "remove-account"
+            ) {
+                // A background action may belong to a mailbox that is no longer visible.
+                if let Ok(accounts) = store.accounts() {
+                    tray::unread(
+                        accounts
+                            .iter()
+                            .filter_map(|a| {
+                                let inbox = a.folders.iter().find(|f| f.2 == "inbox")?;
+                                a.folder_unread.get(&inbox.0).copied()
+                            })
+                            .sum(),
+                    );
+                }
+            }
             let offline = op == "sync" && result.as_ref().is_err_and(|e| e.is::<jobs::Offline>());
             let result = result.map_err(|e| e.to_string());
             let (account, view, form, category_toggle) = (work.account, work.view, work.form, work.category_toggle);
@@ -1795,9 +1815,21 @@ fn workers(
                         WARNED.with(|warned| new_calendar_failures(&mut warned.borrow_mut(), &account, ids))
                     });
                     if view == u64::MAX {
+                        if op == "mail" && workspace_available(&ui) {
+                            if w.current().id == account && w.section == "Mail" {
+                                let _ = w.refresh(&ui);
+                            }
+                            if let Ok(v) = &result {
+                                if let Some(error) = v["error"].as_str() {
+                                    ui.set_status(error.into());
+                                }
+                            }
+                        }
                         if let Err(message) = result {
                             // A calendar that keeps failing warns once; Refresh shows it again.
-                            if fresh_failure && !ui.get_work_offline() && w.current().id == account && ui.get_form().is_empty() {
+                            let warn = op == "mail"
+                                || (fresh_failure && !ui.get_work_offline() && w.current().id == account);
+                            if warn && ui.get_form().is_empty() {
                                 ui.set_status(i18n::tr_str(&message).into());
                             }
                         }
@@ -2372,13 +2404,35 @@ fn announce(ui: &Desktop, w: &Workspace, account: &str, fresh: &Value) {
         return;
     }
     let mailbox = w.accounts.iter().find(|a| a.id == account).map(|a| a.email.clone()).unwrap_or_default();
-    let (title, text) = new_mail_text(fresh, &mailbox);
-    // The shell call can wait on Explorer; never on the UI thread.
+    let weak = ui.as_weak();
+    let account = account.to_owned();
+    let fresh = fresh.clone();
     std::thread::spawn(move || {
-        #[cfg(windows)]
-        tray::notify(&title, &text);
-        #[cfg(unix)]
-        unix::notify(&title, &text);
+        for m in fresh {
+            let target = alerts::target(&account, &m);
+            let prefs = alerts::PREFS.read().unwrap_or_else(|e| e.into_inner());
+            if prefs.quiet_now() || !prefs.enabled(&account, &target.folder, m["inbox"] == true) {
+                continue;
+            }
+            let sound = prefs.mail_sound(&account);
+            drop(prefs);
+            let (from, text) = new_mail_text(&[m], &mailbox);
+            let title = format!("{} · {}", from, bidi::safe_identity(&mailbox));
+            let weak = weak.clone();
+            let activate = move |action: String| {
+                let target = target.clone();
+                let _ = weak.upgrade_in_event_loop(move |ui| {
+                    if matches!(action.as_str(), "open" | "reply" | "") {
+                        bring_forward(&ui);
+                    }
+                    target.activate(&action, &ui);
+                });
+            };
+            #[cfg(windows)]
+            tray::mail(title, text, sound, activate);
+            #[cfg(unix)]
+            unix::mail(&title, &text, sound, activate);
+        }
     });
 }
 
@@ -2918,7 +2972,9 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             let ask_unknown_pictures = store.ask_pictures_unknown_senders()?;
             let picture_proxy = store.picture_proxy()?;
             let adapt_mail = store.adapt_mail()?;
-            let auto_read = store.auto_read()?;
+            let auto_read = (store.auto_read()?, store.reading_preferences()?);
+            *alerts::PREFS.write().unwrap_or_else(|e| e.into_inner()) =
+                store.alert_preferences()?;
             let writing = store.writing()?;
             let show_logos = store.show_sender_logos()?;
             let bimi_use_doh = store.bimi_use_doh()?;
@@ -3024,7 +3080,8 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 ui.set_show_contact_photos(show_contact_photos);
                 ui.set_hijri_dates(hijri);
                 ui.set_adapt_mail(adapt_mail);
-                ui.set_auto_read(auto_read);
+                ui.set_auto_read(auto_read.0);
+                auto_read.1.apply(&ui);
                 show_writing(&ui, writing);
                 ui.set_ask_before_pictures(ask_pictures);
                 ui.set_ask_unknown_pictures(ask_unknown_pictures);
@@ -3182,6 +3239,8 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                                         ui.set_login_pending(false);
                                     });
                                     result
+                                } else if let Some(raw) = mode.strip_prefix("alerts:") {
+                                    settings_store.save_alert_preferences(raw)
                                 } else if let Some(n) = mode.strip_prefix("connection:") {
                                     n.parse()
                                         .map_err(|_| i18n::tr("Invalid connection settings").into())
@@ -3205,6 +3264,10 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                                     settings_store.set_ribbon_hidden(v)
                                 } else if let Some(v) = mode.strip_prefix("shortcut-scheme:") {
                                     settings_store.set_shortcut_scheme(v.parse().unwrap_or_default())
+                                } else if let Some(v) = mode.strip_prefix("reading:") {
+                                    serde_json::from_str(v)
+                                        .map_err(Into::into)
+                                        .and_then(|prefs| settings_store.set_reading_preferences(&prefs))
                                 } else if let Some(v) = mode.strip_prefix("mail-zoom:") {
                                     v.parse::<i32>()
                                         .map_err(|_| i18n::tr("Unsupported zoom level").into())
@@ -3334,6 +3397,13 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 let reminder_hold = store.holders.hold(holders::Holder::Reminders);
                 let clock = reminders::spawn(store.clone(), move |due, title, text| {
                     let _ = &reminder_hold;
+                    if alerts::PREFS
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .quiet_now()
+                    {
+                        return false;
+                    }
                     // Runs on the reminder thread. The window shows the reminder
                     // first, even over an open editor, whatever the system
                     // notification does; with no tray icon or notification
@@ -3543,11 +3613,59 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             });
         }
     });
+    ui.on_read_due({
+        let weak = ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade().filter(workspace_available) {
+                with_state(|w| w.read_due(&ui));
+            }
+        }
+    });
+    ui.on_save_reading({
+        let weak = ui.as_weak();
+        let theme_tx = theme_tx.clone();
+        move || {
+            if let Some(ui) = weak.upgrade().filter(workspace_available) {
+                with_state(|w| {
+                    w.cancel_read();
+                    w.update_list_metrics(&ui);
+                });
+                let prefs = reading::Preferences::capture(&ui);
+                tracing::debug!(
+                    layout = ui.get_reading_layout(),
+                    width = ui.get_list_width(),
+                    density = ui.get_row_density(),
+                    app_density = ui.get_app_density(),
+                    text = ui.get_text_percent(),
+                    seconds = ui.get_read_seconds(),
+                    on_change = ui.get_read_on_change(),
+                    "Reading preferences changed"
+                );
+                if let Ok(data) = serde_json::to_string(&prefs) {
+                    let _ = theme_tx.send(format!("reading:{data}"));
+                }
+            }
+        }
+    });
+    ui.on_change_alert({
+        let theme_tx = theme_tx.clone();
+        let weak = ui.as_weak();
+        move |key| {
+            if let Some(ui) = weak.upgrade().filter(workspace_available) {
+                with_state(|w| {
+                    if let Some(raw) = alerts::change(&ui, w.current(), &key) {
+                        let _ = theme_tx.send(format!("alerts:{raw}"));
+                    }
+                });
+            }
+        }
+    });
     ui.on_toggle_auto_read({
         let theme_tx = theme_tx.clone();
         let weak = ui.as_weak();
         move |on| {
             if let Some(ui) = weak.upgrade().filter(workspace_available) {
+                with_state(|w| w.cancel_read());
                 ui.set_auto_read(on);
                 let _ = theme_tx.send(format!("auto-read:{}", u8::from(on)));
             }
@@ -3877,8 +3995,14 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         }
     });
     ui.on_list_viewport({
+        let weak = ui.as_weak();
         move |top, height| {
-            with_state(|w| w.set_list_viewport(top, height));
+            with_state(|w| {
+                if let Some(ui) = weak.upgrade() {
+                    w.update_list_metrics(&ui);
+                }
+                w.set_list_viewport(top, height);
+            });
         }
     });
     ui.on_remove_recipient({

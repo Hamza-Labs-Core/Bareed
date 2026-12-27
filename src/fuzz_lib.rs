@@ -4,6 +4,7 @@
 #![cfg(feature = "fuzz-lib")]
 #![allow(dead_code, unused_imports)]
 
+mod alerts;
 mod attachments;
 mod autoreply;
 mod avatar;
@@ -41,6 +42,7 @@ mod proton_keys;
 mod proton_prompt;
 mod provider;
 mod reader;
+mod reading;
 mod reminders;
 mod rich;
 mod rich_editor;

@@ -3317,10 +3317,15 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
             }
             // Historical Inbox messages cannot trigger a notification.
             // Avoid rereading and decrypting every body on the first import.
-            let is_new = new_inbox_arrival(s, account, &remote, inbox)?;
-            let incoming = fresh.len() < 100
-                && is_new
-                && worth_notifying(msg, msg, Utc::now());
+            let alerts = crate::alerts::PREFS
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let enabled =
+                alerts.enabled(account, &val(msg, "/folder"), inbox) && !alerts.quiet_now();
+            drop(alerts);
+            let is_new = new_inbox_arrival(s, account, &remote, inbox || enabled)?;
+            let incoming =
+                enabled && fresh.len() < 100 && is_new && worth_notifying(msg, msg, Utc::now());
             let folder_id = val(msg, "/folder");
             let had_folder_cursor = (!folder_id.is_empty() && !known[&folder_id].is_null())
                 || (config["provider"] == "proton-native" && !known["proton"].is_null());
@@ -3344,7 +3349,7 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
                     &meta,
                 )?
             };
-            if is_new && had_folder_cursor {
+            if inbox && is_new && had_folder_cursor {
                 new_inbox_ids.push(id.clone());
             }
             snapshot.mark(id)?;
@@ -3352,8 +3357,14 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
             if incoming {
                 if let Some(id) = s.remote_id(account, &remote)? {
                     let stored = s.record(account, "Mail", &id)?;
-                    if worth_notifying(&stored, msg, chrono::Utc::now()) {
+                    if worth_notifying(&stored, msg, chrono::Utc::now())
+                        && crate::alerts::PREFS
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .accepts(account, &stored)
+                    {
                         fresh.push(json!({
+                            "id": id, "folder": stored["folder"], "inbox": inbox,
                             "from": first_text(&stored, &["/from/emailAddress/name", "/from/emailAddress/address"]),
                             "subject": val(&stored, "/subject"),
                         }));
@@ -4069,6 +4080,18 @@ pub fn preview_source(s: &Store, account: &str, draft: &mut Value) -> Result<Vec
     let _shared = lock.read().unwrap_or_else(|e| e.into_inner());
     prepare_source(s, account, draft)
 }
+pub(crate) fn pick_message(
+    s: &Store,
+    account: &str,
+    source: &str,
+) -> Result<std::sync::Arc<crate::attachments::Picked>> {
+    let lock = account_lock(&s.root, account);
+    let _guard = lock.read().unwrap_or_else(|e| e.into_inner());
+    let (bytes, subject) = build_attached_eml(s, account, source)?;
+    let name = safe_eml_filename(&subject, 0, &mut Default::default());
+    Ok(crate::attachments::stage(&name, bytes))
+}
+
 fn build_attached_eml(s: &Store, account: &str, source: &str) -> Result<(Vec<u8>, String)> {
     let mut original = s.record(account, "Mail", source)?;
     if original["protonRefused"].is_string() || original["protonRefused"] == true {

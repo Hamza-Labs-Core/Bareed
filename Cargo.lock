@@ -626,7 +626,7 @@ dependencies = [
 
 [[package]]
 name = "bareed-desktop"
-version = "0.6.90"
+version = "0.6.91"
 dependencies = [
  "ammonia",
  "arboard",
@@ -710,6 +710,7 @@ dependencies = [
  "wathaeq-core",
  "wathaeq-render",
  "webpki-roots",
+ "windows",
  "windows-sys 0.61.2",
  "wry",
  "x509-parser",
