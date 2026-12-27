@@ -8901,6 +8901,120 @@ msgstr "تعذّر فتح إعدادات المزوّد."
 msgid "All inboxes"
 msgstr "كل صناديق الوارد"
 
+msgid "bcc"
+msgstr "نسخة مخفية"
+
+msgid "sent only to me"
+msgstr "مرسلة إليّ وحدي"
+
+msgid "size at least"
+msgstr "الحجم بالبايت لا يقل عن"
+
+msgid "size at most"
+msgstr "الحجم بالبايت لا يزيد عن"
+
+msgid "received between"
+msgstr "تاريخ الاستلام بين"
+
+msgid "header"
+msgstr "ترويسة الرسالة"
+
+msgid "sensitivity"
+msgstr "درجة الحساسية"
+
+msgid "meeting request"
+msgstr "طلب اجتماع"
+
+msgid "forward as file"
+msgstr "إعادة التوجيه كملف"
+
+msgid "copy"
+msgstr "نسخ"
+
+msgid "pin"
+msgstr "تثبيت"
+
+msgid "unpin"
+msgstr "إلغاء التثبيت"
+
+msgid "set importance"
+msgstr "تعيين الأهمية"
+
+msgid "play sound"
+msgstr "تشغيل صوت"
+
+msgid "show alert"
+msgstr "عرض تنبيه"
+
+msgid "permanently delete"
+msgstr "حذف نهائي"
+
+msgid "Remove entry"
+msgstr "إزالة البند"
+
+msgid "Add to rule"
+msgstr "إضافة إلى القاعدة"
+
+msgid "Match conditions"
+msgstr "مطابقة الشروط"
+
+msgid "Confirm deletion by this rule"
+msgstr "تأكيد الحذف بواسطة هذه القاعدة"
+
+msgid "Exception"
+msgstr "استثناء"
+
+msgid "Additional action"
+msgstr "إجراء إضافي"
+
+msgid "Choose an entry"
+msgstr "اختر بندًا"
+
+msgid "Action value"
+msgstr "قيمة الإجراء"
+
+msgid "all"
+msgstr "كل الشروط"
+
+msgid "any"
+msgstr "أي شرط"
+
+msgid "low"
+msgstr "منخفضة"
+
+msgid "normal"
+msgstr "عادية"
+
+msgid "high"
+msgstr "عالية"
+
+msgid "Enter dates as YYYY-MM-DD..YYYY-MM-DD."
+msgstr "أدخل التاريخين بالصيغة YYYY-MM-DD..YYYY-MM-DD."
+
+msgid "Enter a size in bytes."
+msgstr "أدخل الحجم بالبايت."
+
+msgid "Enter a header name followed by a colon and a pattern."
+msgstr "أدخل اسم الترويسة متبوعًا بنقطتين ثم نمط المطابقة."
+
+msgid "Enter a value."
+msgstr "أدخل قيمة."
+
+msgid "Choose an importance level."
+msgstr "اختر مستوى الأهمية."
+
+msgid "No pattern is needed."
+msgstr "لا يلزم إدخال نمط."
+
+msgid "A message matched a local rule."
+msgstr "طابقت رسالة قاعدة محلية."
+
+msgid "Could not play the notification sound."
+msgstr "تعذّر تشغيل صوت الإشعار."
+
+msgid "Confirm permanent deletion of matching messages"
+msgstr "تأكيد الحذف النهائي للرسائل المطابقة"
+
 msgid "Smaller text"
 msgstr "تصغير النص"
 
