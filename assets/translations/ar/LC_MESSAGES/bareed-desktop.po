@@ -10306,6 +10306,66 @@ msgstr "اختر رسالة لإرفاقها."
 msgid "Quoted text added to the end of the message."
 msgstr "أُضيف النص المقتبس إلى نهاية الرسالة."
 
+msgid "Compact"
+msgstr "مضغوط"
+
+msgid "Medium"
+msgstr "متوسط"
+
+msgid "Reading layout"
+msgstr "تخطيط القراءة"
+
+msgid "Right"
+msgstr "يمين"
+
+msgid "Left"
+msgstr "يسار"
+
+msgid "Bottom"
+msgstr "أسفل"
+
+msgid "Message list width"
+msgstr "عرض قائمة الرسائل"
+
+msgid "Row density"
+msgstr "كثافة الصفوف"
+
+msgid "Sender pictures"
+msgstr "صور المرسلين"
+
+msgid "Preview lines"
+msgstr "أسطر المعاينة"
+
+msgid "Immediately"
+msgstr "فورًا"
+
+msgid "After 3 seconds"
+msgstr "بعد ٣ ثوانٍ"
+
+msgid "After 5 seconds"
+msgstr "بعد ٥ ثوانٍ"
+
+msgid "On selection change"
+msgstr "عند تغيير التحديد"
+
+msgid "Delay in seconds"
+msgstr "مدة الانتظار بالثواني"
+
+msgid "Application text size"
+msgstr "حجم نص التطبيق"
+
+msgid "Application density"
+msgstr "كثافة عناصر التطبيق"
+
+msgid "Decrease {}"
+msgstr "تقليل {}"
+
+msgid "Increase {}"
+msgstr "زيادة {}"
+
+msgid "When enlarged, use Ctrl+Alt+arrow keys to scroll the window."
+msgstr "عند التكبير، استخدم Ctrl+Alt مع مفاتيح الأسهم لتمرير النافذة."
+
 msgid "Business phrases installed."
 msgstr "تم تثبيت عبارات الأعمال."
 

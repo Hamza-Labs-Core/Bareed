@@ -229,6 +229,8 @@ fn keyboard_multi_selection_and_accessibility_state_work_in_mail() {
     // Accessibility: anchor A and multi-selected C report accessible_checked == Some(true),
     // unselected B reports Some(false), and multi-selected C announces selected state in label.
     v.ui.show().unwrap();
+    // MinimalSoftwareWindow has no native size until the test supplies one.
+    v.ui.window().set_size(slint::LogicalSize::new(1180., 740.));
     slint::platform::update_timers_and_animations();
     let rows: Vec<_> = i_slint_backend_testing::ElementHandle::find_by_element_id(&v.ui, "Desktop::mailrow").collect();
     assert_eq!(rows.len(), 3);
@@ -347,6 +349,8 @@ fn ctrl_up_down_shows_visual_cursor_and_announces_target_before_ctrl_space() {
     );
 
     v.ui.show().unwrap();
+    // MinimalSoftwareWindow has no native size until the test supplies one.
+    v.ui.window().set_size(slint::LogicalSize::new(1180., 740.));
     slint::platform::update_timers_and_animations();
     let rows: Vec<_> = i_slint_backend_testing::ElementHandle::find_by_element_id(&v.ui, "Desktop::mailrow").collect();
     assert_eq!(rows.len(), 3);
