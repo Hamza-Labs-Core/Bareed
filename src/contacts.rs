@@ -521,7 +521,7 @@ END:VCARD</c:address-data></prop></propstat></response></multistatus>"#.to_owned
             let addr = state.highlighted_address().unwrap();
             assert_eq!(
                 state
-                    .pick_autocomplete(field as usize, "ند", &addr)
+                    .pick_autocomplete(field as usize, "ند", &addr, &[])
                     .unwrap(),
                 "n@example.test"
             );
