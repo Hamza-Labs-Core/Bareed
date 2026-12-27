@@ -57,9 +57,6 @@ impl Workspace {
                 ..Default::default()
             }
         } else {
-            if self.elsewhere(index) {
-                return None;
-            }
             self.entries.get(index)?.clone()
         };
         if row.id.is_empty() {
@@ -82,6 +79,10 @@ impl Workspace {
             branches: vec![],
             recent: vec![],
         };
+        if !card && self.elsewhere(index) {
+            menu.push("", "Open in new window");
+            return Some(menu);
+        }
         for item in self.message_items(&row, multi) {
             match item {
                 "Trash" if self.role("trash").is_none() => continue,
@@ -243,6 +244,19 @@ impl Workspace {
             count = menu.messages.len(),
             "Taking contextual message action"
         );
+        if action == "Open in new window" {
+            if menu.card {
+                let target = crate::message_window::Target {
+                    account: menu.account,
+                    id: menu.row.id,
+                    thread: menu.row.conversation,
+                };
+                crate::message_window::open(ui, target)?;
+            } else {
+                self.detach_row(i, ui)?;
+            }
+            return Ok(None);
+        }
         let row = &menu.row;
         let source = self.row_folder(row).to_owned();
         let multi = !menu.card && self.is_row_selected(i) && !self.extra_rows.is_empty();
