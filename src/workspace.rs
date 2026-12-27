@@ -30084,9 +30084,7 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
             ComponentHandle,
             platform::{Key, Platform, WindowEvent, update_timers_and_animations},
         };
-        // A clock that moves only with the keys below. Settings scrolls smoothly to what has the
-        // focus. Keys a few milliseconds apart, which only a test presses, close a drop-down
-        // while it is still out of view, and Slint gives the focus back only to what is in view.
+        // Advance the test clock with each key so Settings can scroll toward the focus.
         struct Paced(std::rc::Rc<std::cell::Cell<std::time::Duration>>);
         impl slint::platform::Platform for Paced {
             fn create_window_adapter(&self) -> std::result::Result<std::rc::Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
@@ -30136,6 +30134,40 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
             let _ = ui.window().take_snapshot();
         };
 
+        // Walk one actual focus cycle, independent of the number of controls
+        // following Privacy. Activating every stop would open menus and change
+        // zoom, density and other preferences while trying to reach Privacy.
+        let visit_privacy = |ui: &Desktop| {
+            use i_slint_backend_testing::AccessibleRole;
+            use i_slint_core::{item_tree::ParentItemTraversalMode, window::WindowInner};
+
+            let window = WindowInner::from_pub(ui.window());
+            let mut visited = Vec::new();
+            loop {
+                press(ui, Key::Backtab.into());
+                let Some(item) = window.focus_item.borrow().upgrade() else {
+                    break;
+                };
+                if visited.contains(&item) {
+                    break;
+                }
+                visited.push(item.clone());
+                // The checkbox delegates focus to its inner FocusScope.
+                let checkbox = std::iter::successors(Some(item), |item| {
+                    item.parent_item(ParentItemTraversalMode::StopAtPopups)
+                })
+                .any(|item| {
+                    item.is_accessible() && item.accessible_role() == AccessibleRole::Checkbox
+                });
+                if checkbox {
+                    press(ui, Key::Return.into());
+                    if ask_toggled.get() && bimi_toggled.get() && doh_toggled.get() {
+                        break;
+                    }
+                }
+            }
+        };
+
         // 1. Negative control (Modal.open == false): Backtab from shortcuts reaches and activates
         //    all three Settings Privacy checkboxes (ask-keys, bimi-keys, bimi-doh-keys).
         v.command("Settings").unwrap();
@@ -30144,13 +30176,7 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
         assert!(v.ui.get_form().is_empty());
         update_timers_and_animations();
         let _ = v.ui.window().take_snapshot();
-        for _ in 0..60 {
-            press(&v.ui, Key::Backtab.into());
-            press(&v.ui, Key::Return.into());
-            if ask_toggled.get() && bimi_toggled.get() && doh_toggled.get() {
-                break;
-            }
-        }
+        visit_privacy(&v.ui);
         assert!(
             ask_toggled.get() && bimi_toggled.get() && doh_toggled.get(),
             "negative control failed: Settings checkboxes must be keyboard-reachable when no modal is open (ask={}, bimi={}, doh={})",
@@ -30216,13 +30242,7 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
         assert!(v.ui.get_form().is_empty());
         update_timers_and_animations();
         let _ = v.ui.window().take_snapshot();
-        for _ in 0..60 {
-            press(&v.ui, Key::Backtab.into());
-            press(&v.ui, Key::Return.into());
-            if ask_toggled.get() && bimi_toggled.get() && doh_toggled.get() {
-                break;
-            }
-        }
+        visit_privacy(&v.ui);
         assert!(
             ask_toggled.get() && bimi_toggled.get() && doh_toggled.get(),
             "closing Aliases must restore Settings checkbox keyboard focus (ask={}, bimi={}, doh={})",
