@@ -36,6 +36,9 @@ pub fn reminder(account: &str, v: &Value) -> Option<crate::reminders::Due> {
         start: at,
         end: at.checked_add_signed(chrono::Duration::days(1))?,
         account: account.into(),
+        // Only calendar reminders have an event to open or a meeting to join.
+        event_id: String::new(),
+        link: String::new(),
         subject: val(v, "/title"),
         location: String::new(),
         all_day: false,

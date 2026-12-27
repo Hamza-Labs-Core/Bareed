@@ -195,17 +195,30 @@ fn sender_name_setting_saves_name_and_reply_to() {
     v.command("Sender name").unwrap();
     assert_eq!(v.ui.get_form().as_str(), "Sender name");
     let labels: Vec<String> = v.w.fields.iter().map(|f| f.key.to_string()).collect();
-    assert_eq!(labels, ["Your name", "Reply-to address (optional)"]);
+    assert_eq!(
+        labels,
+        [
+            "Your name",
+            "Reply-to address (optional)",
+            "Respond to read receipt requests"
+        ]
+    );
+    assert_eq!(v.w.form_value(2), "Ask");
     assert_eq!(v.w.fields[0].value.as_str(), "Ann");
     v.w.fields[0].value = "حمزة العلي".into();
     v.w.fields[1].value = "team@x.test".into();
     v.ui.set_fields(model(v.w.fields.clone()));
     let job = v.w.submit("Save", &v.ui).unwrap().unwrap();
-    assert_eq!(job, json!({"op":"sender-identity","account":"a","body":{"name":"حمزة العلي","replyTo":"team@x.test"}}));
+    assert_eq!(
+        job,
+        json!({"op":"sender-identity","account":"a","body":{"name":"حمزة العلي","replyTo":"team@x.test","receiptPolicy":"Ask"}})
+    );
     let saved = crate::jobs::execute(&v.store, "a", job).unwrap();
     v.w.account_setting_saved("a", "sender-identity", &saved, &v.ui);
     assert_eq!(v.w.accounts[0].sender_name, "حمزة العلي");
     assert_eq!(v.store.config("a").unwrap()["replyTo"], "team@x.test");
+    assert_eq!(v.w.accounts[0].receipt_policy, "Ask");
+    assert_eq!(v.store.config("a").unwrap()["receiptPolicy"], "Ask");
     // Two reply-to addresses are refused before saving.
     v.command("Sender name").unwrap();
     v.w.fields[1].value = "a@x.test, b@x.test".into();

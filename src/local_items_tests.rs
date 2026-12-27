@@ -218,3 +218,24 @@ fn task_details_smart_lists_and_snooze_survive_restart() {
     crate::jobs::execute(&s, &account, json!({"op":"remove-item","kind":"tasks","id":"t"})).unwrap();
     assert!(s.reminders(&account).unwrap().is_empty());
 }
+
+#[test]
+fn task_banner_snooze_survives_restart_with_local_calendar_muted() {
+    use crate::reminders::{original_key, Backend};
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    store.remind_of_calendar(LOCAL, crate::store::local::CALENDAR, false).unwrap();
+    make(&store, LOCAL, "tasks", json!({"title":"Call","due":"2027-01-03"}));
+    let task = store.reminders(LOCAL).unwrap().remove(0);
+    assert!(task.event_id.is_empty() && task.link.is_empty());
+    let at = task.at + chrono::Duration::minutes(15);
+    store.snooze(LOCAL, &task.key, at).unwrap();
+    drop(store);
+
+    let reopened = Store::open(dir.path()).unwrap();
+    let due = reopened.reminders(LOCAL).unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].at, at);
+    assert_ne!(due[0].key, task.key);
+    assert_eq!(original_key(&due[0].key), task.key.as_str());
+}

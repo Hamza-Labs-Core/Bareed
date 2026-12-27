@@ -1699,7 +1699,16 @@ fn workers(
                     if op == "due" {
                         if let Ok(v) = &result {
                             if let Some(line) = v["notice"].as_str() {
-                                with_banners(&ui, |list| queue_banner(list, line));
+                                with_banners(&ui, |list| {
+                                    queue_banner(
+                                        list,
+                                        ReminderBanner {
+                                            key: line.into(),
+                                            line: line.into(),
+                                            ..Default::default()
+                                        },
+                                    )
+                                });
                             }
                             return;
                         }
@@ -2013,6 +2022,7 @@ fn workers(
                                 note.to_owned()
                             } else {
                                 match op.as_str() {
+                                    "read-receipt" => i18n::tr("Read receipt submitted.").to_owned(),
                                     "sender-identity" => i18n::tr("Sender name saved.").to_owned(),
                                     "sync" => workspace::sync_status(&v),
                                     "refresh-organizer" => i18n::tr("Sync complete.").to_owned(),
@@ -2313,56 +2323,48 @@ fn announce(ui: &Desktop, w: &Workspace, account: &str, fresh: &Value) {
 const REMINDER_ACK: Duration = Duration::from_secs(5);
 /// The window's reminder banners: one per reminder, oldest first, each
 /// dismissed on its own (or all at once). Runs `f` on the list, on the UI thread.
-fn with_banners<R>(ui: &Desktop, f: impl FnOnce(&slint::VecModel<slint::SharedString>) -> R) -> Option<R> {
+fn with_banners<R>(ui: &Desktop, f: impl FnOnce(&slint::VecModel<ReminderBanner>) -> R) -> Option<R> {
     use slint::Model;
     let list = ui.get_reminders();
-    list.as_any().downcast_ref::<slint::VecModel<slint::SharedString>>().map(f)
+    list.as_any().downcast_ref::<slint::VecModel<ReminderBanner>>().map(f)
 }
-/// Adds a reminder's banner below those already shown; another reminder's
-/// banner is never replaced. The same reminder shown again (a retry after
-/// the window was slow to answer) updates its banner in place instead of
-/// adding a second one: banners match on everything but the bracketed
-/// "(in 5 minutes)"-style note, which changes between tries.
-fn queue_banner(list: &slint::VecModel<slint::SharedString>, line: &str) {
+/// Retry the same delivery in place, even if its relative time changed.
+fn queue_banner(list: &slint::VecModel<ReminderBanner>, banner: ReminderBanner) {
     use slint::Model;
-    // The line without its bracketed notes ("(in 5 minutes)"; a location's
-    // own brackets drop the same way from both).
-    let id = |s: &str| {
-        let mut depth = 0u32;
-        s.chars()
-            .filter(|c| match c {
-                '(' => { depth += 1; false }
-                ')' => { depth = depth.saturating_sub(1); false }
-                _ => depth == 0,
-            })
-            .collect::<String>()
-    };
-    let own = id(line);
-    match list.iter().position(|s| id(&s) == own) {
-        Some(i) => list.set_row_data(i, line.into()),
-        None => list.push(line.into()),
+    match list.iter().position(|row| row.key == banner.key) {
+        Some(i) => list.set_row_data(i, banner),
+        None => list.push(banner),
     }
 }
 /// Dismisses one banner; an index no longer shown changes nothing.
-fn dismiss_banner(list: &slint::VecModel<slint::SharedString>, index: i32) {
+fn dismiss_banner(list: &slint::VecModel<ReminderBanner>, index: i32) {
     use slint::Model;
     if let Some(i) = usize::try_from(index).ok().filter(|i| *i < list.row_count()) {
         list.remove(i);
     }
 }
 /// Dismisses every banner.
-fn dismiss_banners(list: &slint::VecModel<slint::SharedString>) {
+fn dismiss_banners(list: &slint::VecModel<ReminderBanner>) {
     list.set_vec(Vec::new());
 }
 /// Shows a reminder in the window's reminder banners, which stay visible over
 /// open editors and dialogs, and returns only once the UI thread has added it
 /// to the list (or false when the window is gone or did not answer within
 /// `wait`). Call from a background thread: it waits for the UI thread.
-fn show_reminder(ui: &slint::Weak<Desktop>, line: String, wait: Duration) -> bool {
+fn show_reminder(ui: &slint::Weak<Desktop>, due: &reminders::Due, line: String, wait: Duration) -> bool {
+    let due = due.clone();
     let (shown, ack) = mpsc::sync_channel(1);
     if ui
         .upgrade_in_event_loop(move |ui| {
-            if with_banners(&ui, |list| queue_banner(list, &line)).is_some() {
+            let banner = ReminderBanner {
+                line: line.into(),
+                key: due.key.into(),
+                account: due.account.into(),
+                event_id: due.event_id.into(),
+                date: due.start.with_timezone(&chrono::Local).date_naive().to_string().into(),
+                link: due.link.into(),
+            };
+            if with_banners(&ui, |list| queue_banner(list, banner)).is_some() {
                 let _ = shown.send(());
             }
         })
@@ -2707,7 +2709,61 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     ui.global::<Toolbar>().set_mac(cfg!(target_os = "macos"));
     wire_quit(&ui);
     ui.set_color_presets(workspace::color_presets());
-    ui.set_reminders(slint::ModelRc::new(slint::VecModel::<slint::SharedString>::default()));
+    ui.set_reminders(slint::ModelRc::new(slint::VecModel::<ReminderBanner>::default()));
+    ui.on_join_meeting({
+        let weak = ui.as_weak();
+        move |raw| {
+            let Some(ui) = weak.upgrade() else { return };
+            let opened =
+                calendar::meeting_url(&raw).is_some_and(|link| provider::net::open_link(&link, provider::net::open_browser).is_ok());
+            tracing::debug!(opened, "Meeting link launch");
+            ui.set_status(
+                if opened {
+                    i18n::tr("Meeting opened in your browser.")
+                } else {
+                    i18n::tr("Could not open the meeting link.")
+                }
+                .into(),
+            );
+        }
+    });
+    ui.on_open_reminder({
+        let weak = ui.as_weak();
+        move |row| {
+            let Some(ui) = weak.upgrade() else { return };
+            if !workspace_available(&ui) {
+                ui.set_status(i18n::tr("Close the editor before opening an event.").into());
+                return;
+            }
+            with_state(|w| {
+                if w.open_reminder(&row.account, &row.event_id, &row.date, &ui).is_err() {
+                    ui.set_status(i18n::tr("This event is no longer available.").into());
+                }
+            });
+        }
+    });
+    ui.on_snooze_reminder({
+        let weak = ui.as_weak();
+        move |i, choice| {
+            use slint::Model;
+            let Some(ui) = weak.upgrade() else { return };
+            let Some(&minutes) = [5, 15, 30, 60, 240, 1440, 10080].get(choice as usize) else {
+                return;
+            };
+            with_banners(&ui, |list| {
+                let Some(row) = list.row_data(i as usize) else { return };
+                let at = chrono::Utc::now() + chrono::Duration::minutes(minutes);
+                let saved = DB.with(|db| db.borrow().as_ref().is_some_and(|s| s.snooze(&row.account, &row.key, at).is_ok()));
+                tracing::debug!(saved, minutes, "Reminder snooze");
+                if saved {
+                    dismiss_banner(list, i);
+                    ui.set_status(i18n::tr("Reminder snoozed.").into());
+                } else {
+                    ui.set_status(i18n::tr("Could not snooze the reminder.").into());
+                }
+            });
+        }
+    });
     ui.on_dismiss_reminder({
         let weak = ui.as_weak();
         move |i| {
@@ -3164,13 +3220,13 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 #[cfg(unix)]
                 let courier = reminders::Courier::new(unix::notify);
                 let reminder_hold = store.holders.hold(holders::Holder::Reminders);
-                let clock = reminders::spawn(store.clone(), move |title, text| {
+                let clock = reminders::spawn(store.clone(), move |due, title, text| {
                     let _ = &reminder_hold;
                     // Runs on the reminder thread. The window shows the reminder
                     // first, even over an open editor, whatever the system
                     // notification does; with no tray icon or notification
                     // service that is the reminder.
-                    let shown = show_reminder(&reminder_ui, format!("{title} · {text}"), REMINDER_ACK);
+                    let shown = show_reminder(&reminder_ui, due, format!("{title} · {text}"), REMINDER_ACK);
                     if shown {
                         // The banner is the delivery: record it at once and
                         // let the system notification go out on its own, so a
