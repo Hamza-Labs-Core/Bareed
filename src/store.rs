@@ -7402,7 +7402,7 @@ impl Store {
             let text: String = val(&msg, "/body/content").chars().take(4000).collect();
             out.push(json!({"id":id,"folder":msg["folder"],"subject":msg["subject"],"sender":sender,
                 "address":val(&msg, "/from/emailAddress/address"),"date":msg["receivedDateTime"],
-                "read":msg["isRead"] == true,"flagged":msg["flagged"] == true,"text":text,
+                "read":msg["isRead"] == true,"flagged":msg["flagged"] == true,"pinned":msg["pinned"] == true,"text":text,
                 "categories":crate::categories::names_of(&msg),
                 "suspicious":suspicious,"verdictKnown":verdict_known,
                 "authorship":authorship.as_str()}));

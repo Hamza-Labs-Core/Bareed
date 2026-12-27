@@ -113,10 +113,16 @@ fn local_contact_and_task_context_menus_target_clicked_rows() {
         .iter()
         .position(|r| contact["id"] == r.id)
         .unwrap();
-    assert!(w.row_context(i).contains(&"Copy address"));
-    let favorite = w.row_command(i, "Toggle favorite", &ui).unwrap().unwrap();
+    assert!(w
+        .begin_message_menu(i, false, &ui)
+        .iter()
+        .any(|item| item == "Copy address"));
+    let favorite = w
+        .take_message_action(i, "Toggle favorite", &ui)
+        .unwrap()
+        .unwrap();
     crate::jobs::execute(&s, calendar::LOCAL, favorite).unwrap();
-    w.row_command(i, "Review duplicates", &ui).unwrap();
+    w.take_message_action(i, "Review duplicates", &ui).unwrap();
     assert_eq!(ui.get_form(), "Review duplicates");
     assert!(w.submit("Preview merge", &ui).unwrap().is_none());
     assert!(ui.get_form_message().contains("extra@x.test"));
@@ -155,8 +161,14 @@ fn local_contact_and_task_context_menus_target_clicked_rows() {
     s.save_item(calendar::LOCAL, "tasks", json!({"title":"Call"}))
         .unwrap();
     w.entries = s.items(calendar::LOCAL, "tasks", "", 0, &|| false).unwrap();
-    assert_eq!(w.row_context(0), ["Edit", "Complete", "Delete"]);
-    let complete = w.row_command(0, "Complete", &ui).unwrap().unwrap();
+    assert_eq!(
+        w.begin_message_menu(0, false, &ui)
+            .iter()
+            .map(|item| item.to_string())
+            .collect::<Vec<_>>(),
+        ["Edit", "Complete", "Delete"]
+    );
+    let complete = w.take_message_action(0, "Complete", &ui).unwrap().unwrap();
     assert_eq!(complete["body"]["done"], true);
 }
 
