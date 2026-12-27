@@ -8,6 +8,8 @@ pub struct Words {
     pub sender: Vec<String>,
     pub subject: Vec<String>,
     pub text: Vec<String>,
+    /// A result can show a recipient or file name in place of the body.
+    pub preview: Vec<String>,
 }
 
 pub fn words(query: &str) -> Words {
@@ -15,6 +17,14 @@ pub fn words(query: &str) -> Words {
         out.sender.extend(f.words.iter().chain(&f.from).chain(&f.participants).cloned());
         out.subject.extend(f.words.iter().chain(&f.subject).cloned());
         out.text.extend(f.words.iter().chain(&f.body).cloned());
+        out.preview.extend(
+            f.to.iter()
+                .chain(&f.cc)
+                .chain(&f.bcc)
+                .chain(&f.participants)
+                .chain(&f.filename)
+                .cloned(),
+        );
         // What the query leaves out is not in the results.
         for one in f.any.iter().flatten() {
             add(one, out);
@@ -25,7 +35,8 @@ pub fn words(query: &str) -> Words {
         add(&f, &mut out);
     }
     // One Latin letter would mark half of every line.
-    for list in [&mut out.sender, &mut out.subject, &mut out.text] {
+    out.preview.extend(out.text.iter().cloned());
+    for list in [&mut out.sender, &mut out.subject, &mut out.text, &mut out.preview] {
         list.retain(|w| !w.is_empty() && !(w.len() == 1 && w.is_ascii()));
         list.sort();
         list.dedup();
