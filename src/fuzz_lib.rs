@@ -7,6 +7,7 @@
 mod attachments;
 mod autoreply;
 mod avatar;
+mod contacts;
 mod backup;
 mod bidi;
 mod bimi;

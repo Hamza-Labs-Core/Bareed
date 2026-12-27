@@ -2817,6 +2817,65 @@ fn reminders_due_together_each_get_a_banner_dismissed_on_its_own() {
 }
 
 #[test]
+fn vacation_preview_is_read_only_and_apply_rechecks_the_plan() {
+    let (url, log) = graph_fixture(|method, path, _, body, _| match (method, path) {
+        ("POST", "/token") => (
+            200,
+            json!({"access_token":"settings-token","refresh_token":"r2","expires_in":3600}),
+        ),
+        ("GET", "/v1.0/me/calendarView") => {
+            let mut invite = json!({"id":"invite","subject":"Standup","isOrganizer":false,"isCancelled":false,
+                "responseStatus":{"response":"notResponded"},"attendees":[{}],
+                "start":{"dateTime":"2027-02-01T12:00:00","timeZone":"UTC"},
+                "end":{"dateTime":"2027-02-01T13:00:00","timeZone":"UTC"}});
+            let first = invite.clone();
+            invite["isOrganizer"] = json!(true);
+            invite["id"] = json!("owned");
+            (200, json!({"value":[first,invite]}))
+        }
+        ("PATCH", "/v1.0/me/mailboxSettings") => (200, body.clone()),
+        ("POST", "/v1.0/me/events") => (201, json!({"id":"block"})),
+        ("POST", "/v1.0/me/events/invite/decline" | "/v1.0/me/events/owned/cancel") => (202, json!({})),
+        _ => graph_error(404, "ErrorItemNotFound"),
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let id = outlook_account(&store, &url);
+    let mut change = json!({"status":"scheduled","internalReplyMessage":"**Away** <x>",
+        "scheduledStartDateTime":{"dateTime":"2027-02-01T10:00:00","timeZone":"UTC"},
+        "scheduledEndDateTime":{"dateTime":"2027-02-02T10:00:00","timeZone":"UTC"},
+        "calendar":{"block":true,"decline":true,"cancel":true}});
+    let execute = |body: &Value| jobs::execute(&store, &id, json!({"op":"auto-replies","body":body}));
+    let result = execute(&change).unwrap();
+    assert_eq!(result["preview"].as_array().unwrap().len(), 2);
+    change["preview"] = json!([]);
+    assert!(execute(&change).is_err());
+    assert!(log
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|r| r.method == "GET" || r.path == "/token"));
+    assert_eq!(store.auto_replies(&id).unwrap(), Value::Null);
+    change["preview"] = result["preview"].clone();
+    execute(&change).unwrap();
+    let requests = log.lock().unwrap();
+    let writes: Vec<_> = requests
+        .iter()
+        .filter(|r| r.method != "GET" && r.path != "/token")
+        .collect();
+    assert_eq!(
+        writes.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
+        [
+            "/v1.0/me/mailboxSettings",
+            "/v1.0/me/events",
+            "/v1.0/me/events/invite/decline",
+            "/v1.0/me/events/owned/cancel"
+        ]
+    );
+    assert!(crate::autoreply::html("**Away** <x>").contains("<strong>Away</strong> &lt;x&gt;"));
+}
+
+#[test]
 fn outlook_automatic_replies_read_and_set_exact_requests_and_failures_change_nothing() {
     let settings = std::sync::Arc::new(std::sync::Mutex::new(json!({
         "timeZone":"W. Europe Standard Time",
