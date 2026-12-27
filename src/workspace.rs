@@ -20170,7 +20170,13 @@ mod view_tests {
         on_the_terms(&v);
         press_keys(&v, &[Key::Shift.into(), Key::F10.into()]);
         assert!(menu_is_open(&v));
-        let labels = ["Copy link address", "Select all message text", "Copy message text"];
+        let labels = [
+            "Copy link address",
+            "Select all message text",
+            "Copy message text",
+            "Open link",
+            "Reading tools",
+        ];
         // For each item: whether a screen reader is told it is the selected
         // one, the colour it is painted on, and the colour of its edge.
         let state = |v: &View| -> Vec<(Option<bool>, [u8; 3], [u8; 3])> {
@@ -20199,14 +20205,14 @@ mod view_tests {
             for (k, row) in rows.iter().enumerate() {
                 assert_eq!(row.0, Some(k == at), "{} is told as selected: {:?}, with the keys on {}", labels[k], row.0, labels[at]);
             }
-            let (other, third) = (rows[(at + 1) % 3].1, rows[(at + 2) % 3].1);
+            let (other, third) = (rows[(at + 1) % labels.len()].1, rows[(at + 2) % labels.len()].1);
             assert_eq!(other, third, "the two items the keys are not on look alike");
             assert_ne!(rows[at].1, other, "{} is painted like the others: {:?}", labels[at], rows[at].1);
             // The fill is faint. The outline is what is seen: it stands out
             // 3 to 1 or better from the menu around the row, from the fill
             // inside it, and from the edge of a row the keys are not on.
             let outline = rows[at].2;
-            for (what, colour) in [("the menu", other), ("the fill of the row", rows[at].1), ("the edge of another row", rows[(at + 1) % 3].2)] {
+            for (what, colour) in [("the menu", other), ("the fill of the row", rows[at].1), ("the edge of another row", rows[(at + 1) % labels.len()].2)] {
                 let ratio = contrast(outline, colour);
                 assert!(ratio >= 3., "the outline {outline:?} is {ratio:.2} to 1 against {what}, {colour:?}");
             }
@@ -20214,13 +20220,24 @@ mod view_tests {
         // The menu opens with the keys on its first item, for all to see.
         on(&v, 0);
         shot(&v, "eleventh-menu-selection");
-        for (key, at) in [(Key::DownArrow, 1), (Key::DownArrow, 2), (Key::DownArrow, 0), (Key::UpArrow, 2), (Key::Home, 0), (Key::End, 2), (Key::UpArrow, 1)] {
+        for (key, at) in [
+            (Key::DownArrow, 1),
+            (Key::DownArrow, 2),
+            (Key::DownArrow, 3),
+            (Key::DownArrow, 4),
+            (Key::DownArrow, 0),
+            (Key::UpArrow, 4),
+            (Key::Home, 0),
+            (Key::End, 4),
+            (Key::Home, 0),
+            (Key::DownArrow, 1),
+        ] {
             press_keys(&v, &[key.into()]);
             on(&v, at);
         }
         // The menu itself is told as a list of that many items.
         let list = ElementHandle::find_by_accessible_label(&v.ui, "Message text").find(|e| e.accessible_role() == Some(AccessibleRole::List));
-        assert_eq!(list.and_then(|l| l.accessible_item_count()), Some(3));
+        assert_eq!(list.and_then(|l| l.accessible_item_count()), Some(5));
         // Enter takes the item the keys are on: the second.
         press_keys(&v, &[Key::Return.into()]);
         assert!(!menu_is_open(&v));

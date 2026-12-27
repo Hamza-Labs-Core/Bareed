@@ -1527,6 +1527,23 @@ export component Desktop inherits Window {
     in property <[MailMark]> mail-found;
     in property <int> mail-found-doc;
     // Text is selected in the message; the pointer last worked in it.
+    in property <bool> reader-open;
+    in property <string> reader-source;
+    in property <string> reader-translation;
+    in property <string> reader-query;
+    in property <string> reader-note;
+    in property <bool> reader-pack;
+    in property <bool> reader-downloading;
+    in-out property <bool> reader-replace;
+    in property <bool> reader-playing;
+    in property <bool> reader-paused;
+    in property <int> reader-generation;
+    in-out property <int> reader-line;
+    in-out property <bool> reader-arabic;
+    in-out property <int> reader-rate;
+    callback reader-action(string, int, int);
+    pure callback reader-words(string, int) -> string;
+    changed reader-open => { if (!root.reader-open && !root.modal-open) { root.keys-back(); } }
     in property <bool> mail-chosen;
     in property <bool> mail-active;
     in-out property <[string]> mail-menu;
@@ -1756,6 +1773,11 @@ export component Desktop inherits Window {
     }
     public pure function mail-caption(id: string) -> string {
         if (id == "Copy") { return @tr("Copy"); }
+        if (id == "Reading tools") { return @tr("Reading tools"); }
+        if (id == "Open link") { return @tr("Open link"); }
+        if (id == "Translate selection") { return @tr("Translate selection"); }
+        if (id == "Print selection") { return @tr("Print selection"); }
+        if (id == "Search selected text") { return @tr("Search selected text"); }
         if (id == "Copy image") { return @tr("Copy image"); }
         if (id == "Save image as...") { return @tr("Save image as..."); }
         if (id == "Copy link address") { return @tr("Copy link address"); }
@@ -2780,7 +2802,7 @@ export component Desktop inherits Window {
     callback search-filter(string);
     forward-focus: shortcuts;
     property <bool> kb-nav;
-    property <bool> other-modal: root.help-open || root.notices-open || root.cal-held-open || root.save-all-open || root.cat-manage-open || root.cat-menu-open || root.leave-open || root.restarting;
+    property <bool> other-modal: root.reader-open || root.help-open || root.notices-open || root.cal-held-open || root.save-all-open || root.cat-manage-open || root.cat-menu-open || root.leave-open || root.restarting;
     changed other-modal => { if (root.other-modal) { root.close-picker(); } }
     property <bool> modal-open: root.other-modal || root.form != "" || root.flyout.length > 0 || root.mail-menu-open || root.file-menu-open || root.folder-menu-open;
     // Single source of truth for list row heights (used by both row layout and Rust reveal()).
@@ -2796,7 +2818,7 @@ export component Desktop inherits Window {
     changed sender => { if (root.sender == "") { Tips.dismiss-badge(2); } }
     changed tools => { Tips.dismiss-except-badge(1); if (tools.length == 0) { flyout = []; } }
     Timer { interval: 8000ms; running: root.show-undo; triggered => { root.show-undo = false; } }
-    changed mode => { flyout = []; if (root.mail-menu.length > 0) { root.mail-menu = []; } if (root.folder-menu.length > 0) { root.folder-menu = []; } root.cancel-drag(); root.kb-nav = false; Tips.dismiss(); if (root.mode != "Calendar") { root.mini-picker-open = false; root.mini-year-focused = false; } }
+    changed mode => { if (root.reader-open && root.mode != "Mail") { root.reader-action("close", 0, 0); } flyout = []; if (root.mail-menu.length > 0) { root.mail-menu = []; } if (root.folder-menu.length > 0) { root.folder-menu = []; } root.cancel-drag(); root.kb-nav = false; Tips.dismiss(); if (root.mode != "Calendar") { root.mini-picker-open = false; root.mini-year-focused = false; } }
     changed cat-manage-open => { root.kb-nav = false; Tips.dismiss(); if (!root.cat-manage-open && root.form == "") { root.keys-back(); } }
     changed cat-menu-open => { root.kb-nav = false; Tips.dismiss(); if (!root.cat-menu-open) { root.cat-from-reader = false; } if (!root.cat-menu-open && !root.cat-manage-open && root.form == "" && root.mail-menu.length == 0) { root.keys-back(); } }
     changed help-open => {
@@ -2813,6 +2835,7 @@ export component Desktop inherits Window {
     in-out property <bool> back-to-draft;
     property <int> compose-focus-tick: 0;
     changed form => {
+        if (root.reader-open && root.form != "") { root.reader-action("close", 0, 0); }
         if (flyout.length > 0) { flyout = []; }
         if (root.mail-menu.length > 0) { root.mail-menu = []; }
         if (root.folder-menu.length > 0) { root.folder-menu = []; }
@@ -3113,8 +3136,13 @@ export component Desktop inherits Window {
             : root.active-pane == 2 ? @tr("Message list") : @tr("Reading pane");
     }
     shortcuts := FocusScope {
-        enabled: !Modal.open;
+        enabled: !Modal.open && !root.reader-open;
         capture-key-pressed(e) => {
+            if (root.mode == "Mail" && root.focus-open && root.body != "" && !root.modal-open && !root.keys-in-draft
+                && e.modifiers.alt && !e.modifiers.control && Keys.latin(e.text) == "r") {
+                root.mail-command("Reading tools");
+                return accept;
+            }
             // Alt with another key is not Alt on its own, whoever uses that key.
             if (e.text != Key.Alt) { root.key-tips-armed = false; }
             // The ribbon letters are on screen: a letter is for them, also
@@ -5983,6 +6011,10 @@ export component Desktop inherits Window {
                         height: 30px; background: Colors.toolbar;
                         Rectangle { y: 0px; height: 1px; background: Colors.edge; }
                         FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: end; cross-axis-alignment: center; padding-left: 10px; padding-right: 10px; spacing: 4px;
+                            if root.mode == "Mail" && root.focus-open && root.body != "": Action {
+                                text: @tr("Reading tools"); hint: @tr("Translate or read aloud (Alt+R)"); height: 24px;
+                                trigger => { root.mail-command("Reading tools"); }
+                            }
                             Action { text: "−"; hint: @tr("Zoom out"); height: 24px; width: 28px; min-btn-width: 28px; enabled: root.mail-zoom > 70;
                                 trigger => { root.set-mail-zoom(root.mail-zoom - 10); } }
                             Action { text: root.mail-zoom + "%"; hint: @tr("Reset zoom"); height: 24px; min-btn-width: 48px;
@@ -8779,6 +8811,140 @@ export component Desktop inherits Window {
         asked: root.leave-asked;
         by-itself: root.asked-by-itself;
         answer(chosen) => { root.leave-open = false; root.leave-answer(chosen); }
+    }
+    // This scope exists only during reading. The pane stops stay in their original order.
+    if root.reader-open: assist := FocusScope {
+        y: 38px; height: parent.height - 38px;
+        property <bool> asking: root.reader-query != "";
+        property <bool> replace-text <=> root.reader-replace;
+        property <int> tracking;
+        property <int> leading;
+        property <int> words;
+        property <int> ruler;
+        property <int> line <=> root.reader-line;
+        property <bool> spaced: self.tracking + self.leading + self.words + self.ruler > 0;
+        property <string> result: root.reader-translation;
+        property <bool> translated: self.result != "";
+        property <string> shown: self.translated && self.replace-text ? self.result : root.reader-source;
+        property <bool> selecting: !self.spaced && !(self.translated && self.replace-text);
+        property <bool> selected: self.selecting && original.anchor-position-byte-offset != original.cursor-position-byte-offset;
+        property <length> step: max(1px, sample.preferred-height);
+        property <int> last-line: max(0, round(spaced-text.preferred-height / self.step) - self.ruler);
+        function act(id: string) {
+            root.reader-action(id, assist.selecting ? original.anchor-position-byte-offset : 0,
+                assist.selecting ? original.cursor-position-byte-offset : 0);
+        }
+        function move-line(by: int) {
+            assist.line = clamp(assist.line + by, 0, assist.last-line);
+            page.content-y = clamp(page.visible-height / 2 - assist.line * assist.step,
+                min(0px, page.visible-height - page.content-height), 0px);
+        }
+        init => { if (!assist.asking) { original.focus(); } }
+        changed asking => { if (!assist.asking) { original.focus(); } }
+        changed ruler => { if (assist.ruler == 0) { assist.line = 0; } }
+        changed shown => { assist.line = 0; page.content-y = 0px; }
+        changed last-line => { assist.line = min(assist.line, assist.last-line); }
+        capture-key-pressed(e) => {
+            if (e.text == Key.Escape) { root.reader-action(assist.asking ? "cancel" : "close", 0, 0); return accept; }
+            if (assist.asking) { return reject; }
+            if (assist.ruler > 0 && (e.text == Key.UpArrow || e.text == Key.DownArrow)) {
+                assist.move-line(e.text == Key.DownArrow ? 1 : -1); return accept;
+            }
+            if (e.modifiers.control && Keys.latin(e.text) == "p") { assist.act("print"); return accept; }
+            if (e.modifiers.control && Keys.latin(e.text) == "a" && assist.selecting) { original.focus(); original.select-all(); return accept; }
+            return reject;
+        }
+        Rectangle { background: #0007; TouchArea {} }
+        Rectangle {
+            x: (parent.width - self.width) / 2; y: 14px; width: min(1040px, parent.width - 28px); height: parent.height - 28px;
+            background: Colors.paper; border-radius: 8px; border-color: Colors.edge; border-width: 1px;
+            VerticalLayout {
+                padding: 18px; spacing: 8px;
+                Label { text: @tr("Reading tools"); font-size: 20px; font-weight: 600; horizontal-alignment: Dir.start; }
+                Label { text: root.reader-note; accessible-role: text; accessible-label: self.text;
+                    accessible-live-region: polite; wrap: word-wrap; horizontal-alignment: Dir.start; }
+                if assist.asking: VerticalLayout {
+                    vertical-stretch: 1; spacing: 12px;
+                    TextEdit { read-only: true; text: root.reader-query; accessible-label: @tr("Search selected text"); wrap: word-wrap; vertical-stretch: 1; }
+                    FlexboxLayout { flex-direction: Dir.row; spacing: 8px;
+                        Action { modal: true; text: @tr("Cancel"); init => { self.focus(); } trigger => { root.reader-action("cancel", 0, 0); } }
+                        Action { modal: true; text: @tr("Send to DuckDuckGo"); description: root.reader-query; trigger => { root.reader-action("confirm", 0, 0); } }
+                    }
+                }
+                // Keep the original input and its byte offsets alive while the tools have focus.
+                Rectangle {
+                    visible: !assist.asking; vertical-stretch: assist.asking ? 0 : 1;
+                    min-height: 0px; max-height: assist.asking ? 0px : root.height;
+                    VerticalLayout {
+                        spacing: 8px;
+                        FlexboxLayout { flex-direction: Dir.row; flex-wrap: wrap; spacing: 6px;
+                            Action { modal: true; text: @tr("Select All"); enabled: assist.selecting;
+                                trigger => { original.focus(); original.select-all(); } }
+                            Action { modal: true; text: @tr("Copy"); trigger => { assist.act("copy"); } }
+                            Action { modal: true; text: @tr("Open link"); enabled: assist.selected && !root.junk-message; trigger => { assist.act("link"); } }
+                            Action { modal: true; text: @tr("Search selected text"); enabled: assist.selected; trigger => { assist.act("search"); } }
+                            Action { modal: true; text: @tr("Print selection"); enabled: assist.selected || root.reader-source != root.body; trigger => { assist.act("print"); } }
+                            Action { modal: true; text: @tr("Print message"); trigger => { assist.act("print-message"); } }
+                        }
+                        FlexboxLayout { flex-direction: Dir.row; flex-wrap: wrap; spacing: 6px;
+                            if root.reader-source != root.body: Action { modal: true; text: @tr("Full message"); trigger => { assist.act("message"); } }
+                            Action { modal: true; text: assist.selected || root.reader-source != root.body ? @tr("Translate selection") : @tr("Translate message");
+                                trigger => { assist.replace-text = false; assist.act("translate"); } }
+                            if assist.translated: Action { modal: true; text: assist.replace-text ? @tr("Show alongside") : @tr("Replace original");
+                                trigger => { assist.replace-text = !assist.replace-text; } }
+                            if assist.translated: Action { modal: true; text: @tr("Show original"); trigger => { assist.act("original"); } }
+                            Action { modal: true; text: root.reader-pack ? @tr("Business phrases installed.") : @tr("Download business phrases");
+                                enabled: !root.reader-pack && !root.reader-downloading; hint: @tr("Download English and Arabic phrases from GitHub");
+                                trigger => { assist.act("download"); } }
+                        }
+                        FlexboxLayout { flex-direction: Dir.row; flex-wrap: wrap; spacing: 6px;
+                            Action { modal: true; text: @tr("Read aloud"); primary: true; trigger => { assist.act("play"); } }
+                            Action { modal: true; text: root.reader-paused ? @tr("Resume") : @tr("Pause"); enabled: root.reader-playing; trigger => { assist.act("pause"); } }
+                            Action { modal: true; text: @tr("Stop"); enabled: root.reader-playing; trigger => { assist.act("stop"); } }
+                            Action { modal: true; text: root.reader-arabic ? @tr("Voice · Arabic") : @tr("Voice · English");
+                                trigger => { root.reader-arabic = !root.reader-arabic; if (root.reader-playing) { assist.act("play"); } } }
+                            Action { modal: true; text: root.reader-rate == 0 ? @tr("Speed · Normal") : root.reader-rate < 0 ? @tr("Speed · Slow") : @tr("Speed · Fast");
+                                trigger => { root.reader-rate = root.reader-rate == 1 ? -1 : root.reader-rate + 1; if (root.reader-playing) { assist.act("play"); } } }
+                        }
+                        FlexboxLayout { flex-direction: Dir.row; flex-wrap: wrap; spacing: 6px;
+                            Action { modal: true; text: @tr("Text spacing") + " " + assist.tracking; trigger => { assist.tracking = mod(assist.tracking + 1, 3); } }
+                            Action { modal: true; text: @tr("Line spacing") + " " + assist.leading; trigger => { assist.leading = mod(assist.leading + 1, 3); } }
+                            Action { modal: true; text: @tr("Word spacing") + " " + assist.words; trigger => { assist.words = mod(assist.words + 1, 3); } }
+                            Action { modal: true; text: @tr("Line focus") + " " + assist.ruler; hint: @tr("Move with Up and Down");
+                                trigger => { assist.ruler = assist.ruler == 5 ? 0 : assist.ruler == 0 ? 1 : assist.ruler + 2; assist.move-line(0); if (assist.ruler > 0) { assist.focus(); } else { original.focus(); } } }
+                            if assist.ruler > 0: Label { text: @tr("Line") + " " + (assist.line + 1); accessible-role: text; accessible-label: self.text; accessible-live-region: polite; }
+                        }
+                        FlexboxLayout { flex-direction: Dir.row; vertical-stretch: 1; spacing: 12px;
+                            page := ScrollView { horizontal-stretch: 1; content-width: self.width;
+                                content-height: assist.selecting ? original.preferred-height : spaced-text.preferred-height;
+                                original := TextInput {
+                                    width: page.visible-width; height: self.preferred-height; visible: assist.selecting;
+                                    text: root.reader-source; read-only: true; single-line: false; wrap: word-wrap;
+                                    color: Colors.body; font-size: 18px; horizontal-alignment: root.body-rtl ? right : left;
+                                    accessible-label: @tr("Message text");
+                                    cursor-position-changed(at) => {
+                                        if (at.y + page.content-y < 0px) { page.content-y = -at.y; }
+                                        if (at.y + page.content-y > page.visible-height - 26px) { page.content-y = min(0px, page.visible-height - 26px - at.y); }
+                                    }
+                                }
+                                sample := Text { opacity: 0; accessible-role: none; text: "A"; font-size: 18px; line-height-factor: 1 + assist.leading * 0.3; }
+                                if assist.ruler > 0: Rectangle { y: assist.line * assist.step; height: assist.step * assist.ruler;
+                                    width: page.visible-width; background: Colors.accent.transparentize(0.83); border-color: Colors.accent; border-width: 1px; }
+                                spaced-text := Text {
+                                    visible: !assist.selecting; width: page.visible-width; height: self.preferred-height;
+                                    text: root.reader-words(assist.shown, assist.words); color: Colors.body; font-size: 18px;
+                                    wrap: word-wrap; letter-spacing: assist.tracking * 1px; line-height-factor: 1 + assist.leading * 0.3;
+                                    accessible-role: text; accessible-label: assist.shown;
+                                }
+                            }
+                            if assist.translated && !assist.replace-text: TextEdit { horizontal-stretch: 1; read-only: true; text: assist.result;
+                                wrap: word-wrap; font-size: 18px; accessible-label: @tr("Local translation"); accessible-live-region: polite; }
+                        }
+                        Action { modal: true; text: @tr("Close"); hint: @tr("Close reading tools"); trigger => { assist.act("close"); } }
+                    }
+                }
+            }
+        }
     }
     // Keep the submitted compose snapshot stable until its worker replies.
     if root.restarting: FocusScope {
