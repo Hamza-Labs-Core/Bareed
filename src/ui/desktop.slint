@@ -6764,6 +6764,15 @@ export component Desktop inherits Window {
             triggered => { form-modal.quiet = true; }
         }
         capture-key-pressed(e) => {
+            if (root.rule-subfolders-visible && e.modifiers.alt && !e.repeat && e.text == "i") {
+                root.rule-include-subfolders = !root.rule-include-subfolders;
+                root.rule-option-changed();
+                return accept;
+            }
+            if ((root.form == "New rule" || root.form == "Edit rule") && e.modifiers.alt && !e.repeat) {
+                if (e.text == "s") { root.rule-stop = !root.rule-stop; return accept; }
+                if (e.text == "r") { root.rule-run-now = !root.rule-run-now; return accept; }
+            }
             if (form-modal.came-by-itself && !form-modal.quiet) {
                 // Half a second without a new key comes first. One that is stuck or
                 // held down says nothing.
@@ -7273,7 +7282,7 @@ export component Desktop inherits Window {
                             }
                             Label {
                                 x: root.rtl ? 10px : 30px; width: max(0px, parent.width - 40px); height: parent.height;
-                                text: @tr("Include subfolders");
+                                text: @tr("Include subfolders") + " (Alt+I)";
                                 horizontal-alignment: root.rtl ? right : left;
                             }
                             sub-ta := TouchArea {
@@ -7299,7 +7308,7 @@ export component Desktop inherits Window {
                             }
                             Label {
                                 x: root.rtl ? 10px : 30px; width: max(0px, parent.width - 40px); height: parent.height;
-                                text: @tr("Stop processing more rules");
+                                text: @tr("Stop processing more rules") + " (Alt+S)";
                                 horizontal-alignment: root.rtl ? right : left;
                             }
                             stop-ta := TouchArea {
@@ -7325,7 +7334,7 @@ export component Desktop inherits Window {
                             }
                             Label {
                                 x: root.rtl ? 10px : 30px; width: max(0px, parent.width - 40px); height: parent.height;
-                                text: @tr("Run rule now");
+                                text: @tr("Run rule now") + " (Alt+R)";
                                 horizontal-alignment: root.rtl ? right : left;
                             }
                             runnow-ta := TouchArea {
@@ -7995,6 +8004,9 @@ export component Desktop inherits Window {
                             spacing: 6px;
                             Label {
                                 text: @tr("Test rule results") + " · " + root.rule-preview-summary;
+                                accessible-role: text;
+                                accessible-label: self.text + " " + root.rule-preview-note;
+                                accessible-live-region: polite;
                                 font-weight: 600;
                                 font-size: 12.5px;
                                 horizontal-stretch: 1;
