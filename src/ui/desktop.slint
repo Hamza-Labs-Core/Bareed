@@ -2441,6 +2441,17 @@ export component Desktop inherits Window {
     callback choose-profile();
     in property <string> cal-title; in property <string> cal-account;
     in property <string> cal-view: "month";
+    in property <[string]> cal-weekdays;
+    in property <[string]> cal-initials;
+    in property <[string]> cal-weeks;
+    in property <[string]> cal-hours;
+    in property <[string]> cal-secondary-hours;
+    in property <string> cal-secondary-zone;
+    in property <length> cal-hour-height: 52px;
+    in property <int> cal-scale: 30;
+    in property <int> cal-work-start: 8;
+    in property <int> cal-work-end: 17;
+    property <length> cal-gutter: root.cal-secondary-zone == "" ? 58px : 116px;
     in property <[CalDay]> cal-days; in property <[CalBar]> cal-bars; in property <string> cal-picked;
     in property <[CalCol]> cal-cols;
     in property <[CalAllDay]> cal-allday; in property <int> cal-allday-lanes: 0;
@@ -2522,6 +2533,7 @@ export component Desktop inherits Window {
     in-out property <bool> rule-error-focus-pending: false;
     in-out property <int> rule-picker-open-index: -1;
     in-out property <string> open-combo-id: "";
+    pure callback picker-position([string], string) -> int;
     property <PickerAnchor> picker-anchor;
     property <string> picker-context: root.mode + "/" + root.form + "/" + root.dialog-generation + "/" + root.sweep-tab;
     property <string> picker-owner;
@@ -3328,6 +3340,14 @@ export component Desktop inherits Window {
             Rectangle { horizontal-stretch: 1; }
         }
         Rectangle { height: 1px;background: Colors.edge; }
+        if root.mode == "People": FlexboxLayout {
+            flex-direction: Dir.row; flex-wrap: wrap; padding: 4px; alignment: start;
+            Action { text: @tr("Open or import"); hint: @tr("Open or import CSV or vCard contacts"); height: 30px; trigger => { root.cmd("import-contacts"); } }
+            Action { text: @tr("Export CSV"); hint: @tr("Export CSV"); height: 30px; trigger => { root.cmd("export-csv"); } }
+            Action { text: @tr("Export vCard"); hint: @tr("Export vCard"); height: 30px; trigger => { root.cmd("export-vcf"); } }
+            if root.has-account: Action { text: @tr("Sync contacts"); hint: @tr("Sync contacts"); height: 30px; trigger => { root.cmd("sync-contacts"); } }
+            if root.has-account: Action { text: @tr("Search directory"); hint: @tr("Find read-only directory matches for the search text"); height: 30px; trigger => { root.cmd("people-directory"); } }
+        }
         if root.mode == "Mail" && root.has-account: Rectangle {
             height: 44px; background: Colors.toolbar; clip: true;
             FlexboxLayout {
@@ -4417,9 +4437,7 @@ export component Desktop inherits Window {
                         // Mini-month 6x7 day grid
                         if !root.mini-picker-open: VerticalLayout { spacing:2px;
                             FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; height:18px;
-                                for wd in (Dir.rtl
-                                    ? [@tr("Sunday" => "S"),@tr("Monday" => "M"),@tr("Tuesday" => "T"),@tr("Wednesday" => "W"),@tr("Thursday" => "T"),@tr("Friday" => "F"),@tr("Saturday" => "S")]
-                                    : [@tr("Monday" => "M"),@tr("Tuesday" => "T"),@tr("Wednesday" => "W"),@tr("Thursday" => "T"),@tr("Friday" => "F"),@tr("Saturday" => "S"),@tr("Sunday" => "S")]): Label { text:wd; horizontal-stretch:1; horizontal-alignment:center; font-size:10px; font-weight:600; color:Colors.muted; }
+                                for wd in root.cal-initials: Label { text:wd; horizontal-stretch:1; horizontal-alignment:center; font-size:10px; font-weight:600; color:Colors.muted; }
                             }
                             mini-grid := Rectangle { height: 6 * 28px;
                                 property <length> cw: self.width / 7;
@@ -4544,6 +4562,7 @@ export component Desktop inherits Window {
                                     Label { text:root.cal-title; font-size:16px; font-weight:700; height:21px; }
                                     Label { text:root.cal-account; font-size:11px; color:Colors.muted; height:15px; }
                                 }
+                                Action { icon:Icons.settings; hint:@tr("Calendar settings"); width:28px; height:28px; trigger=>{root.cmd("Calendar settings");} }
                                 IconAction { command:"Print"; width:28px; height:28px; trigger=>{root.cmd("Print");} }
                                 Action { text:@tr("New event"); primary:true; min-btn-width:82px; height:30px; show-tip:true; hint:Toolbar.lookup("New event").hint; trigger=>{root.cmd("New event");} }
                             }
@@ -4601,9 +4620,7 @@ export component Desktop inherits Window {
                         // === MONTH VIEW ===
                         if root.cal-view == "month": VerticalLayout { vertical-stretch:1;
                             FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; height:26px;
-                                for name in (Dir.rtl
-                                    ? [@tr("Sun"),@tr("Mon"),@tr("Tue"),@tr("Wed"),@tr("Thu"),@tr("Fri"),@tr("Sat")]
-                                    : [@tr("Mon"),@tr("Tue"),@tr("Wed"),@tr("Thu"),@tr("Fri"),@tr("Sat"),@tr("Sun")]): Label { text:name; horizontal-stretch:1; horizontal-alignment:center; font-size:11px; color:Colors.muted; font-weight:600; }
+                                for name in root.cal-weekdays: Label { text:name; horizontal-stretch:1; horizontal-alignment:center; font-size:11px; color:Colors.muted; font-weight:600; }
                             }
                             grid := Rectangle { vertical-stretch:1;
                                 property <length> cw: self.width / 7;
@@ -4620,6 +4637,9 @@ export component Desktop inherits Window {
                                             Rectangle { width:22px; height:22px; border-radius:11px; background: d.today ? Colors.accent : transparent;
                                                 Text { text:d.label; font-size:12px; font-weight: d.today || d.selected ? 700 : 400; horizontal-alignment:center; vertical-alignment:center;
                                                     color: d.today ? (Colors.dark ? #1d1633 : white) : d.in-month ? Colors.ink : Colors.muted; }
+                                            }
+                                            if Math.mod(i, 7) == 0 && root.cal-weeks.length > 0: Text {
+                                                text:root.cal-weeks[floor(i / 7)]; font-size:10px; color:Colors.muted; overflow:elide;
                                             }
                                             if root.hijri-dates && d.hijri != "": Text { text:d.hijri; font-size:10px; color:Colors.muted; vertical-alignment:center; horizontal-alignment:Dir.start; horizontal-stretch:1; overflow:elide; }
                                         }
@@ -4675,10 +4695,13 @@ export component Desktop inherits Window {
                             Rectangle { height:44px; background:Colors.paper;
                                 FlexboxLayout { x: 0px; width: parent.width; height: parent.height;
                                     flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch;
-                                    Rectangle { width:54px; }
+                                    Rectangle { width:root.cal-gutter;
+                                        Text { text:root.cal-secondary-zone; horizontal-alignment:center; vertical-alignment:center;
+                                            color:Colors.muted; font-size:10px; overflow:elide; wrap:word-wrap; }
+                                    }
                                     for c[ci] in root.cal-cols: Rectangle {
                                         // Use the grid's equal columns regardless of weekday label length.
-                                        width: (time-scroll.width - ScrollMetrics.strip - 54px) / max(1, root.cal-cols.length);
+                                        width: (time-scroll.width - ScrollMetrics.strip - root.cal-gutter) / max(1, root.cal-cols.length);
                                         background: c.selected ? Colors.hover : colh.has-hover ? Colors.list : transparent;
                                         Rectangle { x: Dir.rtl ? parent.width - 1px : 0px; y:0px; width:1px; height:parent.height; background:Colors.edge; }
                                         accessible-role: button;
@@ -4707,7 +4730,7 @@ export component Desktop inherits Window {
                                 height: min(96px, max(28px, root.cal-allday-lanes * 22px + 6px));
                                 background: Colors.list;
                                 FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch;
-                                    Rectangle { width:54px;
+                                    Rectangle { width:root.cal-gutter;
                                         Text { text:@tr("All day"); font-size:10px; color:Colors.muted; horizontal-alignment:center; vertical-alignment:center; }
                                     }
                                     ScrollView { horizontal-stretch:1; content-width:self.width;
@@ -4762,24 +4785,27 @@ export component Desktop inherits Window {
                                 }
                                 Rectangle { y:parent.height - 1px; height:1px; background:Colors.edge; }
                             }
-                            // Scrollable 24-hour time grid (52px per hour = 1248px)
+                            // Scrollable 24-hour time grid
                             time-scroll := ScrollView { vertical-stretch:1; content-width:self.width;
                                 property <int> scroll-token: root.cal-scroll-rev;
                                 changed scroll-token => {
-                                    self.content-y = -min(max(0px, 24 * 52px - self.visible-height), root.cal-scroll-y);
+                                    self.content-y = -min(max(0px, 24 * root.cal-hour-height - self.visible-height), root.cal-scroll-y);
                                 }
                                 init => {
                                     self.content-y = -root.cal-scroll-y;
                                 }
-                                Rectangle { x: Dir.rtl ? ScrollMetrics.strip : 0px; height: 24 * 52px; width: parent.width - ScrollMetrics.strip; background: Colors.paper;
+                                Rectangle { x: Dir.rtl ? ScrollMetrics.strip : 0px; height: 24 * root.cal-hour-height; width: parent.width - ScrollMetrics.strip; background: Colors.paper;
                                     // Hour labels (00:00 .. 23:00; left gutter in LTR, right gutter in RTL)
                                     for h in [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23]: Rectangle {
-                                        x: Dir.rtl ? parent.width - 54px : 0px; y: h * 52px; width: 54px; height: 52px;
-                                        Text { x: Dir.rtl ? 6px : 4px; y: -6px; width: 44px; text: (h < 10 ? "0" + h : "" + h) + ":00";
-                                            font-size:10.5px; color:Colors.muted; horizontal-alignment: Dir.end; visible: h > 0; }
+                                        x: Dir.rtl ? parent.width - root.cal-gutter : 0px; y: h * root.cal-hour-height; width: root.cal-gutter; height: root.cal-hour-height;
+                                        FlexboxLayout { flex-direction: Dir.row; y:0px; height:16px; width:parent.width;
+                                            if root.cal-secondary-zone != "": Text { width:58px; text:root.cal-secondary-hours[h];
+                                                font-size:10.5px; color:Colors.accent; horizontal-alignment:center; }
+                                            Text { width:58px; text:root.cal-hours[h]; font-size:10.5px; color:Colors.muted; horizontal-alignment:center; }
+                                        }
                                     }
                                     // Columns, hour lines, empty slot click targets, timed event blocks, and "now" line
-                                    slots := Rectangle { x: Dir.rtl ? 0px : 54px; y: 0px; width: parent.width - 54px; height: parent.height; clip: true;
+                                    slots := Rectangle { x: Dir.rtl ? 0px : root.cal-gutter; y: 0px; width: parent.width - root.cal-gutter; height: parent.height; clip: true;
                                         property <length> cw: self.width / max(1, root.cal-cols.length);
                                         // Column backgrounds & empty-slot click areas
                                         for c[ci] in root.cal-cols: Rectangle {
@@ -4788,27 +4814,32 @@ export component Desktop inherits Window {
                                             Rectangle { x: Dir.rtl ? parent.width - 1px : 0px; y:0px; width:1px; height:parent.height; background:Colors.edge; }
                                             accessible-role: button;
                                             accessible-label: @tr("{}, click a time slot to add an event", c.date-label);
-                                            accessible-action-default => { Modal.opener = ""; root.create-event-at(ci, 9); }
+                                            accessible-action-default => { Modal.opener = ""; root.create-event-at(ci, root.cal-work-start); }
                                             TouchArea { mouse-cursor: pointer;
-                                                clicked => { Modal.opener = ""; root.create-event-at(ci, max(0, min(23, floor(self.mouse-y / 52px)))); }
+                                                clicked => { Modal.opener = ""; root.create-event-at(ci, max(0, min(23, floor(self.mouse-y / root.cal-hour-height)))); }
                                             }
                                         }
                                         // Horizontal hour lines & subtle half-hour lines
                                         for h in [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23]: Rectangle {
-                                            x: 0px; y: h * 52px; width: parent.width; height: 1px; background: Colors.edge;
+                                            x: 0px; y: h * root.cal-hour-height; width: parent.width; height: 1px; background: Colors.edge;
                                         }
                                         for h in [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23]: Rectangle {
-                                            x: 0px; y: h * 52px + 26px; width: parent.width; height: 1px;
-                                            background: Colors.edge.transparentize(0.55);
+                                            x: 0px; y: h * root.cal-hour-height; width: parent.width; height: root.cal-hour-height;
+                                            background: h < root.cal-work-start || h >= root.cal-work-end ? Colors.muted.transparentize(0.93) : transparent;
+                                            for quarter in [1,2,3]: Rectangle {
+                                                visible: Math.mod(quarter * 15, root.cal-scale) == 0;
+                                                y: quarter * root.cal-hour-height / 4; width: parent.width; height:1px;
+                                                background: Colors.edge.transparentize(0.55);
+                                            }
                                         }
                                         // Timed event blocks (overlapping events sit side-by-side, clamped to 24h grid bottom)
                                         for b in root.cal-blocks: Rectangle {
                                             property <bool> is-picked: b.id != "" && b.id == root.cal-picked;
-                                            property <length> block-h: min(parent.height - 2px, max(22px, (b.end-min - b.start-min) * 52px / 60 - 2px));
+                                            property <length> block-h: min(parent.height - 2px, max(22px, (b.end-min - b.start-min) * root.cal-hour-height / 60 - 2px));
                                             property <int> vis-day-col: Dir.rtl ? max(1, root.cal-cols.length) - 1 - b.day-col : b.day-col;
                                             property <int> vis-sub-col: Dir.rtl ? max(1, b.cols) - b.col - b.span : b.col;
                                             x: self.vis-day-col * slots.cw + (self.vis-sub-col * slots.cw / max(1, b.cols)) + 2px;
-                                            y: max(1px, min(b.start-min * 52px / 60 + 1px, parent.height - self.block-h - 1px));
+                                            y: max(1px, min(b.start-min * root.cal-hour-height / 60 + 1px, parent.height - self.block-h - 1px));
                                             width: max(18px, (b.span * slots.cw / max(1, b.cols)) - 4px);
                                             height: self.block-h;
                                             border-radius: 5px; clip: true;
@@ -4837,7 +4868,7 @@ export component Desktop inherits Window {
                                                     if (ev.kind == PointerEventKind.up && ev.button == PointerEventButton.left) {
                                                         let resize = self.pressed-y >= self.height - 6px;
                                                         let days = resize ? 0 : round((self.mouse-x - self.pressed-x) / slots.cw) * (Dir.rtl ? -1 : 1);
-                                                        let minutes = resize ? round((self.mouse-y - self.pressed-y) / 13px) * 15 : 0;
+                                                        let minutes = resize ? round((self.mouse-y - self.pressed-y) * 4 / root.cal-hour-height) * 15 : 0;
                                                         if (days != 0 || minutes != 0) { root.drag-event(b.id, b.date, days, minutes); }
                                                     }
                                                 }
@@ -4857,7 +4888,7 @@ export component Desktop inherits Window {
                                         // Current-time ("now") indicator on today's column
                                         if root.cal-now-col >= 0 && root.cal-now-col < root.cal-cols.length: Rectangle {
                                             x: (Dir.rtl ? max(1, root.cal-cols.length) - 1 - root.cal-now-col : root.cal-now-col) * slots.cw;
-                                            y: root.cal-now-mins * 52px / 60 - 1px;
+                                            y: root.cal-now-mins * root.cal-hour-height / 60 - 1px;
                                             width: slots.cw; height: 2px;
                                             background: Colors.dark ? #ff6b6e : #d13438;
                                             Rectangle { x: Dir.rtl ? parent.width - 4px : -4px; y: -3px; width: 8px; height: 8px; border-radius: 4px;
@@ -7220,6 +7251,19 @@ export component Desktop inherits Window {
                             }
                         }
                         for field[i] in root.fields: field-row := VerticalLayout{
+                            property <bool> searchable: ((root.form == "Event" || root.form == "Calendar settings") && field.choices.length > 100)
+                                || root.mode == "Rules" || root.form == "New rule" || root.form == "Edit rule" || root.form == "Run rule now";
+                            function reveal-calendar-field() {
+                                if (root.form == "Event" || root.form == "Calendar settings") {
+                                    let top = field-row.y;
+                                    let bottom = top + field-row.height;
+                                    if (top + form-scroll.content-y < 0px) {
+                                        form-scroll.content-y = -top;
+                                    } else if (bottom + form-scroll.content-y > form-scroll.visible-height) {
+                                        form-scroll.content-y = min(0px, form-scroll.visible-height - bottom);
+                                    }
+                                }
+                            }
                             property <int> focus-edit-seq: 0;
                             property <bool> is-err: root.rule-error != "" && (i == root.rule-error-index || (field.heading && i == root.rule-error-rule-index));
                             property <int> err-tick: root.rule-error-reveal;
@@ -7287,6 +7331,7 @@ export component Desktop inherits Window {
                                 accessible-description: is-err ? root.rule-error : "";
                                 input-type:field.secret?InputType.password:InputType.text;
                                 changed has-focus => {
+                                    if (self.has-focus) { field-row.reveal-calendar-field(); }
                                     if (root.form == "Contact" && self.has-focus) {
                                         form-scroll.content-y = -clamp(field-row.y - 24px, 0px, max(0px, form-scroll.content-height - form-scroll.visible-height));
                                     }
@@ -7455,6 +7500,7 @@ export component Desktop inherits Window {
                                 }
                             }
                             if field.choices.length==0 && field.multiline && !field.advanced: TextEdit{horizontal-alignment:Dir.start;read-only:form-modal.conflict-locked || root.form=="Unsubscribe";accessible-enabled:!form-modal.conflict-locked;preferred-height:120px;text:field.value;wrap:word-wrap;accessible-label:field.label;
+                                changed has-focus => { if (self.has-focus) { field-row.reveal-calendar-field(); } }
                                 accessible-description: is-err ? root.rule-error : "";
                                 property <int> focus-tick: root.form-focus-tick;
                                 property <int> err-focus-tick: root.rule-error-focus;
@@ -7476,7 +7522,8 @@ export component Desktop inherits Window {
                                 accessible-label: root.rule-pattern-help;
                             }
                             if i==root.rule-error-index && root.rule-error!="": Label {horizontal-alignment:Dir.start;text:root.rule-error;color:Colors.dark ? #ff9288 : #b42318;font-weight:600;wrap:word-wrap;}
-                            if field.choices.length>0 && !field.editable-choices && (root.mode=="Rules" || root.form=="New rule" || root.form=="Edit rule" || root.form=="Run rule now"): SearchableCombo {
+                            if field.choices.length>0 && !field.editable-choices && field-row.searchable: SearchableCombo {
+                                changed has-focus => { if (self.has-focus) { field-row.reveal-calendar-field(); } }
                                 label: field.label;
                                 value: field.value;
                                 choices: field.choices;
@@ -7490,7 +7537,8 @@ export component Desktop inherits Window {
                                 toggle => { root.open-combo-id = root.open-combo-id == ("field-" + i) ? "" : ("field-" + i); }
                                 close => { root.close-picker(); }
                             }
-                            if field.choices.length>0 && !field.editable-choices && !(root.mode=="Rules" || root.form=="New rule" || root.form=="Edit rule" || root.form=="Run rule now"): DropDown {
+                            if field.choices.length>0 && !field.editable-choices && !field-row.searchable: DropDown {
+                                changed has-focus => { if (self.has-focus) { field-row.reveal-calendar-field(); } }
                                 enabled: !form-modal.conflict-locked;
                                 model: field.choices;
                                 label: field.label;
@@ -8103,7 +8151,11 @@ export component Desktop inherits Window {
                                 if block.picture.width > 0: Image {source:block.picture;image-fit:contain;height:min(180px,block.picture.height * 1px);}
                             }
                         }
-                        if root.has-body && !root.form-attach: TextEdit{preferred-height:170px;horizontal-alignment:Dir.start;text<=>root.editor-body;wrap:word-wrap;accessible-label:@tr("Message body");}
+                        if root.has-body && !root.form-attach: TextEdit{
+                            preferred-height:170px;horizontal-alignment:Dir.start;text<=>root.editor-body;wrap:word-wrap;
+                            read-only: root.form == "Review calendar changes";
+                            accessible-label: root.form == "Review calendar changes" ? @tr("Review calendar changes") : @tr("Message body");
+                        }
                         if root.form-attach: VerticalLayout{spacing:4px;
                             for f[i] in root.form-files: FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; height:30px;spacing:8px;
                                 Rectangle {width:18px; Image {width:15px;height:15px;source:Icons.attach;colorize:Colors.muted;} }
@@ -8407,6 +8459,9 @@ export component Desktop inherits Window {
                     spacing: 4px;
                     if root.sign-in-status!="" || root.status!="": Label {
                         text: root.sign-in-status!="" ? root.sign-in-status : root.status;
+                        accessible-role: text;
+                        accessible-label: self.text;
+                        accessible-live-region: polite;
                         color: Colors.muted;
                         wrap: word-wrap;
                         max-height: 54px;
@@ -8440,7 +8495,7 @@ export component Desktop inherits Window {
                     accessible-role: text;
                     accessible-label: root.sweep-preview;
                 }
-                if root.form-actions.length > 0: formactions := FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:end;spacing:8px;for action[i] in root.form-actions: form-action-btn := Action{modal:true;enabled:action=="Cancel" ? !(root.busy && root.form-lock-dismiss) : ((!root.busy && !root.form-contact-photo-busy) || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue")));text:root.tr-action(action);description:root.form == "Read receipt" ? root.form-message : root.form == "Unsubscribe" ? root.form-message + " " + root.fields[0].value : (root.rule-reconcile-kind != "" && (action == "Refresh" || action == "Reconnect")) ? form-modal.reconcile-announcement : "";primary:root.form == "Google" ? i == 1 : form-modal.unsaved-question ? i == 0 : i == root.form-actions.length - 1;property <int> focus-tick: root.form-focus-tick;init => { if (root.form-focus-target == action && root.form-focus-tick > 0) { self.focus(); } }changed focus-tick => { if (root.form-focus-target == action && root.form-focus-tick > 0) { self.focus(); } }trigger=>{if ((form-modal.unsaved-question || form-modal.came-by-itself) && !form-modal.readable && self.hovered) { return; } if ((!root.busy && !root.form-contact-photo-busy) || (action=="Cancel" && !root.form-lock-dismiss) || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue"))){root.submit(action);}}}}
+                if root.form-actions.length > 0: formactions := FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:end;spacing:8px;for action[i] in root.form-actions: form-action-btn := Action{modal:true;enabled:action=="Cancel" ? !(root.busy && root.form-lock-dismiss) : ((!root.busy && !root.form-contact-photo-busy) || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue")));text:root.tr-action(action);description:(root.form == "Read receipt" || root.form == "Review calendar changes") ? root.form-message : root.form == "Unsubscribe" ? root.form-message + " " + root.fields[0].value : (root.rule-reconcile-kind != "" && (action == "Refresh" || action == "Reconnect")) ? form-modal.reconcile-announcement : "";primary:root.form == "Google" ? i == 1 : form-modal.unsaved-question ? i == 0 : i == root.form-actions.length - 1;property <int> focus-tick: root.form-focus-tick;init => { if (root.form-focus-target == action && root.form-focus-tick > 0) { self.focus(); } }changed focus-tick => { if (root.form-focus-target == action && root.form-focus-tick > 0) { self.focus(); } }trigger=>{if ((form-modal.unsaved-question || form-modal.came-by-itself) && !form-modal.readable && self.hovered) { return; } if ((!root.busy && !root.form-contact-photo-busy) || (action=="Cancel" && !root.form-lock-dismiss) || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue"))){root.submit(action);}}}}
                 }
             }
         }
@@ -8681,6 +8736,8 @@ export component Desktop inherits Window {
         // stayed as it was, and the dialog in the middle went out of sight.
         x: 0px; y: 0px;
         anchor: root.picker-anchor;
+        initial-index: root.form == "Event" || root.form == "Calendar settings"
+            ? root.picker-position(root.picker-anchor.choices, root.picker-anchor.value) : 0;
         rtl: root.rtl;
         filter-items(c, k, q) => { return root.filter-choices(c, k, q); }
         close => { root.close-picker(); }

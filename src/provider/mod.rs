@@ -3,6 +3,7 @@
 //! service and writes newline-delimited JSON events to stdout. It never
 //! opens the mailbox database; the desktop process owns all storage.
 pub mod autoconfig;
+mod address_book;
 pub mod graph;
 pub mod google;
 pub mod imap;
@@ -852,7 +853,18 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
             if matches!(op.as_str(), "auto-replies" | "set-auto-replies") {
                 io.refresh(&mut config, true, |c| oauth::settings_access(c, env, crate::autoreply::NEEDS_CONSENT))?;
                 let g = graph::Graph::new(&val(&config, "/oauth/accessToken"), env);
-                let setting = if op == "auto-replies" { g.auto_replies()? } else { g.set_auto_replies(&data["setting"])? };
+                let setting = if op == "auto-replies" {
+                    g.auto_replies()?
+                } else if data["setting"]["calendar"].is_object() {
+                    let change = &data["setting"];
+                    let plan = g.vacation_plan(change)?;
+                    if !change["preview"].is_array() {
+                        return io.emit(&json!({"preview": plan}));
+                    }
+                    g.apply_vacation(change, &plan)?
+                } else {
+                    g.set_auto_replies(&data["setting"])?
+                };
                 return io.emit(&json!({"autoReplies":setting}));
             }
             if op == "server-rules" && data["change"]["kind"] != "list" {
@@ -1200,6 +1212,16 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                     })?;
                     io.emit(&json!({"ok":true}))
                 }
+                "search-directory" => {
+                    if !oauth::has_directory_scope(&config) {
+                        io.refresh(&mut config, true, |c| oauth::directory_access(c, env))?;
+                    }
+                    let directory = graph::Graph::with_timeout(&val(&config, "/oauth/accessToken"), env, 5);
+                    let q = val(&data, "/query").replace('\'', "''");
+                    let filter = format!("startswith(displayName,'{q}') or startswith(mail,'{q}')");
+                    let results = directory.req("GET", "/users", &[("$select","displayName,mail"), ("$filter",&filter), ("$top","10")], None)?;
+                    io.emit(&json!({"matches":results["value"]}))
+                }
                 "list-organizer" => g.list_organizer(io, &data),
                 "organizer" => io.emit(&g.organizer(&data)?),
                 "copy-message" => {
@@ -1256,6 +1278,10 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
             if op == "contact-photo" {
                 return fetch_imap_contact_photo(io, &mut config, env, &data);
             }
+            if data["kind"] == "people" && matches!(op.as_str(), "list-organizer" | "organizer") && crate::contacts::dav(&config) {
+                return address_book::run(io, &config, env, &data)
+                    .map_err(|_| crate::i18n::tr("CardDAV sync failed. Check the address book URL and refresh before editing.").into());
+            }
             if op == "connect" && config["google"] == true {
                 config = google::sign_in_with(env, grant(&config)?, &config)?;
             }
@@ -1303,7 +1329,12 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                 return Err("Answering meeting invitations needs a Microsoft account.".into());
             }
             if matches!(op.as_str(), "auto-replies" | "set-auto-replies") {
-                return Err(crate::autoreply::NOT_AVAILABLE.into());
+                if config["provider"] != "imap" || data["setting"]["calendar"].is_object() {
+                    return Err(crate::i18n::tr(crate::autoreply::NOT_AVAILABLE).into());
+                }
+                let change = (op == "set-auto-replies").then_some(&data["setting"]);
+                let setting = server::manage::vacation(&mut config,change,io,env)?;
+                return io.emit(&json!({"autoReplies":setting}));
             }
             if matches!(op.as_str(), "list-organizer" | "organizer") {
                 return Err("Calendar, contacts and tasks sync with Microsoft accounts only.".into());

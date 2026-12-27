@@ -7,6 +7,7 @@
 mod attachments;
 mod autoreply;
 mod avatar;
+mod contacts;
 mod backup;
 mod bidi;
 mod bimi;
@@ -45,6 +46,7 @@ mod rich_editor;
 mod rules;
 mod search;
 mod security;
+mod shared_look;
 mod send_guard;
 mod server_rules;
 mod shortcuts;
