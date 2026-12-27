@@ -1353,7 +1353,7 @@ fn outlook_calendar_round_trips_local_times_all_day_and_recurring_occurrences() 
 fn outlook_contacts_sync_pages_and_create_and_edit() {
     let (url, log) = graph_fixture(|method, path, query, body, base| match (method, path) {
         ("GET", "/v1.0/me/contacts") => {
-            assert_eq!(query, "$select=id,displayName,companyName,emailAddresses");
+            assert_eq!(query, "$select=id,displayName,companyName,emailAddresses,businessPhones,homePhones,mobilePhone,homeAddress,businessAddress,otherAddress,jobTitle,birthday,personalNotes,businessHomePage,categories");
             (
                 200,
                 json!({"value":[{"id":"c1","displayName":"Ann","companyName":"Contoso","emailAddresses":[{"address":"ann@example.test"}]}],

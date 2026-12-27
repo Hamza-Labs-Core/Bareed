@@ -1272,6 +1272,7 @@ pub(crate) fn physical_id(config: &Value, id: &str) -> bool {
     !id.is_empty() && config["folders"].as_array().is_some_and(|folders| folders.iter().any(|f|
         f["id"] == id && physical_folder(&val(f, "/role"), f["virtual"] == true)))
 }
+mod contacts;
 mod file_text;
 pub use file_text::{FileText, Waiting, WaitingFile};
 mod folders;
@@ -10503,6 +10504,20 @@ impl Store {
             vec![account, crate::calendar::LOCAL]
         };
         for scope in scopes {
+            for list in self.contact_lists(scope)? {
+                let name = val(&list, "/displayName");
+                if name.to_lowercase().contains(&q) {
+                    let members = val(&list, "/members");
+                    out.push((
+                        format!("{} · {}", name, crate::i18n::tr("Contact list")),
+                        format!("⟦{members}⟧"),
+                        false,
+                    ));
+                    if out.len() >= limit {
+                        return Ok(out);
+                    }
+                }
+            }
             for hit in self.rows(key(&["record", scope, "people"])) {
                 let v = self.unpack(&hit?.1)?;
                 let name = val(&v, "/displayName");
@@ -10551,7 +10566,8 @@ impl Store {
                 }
                 let addr = val(&v, "/address").trim().to_owned();
                 let norm = crate::avatar::normalize_email(&addr);
-                if norm.is_empty() || seen.contains(&norm) {
+                // A sender cannot masquerade as a local list suggestion.
+                if addr.starts_with('⟦') || norm.is_empty() || seen.contains(&norm) {
                     continue;
                 }
                 if self.is_blocked_sender(account, &norm).unwrap_or(false) {
@@ -12058,7 +12074,14 @@ impl Store {
                 "drafts" if scheduled => (val(&v, "/subject"), crate::timed::schedule_label(&v)),
                 "drafts" if waiting => (val(&v, "/subject"), crate::timed::outbox_label(&v)),
                 "people" => (
-                    val(&v, "/displayName"),
+                    if v["categories"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|c| c == "Bareed Favorite"))
+                    {
+                        format!("★ {}", val(&v, "/displayName"))
+                    } else {
+                        val(&v, "/displayName")
+                    },
                     val(&v, "/emailAddresses/0/address"),
                 ),
                 "tasks" => (val(&v, "/title"), val(&v, "/status")),

@@ -1780,7 +1780,7 @@ impl Graph {
         let (start, end) = (val(data, "/start"), val(data, "/end"));
         let (path, query): (String, Vec<(&str, &str)>) = match kind.as_str() {
             "calendar" => return self.list_calendars(io, &start, &end),
-            "people" => (self.item_path("people")?, vec![("$select", "id,displayName,companyName,emailAddresses")]),
+            "people" => (self.item_path("people")?, vec![("$select", "id,displayName,companyName,emailAddresses,businessPhones,homePhones,mobilePhone,homeAddress,businessAddress,otherAddress,jobTitle,birthday,personalNotes,businessHomePage,categories")]),
             "tasks" => (self.item_path("tasks")?, vec![("$select", "id,title,status,dueDateTime")]),
             _ => return Err("Unknown collection.".into()),
         };
