@@ -20,6 +20,7 @@ use std::process::{Child, Command, Stdio};
 
 mod copy;
 pub(crate) mod live;
+mod rule_effects;
 /// Meetings by mail: invitations, answers and the user's own meetings.
 pub(crate) mod meetings;
 
@@ -4316,7 +4317,11 @@ pub fn execute(s: &Store, account: &str, req: Value) -> Result<Value> {
         }
         return Err(crate::store::terminal_err(crate::i18n::tr("Account not found")));
     }
-    run_durable(s, account, req, &Utc::now)
+    let result = run_durable(s, account, req, &Utc::now)?;
+    if matches!(op.as_str(), "run-rule-now" | "run" | "rule" | "sync") {
+        rule_effects::drain(s, account)?;
+    }
+    Ok(result)
 }
 fn run_durable(
     s: &Store,
@@ -4358,6 +4363,9 @@ fn drain_pending_actions(
     let queued = s.list_queued_pending_actions(account)?;
     let mut ran = 0usize;
     for (id, mut req) in queued {
+        if req["op"] == "rule-effect" && !rule_effects::ready(s, account, &req)? {
+            continue;
+        }
         if let Some(obj) = req.as_object_mut() {
             obj.insert("_durableId".into(), json!(id));
         }
@@ -4390,22 +4398,34 @@ pub(crate) fn run_with_clock(
             let message = s.record(account, "Mail", &id)?;
             let original = val(&message, "/internetMessageId");
             let automatic = req["automatic"] == true;
-            let to = match decision(&val(&config, "/receiptPolicy"), &message, &val(&config, "/email")) {
+            let to = match decision(
+                &val(&config, "/receiptPolicy"),
+                &message,
+                &val(&config, "/email"),
+            ) {
                 Decision::Send(to) => to,
                 Decision::Ask(to) if !automatic => to,
                 _ => return Ok(json!({"ok":true,"note":crate::i18n::tr("No read receipt sent.")})),
             };
-            if req["target"] != to || !s.claim_receipt(account, if original.is_empty() { &id } else { &original })? {
+            if req["target"] != to
+                || !s.claim_receipt(account, if original.is_empty() { &id } else { &original })?
+            {
                 return Ok(json!({"ok":true,"note":crate::i18n::tr("No read receipt sent.")}));
             }
             tracing::info!(automatic, "Submitting read receipt");
-            return run_at(s, account, json!({"op":"send","bypassUndo":true,"body":{
-                "to":to,"subject":crate::i18n::tr("Read receipt"),
-                "body":crate::i18n::tr("Your message was displayed."),
-                "receiptOriginal":original,"inReplyTo":original,"automaticReceipt":automatic,
-                "autoSubmitted":"auto-replied","bareedAuto":"receipt"
-            }}), now);
+            return run_at(
+                s,
+                account,
+                json!({"op":"send","bypassUndo":true,"body":{
+                    "to":to,"subject":crate::i18n::tr("Read receipt"),
+                    "body":crate::i18n::tr("Your message was displayed."),
+                    "receiptOriginal":original,"inReplyTo":original,"automaticReceipt":automatic,
+                    "autoSubmitted":"auto-replied","bareedAuto":"receipt"
+                }}),
+                now,
+            );
         }
+        "rule-effect" => return rule_effects::perform(s, account, &id, b, now),
         "archive-inbox" => return archive_inbox(s, account, &req),
         "folder-layout" => return s.edit_layout(account, b),
         "folder-check" | "folder-mark-read" => {
@@ -4672,6 +4692,13 @@ pub(crate) fn run_with_clock(
                 read_filter,
                 now.timestamp_micros(),
             )?;
+            out["effects"] = json!(rule_val["actions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(crate::rules::format_action_summary)
+                .collect::<Vec<_>>()
+                .join(" · "));
             if req["revision"].is_u64() {
                 out["revision"] = req["revision"].clone();
             }
@@ -7234,7 +7261,7 @@ fn validate_and_prepare_rule(
     if let Some(actions) = rule.get_mut("actions").and_then(Value::as_array_mut) {
         for action in actions.iter_mut() {
             match action["type"].as_str() {
-                Some("forward" | "redirect") => {
+                Some("forward" | "forward as file" | "redirect") => {
                     let targets = crate::rules::parse_target_addresses(&val(action, "/value"), &own)?;
                     action["value"] = json!(targets.join(", "));
                 }
@@ -8054,6 +8081,21 @@ fn send_for_rules(
                         now.timestamp(),
                     ))
                 })(),
+                "forward as file" => (|| {
+                    let targets =
+                        crate::rules::parse_target_addresses(&val(&action, "/value"), &own)?;
+                    let (raw, _) = fetch_raw_message(s, account, &config, &mut msg)?;
+                    let mut draft = crate::rules::build_redirect_attachment_draft(
+                        &raw,
+                        &msg,
+                        &targets,
+                        &rule_id,
+                        &rule_name,
+                        now.timestamp(),
+                    );
+                    draft["ruleAction"] = json!("forward as file");
+                    Ok(draft)
+                })(),
                 "redirect" => (|| {
                     let targets = crate::rules::parse_target_addresses(&val(&action, "/value"), &own)?;
                     let (raw_bytes, wire) = fetch_raw_message(s, account, &config, &mut msg)?;
@@ -8821,6 +8863,41 @@ mod rule_send_tests {
         assert!(resumed["paused"].is_null());
         assert_eq!(resumed["enabled"], true);
         assert_eq!(resumed["activeSince"], t0.timestamp() + 200);
+    }
+
+    #[test]
+    fn local_file_forward_is_an_attachment_and_copy_keeps_original() {
+        let (_tmp, s) = sample_store();
+        let now = DateTime::from_timestamp(1_760_000_000, 0).unwrap();
+        let rule = json!({"id":"files","name":"Files","enabled":true,"mode":"all","folder":"Inbox","stop":true,
+            "conditions":[{"field":"subject","op":"equals","value":"agreement"}],
+            "exceptions":[],"actions":[{"type":"copy","value":"Archive"},{"type":"forward as file","value":"legal@work.test"}]});
+        s.save_item("sample", "Rules", rule.clone()).unwrap();
+        add_inbox_msg(
+            &s,
+            "f1",
+            "partner@firm.test",
+            "Agreement",
+            &now.to_rfc3339(),
+            json!({}),
+        );
+        let found = s
+            .preview_local_rule_details("sample", &rule, None, None, None, now.timestamp_micros())
+            .unwrap();
+        assert_eq!(found["ids"], json!(["f1"]));
+        let n = s.mail_ids("sample").unwrap().len();
+        let result=run_at(&s,"sample",json!({"op":"run-rule-now","body":{"ruleId":"files","ids":found["ids"],"confirmSends":true}}),now+chrono::Duration::seconds(60)).unwrap();
+        assert_eq!(result["sent"], 1);
+        assert_eq!(s.record("sample", "Mail", "f1").unwrap()["folder"], "Inbox");
+        let ids = s.mail_ids("sample").unwrap();
+        assert!(ids.len() > n);
+        assert!(ids.iter().any(|id| s
+            .record("sample", "Mail", id)
+            .is_ok_and(|m| m["folder"] == "Archive" && m["subject"] == "Agreement")));
+        assert!(sent_messages(&s)
+            .iter()
+            .any(|m| m["ruleAction"] == "forward as file"
+                && m["attachments"][0]["name"] == "Original message.eml"));
     }
 
     #[test]
