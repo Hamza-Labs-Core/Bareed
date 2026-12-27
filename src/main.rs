@@ -3396,6 +3396,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 match Workspace::new(reader, accounts) {
                     Ok(mut w) => {
                         w.set_bimi(bimi_worker);
+                        w.contact_store = Some(store.clone());
                         w.set_avatars(avatars, show_contact_photos, &ui);
                         w.set_local_categories(local_categories);
                         w.conversations = conversations;
@@ -4644,6 +4645,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     });
     nav!(on_select_row, pick);
     nav!(on_thread_pick, thread_pick);
+    nav!(on_sender_card, sender_card);
     nav!(on_pick_day, pick_day);
     nav!(on_pick_event, pick_event);
     ui.on_pick_bar({
