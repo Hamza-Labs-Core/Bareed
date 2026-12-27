@@ -919,8 +919,17 @@ fn render_event(
         format!("DTEND{}", at("end")?),
         format!("SUMMARY:{}", escape(&val(event, "/subject"))),
         format!("STATUS:{}", if cancel { "CANCELLED" } else { "CONFIRMED" }),
-        "TRANSP:OPAQUE".into(),
+        if event["showAs"] == "free" { "TRANSP:TRANSPARENT" } else { "TRANSP:OPAQUE" }.into(),
     ];
+    match event["sensitivity"].as_str() {
+        Some("private" | "personal") => lines.push("CLASS:PRIVATE".into()),
+        Some("confidential") => lines.push("CLASS:CONFIDENTIAL".into()),
+        _ => {}
+    }
+    let agenda = crate::calendar::editor::agenda(event);
+    if !agenda.is_empty() {
+        lines.push(format!("DESCRIPTION:{}", escape(&agenda)));
+    }
     let place = val(event, "/location/displayName");
     if !place.trim().is_empty() {
         lines.push(format!("LOCATION:{}", escape(&place)));

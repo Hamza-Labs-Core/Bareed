@@ -2843,6 +2843,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 accounts.iter().filter_map(|a| Some((a.id.clone(), store.saved_searches(&a.id).ok()?))).collect();
             let folder_mail_sorts: std::collections::HashMap<_, _> =
                 accounts.iter().filter_map(|a| Some((a.id.clone(), store.folder_mail_sorts(&a.id).ok()?))).collect();
+            calendar::editor::apply(store.calendar_preferences()?);
             let cal_view = (store.calendar_view()?, store.classic_ribbon()?, store.ribbon_hidden()?, store.mail_zoom()?, (store.mail_sort()?, folder_mail_sorts, recent_searches, saved_searches));
             let show_contact_photos = store.show_contact_photos()?;
             let language = (store.language()?, seen);
