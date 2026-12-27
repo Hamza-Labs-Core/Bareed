@@ -347,6 +347,16 @@ impl Workspace {
         if let Some(picked) = named("Calendar") {
             event["calendar"] = json!(picked_calendar(&self.draft_base, &picked)
                 .ok_or(tr("Pick a calendar for the event."))?);
+            if self.draft_base["teamsLabels"]
+                .as_array()
+                .is_some_and(|labels| {
+                    labels
+                        .iter()
+                        .any(|label| label.as_str() == Some(picked.as_str()))
+                })
+            {
+                event["teams"] = json!(true);
+            }
         }
         if let Some(choice) = named("Repeat") {
             if choice != "Does not repeat" {

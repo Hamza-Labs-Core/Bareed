@@ -2356,6 +2356,8 @@ fn identity_display_builders_strip_and_isolate_everywhere() {
         // 2. Reminders & notification text (in-app banner + OS notifications)
         let due = crate::reminders::Due {
             key: "k1".into(),
+            event_id: "e1".into(),
+            link: String::new(),
             account: "a".into(),
             at: Utc::now(),
             start: Utc::now(),

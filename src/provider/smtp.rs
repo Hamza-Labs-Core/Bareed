@@ -192,7 +192,7 @@ impl Smtp {
     }
     /// Submits one message. Returns the recipients the server refused when it
     /// accepted the message for the others.
-    pub fn submit(&mut self, from: &str, to: &[String], data: &[u8], leaving: &dyn Fn() -> Result<()>) -> Result<Vec<String>> {
+    pub fn submit(&mut self, from: &str, to: &[String], data: &[u8], delivery: bool, leaving: &dyn Fn() -> Result<()>) -> Result<Vec<String>> {
         let utf8 = !from.is_ascii() || to.iter().any(|t| !t.is_ascii());
         if utf8 && !self.has("SMTPUTF8") {
             return Err("This server cannot send to or from addresses with non-English letters.".into());
@@ -201,8 +201,9 @@ impl Smtp {
         self.expect(&format!("MAIL FROM:<{from}>{params}"), &[250])?;
         let mut refused = vec![];
         let mut refusal = None;
+        let notify = if delivery && self.has("DSN") { " NOTIFY=SUCCESS,FAILURE,DELAY" } else { "" };
         for rcpt in to {
-            let r = self.send(&format!("RCPT TO:<{rcpt}>"))?;
+            let r = self.send(&format!("RCPT TO:<{rcpt}>{notify}"))?;
             if !(250..=251).contains(&r.code) {
                 refused.push(rcpt.clone());
                 // Retrying a wholly rejected envelope is useful if any
@@ -266,8 +267,17 @@ pub fn send(config: &Value, draft: &Value, leaving: &dyn Fn() -> Result<()>) -> 
         // An answer to a meeting comes from the address that was invited, one
         // of the account's own; the envelope stays the account's.
         let own = crate::pictures::own_addresses_from_config(config);
-        let author = Some(val(draft, "/fromAddress")).filter(|a| crate::invitation::is_own(a, &own)).unwrap_or_else(|| from.clone());
-        mime::build_as(&mime::Identity::of(config), &author, draft)?
+        let named = val(draft, "/fromAddress");
+        let author = if named.is_empty() {
+            from.clone()
+        } else if crate::invitation::is_own(&named, &own) {
+            named
+        } else {
+            return Err(crate::i18n::tr("Choose an authorized From address.").into());
+        };
+        super::delivery::validate(config, draft)?;
+        let author = draft["deliveryFrom"].as_str().filter(|a| !a.is_empty()).unwrap_or(&author);
+        mime::build_as(&super::delivery::identity(config, draft), author, draft)?
     };
     let mut to: Vec<String> = vec![];
     for k in ["to", "cc", "bcc"] {
@@ -298,7 +308,8 @@ pub fn send(config: &Value, draft: &Value, leaving: &dyn Fn() -> Result<()>) -> 
     } else {
         s.login(&val(config, "/username"), &val(config, "/password"))?;
     }
-    let refused = s.submit(&from, &to, &data, leaving)?;
+    let envelope = if draft["receiptOriginal"].is_string() { "" } else { &from };
+    let refused = s.submit(envelope, &to, &data, draft["isDeliveryReceiptRequested"] == true, leaving)?;
     s.quit();
     if !refused.is_empty() {
         return Err(Box::new(Uncertain(
@@ -334,7 +345,7 @@ mod tests {
         let state = Arc::new(Mutex::new(SmtpState::default()));
         let port = smtp(cert.server.clone(), state.clone());
         let mut s = Smtp::connect("127.0.0.1", port, "STARTTLS", net::pinned_tls(&cert.pem).unwrap()).unwrap();
-        s.submit("a@b.test", &["c@d.test".into()], b"Subject: s\r\n\r\na\r.\r\nMAIL FROM:<x@y.test>\r\nb\n.\nc", &|| Ok(())).unwrap();
+        s.submit("a@b.test", &["c@d.test".into()], b"Subject: s\r\n\r\na\r.\r\nMAIL FROM:<x@y.test>\r\nb\n.\nc", false, &|| Ok(())).unwrap();
         s.quit();
         let state = state.lock().unwrap();
         assert_eq!(state.submissions, 1);
