@@ -12,8 +12,10 @@ use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::{Read, Write},
+    net::{TcpListener, TcpStream},
     path::Path,
     sync::{atomic::AtomicBool, Arc},
+    time::Instant,
 };
 static RESTART_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -99,6 +101,88 @@ fn partial_record(folder: &Path) -> PathBuf {
     folder.join("Bareed-partial.json")
 }
 
+// A cached result or failed client can leave a request missing. Bound both
+// the accept and the I/O on the accepted socket (including on Windows).
+fn request(listener: &TcpListener) -> (TcpStream, String) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    listener.set_nonblocking(true).unwrap();
+    let mut socket = loop {
+        match listener.accept() {
+            Ok((socket, _)) => break socket,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(Instant::now() < deadline, "missing loopback request");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => panic!("accept failed: {e}"),
+        }
+    };
+    socket.set_nonblocking(false).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    socket
+        .set_write_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
+    let mut head = Vec::new();
+    let mut byte = [0];
+    while !head.ends_with(b"\r\n\r\n") {
+        assert!(
+            head.len() < 16384 && Instant::now() < deadline,
+            "incomplete request headers"
+        );
+        socket.read_exact(&mut byte).unwrap();
+        head.push(byte[0]);
+    }
+    (socket, String::from_utf8(head).unwrap())
+}
+
+fn finish_server<T>(thread: std::thread::JoinHandle<T>) -> T {
+    assert!(
+        settles(|| thread.is_finished()),
+        "loopback server did not finish"
+    );
+    thread.join().unwrap()
+}
+
+fn wait_for_child(
+    mut child: std::process::Child,
+    label: &str,
+    seconds: u64,
+) -> std::process::ExitStatus {
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        if Instant::now() >= deadline {
+            let killed = child.kill();
+            panic!("{label} exceeded {seconds}s (kill result {killed:?})");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+// Setup relaunches Bareed. A descendant can keep output pipes open after
+// the test process exits. Use a regular file and wait only for that process.
+fn run_isolated(name: &str, command: &mut std::process::Command, seconds: u64) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test.log");
+    let log = fs::File::create(&path).unwrap();
+    let child = command
+        .args(["--exact", name, "--nocapture", "--test-threads=1"])
+        .stdout(log.try_clone().unwrap())
+        .stderr(log)
+        .spawn()
+        .unwrap();
+    let status = wait_for_child(child, name, seconds);
+    let output = fs::read(&path).unwrap();
+    let output = String::from_utf8_lossy(&output);
+    assert!(
+        status.success() && output.contains("1 passed"),
+        "{name} exited with {status}: {output}"
+    );
+}
+
 /// A server for one download: answers each connection with the next step,
 /// behind a redirect as on GitHub, and returns the requests it got.
 struct Server {
@@ -113,14 +197,8 @@ impl Server {
         let url = format!("{base}/setup");
         let thread = std::thread::spawn(move || {
             let accept = || {
-                let (mut socket, _) = listener.accept().unwrap();
-                let mut head = Vec::new();
-                let mut byte = [0];
-                while !head.ends_with(b"\r\n\r\n") {
-                    socket.read_exact(&mut byte).unwrap();
-                    head.push(byte[0]);
-                }
-                (socket, String::from_utf8(head).unwrap().to_lowercase())
+                let (socket, head) = request(&listener);
+                (socket, head.to_ascii_lowercase())
             };
             steps
                     .into_iter()
@@ -215,7 +293,7 @@ impl Fetch {
     fn run(&self, steps: Vec<Step>) -> (std::result::Result<PathBuf, Failure>, Vec<String>) {
         let server = Server::start(steps);
         let result = self.get(&server, false);
-        (result, server.thread.join().unwrap())
+        (result, finish_server(server.thread))
     }
     /// Leaves the first half behind, as a dropped connection does.
     fn drop_halfway(&self) {
@@ -383,7 +461,7 @@ fn background_downloads_stop_at_their_share_until_asked() {
     // Asked for, it goes on and doesn't count.
     let server = Server::start(vec![serve(200, "", &fetch.body, 0, HALF * 2)]);
     fetch.verified(fetch.get(&server, true));
-    server.thread.join().unwrap();
+    finish_server(server.thread);
     assert_eq!(fetch.used(), used);
 }
 
@@ -429,22 +507,25 @@ fn sealed_setup_executes_verified_image() {
                 .open(exe)?
                 .set_len(0)
                 .is_err());
-            assert!(kit::command_without_console(exe).status()?.success());
+            assert!(wait_for_child(
+                kit::command_without_console(exe).spawn()?,
+                "sealed image",
+                15
+            )
+            .success());
             Ok(())
         })
         .unwrap();
-    assert!(kit::handoff_supervised_update(
+    let child = kit::handoff_supervised_update(
         &ready,
         Lang::En,
         false,
         kit::AuthenticodePolicy::VerifyIfSigned,
         None,
-        None
+        None,
     )
-    .unwrap()
-    .wait()
-    .unwrap()
-    .success());
+    .unwrap();
+    assert!(wait_for_child(child, "sealed setup", 15).success());
 }
 
 #[test]
@@ -485,7 +566,6 @@ fn concurrent_watermark_writer_waits_for_lock() {
 
 #[test]
 fn local_signed_release_uses_one_manifest() {
-    use std::net::TcpListener;
     let temp = match std::env::var_os("BAREED_TEST_ROOT") {
         Some(root) => tempfile::tempdir_in(root).unwrap(),
         None => tempfile::tempdir().unwrap(),
@@ -495,20 +575,13 @@ fn local_signed_release_uses_one_manifest() {
     // installer and the update in a child without changing other tests.
     if setup.is_some() && std::env::var_os("BAREED_TEST_ISOLATED").is_none() {
         let root = temp.path().join("isolated");
-        let output = kit::command_without_console(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "update::tests::local_signed_release_uses_one_manifest",
-                "--nocapture",
-            ])
-            .env("LOCALAPPDATA", root.join("Local"))
-            .env("APPDATA", root.join("Roaming"))
-            .env("BAREED_TEST_ISOLATED", &root)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
-            "{output:?}"
+        run_isolated(
+            "update::tests::local_signed_release_uses_one_manifest",
+            kit::command_without_console(std::env::current_exe().unwrap())
+                .env("LOCALAPPDATA", root.join("Local"))
+                .env("APPDATA", root.join("Roaming"))
+                .env("BAREED_TEST_ISOLATED", &root),
+            240,
         );
         eprintln!("Isolated install retained at {}", temp.keep().display());
         return;
@@ -539,12 +612,7 @@ fn local_signed_release_uses_one_manifest() {
     let base = format!("http://{}", listener.local_addr().unwrap());
     let server = std::thread::spawn(move || {
         for (path, data) in [("/release.json", feed), (request_path.as_str(), payload)] {
-            let (mut socket, _) = listener.accept().unwrap();
-            let mut request = String::new();
-            let mut reader = std::io::BufReader::new(&socket);
-            while !request.ends_with("\r\n\r\n") {
-                assert!(std::io::BufRead::read_line(&mut reader, &mut request).unwrap() > 0);
-            }
+            let (mut socket, request) = request(&listener);
             assert!(request.starts_with(&format!("GET {path} ")));
             write!(
                 socket,
@@ -557,15 +625,16 @@ fn local_signed_release_uses_one_manifest() {
     });
 
     let cfg = local_config(temp.path(), &base, &key);
+    eprintln!("Checking signed loopback release");
     let ready = kit::run_check(
         &cfg,
         &AtomicBool::new(false),
         &AtomicBool::new(false),
-        || {},
+        || eprintln!("Downloading signed setup"),
     )
     .unwrap()
     .unwrap();
-    server.join().unwrap();
+    finish_server(server);
     assert_eq!(ready.version, target_version);
     ready
         .with_verified_image(|exe| {
@@ -573,22 +642,20 @@ fn local_signed_release_uses_one_manifest() {
             Ok(())
         })
         .unwrap();
-    if setup.is_some() {
+    if let Some(setup) = setup {
         let root = PathBuf::from(std::env::var_os("BAREED_TEST_ISOLATED").unwrap());
         let installed = root.join("Local/Programs/Bareed/current");
         // A real installation: a lone copied Bareed.exe is not provably
         // ours, so setup would keep it and wait for someone to read that.
-        assert!(maktab_kit::update::command_without_console(
-            std::env::var_os("BAREED_TEST_SETUP").unwrap()
-        )
-        .arg("--quiet")
-        .env("LOCALAPPDATA", root.join("Local"))
-        .env("APPDATA", root.join("Roaming"))
-        .status()
-        .unwrap()
-        .success());
+        eprintln!("Installing initial copy");
+        let initial = kit::command_without_console(setup)
+            .arg("--quiet")
+            .spawn()
+            .unwrap();
+        assert!(wait_for_child(initial, "initial quiet installation", 60).success());
         fs::write(installed.join(".bareed-version"), "0.6.30").unwrap();
-        let mut child = kit::handoff_supervised_update(
+        eprintln!("Starting supervised update");
+        let child = kit::handoff_supervised_update(
             &ready,
             Lang::En,
             true,
@@ -597,19 +664,7 @@ fn local_signed_release_uses_one_manifest() {
             None,
         )
         .unwrap();
-        let started = std::time::Instant::now();
-        let status = loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                break status;
-            }
-            if started.elapsed() > Duration::from_secs(60) {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("setup did not end by itself");
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        };
-        assert!(status.success());
+        assert!(wait_for_child(child, "supervised update", 60).success());
         assert!(!installed.join("Bareed (kept).exe").exists());
         assert_eq!(
             fs::read_to_string(installed.join(".bareed-version"))
@@ -737,15 +792,11 @@ fn in_own_process(name: &str) -> bool {
     if std::env::var_os(CHILD).is_some() {
         return true;
     }
-    let out = maktab_kit::update::command_without_console(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--nocapture", "--test-threads=1"])
-        .env(CHILD, "1")
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success(), "{stdout}\n{stderr}");
-    assert!(stdout.contains("1 passed"), "{stdout}\n{stderr}");
+    run_isolated(
+        name,
+        kit::command_without_console(std::env::current_exe().unwrap()).env(CHILD, "1"),
+        120,
+    );
     false
 }
 
@@ -1229,13 +1280,13 @@ fn no_update_forget_partial_keeps_record_while_locked_and_junction_cache_is_unto
     fs::write(partial_record(&target), record.to_string()).unwrap();
 
     let link = tmp.path().join("updates-link");
-    let status = maktab_kit::update::command_without_console("cmd")
+    let child = kit::command_without_console("cmd")
         .args(["/d", "/c", "mklink", "/J"])
         .arg(&link)
         .arg(&target)
-        .status()
+        .spawn()
         .unwrap();
-    assert!(status.success());
+    assert!(wait_for_child(child, "create junction", 15).success());
 
     kit::cleanup_stale_downloads(&link, "Bareed", TARGET, CURRENT);
     kit::forget_partial(&link, "Bareed", TARGET);
@@ -1251,8 +1302,6 @@ fn restart_without_workspace_preserves_verified_setup() {
     }
     i_slint_backend_testing::init_no_event_loop();
     let ui = Desktop::new().unwrap();
-    use std::io::{BufRead, BufReader, Write};
-    use std::net::TcpListener;
 
     let key = SigningKey::from_bytes(&[0x33; 32]);
     let payload = b"bareed-test-key-setup-payload-bytes".to_vec();
@@ -1282,16 +1331,8 @@ fn restart_without_workspace_preserves_verified_setup() {
     let payload_clone = payload.clone();
     let server = std::thread::spawn(move || {
         for _ in 0..2 {
-            let (mut sock, _) = listener.accept().unwrap();
-            let mut req_line = String::new();
-            let mut reader = BufReader::new(&sock);
-            reader.read_line(&mut req_line).unwrap();
-            let mut rest = String::new();
-            while !rest.ends_with("\r\n\r\n") {
-                if reader.read_line(&mut rest).unwrap() == 0 {
-                    break;
-                }
-            }
+            let (mut sock, head) = request(&listener);
+            let req_line = head.lines().next().unwrap();
             let body_out: &[u8] = if req_line.contains("/release.json") {
                 &feed_clone
             } else {
@@ -1328,7 +1369,7 @@ fn restart_without_workspace_preserves_verified_setup() {
         !ui.get_update_busy()
     }));
     assert_eq!(ui.get_available(), "99.0.1");
-    server.join().unwrap();
+    finish_server(server);
     let bytes = fs::read(partial_file(&folder)).unwrap();
     assert_eq!(bytes, payload);
     assert_eq!(format!("{:x}", Sha256::digest(&bytes)), expected_sha);
@@ -1594,15 +1635,12 @@ fn the_awake_clock_runs_and_never_passes_the_other() {
 
 #[test]
 fn only_network_failures_count_as_offline() {
-    use std::net::TcpListener;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/x", listener.local_addr().unwrap());
     let answer = |response: &'static str| {
         let listener = listener.try_clone().unwrap();
         std::thread::spawn(move || {
-            let (mut socket, _) = listener.accept().unwrap();
-            let mut request = [0; 2048];
-            assert!(socket.read(&mut request).unwrap() > 0);
+            let (mut socket, _) = request(&listener);
             socket.write_all(response.as_bytes()).unwrap();
         })
     };
@@ -1619,12 +1657,12 @@ fn only_network_failures_count_as_offline() {
     };
     let server = answer("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
     assert_eq!(fetch().unwrap_err().cause, Cause::Settled);
-    server.join().unwrap();
+    finish_server(server);
     // Cut off in the middle of the answer.
     let server = answer("HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nabc");
     let cut = fetch().unwrap_err();
     assert!(cut.cause == Cause::Offline && matches!(cut.error, kit::UpdateError::Network(_)));
-    server.join().unwrap();
+    finish_server(server);
     drop(listener);
     assert_eq!(fetch().unwrap_err().cause, Cause::Offline);
     // A full disk or a bad signature is not the network.
