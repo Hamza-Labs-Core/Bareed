@@ -776,6 +776,8 @@ pub struct Workspace {
     /// Account, message id, view version, and page of an in-flight automatic read
     /// so a late completion cannot restore retention after the user navigated.
     auto_read_pending: Option<(String, String, u64, usize)>,
+    read_timer: slint::Timer,
+    waiting_read: Option<(String, String)>,
     /// Outstanding retained-detail reload (`Some(consent)`) to reissue if a
     /// same-view list refresh supersedes it before delivery.
     retained_detail_replay: Option<Option<(String, String)>>,
@@ -896,6 +898,7 @@ pub struct Workspace {
     /// Last reported scroll viewport of the message/people list.
     viewport_top: f32,
     viewport_height: f32,
+    list_metrics: Option<(f32, f32, f32, bool)>,
     /// Per-account Outlook-style Favorite folder IDs loaded from encrypted storage.
     pub favorite_folders: std::collections::HashMap<String, Vec<String>>,
     /// Per account, the folders whose subfolders are sorted A to Z ("" for
@@ -1099,6 +1102,8 @@ impl Workspace {
             open_intent: None,
             auto_read_keep: None,
             auto_read_pending: None,
+            read_timer: slint::Timer::default(),
+            waiting_read: None,
             retained_detail_replay: None,
             pending_detail_consent: None,
             row_id: String::new(),
@@ -1185,6 +1190,7 @@ impl Workspace {
             undo_sends: Vec::new(),
             viewport_top: 0.0,
             viewport_height: 0.0,
+            list_metrics: None,
         };
         s.folder = s.role("inbox").unwrap_or_default();
         Ok(s)
@@ -1194,6 +1200,7 @@ impl Workspace {
     }
     /// Connects the background avatar loader and initial "Show contact photos" setting.
     pub fn set_avatars(&mut self, loader: Arc<AvatarLoader>, show_contact_photos: bool, ui: &Desktop) {
+        self.update_list_metrics(ui);
         self.avatars = Some(loader);
         self.show_contact_photos = show_contact_photos;
         ui.set_show_contact_photos(show_contact_photos);
@@ -1311,6 +1318,16 @@ impl Workspace {
             })
             .collect()
     }
+    /// Keep the avatar request window aligned with the rendered list.
+    pub fn update_list_metrics(&mut self, ui: &Desktop) {
+        self.list_metrics = Some((
+            ui.get_row_height_mail(),
+            ui.get_row_height_child(),
+            ui.get_row_height_chips(),
+            ui.get_list_avatars(),
+        ));
+    }
+
     /// Updates the currently visible viewport of the message/people list and queues visible rows.
     pub fn set_list_viewport(&mut self, top: f32, height: f32) {
         self.viewport_top = top.max(0.0);
@@ -2070,7 +2087,14 @@ impl Workspace {
             let min_y = (top - 240.0).max(0.0);
             let rtl = crate::i18n::is_rtl();
             for e in &self.entries {
-                let h = list_row_height(&self.section, e.child, !e.categories.is_empty(), rtl);
+                let h = match (self.section.as_str(), self.list_metrics) {
+                    ("Mail", Some((_, _, _, false))) => break,
+                    ("Mail", Some((mail, child, chips, true))) => {
+                        let base = if e.child { child } else { mail };
+                        base + if e.categories.is_empty() { 0.0 } else { chips }
+                    }
+                    _ => list_row_height(&self.section, e.child, !e.categories.is_empty(), rtl),
+                };
                 if y + h >= min_y && y <= bottom {
                     if let Some((name, addr)) = self.entry_avatar_target(e) {
                         if !addr.is_empty() {
@@ -3303,6 +3327,7 @@ impl Workspace {
     /// switching tabs, views, or sections never leaves stale rows or actions on
     /// screen while the fresh `List` read is in flight.
     fn clear_list_view(&mut self, ui: &Desktop) {
+        self.leave_message(ui);
         self.extra_rows.clear();
         self.selected_meta.clear();
         self.anchor_off_page = false;
@@ -3358,6 +3383,34 @@ impl Workspace {
         ui.set_inbox_tab(tab.into());
         self.clear_list_view(ui);
         self.refresh(ui)
+    }
+    pub fn open_alert(
+        &mut self,
+        index: usize,
+        target: &crate::alerts::Target,
+        reply: bool,
+        ui: &Desktop,
+    ) -> Result<()> {
+        if self.accounts.get(index).is_none_or(|a| a.id != target.account) {
+            return Err(crate::i18n::tr("Account not found").into());
+        }
+        self.loading.detail_called_off();
+        self.account = index;
+        self.folder.clone_from(&target.folder);
+        self.navigate("Mail", ui)?;
+        // Supersede the folder page with a single ungrouped row. Even a collapsed
+        // conversation or a changed filter must never select a neighbouring message.
+        self.row_id.clone_from(&target.id);
+        self.row_child = false;
+        let mut intent = OpenIntent::open(target.id.clone());
+        intent.action = reply.then(|| "Reply".into());
+        self.open_intent = Some(intent);
+        self.loading.detail_after_list();
+        let token = self
+            .reader
+            .request(crate::reader::Query::Alert(target.clone()));
+        self.loading.list_asked(token, format!("alert:{token}"));
+        Ok(())
     }
     pub fn open_reminder(&mut self, account: &str, id: &str, date: &str, ui: &Desktop) -> Result<()> {
         let day = NaiveDate::parse_from_str(date, "%Y-%m-%d")?;
@@ -3864,6 +3917,8 @@ impl Workspace {
             .collect();
         ui.set_combined_unread(unread.iter().copied().fold(0, i32::saturating_add));
         if !ui.get_account_unread().iter().eq(unread.iter().copied()) {
+            #[cfg(windows)]
+            crate::tray::unread(unread.iter().map(|&n| n as u64).sum());
             tracing::trace!("Refreshing mailbox badges");
             ui.set_account_unread(model(unread));
         }
@@ -3957,6 +4012,9 @@ impl Workspace {
             self.take_folder_sort(ui);
         }
         let acc = self.current();
+        if self.section == "Settings" {
+            crate::alerts::show(ui, acc);
+        }
         ui.set_account_name(crate::bidi::safe_address(&acc.email).into());
         ui.set_account_provider(provider_label(&acc.provider).into());
         ui.set_has_account(self.connected());
@@ -6053,6 +6111,9 @@ impl Workspace {
         ) else {
             return Ok(None);
         };
+        if action == "Toggle read" && row.id == self.row_id {
+            self.cancel_read();
+        }
         let source = if !row.folder.is_empty() {
             row.folder.as_str()
         } else {
@@ -6076,6 +6137,9 @@ impl Workspace {
     /// A click on a list row. A conversation's row also shows or hides its
     /// messages under it; picking one of those shows that message.
     pub fn pick(&mut self, i: usize, ui: &Desktop) -> Result<()> {
+        if self.picked_row() != Some(i) {
+            self.leave_message(ui);
+        }
         // Opening a result is a search worth keeping.
         self.remember_search(ui);
         ui.set_mail_active(false);
@@ -6161,6 +6225,7 @@ impl Workspace {
                     && self.detail_account == self.current().id
                     && self.selected.is_object();
                 if !same {
+                    self.leave_message(ui);
                     self.auto_read_pending = None;
                     self.selection_id = self.selection_id.saturating_add(1);
                 }
@@ -6346,20 +6411,68 @@ impl Workspace {
             && self.selected["isRead"] != true
             && !self.selected_id.is_empty()
         {
-            let queued = ui.invoke_queue_read(
-                self.current().id.as_str().into(),
-                self.selected_id.as_str().into(),
-            );
-            if queued {
-                self.auto_read_pending = Some((
-                    self.current().id.clone(),
-                    self.selected_id.clone(),
-                    self.view_version,
-                    self.page,
-                ));
+            self.cancel_read();
+            if ui.get_read_on_change() || ui.get_read_seconds() > 0 {
+                self.waiting_read = Some((self.current().id.clone(), self.selected_id.clone()));
+                if !ui.get_read_on_change() {
+                    let weak = ui.as_weak();
+                    self.read_timer.start(
+                        slint::TimerMode::SingleShot,
+                        std::time::Duration::from_secs(ui.get_read_seconds() as u64),
+                        move || {
+                            if let Some(ui) = weak.upgrade() {
+                                ui.invoke_read_due();
+                            }
+                        },
+                    );
+                }
+            } else {
+                self.queue_open_read(ui);
             }
-            tracing::debug!(queued, "Queued read on open");
         }
+    }
+
+    pub fn cancel_read(&mut self) {
+        self.read_timer.stop();
+        self.waiting_read = None;
+    }
+
+    fn leave_message(&mut self, ui: &Desktop) {
+        if ui.get_read_on_change() {
+            self.read_due(ui);
+        } else {
+            self.cancel_read();
+        }
+    }
+
+    pub fn read_due(&mut self, ui: &Desktop) {
+        let Some((account, id)) = self.waiting_read.take() else {
+            return;
+        };
+        if ui.get_auto_read()
+            && self.section == "Mail"
+            && self.selected_id == id
+            && self.selected["isRead"] != true
+            && self.current().id == account
+        {
+            self.queue_open_read(ui);
+        }
+    }
+
+    fn queue_open_read(&mut self, ui: &Desktop) {
+        let queued = ui.invoke_queue_read(
+            self.current().id.as_str().into(),
+            self.selected_id.as_str().into(),
+        );
+        if queued {
+            self.auto_read_pending = Some((
+                self.current().id.clone(),
+                self.selected_id.clone(),
+                self.view_version,
+                self.page,
+            ));
+        }
+        tracing::debug!(queued, "Queued automatic read");
     }
     /// A failed menu lookup leaves the open item intact. A failed open clears it.
     pub fn detail_failed(&mut self, token: u64, ui: &Desktop) {
@@ -6373,6 +6486,7 @@ impl Workspace {
     /// Empties the reading pane: no item, text, conversation, files or
     /// actions on them.
     fn clear_detail(&mut self, ui: &Desktop) {
+        self.leave_message(ui);
         rules_view::show_rule_parts(ui, "", vec![], vec![]);
         self.auto_read_keep = None;
         self.auto_read_pending = None;
@@ -8331,6 +8445,7 @@ impl Workspace {
             return Ok(None);
         }
         if matches!(action, "Mark unread" | "Toggle read" | "Mark read") {
+            self.cancel_read();
             self.open_intent = None;
         }
         if action == "Create rule from this message" && self.section == "Mail" {
@@ -15162,6 +15277,7 @@ impl Workspace {
             return Ok(());
         };
         if id == self.selected_id {
+            self.cancel_read();
             self.focus_open = !self.focus_open;
             if self.focus_open {
                 self.read_open_message(ui);
@@ -15176,6 +15292,7 @@ impl Workspace {
             return Ok(());
         }
         // The message shown before stays open above or below.
+        self.leave_message(ui);
         self.thread_open.insert(self.selected_id.clone());
         self.thread_open.insert(id.clone());
         ui.set_flyout(ModelRc::default());
@@ -17753,6 +17870,7 @@ mod view_tests {
     mod finding;
     mod search_everywhere;
     mod list_parity;
+    mod reading;
     mod ribbon_tabs;
     mod nested_actions;
     mod meetings;
@@ -30043,9 +30161,7 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
             ComponentHandle,
             platform::{Key, Platform, WindowEvent, update_timers_and_animations},
         };
-        // A clock that moves only with the keys below. Settings scrolls smoothly to what has the
-        // focus. Keys a few milliseconds apart, which only a test presses, close a drop-down
-        // while it is still out of view, and Slint gives the focus back only to what is in view.
+        // Advance the test clock with each key so Settings can scroll toward the focus.
         struct Paced(std::rc::Rc<std::cell::Cell<std::time::Duration>>);
         impl slint::platform::Platform for Paced {
             fn create_window_adapter(&self) -> std::result::Result<std::rc::Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
@@ -30095,6 +30211,40 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
             let _ = ui.window().take_snapshot();
         };
 
+        // Walk one actual focus cycle, independent of the number of controls
+        // following Privacy. Activating every stop would open menus and change
+        // zoom, density and other preferences while trying to reach Privacy.
+        let visit_privacy = |ui: &Desktop| {
+            use i_slint_backend_testing::AccessibleRole;
+            use i_slint_core::{item_tree::ParentItemTraversalMode, window::WindowInner};
+
+            let window = WindowInner::from_pub(ui.window());
+            let mut visited = Vec::new();
+            loop {
+                press(ui, Key::Backtab.into());
+                let Some(item) = window.focus_item.borrow().upgrade() else {
+                    break;
+                };
+                if visited.contains(&item) {
+                    break;
+                }
+                visited.push(item.clone());
+                // The checkbox delegates focus to its inner FocusScope.
+                let checkbox = std::iter::successors(Some(item), |item| {
+                    item.parent_item(ParentItemTraversalMode::StopAtPopups)
+                })
+                .any(|item| {
+                    item.is_accessible() && item.accessible_role() == AccessibleRole::Checkbox
+                });
+                if checkbox {
+                    press(ui, Key::Return.into());
+                    if ask_toggled.get() && bimi_toggled.get() && doh_toggled.get() {
+                        break;
+                    }
+                }
+            }
+        };
+
         // 1. Negative control (Modal.open == false): Backtab from shortcuts reaches and activates
         //    all three Settings Privacy checkboxes (ask-keys, bimi-keys, bimi-doh-keys).
         v.command("Settings").unwrap();
@@ -30103,13 +30253,7 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
         assert!(v.ui.get_form().is_empty());
         update_timers_and_animations();
         let _ = v.ui.window().take_snapshot();
-        for _ in 0..60 {
-            press(&v.ui, Key::Backtab.into());
-            press(&v.ui, Key::Return.into());
-            if ask_toggled.get() && bimi_toggled.get() && doh_toggled.get() {
-                break;
-            }
-        }
+        visit_privacy(&v.ui);
         assert!(
             ask_toggled.get() && bimi_toggled.get() && doh_toggled.get(),
             "negative control failed: Settings checkboxes must be keyboard-reachable when no modal is open (ask={}, bimi={}, doh={})",
@@ -30175,13 +30319,7 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
         assert!(v.ui.get_form().is_empty());
         update_timers_and_animations();
         let _ = v.ui.window().take_snapshot();
-        for _ in 0..60 {
-            press(&v.ui, Key::Backtab.into());
-            press(&v.ui, Key::Return.into());
-            if ask_toggled.get() && bimi_toggled.get() && doh_toggled.get() {
-                break;
-            }
-        }
+        visit_privacy(&v.ui);
         assert!(
             ask_toggled.get() && bimi_toggled.get() && doh_toggled.get(),
             "closing Aliases must restore Settings checkbox keyboard focus (ask={}, bimi={}, doh={})",

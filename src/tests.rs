@@ -19347,6 +19347,11 @@ fn about_bareed_shows_about_slint_and_opens_the_open_source_licences() {
     assert_eq!(about.len(), 1, "Settings shows AboutSlint once");
     let size = about[0].size();
     assert!(size.width >= 200. && size.height >= 60., "AboutSlint is laid out: {size:?}");
+    let top = about[0].absolute_position().y;
+    assert!(
+        top >= 0. && top + size.height <= 900.,
+        "AboutSlint is visible after scrolling"
+    );
     let badge = one("#MadeWithSlint");
     let title = one("About Bareed");
     assert!(badge.absolute_position().y > title.absolute_position().y, "the badge is in About Bareed");
