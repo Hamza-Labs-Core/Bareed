@@ -1444,6 +1444,20 @@ export component Desktop inherits Window {
     in property <bool> writing-own-window;
     callback change-writing(string, string);
     in-out property <bool> auto-read: true;
+    in-out property <bool> alert-enabled;
+    in-out property <bool> alert-focused;
+    in-out property <bool> alert-favorites;
+    in-out property <bool> alert-folder-on;
+    in-out property <bool> alert-quiet;
+    in-out property <string> alert-folder;
+    in-out property <string> alert-folder-id;
+    in-out property <string> alert-addresses;
+    in-out property <string> alert-sound;
+    in-out property <string> reminder-sound;
+    in-out property <string> alert-start;
+    in-out property <string> alert-end;
+    in-out property <string> alert-status;
+    callback change-alert(string);
     callback toggle-auto-read(bool);
     callback dialog-drag(bool);
     in property <int> dialog-generation;
@@ -1543,6 +1557,7 @@ export component Desktop inherits Window {
     in-out property <int> reader-rate;
     callback reader-action(string, int, int);
     pure callback reader-words(string, int) -> string;
+    pure callback reader-hard-lines(string) -> int;
     changed reader-open => { if (!root.reader-open && !root.modal-open) { root.keys-back(); } }
     in property <bool> mail-chosen;
     in property <bool> mail-active;
@@ -6574,6 +6589,48 @@ export component Desktop inherits Window {
                             }
                         }
                         Rectangle{height:1px;background:Colors.edge;}
+                        Section { title: @tr("Mail alerts"); note: root.account-name;
+                            FlexboxLayout { flex-direction: Dir.row; alignment: start; spacing: 6px; height: 34px;
+                                Action { text: @tr("Mailbox alerts"); checkable: true; checked: root.alert-enabled; primary: root.alert-enabled; trigger => { root.change-alert("enabled"); } }
+                                Action { text: @tr("Focused only"); checkable: true; checked: root.alert-focused; primary: root.alert-focused; trigger => { root.change-alert("focused"); } }
+                                Action { text: @tr("Favorite senders only"); checkable: true; checked: root.alert-favorites; primary: root.alert-favorites; trigger => { root.change-alert("favorites"); } }
+                            }
+                            FlexboxLayout { flex-direction: Dir.row; alignment: start; spacing: 6px; height: 34px;
+                                Action { text: root.alert-folder; description: @tr("Next folder"); trigger => { root.change-alert("folder"); } }
+                                Action { text: @tr("Alert for this folder"); checkable: true; checked: root.alert-folder-on; primary: root.alert-folder-on; trigger => { root.change-alert("toggle"); } }
+                            }
+                            FlexboxLayout { flex-direction: Dir.row; alignment: start; spacing: 6px; height: 34px;
+                                LineEdit { text <=> root.alert-addresses; accessible-label: @tr("Favorite sender addresses"); placeholder-text: @tr("Favorite addresses separated by commas"); horizontal-stretch: 1; }
+                                Action { text: @tr("Save senders");  trigger => { root.change-alert("addresses"); } }
+                            }
+                            FlexboxLayout { flex-direction: Dir.row; alignment: start; spacing: 6px; height: 34px;
+                                Label { text: @tr("Mail sound"); color: Colors.body; }
+                                Action { text: root.alert-sound; description: @tr("Mail sound"); trigger => { root.change-alert("mail"); } }
+                                Action { text: @tr("Preview"); description: @tr("Mail sound"); trigger => { root.change-alert("preview-mail"); } }
+                            }
+                        }
+                        Section { title: @tr("All mailboxes and reminders"); note: root.alert-status;
+                            FlexboxLayout { flex-direction: Dir.row; alignment: start; spacing: 6px; height: 34px;
+                                Label { text: @tr("Reminder sound"); color: Colors.body; }
+                                Action { text: root.reminder-sound; description: @tr("Reminder sound"); trigger => { root.change-alert("reminder"); } }
+                                Action { text: @tr("Preview"); description: @tr("Reminder sound"); trigger => { root.change-alert("preview-reminder"); } }
+                            }
+                            FlexboxLayout { flex-direction: Dir.row; alignment: start; spacing: 6px; height: 34px;
+                                Label { text: @tr("Quiet hours (0–23)"); color: Colors.body; }
+                                LineEdit { width: 56px; text <=> root.alert-start; accessible-label: @tr("Start hour"); }
+                                LineEdit { width: 56px; text <=> root.alert-end; accessible-label: @tr("End hour"); }
+                                Action { text: @tr("Set hours"); checkable: true; checked: root.alert-quiet; primary: root.alert-quiet; trigger => { root.change-alert("quiet"); } }
+                                Action { text: @tr("Off"); description: @tr("Quiet hours"); trigger => { root.change-alert("off"); } }
+                            }
+                            FlexboxLayout { flex-direction: Dir.row; alignment: start; spacing: 6px; height: 34px;
+                                Label { text: @tr("Pause alerts"); color: Colors.body; }
+                                Action { text: @tr("15 minutes");  trigger => { root.change-alert("15"); } }
+                                Action { text: @tr("1 hour");  trigger => { root.change-alert("60"); } }
+                                Action { text: @tr("4 hours");  trigger => { root.change-alert("240"); } }
+                                Action { text: @tr("Resume");  trigger => { root.change-alert("resume"); } }
+                            }
+                        }
+                        Rectangle{height:1px;background:Colors.edge;}
                         Section { title:@tr("Reading pane"); note:@tr("Automatically mark messages as read when opened");
                             FlexboxLayout { flex-direction: Dir.row; alignment: start; spacing: 6px; height: 32px;
                                 Action { text:@tr("Off"); primary:!root.auto-read; checkable:true; checked:!root.auto-read;
@@ -8936,7 +8993,10 @@ export component Desktop inherits Window {
         property <bool> selecting: !self.spaced && !(self.translated && self.replace-text);
         property <bool> selected: self.selecting && original.anchor-position-byte-offset != original.cursor-position-byte-offset;
         property <length> step: max(1px, sample.preferred-height);
-        property <int> last-line: max(0, round(spaced-text.preferred-height / self.step) - self.ruler);
+        // The shaped height can add soft wraps, but must never lose explicit breaks
+        // while the renderer measures the newly visible text.
+        property <int> line-count: max(root.reader-hard-lines(self.shown), round(spaced-text.preferred-height / self.step));
+        property <int> last-line: max(0, self.line-count - self.ruler);
         function act(id: string) {
             root.reader-action(id, assist.selecting ? original.anchor-position-byte-offset : 0,
                 assist.selecting ? original.cursor-position-byte-offset : 0);
@@ -9018,7 +9078,13 @@ export component Desktop inherits Window {
                             Action { modal: true; text: @tr("Line spacing") + " " + assist.leading; trigger => { assist.leading = mod(assist.leading + 1, 3); } }
                             Action { modal: true; text: @tr("Word spacing") + " " + assist.words; trigger => { assist.words = mod(assist.words + 1, 3); } }
                             Action { modal: true; text: @tr("Line focus") + " " + assist.ruler; hint: @tr("Move with Up and Down");
-                                trigger => { assist.ruler = assist.ruler == 5 ? 0 : assist.ruler == 0 ? 1 : assist.ruler + 2; assist.move-line(0); if (assist.ruler > 0) { assist.focus(); } else { original.focus(); } } }
+                                trigger => {
+                                    assist.ruler = assist.ruler == 5 ? 0 : assist.ruler == 0 ? 1 : assist.ruler + 2;
+                                    assist.move-line(0);
+                                    // Keep a child focused so the reading scope captures the arrow keys.
+                                    if (!assist.selecting) { self.focus(); } else { original.focus(); }
+                                }
+                            }
                             if assist.ruler > 0: Label { text: @tr("Line") + " " + (assist.line + 1); accessible-role: text; accessible-label: self.text; accessible-live-region: polite; }
                         }
                         FlexboxLayout { flex-direction: Dir.row; vertical-stretch: 1; spacing: 12px;

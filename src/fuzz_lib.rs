@@ -4,6 +4,7 @@
 #![cfg(feature = "fuzz-lib")]
 #![allow(dead_code, unused_imports)]
 
+mod alerts;
 mod attachments;
 mod autoreply;
 mod avatar;

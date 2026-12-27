@@ -142,6 +142,7 @@ impl Player {
 }
 
 pub(super) fn wire(ui: &Desktop) {
+    ui.on_reader_hard_lines(|text| text.split('\n').count() as i32);
     ui.on_reader_words(|text, spacing| match spacing {
         1 => text.replace(' ', "  ").into(),
         2 => text.replace(' ', "   ").into(),
@@ -328,6 +329,7 @@ mod tests {
             let ui = Desktop::new().unwrap();
             i18n::apply_ui_lang(&ui);
             super::super::wire(&ui);
+            ui.set_profile_loaded(true);
             ui.set_mode("Mail".into());
             ui.set_has_account(true);
             ui.set_subject("Mixed".into());
@@ -369,20 +371,43 @@ mod tests {
             click("Show original");
             assert_eq!(ui.invoke_reader_words("One two".into(), 2), "One   two");
 
-            for count in [0, 1, 3, 5] {
-                if count == 1 {
+            // As in the reading-pane tests, settle deferred layout and focus changes
+            // before moving the ruler, including after replacing the original text.
+            let settle = || {
+                for _ in 0..3 {
                     slint::platform::update_timers_and_animations();
-                    let _ = ui.window().take_snapshot().unwrap();
-                    press(Key::DownArrow);
-                    assert_eq!(ui.get_reader_line(), 1);
-                    press(Key::UpArrow);
-                    assert_eq!(ui.get_reader_line(), 0);
+                    ui.window().take_snapshot().unwrap();
                 }
+            };
+            settle();
+            for (count, next) in [(0, 1), (1, 3), (3, 5), (5, 0)] {
                 let label = format!("{} {count}", tr("Line focus"));
                 ElementHandle::find_by_accessible_label(&ui, &label)
                     .next()
                     .unwrap()
                     .invoke_accessible_default_action();
+                settle();
+                let expected = format!("{} {next}", tr("Line focus"));
+                assert!(
+                    ElementHandle::find_by_accessible_label(&ui, &expected)
+                        .next()
+                        .is_some(),
+                    "{lang:?}: expected {expected}"
+                );
+                if next > 0 {
+                    press(Key::DownArrow);
+                    assert_eq!(
+                        ui.get_reader_line(),
+                        1,
+                        "{lang:?}: Down with {next} focused lines"
+                    );
+                    press(Key::UpArrow);
+                    assert_eq!(
+                        ui.get_reader_line(),
+                        0,
+                        "{lang:?}: Up with {next} focused lines"
+                    );
+                }
             }
             ui.invoke_reader_action("search".into(), 0, body.len() as i32);
             assert!(calls.borrow().is_empty());
