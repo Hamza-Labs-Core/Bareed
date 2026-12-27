@@ -3280,7 +3280,7 @@ pub fn resolve_domain_controlled(
         trace_log("cache-hit", &target.cache_key);
         return cached;
     }
-    if !allow_network || cancelled() {
+    if !allow_network || !crate::connectivity::POLICY.optional_downloads() || cancelled() {
         return transient_result(now_secs);
     }
 

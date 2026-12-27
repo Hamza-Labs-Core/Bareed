@@ -10256,6 +10256,44 @@ impl Store {
         Ok(())
     }
 
+    pub fn connection_policy(&self) -> Result<u8> {
+        Ok(
+            match self.db.get(key(&["settings", "connection"]))?.as_deref() {
+                Some([v]) if matches!(v >> 2, 0 | 1 | 3 | 12) => *v,
+                _ => 0,
+            },
+        )
+    }
+
+    pub fn set_connection_policy(&self, value: u8) -> Result<()> {
+        self.db.put(key(&["settings", "connection"]), [value])?;
+        Ok(())
+    }
+
+    // A wider window must revisit messages skipped under an earlier cursor.
+    pub fn prepare_history(&self, account: &str, months: u8) -> Result<()> {
+        let k = key(&["history-months", account]);
+        let previous = self
+            .db
+            .get(&k)?
+            .and_then(|v| v.first().copied())
+            .unwrap_or(0);
+        if previous != months {
+            if previous != 0 && (months == 0 || months > previous) {
+                let (cursors, generations) = self.cursors_with_scan_gens(account)?;
+                if let Some(map) = cursors.as_object() {
+                    for folder in map.keys() {
+                        let generation = generations.get(folder).copied().unwrap_or_default();
+                        self.set_scan_if_gen(account, folder, &Value::Null, generation)?;
+                        self.set_cursor(account, folder, &Value::Null)?;
+                    }
+                }
+            }
+            self.db.put(k, [months])?;
+        }
+        Ok(())
+    }
+
     pub fn sync_minutes(&self)->Result<i32>{
         Ok(match self.db.get(key(&["settings","sync-minutes"]))?.as_deref() {
             Some([v @ (0|1|5|15)])=>*v as i32,_=>1,

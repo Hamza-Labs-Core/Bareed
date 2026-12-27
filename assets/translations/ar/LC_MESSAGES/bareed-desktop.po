@@ -9455,3 +9455,57 @@ msgstr "أدخل اسمًا غير مستخدم للقائمة."
 
 msgid "List saved"
 msgstr "تم حفظ القائمة"
+
+msgid "Working offline"
+msgstr "العمل دون اتصال"
+
+msgid "Offline"
+msgstr "غير متصل"
+
+msgid "Offline. Choose Reconnect to retry sync."
+msgstr "لا يوجد اتصال. اختر إعادة الاتصال لإعادة محاولة المزامنة."
+
+msgid "Listed files are available offline."
+msgstr "الملفات المدرجة متاحة دون اتصال."
+
+msgid "Invalid connection settings"
+msgstr "إعدادات الاتصال غير صالحة"
+
+msgid "Reconnecting…"
+msgstr "جارٍ إعادة الاتصال…"
+
+msgid "These files need a connection. Download them to keep them offline."
+msgstr "تحتاج هذه الملفات إلى اتصال. نزّلها للاحتفاظ بها دون اتصال."
+
+msgid "Keep offline"
+msgstr "الاحتفاظ دون اتصال"
+
+msgid "Offline access"
+msgstr "الوصول دون اتصال"
+
+msgid "Reduce data use by skipping pictures, contact photos and extra file information."
+msgstr "قلّل استخدام البيانات بتخطي الصور وصور جهات الاتصال ومعلومات الملفات الإضافية."
+
+msgid "Work offline"
+msgstr "العمل دون اتصال"
+
+msgid "Reduce data use"
+msgstr "تقليل استخدام البيانات"
+
+msgid "Mail history"
+msgstr "سجل البريد"
+
+msgid "Choose how much mail to cache on the next sync. Already cached mail stays on this computer."
+msgstr "اختر مدة البريد المراد حفظه عند المزامنة التالية. يبقى البريد المحفوظ سابقًا على هذا الكمبيوتر."
+
+msgid "1 month"
+msgstr "شهر واحد"
+
+msgid "3 months"
+msgstr "٣ أشهر"
+
+msgid "12 months"
+msgstr "١٢ شهرًا"
+
+msgid "How often Bareed checks your mailboxes for new mail in the background. Refresh syncs right away when online."
+msgstr "وتيرة تحقق بريد من وصول رسائل جديدة في الخلفية. يبدأ التحديث المزامنة فورًا عند الاتصال."
