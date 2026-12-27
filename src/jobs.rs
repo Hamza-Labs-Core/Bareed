@@ -6566,6 +6566,15 @@ pub(crate) fn run_with_clock(
             return Ok(meeting);
         }
         "item" | "remove-item" => {
+            let task_id = if op == "item" { val(b, "/id") } else { id.clone() };
+            let source = task_id.strip_prefix(crate::store::tasks::FLAG).filter(|_| kind == "tasks");
+            let previous_task = if kind != "tasks" || task_id.is_empty() {
+                Value::Null
+            } else if source.is_some() {
+                s.flag_task(account, &task_id)?
+            } else {
+                s.record_if_present(account, "tasks", &task_id)?.unwrap_or_default()
+            };
             let mut v = b.clone();
             let existing_event_id = if kind == "calendar" {
                 if op == "item" { val(b, "/id") } else { id.clone() }
@@ -6579,7 +6588,7 @@ pub(crate) fn run_with_clock(
             };
             // Check after taking the event lock. A second cancellation must
             // not send another notice after the first removed the record.
-            let previous = if !existing_event_id.is_empty() {
+            let previous_event = if !existing_event_id.is_empty() {
                 // A first local exception and a Graph master have no calendarView row.
                 // Check their owning series under the same read-only rules.
                 let old = if op == "item"
@@ -6646,7 +6655,7 @@ pub(crate) fn run_with_clock(
                     }
                     picked
                 } else {
-                    val(&previous, "/calendarId")
+                    val(&previous_event, "/calendarId")
                 }
             } else {
                 String::new()
@@ -6660,10 +6669,7 @@ pub(crate) fn run_with_clock(
                         if b["keepDue"] == true {
                             // Completing a task keeps its due date exactly as stored,
                             // time and time zone included.
-                            let old = match b["id"].as_str() {
-                                Some(id) => s.record(account, "tasks", id)?,
-                                None => Value::Null,
-                            };
+                            let old = &previous_task;
                             if old["dueDateTime"].is_object() {
                                 value["dueDateTime"] = old["dueDateTime"].clone();
                             }
@@ -6674,6 +6680,64 @@ pub(crate) fn run_with_clock(
                         } else if b["id"].is_string() {
                             // An edit is a PATCH: leaving the field out would keep the old date.
                             value["dueDateTime"] = Value::Null;
+                        }
+                        if b["details"].is_object() {
+                            for k in [
+                                "body",
+                                "categories",
+                                "importance",
+                                "reminderDateTime",
+                                "isReminderOn",
+                                "steps",
+                                "myDay",
+                                "repeat",
+                                "listName",
+                            ] {
+                                if let Some(field) = b["details"].get(k) {
+                                    value[k] = field.clone();
+                                }
+                            }
+                            if crate::store::tasks::date(&previous_task) == due && previous_task["dueDateTime"].is_object() {
+                                value["dueDateTime"] = previous_task["dueDateTime"].clone();
+                            }
+                        }
+                        if b["snooze"] == true {
+                            value["isReminderOn"] = json!(true);
+                            value["reminderDateTime"] = json!({"dateTime":(now+chrono::Duration::minutes(10)).format("%Y-%m-%dT%H:%M:%S").to_string(),"timeZone":"UTC"});
+                        }
+                        if !outlook || source.is_some() {
+                            if let Some(fields) = previous_task.as_object() {
+                                for (key, x) in fields {
+                                    if value.get(key).is_none() {
+                                        value[key] = x.clone();
+                                    }
+                                }
+                            }
+                            if value["status"] == "completed" && previous_task["status"] != "completed" {
+                                crate::store::tasks::advance(&mut value)?;
+                            }
+                        } else {
+                            if b["details"].is_object() {
+                                if !task_id.is_empty() && val(b, "/details/listName") != val(&previous_task, "/listName") {
+                                    return Err(crate::i18n::tr("Choose a Microsoft list when creating a task.").into());
+                                }
+                                let repeat = val(b, "/details/repeat");
+                                if repeat == "Daily" || repeat == "Weekly" {
+                                    let day = NaiveDate::parse_from_str(&due, "%Y-%m-%d")?;
+                                    let mut pattern = json!({"type":repeat.to_lowercase(),"interval":1});
+                                    if repeat == "Weekly" {
+                                        pattern["daysOfWeek"] = json!([day.format("%A").to_string().to_lowercase()]);
+                                        pattern["firstDayOfWeek"] = json!("sunday");
+                                    }
+                                    value["recurrence"] = json!({"pattern":pattern,"range":{"type":"noEnd","startDate":due}});
+                                } else if previous_task["repeat"] == "Weekly" || previous_task["repeat"] == "Daily" {
+                                    value["recurrence"] = Value::Null;
+                                }
+                            }
+                            crate::store::tasks::restore_local(
+                                &mut value,
+                                if b["details"].is_object() { &b["details"] } else { &previous_task },
+                            );
                         }
                         value
                     }
@@ -6688,7 +6752,7 @@ pub(crate) fn run_with_clock(
                         for path in ["/title", "/start", "/end"] {
                             required(b, path)?;
                         }
-                        let mut value = crate::calendar::editor::patch(b, &previous, outlook)?;
+                        let mut value = crate::calendar::editor::patch(b, &previous_event, outlook)?;
                         if b["teams"] == true {
                             if !outlook
                                 || !val(b, "/id").is_empty()
@@ -6713,13 +6777,40 @@ pub(crate) fn run_with_clock(
                     v["id"] = b["id"].clone();
                 }
             }
+            if let Some(mail) = source {
+                let date = crate::store::tasks::date(&v);
+                let command = if op == "remove-item" {
+                    "Clear flag"
+                } else if v["status"] == "completed" {
+                    "Mark complete"
+                } else if date.is_empty() {
+                    crate::i18n::tr("Flag no date")
+                } else {
+                    "Flag custom"
+                };
+                let change = crate::workspace::follow_up(
+                    command,
+                    chrono::Local::now().date_naive(),
+                    NaiveDate::parse_from_str(&date, "%Y-%m-%d").ok(),
+                )?;
+                if op == "item" && v["status"] != "completed" {
+                    s.save_item(account, "flag-details", v)?;
+                } else if s.record_if_present(account, "flag-details", &task_id)?.is_some() {
+                    s.remove(account, "flag-details", &task_id)?;
+                }
+                if command != "Flag custom" || date != crate::store::tasks::date(&previous_task) {
+                    s.user_mail_action(account, mail, &change)?;
+                }
+                tracing::debug!("flag task updated");
+                return Ok(json!({"ok":true}));
+            }
             let caldav_event = kind == "calendar" && !outlook && calendar.starts_with("dav:");
             if caldav_event {
                 let settings = s.dav_settings(account)?.ok_or(crate::i18n::tr("Connect CalDAV first."))?;
                 let list = s.calendars(account)?;
                 let source = list.iter().find(|c| c["id"] == calendar && c["canEdit"] == true)
                     .ok_or(crate::i18n::tr("This calendar cannot be changed."))?;
-                caldav::write(&settings, source, &previous, &mut v, op == "remove-item")?;
+                caldav::write(&settings, source, &previous_event, &mut v, op == "remove-item")?;
             }
             let contact_id = if op == "item" { val(&v, "/id") } else { id.clone() };
             let carddav_contact = kind == "people" && provider.as_ref().is_some_and(crate::contacts::dav)
@@ -6732,11 +6823,11 @@ pub(crate) fn run_with_clock(
                 if !calendar.is_empty() {
                     request["calendar"] = json!(calendar);
                 }
-                if kind == "calendar" && !previous.is_null() {
-                    if b.get("etag").is_some() && crate::calendar::revision(&previous).is_null() {
+                if kind == "calendar" && !previous_event.is_null() {
+                    if b.get("etag").is_some() && crate::calendar::revision(&previous_event).is_null() {
                         return Err(crate::i18n::tr("This event changed remotely. Refresh and reopen it before editing.").into());
                     }
-                    request["etag"] = crate::calendar::revision(&previous);
+                    request["etag"] = crate::calendar::revision(&previous_event);
                 }
                 if carddav_contact && !contact_id.is_empty() {
                     let saved = s.record(account, "people", &contact_id)?;
@@ -6754,7 +6845,23 @@ pub(crate) fn run_with_clock(
                         }
                     }
                 }
-                v = call(s, c, request)?;
+                if kind == "tasks" {
+                    request["listId"] = previous_task["listId"].clone();
+                    request["listName"] = previous_task["listName"].clone();
+                    if task_id.is_empty() {
+                        request["listName"] = v["listName"].clone();
+                    }
+                    if let Some(body) = request["body"].as_object_mut() {
+                        for k in crate::store::tasks::EXTRA.into_iter().chain(["listName"]) {
+                            body.remove(k);
+                        }
+                    }
+                }
+                let mut result = call(s, c, request)?;
+                if kind == "tasks" && op == "item" {
+                    crate::store::tasks::restore_local(&mut result, &v);
+                }
+                v = result;
                 if kind == "calendar" && op == "item" && b["recurrence"].is_object() {
                     // Graph owns the expansion. Caching its master alongside calendarView
                     // would resurrect cancellations and synthesize uneditable IDs.
@@ -6776,7 +6883,7 @@ pub(crate) fn run_with_clock(
             // A partial PATCH response (including an empty 204) must not
             // discard fields we deliberately left off the wire.
             if outlook && kind == "calendar" && op == "item" && !existing_event_id.is_empty() {
-                let mut old = previous;
+                let mut old = previous_event;
                 if let (Some(record), Some(changes)) = (old.as_object_mut(), v.as_object()) {
                     record.extend(changes.clone());
                     v = old;

@@ -95,8 +95,10 @@ fn build_tray(weak: slint::Weak<Desktop>) -> Result<TrayHandles> {
         let close = event.id == quit;
         let _ = weak.upgrade_in_event_loop(move |ui| {
             if close {
-                chrome(&ui, "close");
+                ui.invoke_ask_to_quit();
             } else {
+                ui.set_in_tray(false);
+                ui.window().with_winit_window(|w| w.set_visible(true));
                 ui.window().set_minimized(false);
                 ui.window().with_winit_window(|w| w.focus_window());
             }
@@ -154,6 +156,8 @@ fn poll_theme(ui: &Desktop) {
     }
 }
 
+pub static TRAY_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn install(ui: &Desktop) -> Timer {
     let weak = ui.as_weak();
     #[cfg(target_os = "linux")]
@@ -162,6 +166,14 @@ pub fn install(ui: &Desktop) -> Timer {
         std::thread::spawn(move || {
             if gtk::init().is_ok() {
                 let mut tray = build_tray(handle).ok();
+                // AppIndicator creation can succeed on a desktop with no tray host.
+                let _watch = tray.as_ref().map(|_| gtk::gio::bus_watch_name(
+                    gtk::gio::BusType::Session,
+                    "org.kde.StatusNotifierWatcher",
+                    gtk::gio::BusNameWatcherFlags::NONE,
+                    |_, _, _| TRAY_READY.store(true, std::sync::atomic::Ordering::Release),
+                    |_, _| TRAY_READY.store(false, std::sync::atomic::Ordering::Release),
+                ));
                 let _lang_poll = gtk::glib::timeout_add_local(Duration::from_millis(750), move || {
                     if let Some(t) = tray.as_mut() {
                         t.sync_lang();
@@ -170,6 +182,7 @@ pub fn install(ui: &Desktop) -> Timer {
                 });
                 GTK_RUNNING.store(true, std::sync::atomic::Ordering::Release);
                 gtk::main();
+                TRAY_READY.store(false, std::sync::atomic::Ordering::Release);
                 GTK_RUNNING.store(false, std::sync::atomic::Ordering::Release);
             }
         });
@@ -183,6 +196,10 @@ pub fn install(ui: &Desktop) -> Timer {
         {
             if tray.is_none() {
                 tray = Some(build_tray(ui.as_weak()).ok());
+                TRAY_READY.store(
+                    matches!(tray, Some(Some(_))),
+                    std::sync::atomic::Ordering::Release,
+                );
             }
             if let Some(Some(t)) = tray.as_mut() {
                 t.sync_lang();
