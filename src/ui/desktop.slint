@@ -426,17 +426,63 @@ export struct AuthorshipNote { kind: string, relay: string, domain: string }
 export struct HeldInviteItem { id: string, subject: string, when: string, organizer: string, location: string }
 export struct LookalikeNote { kind: string, target: string }
 
+export component MessageReader inherits Window {
+    in property <string> subject;
+    in property <string> sender;
+    in property <string> body;
+    in property <bool> rtl;
+    in property <bool> focused-reading;
+    property <int> reading-size: root.focused-reading ? 21 : 16;
+    title: root.focused-reading ? @tr("Focused reading") : root.subject;
+    preferred-width: 780px; preferred-height: 620px;
+    background: Colors.paper;
+    forward-focus: content;
+    VerticalLayout {
+        padding: root.focused-reading ? 42px : 18px;
+        spacing: 12px;
+        if !root.focused-reading: Text {
+            text: root.subject; wrap: word-wrap; color: Colors.ink; font-size: 20px;
+            horizontal-alignment: root.rtl ? right : left;
+        }
+        if !root.focused-reading: Label { text: root.sender; horizontal-alignment: root.rtl ? right : left; }
+        content := TextEdit {
+            text: root.body; read-only: true; font-size: root.reading-size * 1px; wrap: word-wrap;
+            accessible-label: @tr("Message text");
+        }
+        FlexboxLayout {
+            flex-direction: root.rtl ? row-reverse : row; spacing: 8px;
+            Action { text: @tr("Smaller text"); enabled: root.reading-size > 12; trigger => { root.reading-size -= 1; } }
+            Action { text: @tr("Larger text"); enabled: root.reading-size < 40; trigger => { root.reading-size += 1; } }
+        }
+    }
+}
+
 component ThreadCard inherits Rectangle {
     in property <ThreadItem> item;
+    in property <int> card-index;
     in property <bool> rtl;
     in property <int> zoom: 100;
     callback pick;
+    callback context(length, length);
     border-radius:6px; border-width:1px; border-color:Colors.edge;
     background: th.has-hover ? Colors.hover : Colors.list;
     accessible-role:button; accessible-label:item.sender + ", " + item.info;
     accessible-action-default => { root.pick(); }
-    th := TouchArea { mouse-cursor:pointer; clicked => { root.pick(); } }
+    th := TouchArea {
+        mouse-cursor:pointer; clicked => { root.pick(); }
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
+                root.context(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            }
+        }
+    }
     HorizontalLayout { padding:10px; spacing:10px;
+        if root.rtl: IconAction {
+            command: "More"; hint: @tr("Message actions"); width: 30px; height: 30px;
+            focus-id: "card-" + root.card-index;
+            accessible-label: @tr("Message actions for {}", root.item.sender);
+            trigger => { root.context(self.absolute-position.x, self.absolute-position.y + self.height); }
+        }
         if !root.rtl: Avatar {
             size: 28px;
             photo: item.avatar-photo;
@@ -454,6 +500,12 @@ component ThreadCard inherits Rectangle {
             }
             if !item.open: Label { text:item.preview; font-size:12px; color:Colors.muted; height:18px; }
             if item.open: Text { text:item.text; color:Colors.body; font-size:13px * root.zoom / 100; wrap:word-wrap; horizontal-alignment:Dir.start; }
+        }
+        if !root.rtl: IconAction {
+            command: "More"; hint: @tr("Message actions"); width: 30px; height: 30px;
+            focus-id: "card-" + root.card-index;
+            accessible-label: @tr("Message actions for {}", root.item.sender);
+            trigger => { root.context(self.absolute-position.x, self.absolute-position.y + self.height); }
         }
         if root.rtl: Avatar {
             size: 28px;
@@ -1465,6 +1517,42 @@ export component Desktop inherits Window {
     in-out property <[string]> mail-menu;
     out property <int> row-menu-index: -1;
     callback row-context(int) -> [string];
+    callback card-context(int) -> [string];
+    callback message-children(string) -> [string];
+    in property <[string]> message-recents;
+    in-out property <bool> export-source;
+    property <[string]> parent-menu;
+    property <int> parent-at;
+    property <string> branch;
+    function show-card-menu(i: int, px: length, py: length) {
+        if (root.mode != "Mail" || root.modal-open) { return; }
+        root.mail-menu-show(root.card-context(i), root.rtl ? px - 310px : px, py, true);
+        if (root.mail-menu.length > 0) { root.row-menu-index = i; }
+    }
+    pure function is-branch(item: string) -> bool {
+        return item == ">file" || item == ">flag" || item == ">rules" || item == ">later"
+            || item == ">find" || item == ">read" || item == ">sender" || item == ">focus";
+    }
+    function menu-direction(key: string) -> bool {
+        if (root.row-menu-index < 0) { return false; }
+        if (root.branch != "" && (key == Key.Escape || key == (root.rtl ? Key.RightArrow : Key.LeftArrow))) {
+            root.menu-back();
+            return true;
+        }
+        if (key == (root.rtl ? Key.LeftArrow : Key.RightArrow) && root.mail-menu-at >= 0
+            && root.mail-menu-at < root.mail-menu.length && root.is-branch(root.mail-menu[root.mail-menu-at])) {
+            root.mail-menu-take(root.mail-menu-at);
+            return true;
+        }
+        return false;
+    }
+    function menu-back() {
+        if (root.branch == "") { root.mail-menu-close(); return; }
+        root.branch = "";
+        root.mail-menu = root.parent-menu;
+        root.mail-menu-at = root.parent-at;
+        root.parent-menu = [];
+    }
     callback row-command(int, string);
     callback row-quick-action(int, string);
     callback set-mail-zoom(int);
@@ -1481,10 +1569,27 @@ export component Desktop inherits Window {
     function show-row-menu(i: int, px: length, py: length) {
         if ((root.mode != "Mail" && root.mode != "Rules") || root.modal-open) { return; }
         if (!root.keys-in-draft) { shortcuts.focus(); }
-        root.mail-menu-show(root.row-context(i), root.rtl ? px - 250px : px, py, true);
+        root.mail-menu-show(root.row-context(i), root.rtl ? px - (root.mode == "Mail" ? 310px : 250px) : px, py, true);
         if (root.mail-menu.length > 0) { root.row-menu-index = i; }
     }
     public pure function row-caption(item: string) -> string {
+        if (item == ">file") { return @tr("Filing"); }
+        if (item == ">flag") { return @tr("Follow up"); }
+        if (item == ">rules") { return @tr("Rules"); }
+        if (item == ">later") { return @tr("Snooze"); }
+        if (item == ">find") { return @tr("Related mail"); }
+        if (item == ">sender") { return @tr("Junk and sender actions"); }
+        if (item == ">focus") { return @tr("Focused Inbox"); }
+        if (item == ">read") { return @tr("Reading and export"); }
+        if (item == "<back") { return @tr("Back"); }
+        if (item == "Recent 0") { return @tr("Recent: {}", root.message-recents[0]); }
+        if (item == "Recent 1") { return @tr("Recent: {}", root.message-recents[1]); }
+        if (item == "Recent 2") { return @tr("Recent: {}", root.message-recents[2]); }
+        if (item == "Reading window") { return @tr("Open in a window"); }
+        if (item == "Focused reading") { return @tr("Focused reading"); }
+        if (item == "Export message") { return @tr("Save as .eml"); }
+        if (item == "Never block sender") { return @tr("Always trust this sender"); }
+        if (item == "Snooze" && root.branch == ">later") { return @tr("Custom..."); }
         if (item == "Mark read") { return @tr("row" => "Mark as read"); }
         if (item == "Mark unread") { return @tr("row" => "Mark as unread"); }
         if (item == "Flag") { return @tr("row" => "Flag"); }
@@ -1497,6 +1602,7 @@ export component Desktop inherits Window {
         if (item == "Find related") { return @tr("Find related messages"); }
         if (item == "Snooze") { return @tr("Snooze"); }
         if (item == "Unsnooze") { return @tr("Unsnooze"); }
+        if (item == "Junk" && root.branch == ">sender") { return @tr("Report junk"); }
         if (item == "Junk") { return @tr("row" => "Junk"); }
         if (item == "Copy to Bareed rules") { return @tr("Copy to Bareed rules"); }
         if (item == "Copy all to Bareed rules") { return @tr("Copy all to Bareed rules"); }
@@ -1512,6 +1618,12 @@ export component Desktop inherits Window {
         return 5;
     }
     pure function row-menu-icon(item: string) -> image {
+        if (item == ">flag" || root.branch == ">flag") { return Icons.flag; }
+        if (item == ">file" || item == ">focus" || item == "Recent 0" || item == "Recent 1" || item == "Recent 2") { return Icons.move; }
+        if (item == ">rules") { return Icons.rules; }
+        if (item == ">find") { return Icons.threads; }
+        if (item == ">sender") { return Icons.block-sender; }
+        if (item == ">read") { return Icons.source; }
         if (item == "Flag" || item == "Unflag") { return Icons.flag; }
         if (item == "Copy to") { return Icons.copy; }
         if (item == "Create rule from this message") { return Icons.rules; }
@@ -1540,6 +1652,8 @@ export component Desktop inherits Window {
         root.flyout = [];
         root.cat-menu-open = false;
         root.row-menu-index = -1;
+        root.branch = "";
+        root.parent-menu = [];
         root.mail-menu-at = 0;
         root.mail-menu-x = x;
         root.mail-menu-y = y;
@@ -1592,7 +1706,19 @@ export component Desktop inherits Window {
     function mail-menu-take(at: int) {
         if (at < 0 || at >= root.mail-menu.length) { return; }
         if (root.row-menu-index >= 0) {
-            root.take-row-action(root.row-menu-index, root.mail-menu[at]);
+            let command = root.mail-menu[at];
+            if (command == "<back") { root.menu-back(); return; }
+            if (root.is-branch(command)) {
+                let submenu = root.message-children(command);
+                if (submenu.length == 0) { return; }
+                root.parent-menu = root.mail-menu;
+                root.parent-at = at;
+                root.branch = command;
+                root.mail-menu = submenu;
+                root.mail-menu-at = 0;
+                return;
+            }
+            root.take-row-action(root.row-menu-index, command);
             return;
         }
         root.mail-menu-pick = root.mail-menu[at];
@@ -2988,7 +3114,8 @@ export component Desktop inherits Window {
         // item they are on, and never the link behind it. A menu that is
         // not on screen takes no key.
         if (root.mail-menu-open) {
-            if (e.text == Key.Escape) { root.mail-menu-close(); return accept; }
+            if (root.menu-direction(e.text)) { return accept; }
+            if (e.text == Key.Escape) { root.menu-back(); return accept; }
             if (e.text == Key.Backtab || (e.text == Key.Tab && e.modifiers.shift)) {
                 if (root.mail-menu-at > 0) { root.mail-menu-at -= 1; } else { root.mail-menu-close(); }
             } else if (e.text == Key.Tab) {
@@ -5085,7 +5212,7 @@ export component Desktop inherits Window {
                             if root.thread-focus >= 0: Text{text:root.subject;color:Colors.ink;font-size:23px;font-weight:600;wrap:word-wrap;horizontal-alignment:root.subject-rtl ? right : left;}
                             // Rules and Accounts read as a page: its title, then what it is.
                             if root.thread-focus < 0 && (root.mode == "Rules" || root.mode == "Accounts"): Text{text:root.subject;color:Colors.ink;font-size:23px;font-weight:600;wrap:word-wrap;horizontal-alignment:root.subject-rtl ? right : left;}
-                            for t[k] in root.thread-before: ThreadCard { item:t; rtl:root.rtl; zoom:root.mail-zoom; pick => { root.kb-nav = false; Tips.dismiss-badge(1); root.thread-pick(k); } }
+                            for t[k] in root.thread-before: ThreadCard { item:t; card-index: k; rtl:root.rtl; zoom:root.mail-zoom; pick => { root.kb-nav = false; Tips.dismiss-badge(1); root.thread-pick(k); } context(x,y) => { root.show-card-menu(k,x,y); } }
                             // The message shown in full; in a conversation its header folds it.
                             readerhdrbox := Rectangle {
                                 property <bool> hdr-focused;
@@ -5181,6 +5308,10 @@ export component Desktop inherits Window {
                                     }
                                     key-pressed(e) => {
                                         if (e.text == Key.Escape) { readerscroll.focus-scrolling = false; Tips.dismiss(); }
+                                        if (!root.modal-open && (e.text == Key.Menu || (e.modifiers.shift && e.text == Key.F10))) {
+                                            root.show-card-menu(root.thread-focus, self.absolute-position.x, self.absolute-position.y + 30px);
+                                            return accept;
+                                        }
                                         if (!root.modal-open && (e.text == Key.Return || e.text == " ") && root.thread-focus >= 0) {
                                             readerscroll.focus-scrolling = false;
                                             Tips.dismiss();
@@ -5190,9 +5321,21 @@ export component Desktop inherits Window {
                                         return reject;
                                     }
                                 }
-                                fold := TouchArea { enabled:root.thread-focus >= 0; mouse-cursor:root.thread-focus >= 0 ? pointer : default;
+                                fold := TouchArea {
+                                    pointer-event(e) => {
+                                        if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
+                                            root.show-card-menu(root.thread-focus, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                                        }
+                                    }
+                                    enabled:root.thread-focus >= 0; mouse-cursor:root.thread-focus >= 0 ? pointer : default;
                                     clicked => { root.kb-nav = false; Tips.dismiss-badge(1); root.thread-pick(root.thread-focus); } }
                                 HorizontalLayout { spacing: 12px; alignment: stretch;
+                                    if root.thread-focus >= 0 && root.rtl: IconAction {
+                                        command: "More"; hint: @tr("Message actions");
+                                        focus-id: "card-" + root.thread-focus;
+                                        accessible-label: @tr("Message actions for {}", root.sender);
+                                        trigger => { root.show-card-menu(root.thread-focus, self.absolute-position.x, self.absolute-position.y + self.height); }
+                                    }
                                     if !root.rtl && (root.show-reading-avatar || (root.mode == "Mail" && root.sender != "")): VerticalLayout { alignment: center;
                                         Rectangle {
                                             width: 40px;
@@ -5276,6 +5419,12 @@ export component Desktop inherits Window {
                                             }
                                         }
                                         Label{text:root.info;font-size:12px;color:Colors.muted;wrap:word-wrap;horizontal-alignment: root.rtl ? right : left;}
+                                    }
+                                    if root.thread-focus >= 0 && !root.rtl: IconAction {
+                                        command: "More"; hint: @tr("Message actions");
+                                        focus-id: "card-" + root.thread-focus;
+                                        accessible-label: @tr("Message actions for {}", root.sender);
+                                        trigger => { root.show-card-menu(root.thread-focus, self.absolute-position.x, self.absolute-position.y + self.height); }
                                     }
                                     if root.rtl && (root.show-reading-avatar || (root.mode == "Mail" && root.sender != "")): VerticalLayout { alignment: center;
                                         Rectangle {
@@ -5721,7 +5870,7 @@ export component Desktop inherits Window {
                                 if root.text-previous: Action{text:@tr("Previous text");trigger=>{root.cmd("Previous text");}}
                                 if root.text-next: Action{text:@tr("Next text");trigger=>{root.cmd("Next text");}}
                             }
-                            for t[k] in root.thread-after: ThreadCard { item:t; rtl:root.rtl; zoom:root.mail-zoom; pick => { root.kb-nav = false; Tips.dismiss-badge(1); root.thread-pick(root.thread-focus + 1 + k); } }
+                            for t[k] in root.thread-after: ThreadCard { item:t; card-index: root.thread-focus + 1 + k; rtl:root.rtl; zoom:root.mail-zoom; pick => { root.kb-nav = false; Tips.dismiss-badge(1); root.thread-pick(root.thread-focus + 1 + k); } context(x,y) => { root.show-card-menu(root.thread-focus + 1 + k,x,y); } }
                         }
                     }
                     if (root.mode == "Mail" || root.mode == "Drafts") && root.subject != "": Rectangle {
@@ -6402,9 +6551,13 @@ export component Desktop inherits Window {
     // it takes the focus, the item the keys are on is marked and told to a
     // screen reader as the selected one, and Escape gives the keys back.
     if root.mail-menu-open: mails := RibbonMenu {
-        anchor: root.mail-menu-x; top: root.mail-menu-y; menu-width: 250px;
-        title: root.mode == "Rules" ? @tr("Rule actions") : root.row-menu-index >= 0 ? @tr("Message actions") : @tr("Message text"); count: root.mail-menu.length;
+        anchor: root.mail-menu-x; top: root.mail-menu-y; menu-width: root.mode == "Mail" && root.row-menu-index >= 0 ? 310px : 250px;
+        title: root.branch != "" ? root.row-caption(root.branch) : root.mode == "Rules" ? @tr("Rule actions") : root.row-menu-index >= 0 ? @tr("Message actions") : @tr("Message text"); count: root.mail-menu.length;
         current <=> root.mail-menu-at;
+        capture-key-pressed(e) => {
+            if (root.menu-direction(e.text)) { return accept; }
+            return reject;
+        }
         printable(text) => { return root.menu-character(text); }
         search(text, index) => { return root.menu-search(text, index, false); }
         close => { root.mail-menu-close(); }
@@ -6412,7 +6565,11 @@ export component Desktop inherits Window {
         for item[at] in root.mail-menu: MenuRow {
             item-index: at; item-count: mails.count;
             rtl: root.rtl; active: mails.current == at; hover => { mails.current = at; }
-            text: root.row-menu-index >= 0 ? root.row-caption(item) : root.mail-caption(item);
+            text: root.row-menu-index < 0 ? root.mail-caption(item) : root.row-caption(item)
+                + (root.is-branch(item) ? (root.rtl ? "  ‹" : "  ›") : "");
+            accessible-label: root.row-menu-index < 0 ? root.mail-caption(item) : root.row-caption(item);
+            accessible-description: root.is-branch(item) ? @tr("Submenu") : "";
+            accessible-live-region: self.active && root.row-menu-index >= 0 ? polite : off;
             divider: root.mode == "Mail" && root.row-menu-index >= 0 && at > 0
                 && root.row-menu-group(item) != root.row-menu-group(root.mail-menu[at - 1]);
             icon: root.mode == "Rules" ? Icons.rules

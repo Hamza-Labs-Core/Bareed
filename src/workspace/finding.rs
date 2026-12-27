@@ -137,11 +137,15 @@ impl Workspace {
     /// Finds the other mail of a row's sender, or of its conversation, in every folder.
     pub(super) fn find_related(&mut self, i: usize, action: &str, ui: &Desktop) -> Result<()> {
         let Some(row) = self.entries.get(i) else { return Ok(()) };
+        self.find_related_message(&row.id.clone(), &row.address.clone(), action, ui)
+    }
+
+    pub(super) fn find_related_message(&mut self, id: &str, address: &str, action: &str, ui: &Desktop) -> Result<()> {
         let (key, value) = if action == FROM_SENDER {
-            ("from", row.address.trim().to_owned())
+            ("from", address.trim().to_owned())
         } else {
             use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-            let anchor = serde_json::to_vec(&(&self.current().id, &row.id))?;
+            let anchor = serde_json::to_vec(&(&self.current().id, id))?;
             ("conversation", URL_SAFE_NO_PAD.encode(anchor))
         };
         if value.is_empty() {
