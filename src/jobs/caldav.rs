@@ -93,6 +93,7 @@ impl Home {
         body: &str,
         tag: Option<&str>,
     ) -> Result<(String, String)> {
+        super::require_connection()?;
         let mut req = ureq::http::Request::builder()
             .method(method)
             .uri(url.as_str())

@@ -244,6 +244,7 @@ impl<'a> Transport<'a> {
     }
     #[cfg(not(test))]
     fn open_request(store: &'a Store, config: &Value, request: ProviderRequest<'_>) -> Result<Self> {
+        require_connection()?;
         let exe = std::env::current_exe()?;
         #[cfg(windows)]
         let job = provider_job()?;
@@ -290,6 +291,7 @@ impl<'a> Transport<'a> {
     }
     #[cfg(test)]
     fn open_request(store: &'a Store, config: &Value, request: ProviderRequest<'_>) -> Result<Self> {
+        require_connection()?;
         if config["testOffline"] == true {
             return Err("Offline fixture".into());
         }
@@ -331,6 +333,7 @@ impl<'a> Transport<'a> {
         self.write(request)
     }
     fn write(&mut self, v: &Value) -> Result<()> {
+        require_connection()?;
         serde_json::to_writer(&mut self.input, v)?;
         self.input.write_all(b"\n")?;
         self.input.flush()?;
@@ -357,7 +360,9 @@ impl<'a> Transport<'a> {
             if interruptible && crate::updating() {
                 return Err(crate::i18n::tr("Closing Bareed to finish the update...").into());
             }
-            let wait = provider_wait(remaining, cancel.is_some(), interruptible);
+            require_connection()?;
+            let wait = provider_wait(remaining, cancel.is_some(), interruptible)
+                .min(Duration::from_millis(200));
             let buf = match self.lines.recv_timeout(wait) {
                 Ok(IpcLine::Line(buf)) => buf,
                 Ok(IpcLine::Eof) | Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -424,6 +429,16 @@ pub(crate) fn checked_reply(v: Value) -> Result<Value> {
 /// No server answered: the connection is down.
 #[derive(Debug)]
 pub(crate) struct Offline(String);
+
+fn require_connection() -> Result<()> {
+    if crate::connectivity::POLICY.paused() {
+        return Err(Box::new(Offline(
+            crate::i18n::tr("Working offline").to_string(),
+        )));
+    }
+    Ok(())
+}
+
 impl std::fmt::Display for Offline {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.write_str(&self.0)
@@ -587,6 +602,7 @@ impl SignIn {
 /// provider's Windows kill-on-close job. Only the short-lived grant crosses
 /// the pipe. Exchange, identity checks and folder discovery stay isolated.
 pub fn browser_connect(s: &Store, mut config: Value, attempt: &SignIn, mut progress: impl FnMut(u64)) -> Result<Value> {
+    require_connection()?;
     let expected_account = take_expected_account(&mut config);
     if config["provider"] == "outlook" {
         config["clientId"] = json!(microsoft_client_id()?);
@@ -595,7 +611,7 @@ pub fn browser_connect(s: &Store, mut config: Value, attempt: &SignIn, mut progr
     let env = crate::provider::Env::for_tests(&json!({"config":config}));
     #[cfg(not(test))]
     let env = crate::provider::Env::default();
-    let grant = crate::provider::oauth::browser_grant(&config, &env, || attempt.cancelled())?;
+    let grant = crate::provider::oauth::browser_grant(&config, &env, || attempt.cancelled() || crate::connectivity::POLICY.paused())?;
     if attempt.cancelled() {
         return Err(crate::i18n::tr("Sign-in was cancelled.").into());
     }
@@ -619,6 +635,7 @@ fn sign_in_reply(
     let start = Instant::now();
     let mut last_update = 0;
     loop {
+        require_connection()?;
         if attempt.cancelled() {
             return Err(crate::i18n::tr("Sign-in was cancelled.").into());
         }
@@ -2847,8 +2864,10 @@ fn sync(s: &Store, account: &str, now: DateTime<Utc>) -> Result<Value> {
         // Mail that may have been sent and has shown up in Sent went.
         let _ = s.settle_uncertain(account);
         let _ = take_back_sent_copies(s, account, now);
-        let _ = read_sizes(s, account);
-        let _ = fetch_headers_for_files(s, account);
+        if crate::connectivity::POLICY.optional_downloads() {
+            let _ = read_sizes(s, account);
+            let _ = fetch_headers_for_files(s, account);
+        }
     }
     if s.dav_settings(account)?.is_some() && refresh_organizer(s, account, "calendar").is_err() {
         tracing::warn!(provider="caldav","Background calendar refresh failed");
@@ -2963,6 +2982,9 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
     if config["provider"] == "sample" {
         return Ok(json!({}));
     }
+    require_connection()?;
+    let months = crate::connectivity::POLICY.months();
+    s.prepare_history(account, months)?;
     let queue_result = drain_at(s, account, &config, now.timestamp());
     let overrides_version = s.override_version(account);
     if queue_result.is_ok() {
@@ -3018,7 +3040,9 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
         .collect();
     let bridge_generation = crate::store::uid();
     let mut bridge_label_folders = label_folder_ids(&config["folders"]);
-    let recover_images = config["provider"] != "outlook" && s.needs_picture_sync(account)?;
+    let recover_images = crate::connectivity::POLICY.optional_downloads()
+        && config["provider"] != "outlook"
+        && s.needs_picture_sync(account)?;
     let mut pending_headers = if recover_images {
         s.pending_policy_headers(account)?
     } else {
@@ -3286,6 +3310,11 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
                 msg["categories"] = s.bridge_categories(account, &bridge_label_folders, &required(msg, "/bridgeKey")?)?;
             }
             let remote = required(msg, "/remote")?;
+            if crate::connectivity::outside_history(msg, now, months)
+                && s.remote_id(account, &remote)?.is_none()
+            {
+                continue;
+            }
             // Historical Inbox messages cannot trigger a notification.
             // Avoid rereading and decrypting every body on the first import.
             let is_new = new_inbox_arrival(s, account, &remote, inbox)?;
@@ -3989,6 +4018,9 @@ fn inline_locked(s: &Store, account: &str, id: &str, selection: Option<Selection
         .find(|(k, _)| k == &key)
     {
         return Ok(files.clone());
+    }
+    if selection.is_some() && !crate::connectivity::POLICY.optional_downloads() {
+        return Ok(Value::Null);
     }
     if outdated(selection) { return Err(crate::i18n::tr("Selection changed.").into()); }
     let mut transport = Transport::open(
