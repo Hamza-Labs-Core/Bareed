@@ -10046,3 +10046,96 @@ msgstr "وضع علامة بلا تاريخ"
 
 msgid "Microsoft did not return a task list ID."
 msgstr "لم تُرجع Microsoft معرّف قائمة المهام."
+
+msgid "Classic ribbon"
+msgstr "الشريط الكلاسيكي"
+
+msgid "Copy diagnostics"
+msgstr "نسخ بيانات التشخيص"
+
+msgid "Could not copy diagnostics."
+msgstr "تعذّر نسخ بيانات التشخيص."
+
+msgid "Could not open the link."
+msgstr "تعذّر فتح الرابط."
+
+msgid "Could not save the ribbon layout."
+msgstr "تعذّر حفظ تخطيط الشريط."
+
+msgid "Diagnostics copied."
+msgstr "نُسخت بيانات التشخيص."
+
+msgid "Feedback"
+msgstr "إرسال ملاحظات"
+
+msgid "Folder pane"
+msgstr "جزء المجلدات"
+
+msgid "Folder pane hidden"
+msgstr "أُخفي جزء المجلدات"
+
+msgid "Folder pane shown"
+msgstr "ظهر جزء المجلدات"
+
+msgid "Group by read status"
+msgstr "تجميع حسب حالة القراءة"
+
+msgid "Help"
+msgstr "مساعدة"
+
+msgid "Home"
+msgstr "الرئيسية"
+
+msgid "Home, View or Help tab"
+msgstr "علامة تبويب الرئيسية أو عرض أو مساعدة"
+
+msgid "Left to right"
+msgstr "من اليسار إلى اليمين"
+
+msgid "Message density"
+msgstr "كثافة الرسائل"
+
+msgid "Pane on left"
+msgstr "الجزء يسارًا"
+
+msgid "Pane on right"
+msgstr "الجزء يمينًا"
+
+msgid "Read messages"
+msgstr "رسائل مقروءة"
+
+msgid "Reading pane position"
+msgstr "موضع جزء القراءة"
+
+msgid "Redacted preview"
+msgstr "معاينة بعد حجب البيانات الشخصية"
+
+msgid "Release notes"
+msgstr "ملاحظات الإصدار"
+
+msgid "Review diagnostics"
+msgstr "مراجعة بيانات التشخيص"
+
+msgid "Right to left"
+msgstr "من اليمين إلى اليسار"
+
+msgid "Roomy"
+msgstr "متباعد"
+
+msgid "Simplified ribbon"
+msgstr "الشريط المبسّط"
+
+msgid "Standard"
+msgstr "قياسي"
+
+msgid "Support"
+msgstr "الدعم"
+
+msgid "Unread messages"
+msgstr "رسائل غير مقروءة"
+
+msgid "Use classic ribbon"
+msgstr "استخدام الشريط الكلاسيكي"
+
+msgid "Use simplified ribbon"
+msgstr "استخدام الشريط المبسّط"
