@@ -431,3 +431,163 @@ fn proton_answers_only_for_the_address_it_sends_from() {
     assert!(!cannot_send_from(&c, "SAM@example.test") && cannot_send_from(&c, "sam.work@example.test"));
     assert!(!cannot_send_from(&json!({"provider":"proton","email":"sam@example.test"}), "sam.work@example.test"));
 }
+
+#[test]
+fn cancellation_survives_a_failed_calendar_delete() {
+    let b = mailbox();
+    item(&b, review(9, "ann@example.test")).unwrap();
+    let mut event = b.s.events(&b.id).unwrap().remove(0);
+    let cancel = json!({"op":"remove-item","kind":"calendar","id":event["id"]});
+    // The store refuses to delete scheduled records. Exercise the real
+    // failure after SMTP accepts the cancellation, then lift that guard.
+    event["sendAt"] = json!(1);
+    b.s.save_item(&b.id, "calendar", event).unwrap();
+    assert!(execute(&b.s, &b.id, cancel.clone()).is_err());
+    assert_eq!(b.sent().1.method, "CANCEL");
+    assert_eq!(b.count(), 2);
+    let mut pending = b.s.events(&b.id).unwrap().remove(0);
+    pending.as_object_mut().unwrap().remove("sendAt");
+    b.s.save_item(&b.id, "calendar", pending).unwrap();
+    execute(&b.s, &b.id, cancel).unwrap();
+    assert_eq!(b.count(), 2);
+    assert!(b.s.events(&b.id).unwrap().is_empty());
+}
+
+fn record_reply(b: &Mailbox, message: &str) {
+    execute(
+        &b.s,
+        &b.id,
+        json!({"op":"check-invitation","body":{"message":message}}),
+    )
+    .unwrap();
+}
+
+#[test]
+fn minor_edits_keep_answers_and_allow_delayed_replies_in_version_order() {
+    let b = mailbox();
+    item(&b, review(9, "ann@example.test, kim@example.test")).unwrap();
+    let (_, first) = b.sent();
+    let now = Utc::now();
+    let ann = b.receive(
+        "ann",
+        "ann@example.test",
+        &first.reply(&first.attendees[0], "accept", "", now),
+    );
+    let kim = b.receive(
+        "kim",
+        "kim@example.test",
+        &first.reply(&first.attendees[1], "accept", "", now),
+    );
+    record_reply(&b, &ann);
+    let event = || b.s.events(&b.id).unwrap().remove(0);
+    let mut edit = review(9, "ann@example.test, kim@example.test, jo@example.test");
+    edit["id"] = event()["id"].clone();
+    item(&b, edit.clone()).unwrap();
+    edit["agenda"] = json!("New agenda");
+    item(&b, edit).unwrap();
+    assert_eq!(event()["sequence"], 2);
+    assert_eq!(event()["attendees"][0]["status"]["response"], "accepted");
+    assert_eq!(b.meeting(&kim)["unrecorded"], true);
+    record_reply(&b, &kim);
+    assert_eq!(event()["attendees"][1]["status"]["response"], "accepted");
+    let (_, current) = b.sent();
+    assert_eq!(current.attendees[0].response, "accepted");
+    assert_eq!(current.attendees[2].response, "none");
+    // Jo was not invited to the first version. Future versions are also invalid.
+    let mut invalid = current.clone();
+    for sequence in [0, 3] {
+        invalid.sequence = sequence;
+        assert!(status_of(&event(), &invalid, "jo@example.test", Some(now)).is_none());
+    }
+    let newer = b.receive(
+        "new",
+        "kim@example.test",
+        &current.reply(
+            &current.attendees[1],
+            "decline",
+            "",
+            now - chrono::Duration::hours(1),
+        ),
+    );
+    record_reply(&b, &newer);
+    assert_eq!(b.meeting(&kim)["unrecorded"], false);
+    record_reply(&b, &kim);
+    assert_eq!(event()["attendees"][1]["status"]["response"], "declined");
+}
+
+#[test]
+fn rescheduling_resets_answers_and_blocks_old_replies_even_after_a_minor_edit() {
+    for field in ["time", "location", "recurrence"] {
+        let b = mailbox();
+        item(&b, review(9, "ann@example.test")).unwrap();
+        let (_, first) = b.sent();
+        let answer = b.receive(
+            "yes",
+            "ann@example.test",
+            &first.reply(&first.attendees[0], "accept", "", Utc::now()),
+        );
+        record_reply(&b, &answer);
+        let event = || b.s.events(&b.id).unwrap().remove(0);
+        let mut edit = review(if field == "time" { 10 } else { 9 }, "ann@example.test");
+        edit["id"] = event()["id"].clone();
+        if field == "location" {
+            edit["location"] = json!("Room 2");
+        } else if field == "recurrence" {
+            edit["recurrence"] = json!({"pattern":{"type":"daily","interval":1},"range":{"type":"noEnd","recurrenceTimeZone":"UTC","startDate":&edit["start"].as_str().unwrap()[..10]}});
+        }
+        item(&b, edit.clone()).unwrap();
+        assert_eq!(
+            event()["attendees"][0]["status"]["response"],
+            "none",
+            "{field}"
+        );
+        edit["title"] = json!("Revised");
+        item(&b, edit).unwrap();
+        assert_eq!(event()["sequence"], 2);
+        assert_eq!(b.meeting(&answer)["unrecorded"], false);
+        record_reply(&b, &answer);
+        assert_eq!(
+            event()["attendees"][0]["status"]["response"],
+            "none",
+            "{field}"
+        );
+    }
+}
+
+#[test]
+fn retry_after_guest_removal_finishes_the_edit_without_repeating_either_message() {
+    let b = mailbox();
+    item(&b, review(9, "ann@example.test, kim@example.test")).unwrap();
+    let old = b.s.events(&b.id).unwrap().remove(0);
+    let mut body = review(9, "ann@example.test");
+    body["id"] = old["id"].clone();
+    let mut edit = crate::calendar::editor::patch(&body, &old, false).unwrap();
+    // Stop between delivery and the caller's final save.
+    organize(
+        &b.s,
+        &b.id,
+        &b.s.config(&b.id).unwrap(),
+        &val(&old, "/id"),
+        false,
+        &mut edit,
+    )
+    .unwrap();
+    assert_eq!(b.count(), 3);
+    assert_eq!(b.sent().1.method, "CANCEL");
+    item(&b, body).unwrap();
+    assert_eq!(b.count(), 3);
+    let saved = b.s.events(&b.id).unwrap().remove(0);
+    assert_eq!(saved["sequence"], 1);
+    assert_eq!(ics::people(&saved).len(), 1);
+    assert!(saved.get("pendingCancellation").is_none());
+}
+
+#[test]
+fn schedule_boundaries_include_duration_and_explicit_recurrence_dates() {
+    let old = json!({"duration":"PT1H","rrule":"FREQ=DAILY","rdate":[],"exdate":[]});
+    for field in ["duration", "rrule", "rdate", "exdate"] {
+        let mut changed = old.clone();
+        changed[field] = Value::Null;
+        assert!(schedule_changed(&old, &changed), "{field}");
+    }
+}

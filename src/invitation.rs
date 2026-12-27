@@ -961,7 +961,15 @@ fn render_event(
     }
     let name = if me.name.trim().is_empty() { String::new() } else { format!(";CN={}", quoted(&me.name)) };
     lines.push(format!("ORGANIZER{name}:mailto:{}", me.address));
-    lines.extend(people.iter().map(|p| attendee(p, "NEEDS-ACTION", !cancel)));
+    lines.extend(people.iter().map(|p| {
+        let status = match p.response {
+            "accepted" => "ACCEPTED",
+            "tentativelyAccepted" => "TENTATIVE",
+            "declined" => "DECLINED",
+            _ => "NEEDS-ACTION",
+        };
+        attendee(p, status, !cancel && status == "NEEDS-ACTION")
+    }));
     Some(envelope(if cancel { "CANCEL" } else { "REQUEST" }, &[], &lines))
 }
 /// The people an event record invites.
@@ -979,7 +987,12 @@ pub fn people(event: &Value) -> Vec<Person> {
                     Some("resource") => "resource",
                     _ => "required",
                 },
-                response: "none",
+                response: match a["status"]["response"].as_str() {
+                    Some("accepted") => "accepted",
+                    Some("tentativelyAccepted") => "tentativelyAccepted",
+                    Some("declined") => "declined",
+                    _ => "none",
+                },
             })
         })
         .collect()

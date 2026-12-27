@@ -200,6 +200,7 @@ const ACCOUNT_FAMILIES: &[&str] = &[
     "filequeue",
     "filetext",
     "fileunjudged",
+    "compose-templates",
     "folder-sort",
     "sync-scan",
     "sync-seen",
@@ -3664,6 +3665,39 @@ impl Store {
             }
             tx.put(key(&["folder-sort", account]), self.pack(&json!(ids)))?;
             self.commit(tx)
+        })
+    }
+
+    /// Read or atomically update one named plain-text block in the account.
+    pub(crate) fn compose_templates(
+        &self,
+        account: &str,
+        change: Option<(&str, Option<&str>)>,
+    ) -> Result<std::collections::BTreeMap<String, String>> {
+        self.retrying(|| {
+            let tx = self.tx();
+            if tx
+                .get_for_update(key(&["account", account]), true)?
+                .is_none()
+            {
+                return Err(terminal_err(crate::i18n::tr("Account not found")));
+            }
+            let k = key(&["compose-templates", account]);
+            let mut blocks: std::collections::BTreeMap<String, String> =
+                match tx.get_for_update(&k, true)? {
+                    Some(raw) => serde_json::from_value(self.unpack(&raw)?)?,
+                    None => Default::default(),
+                };
+            if let Some((name, text)) = change {
+                if let Some(text) = text {
+                    blocks.insert(name.to_owned(), text.to_owned());
+                } else {
+                    blocks.remove(name);
+                }
+                tx.put(k, self.pack(&json!(blocks)))?;
+                self.commit(tx)?;
+            }
+            Ok(blocks)
         })
     }
 
@@ -13662,6 +13696,20 @@ impl Store {
         self.db.put(key(&["settings", "writing"]), serde_json::to_vec(writing)?)?;
         Ok(())
     }
+    pub fn reading_preferences(&self) -> Result<crate::reading::Preferences> {
+        Ok(self
+            .db
+            .get(key(&["settings", "reading"]))?
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default())
+    }
+
+    pub fn set_reading_preferences(&self, prefs: &crate::reading::Preferences) -> Result<()> {
+        self.db
+            .put(key(&["settings", "reading"]), serde_json::to_vec(prefs)?)?;
+        Ok(())
+    }
+
     pub fn alert_preferences(&self) -> Result<crate::alerts::Preferences> {
         let Some(raw) = self.db.get(key(&["settings", "alerts"]))? else {
             return Ok(Default::default());
