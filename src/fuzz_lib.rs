@@ -105,6 +105,7 @@ fn pending_writes() -> bool {
 fn stop_background() -> Option<std::sync::Arc<store::Store>> {
     None
 }
+fn stop_update_children() {}
 fn with_state(_f: impl FnOnce(&mut workspace::Workspace)) {}
 fn dispatch(
     _sender: &WorkQueues,

@@ -2640,6 +2640,8 @@ export component Desktop inherits Window {
     in property <bool> update-busy;
     in property <bool> update-blocked;
     in property <bool> update-installing;
+    in property <bool> update-can-cancel;
+    callback cancel-update();
     out property <bool> restarting: update-installing || (update-busy && available != "");
     in property <bool> has-account;
     in property <bool> show-folders: false;
@@ -9507,8 +9509,52 @@ export component Desktop inherits Window {
     // Keep the submitted compose snapshot stable until its worker replies.
     if root.restarting: FocusScope {
         init => { self.focus(); }
-        key-pressed(e) => { return accept; }
+        capture-key-pressed(e) => {
+            if (e.text == Key.Escape && root.update-can-cancel) {
+                root.cancel-update();
+                return accept;
+            }
+            return reject;
+        }
+        key-pressed(e) => {
+            if (e.text == Key.Escape && root.update-can-cancel) {
+                root.cancel-update();
+            }
+            return accept;
+        }
         TouchArea { mouse-cursor: wait; }
+        if root.update-can-cancel && root.update-status != "": Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: min(440px, parent.width - 32px);
+            height: update-wait-card.preferred-height;
+            background: Colors.paper;
+            border-radius: 8px;
+            border-color: Colors.edge;
+            border-width: 1px;
+            update-wait-card := VerticalLayout {
+                padding: 18px;
+                spacing: 12px;
+                Label {
+                    text: root.update-status;
+                    accessible-role: text;
+                    accessible-label: self.text;
+                    accessible-live-region: polite;
+                    wrap: word-wrap;
+                    horizontal-alignment: Dir.start;
+                }
+                FlexboxLayout {
+                    flex-direction: Dir.row;
+                    spacing: 8px;
+                    Action {
+                        modal: true;
+                        text: @tr("Cancel");
+                        init => { self.focus(); }
+                        trigger => { root.cancel-update(); }
+                    }
+                }
+            }
+        }
     }
 }
 

@@ -5544,7 +5544,6 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     });
     let updates = Timer::default();
     let tick = Cell::new(0u32);
-    let live = RefCell::new(jobs::live::Watchers::default());
     let scheduled = RefCell::new(std::collections::VecDeque::<(String, Value)>::new());
     let last_calendar = RefCell::new(std::collections::HashMap::new());
     let last_auto_reply = RefCell::new(std::collections::HashMap::new());
@@ -5636,14 +5635,18 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                             queue.extend(background_work(&accounts, clock, every, &mut last_calendar.borrow_mut()));
                             queue.extend(autoreply::checks(&accounts, clock, &mut last_auto_reply.borrow_mut()));
                         }
-                        live.borrow_mut().tick(store, &accounts, every != 0, |id| {
-                            if w.is_syncing(id) {
-                                return false;
-                            }
-                            if !queue.iter().any(|(a, r)| a == id && r["op"] == "sync") {
-                                queue.push_back((id.to_owned(), json!({"op":"sync"})));
-                            }
-                            true
+                        LIVE_WATCHERS.with(|live| {
+                            live.borrow_mut()
+                                .get_or_insert_with(jobs::live::Watchers::default)
+                                .tick(store, &accounts, every != 0, |id| {
+                                    if w.is_syncing(id) {
+                                        return false;
+                                    }
+                                    if !queue.iter().any(|(a, r)| a == id && r["op"] == "sync") {
+                                        queue.push_back((id.to_owned(), json!({"op":"sync"})));
+                                    }
+                                    true
+                                });
                         });
                         while let Some((account, request)) = queue.front() {
                             let syncs = request["op"] == "sync";
@@ -5924,7 +5927,18 @@ thread_local! {
     static AUTOCOMPLETE: RefCell<Option<Arc<avatar::AutocompleteWorker>>> = const { RefCell::new(None) };
     /// Finds the people suggested under the search box.
     static SEARCH_PEOPLE: RefCell<Option<avatar::AutocompleteWorker>> = const { RefCell::new(None) };
+    static LIVE_WATCHERS: RefCell<Option<jobs::live::Watchers>> = const { RefCell::new(None) };
     static LAST_COMPOSE_AC_SESSION: Cell<Option<u64>> = const { Cell::new(None) };
+}
+/// Ends helper subprocesses (`--provider` live watchers and attachment viewer
+/// engines) before `UpdateController::install` scans running copies of `Bareed`.
+fn stop_update_children() {
+    LIVE_WATCHERS.with(|live| {
+        if let Some(mut watchers) = live.borrow_mut().take() {
+            watchers.stop();
+        }
+    });
+    viewer_pane::close_all();
 }
 /// Stops every background part that keeps the mailbox open, and lets go of
 /// the window's own handles on it. An update calls this before it waits for
@@ -5938,6 +5952,7 @@ thread_local! {
 /// running give up at their next check of `updating()`, and no new background
 /// job is accepted.
 fn stop_background() -> Option<Arc<store::Store>> {
+    stop_update_children();
     if let Some(clock) = CLOCK.with(|c| c.borrow_mut().take()) {
         clock.stop();
     }
