@@ -2974,28 +2974,26 @@ impl Workspace {
     /// `None` means the sync never ran because another one held the
     /// mailbox; that one's own result decides the note.
     pub fn sync_finished(&mut self, account: &str, ok: Option<bool>, ui: &Desktop) {
-        self.sync_finished_with_error(
-            account,
-            ok.map(|succeeded| if succeeded { Ok(()) } else { Err("") }),
-            ui,
-        );
+        self.sync_finished_with_error(account, ok, None, ui);
     }
     pub fn sync_finished_with_error(
         &mut self,
         account: &str,
-        outcome: Option<std::result::Result<(), &str>>,
+        ok: Option<bool>,
+        error: Option<&str>,
         ui: &Desktop,
     ) {
         if let Some(n) = self.syncing.get_mut(account) {
             *n = n.saturating_sub(1);
         }
-        let Some(outcome) = outcome else {
+        let Some(succeeded) = ok else {
             self.show_sync_state(ui);
             return;
         };
-        let note = match outcome {
-            Ok(()) => SyncNote::Synced(Local::now().format("%H:%M").to_string()),
-            Err(reason) => SyncNote::Failed(reason.trim().to_owned()),
+        let note = if succeeded {
+            SyncNote::Synced(Local::now().format("%H:%M").to_string())
+        } else {
+            SyncNote::Failed(error.unwrap_or_default().trim().to_owned())
         };
         self.sync_note.insert(account.to_owned(), note);
         self.show_sync_state(ui);

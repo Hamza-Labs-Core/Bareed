@@ -1734,10 +1734,8 @@ fn workers(
                         }
                         w.sync_finished_with_error(
                             &account,
-                            (!sync_busy).then_some(match sync_err {
-                                None => Ok(()),
-                                Some(err) => Err(err),
-                            }),
+                            (!sync_busy).then_some(sync_err.is_none()),
+                            sync_err,
                             &ui,
                         );
                         if !sync_busy && w.current().id == account {

@@ -5612,7 +5612,8 @@ fn sync_failure_preserves_sync_state_and_exposes_translated_sync_error() {
 
     w.sync_finished_with_error(
         "a",
-        Some(Err("Microsoft sign-in expired. Reconnect this account.")),
+        Some(false),
+        Some("Microsoft sign-in expired. Reconnect this account."),
         &ui,
     );
     assert_eq!(ui.get_sync_state().as_str(), "Sync failed");
@@ -5632,7 +5633,7 @@ fn sync_failure_preserves_sync_state_and_exposes_translated_sync_error() {
     );
 
     i18n::set_lang(i18n::Lang::En);
-    w.sync_finished_with_error("a", Some(Ok(())), &ui);
+    w.sync_finished_with_error("a", Some(true), None, &ui);
     assert!(ui.get_sync_state().starts_with("Synced "));
     assert_eq!(ui.get_sync_error().as_str(), "");
 }
