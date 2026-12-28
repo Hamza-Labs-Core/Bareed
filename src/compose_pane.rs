@@ -19,6 +19,7 @@
 //! - Handles OS IME composition events via winit without persisting preedit text.
 
 mod review;
+mod microsoft;
 pub mod signing;
 mod unsaved_copy;
 
@@ -1480,6 +1481,9 @@ impl DraftSession {
         self.drop_copies();
         if let Some(fields) = self.draft_base.as_object_mut() {
             fields.remove("deliveryFrom");
+            fields.remove("voting");
+            fields.remove("voteResponse");
+            fields.remove("mentionRecipients");
             fields.remove("messageReplyTo");
             if !matches!(next.provider.as_str(), "imap" | "outlook") {
                 for key in ["messageImportance", "messageSensitivity", "isReadReceiptRequested", "isDeliveryReceiptRequested"] {
@@ -3620,6 +3624,12 @@ fn submit_send_action(id: u64, kind: PendingSend, accept_key_changes: Option<Val
             s.status = i18n::tr("Check the recipients and subject.").to_owned();
             return (SendDecision::AlreadySending, None);
         }
+        if s.provider == "outlook" {
+            if let Err(error) = crate::provider::graph::votes::parse(s.draft_base["voting"].as_str().unwrap_or_default()) {
+                s.status = error.to_string();
+                return (SendDecision::AlreadySending, None);
+            }
+        }
         if let Some(reply) = s.draft_base["messageReplyTo"].as_str().filter(|v| !v.trim().is_empty()) {
             if crate::provider::delivery::single(reply).is_none() {
                 s.status = i18n::tr("Enter one reply-to address.").to_owned();
@@ -4231,6 +4241,22 @@ fn handle_field_edited(id: u64, field: &str, value: &str) {
                     cancel_ac = true;
                 }
                 refresh_avatars = true;
+            }
+            "mention" if s.provider == "outlook" => {
+                if let Err(error) = s.insert_mention(value) {
+                    s.status = error.to_string();
+                } else {
+                    cancel_ac = true;
+                    refresh_avatars = true;
+                }
+            }
+            "voting" if s.provider == "outlook" && !s.draft_base["voteResponse"].is_string() => {
+                if !s.draft_base.is_object() {
+                    s.draft_base = json!({});
+                }
+                s.draft_base["voting"] = json!(value);
+                s.mark_dirty();
+                tracing::debug!("Edited Outlook voting choices");
             }
             "mailProtection" | "messageReplyTo" | "deliveryFrom" | "messageImportance" | "messageSensitivity" | "isReadReceiptRequested" | "isDeliveryReceiptRequested" => {
                 let index = value.parse::<usize>().unwrap_or_default();
@@ -6304,6 +6330,10 @@ fn refresh_session_with(id: u64, workspace: Option<&crate::workspace::Workspace>
             windowed: s.window.is_some(),
             signature: s.is_signature(),
             title: s.display_title().into(),
+            microsoft: s.provider == "outlook",
+            voting: d["voting"].as_str().unwrap_or_default().into(),
+            vote_response: d["voteResponse"].as_str().unwrap_or_default().into(),
+            mention_preview: s.mention_preview().into(),
             microsoft_mail: s.provider == "outlook",
             protection_index: crate::provider::protection::OPTIONS.iter().position(|v|d["mailProtection"] == *v).unwrap_or(0) as i32,
             file_link_prompt: s.file_link.as_ref().map_or("",|r|r.prompt.as_str()).into(),

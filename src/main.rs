@@ -775,7 +775,7 @@ impl WorkQueues {
             Some("organizer-periodic") => true,
             Some("organizer-tools") => matches!(work.request["body"]["action"].as_str(), Some("import" | "sync-notes" | "transfer")),
             Some(
-                "flush-moves" | "archive-inbox" | "due" | "undo-send-commit" | "schedule-change" | "outbox-retry" | "outbox-edit" | "account" | "autoconfig" | "sync" | "refresh-organizer" | "calendar-source"
+                "flush-moves" | "archive-inbox" | "due" | "undo-send-commit" | "schedule-change" | "outbox-retry" | "outbox-edit" | "account" | "autoconfig" | "sync" | "refresh-organizer" | "calendar-source" | "exchange"
                 | "server-rules" | "server-rules-batch" | "sweep-server" | "undo-server-rule" | "run-rule-now" | "rule-check" | "check-invitation" | "auto-replies-read" | "auto-replies",
             ) => true,
             // Copying server rules reads them from the server again first.
@@ -1195,7 +1195,9 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
             let server_list = work.request["op"] == "server-rules"
                 && work.request["change"]["kind"] == "list";
             let list_gen = work.request["listGen"].as_u64();
-            let lock_dismiss = work.request["op"] == "server-rules"
+            let lock_dismiss = (work.request["op"] == "exchange"
+                && matches!(work.request["body"]["action"].as_str(), Some("send" | "addEvent" | "share")))
+                || work.request["op"] == "server-rules"
                 && matches!(
                     work.request["change"]["kind"].as_str(),
                     Some("deactivate-and-delete" | "delete" | "toggle")
@@ -1961,6 +1963,10 @@ fn workers(
                     }
                     if !ui.get_cat_manage_open() {
                         ui.set_busy(false);
+                    }
+                    if op == "exchange" {
+                        w.finish_exchange(result, &ui);
+                        return;
                     }
                     if op == "sweep-tab" {
                         return;

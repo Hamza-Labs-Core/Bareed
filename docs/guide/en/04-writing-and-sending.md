@@ -114,3 +114,13 @@ Microsoft accounts send on time even when Bareed is closed. With other accounts,
 Mail you send while you are offline waits in the **Outbox**, and goes out when the connection returns. Bareed must be open.
 
 If Bareed cannot tell whether a message was sent, it keeps it in the **Outbox** and says so. Look in your sent mail before you send it again, so that it does not go out twice.
+
+## Voting and mentions in Microsoft mail
+
+Open **Delivery options**. Under **Voting options**, choose **Approve;Reject** or **Yes;No;Maybe**, or type 2 to 32 different choices separated by semicolons. Your choices stay with the draft when you reopen it. Recipients need a client that supports Outlook voting.
+
+Place the cursor in your message, then enter one email address in **Mention an email address**. Press <kbd>Enter</kbd> or choose **@Mention**. Review the added addresses above **To**. Mentioning someone again leaves one recipient. Quoted or pasted text does not add anyone. Remove an address from Bcc before mentioning it.
+
+## Send from a shared mailbox
+
+Under **More** choose **Microsoft resources** then **Send as or on behalf of a mailbox**. Enter the mailbox address, recipient, subject and message. Review both addresses before choosing **Send**. Exchange uses your delegated rights to determine whether recipients see the shared address alone or your name on behalf of that mailbox. If sending is not confirmed, check Sent Items before retrying. Bareed never switches the sender to your personal address.

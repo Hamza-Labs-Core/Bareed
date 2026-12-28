@@ -90,6 +90,18 @@ In a preview with text, you can select and copy the text, and find in it with <k
 - Right-click in the text for **Copy**, **Copy image**, **Save image as...**, **Copy link address** and **Select all message text**.
 - **Print** opens the message in your browser. Print it from there, or save it as a PDF.
 
+## Microsoft resources
+
+Select one Microsoft account and choose **More** then **Microsoft resources**. On a work or school account, use **Enable Microsoft permissions** to request one permission at a time. Sign in with the same account. Some permissions require an administrator.
+
+Choose **Open a shared mailbox** and enter its address. Check the delegated mailbox and signed-in account shown above the list. Choose one of the 50 most recent inbox messages to read it. Closing the window returns you to your own mail. Reading a mailbox does not grant sending rights.
+
+Choose **My Microsoft 365 groups** to see the groups this account belongs to. To set retention, choose **Assign a folder policy in Outlook** or open a message and choose **Assign a message policy in Outlook** under **Microsoft message options**. In Outlook, check the mailbox, select the folder or message, then choose **Assign policy** and a policy your organization makes available there. For shared mail, start in the shared inbox.
+
+For an eligible work or school message, open **Microsoft message options**. Choose **Add a reaction in Outlook** or **Remove a reaction in Outlook**. In the opened message, choose the reaction or select your current reaction again to remove it. Outlook applies the change. Shared mailboxes and messages that disallow reactions do not offer these commands. Automated summaries are unavailable.
+
+For a voting message, choose a vote under **Microsoft message options**, review the reply and select **Send**. Open the same options on a response to see the vote.
+
 ## Translate and read aloud
 
 Open a message and choose **Reading tools** beside the zoom controls, or press <kbd>Alt+R</kbd>. Select text with the mouse or Shift and the arrow keys. Use **Select All**, **Copy**, **Open link**, **Print selection** or **Print message**. Printing opens a local print copy in your browser. **Search selected text** shows exactly what would be sent. Only **Send to DuckDuckGo** opens an external search. Cancel or press Escape to keep the text private.

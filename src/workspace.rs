@@ -494,6 +494,8 @@ mod sorting;
 mod rules_view;
 mod local_editor;
 mod meetings;
+mod availability;
+mod exchange;
 pub(crate) mod long_lists;
 mod calendar_sources;
 mod organizer;
@@ -4048,6 +4050,7 @@ impl Workspace {
         }
         ui.set_account_name(acc.mailbox_name().into());
         ui.set_account_provider(provider_label(&acc.provider).into());
+        ui.set_microsoft_account(acc.provider == "outlook");
         ui.set_has_account(self.connected());
         self.show_sync_state(ui);
         ui.set_show_folders(self.connected() && matches!(self.section.as_str(), "Mail" | "Drafts"));
@@ -4314,6 +4317,7 @@ impl Workspace {
             let acc = self.current();
             ui.set_account_name(acc.mailbox_name().into());
             ui.set_account_provider(provider_label(&acc.provider).into());
+            ui.set_microsoft_account(acc.provider == "outlook");
             ui.set_has_account(self.connected());
             ui.set_show_folders(self.connected() && matches!(self.section.as_str(), "Mail" | "Drafts"));
             self.prune_bimi_shown();
@@ -8574,11 +8578,20 @@ impl Workspace {
             };
             fields.push(field("Repeat until (YYYY-MM-DD, optional)", until));
         }
-        self.dialog(ui, "Event", fields, None, &["Cancel", "Save"]);
+        let actions: &[&str] = if self.schedule_fields(&mut fields) {
+            &["Cancel", "Find times", "Save"]
+        } else {
+            &["Cancel", "Save"]
+        };
+        self.dialog(ui, "Event", fields, None, actions);
         Ok(())
     }
 
     pub fn command(&mut self, action: &str, ui: &Desktop) -> Result<Option<Value>> {
+        if action == exchange::FORM && self.current().provider == "outlook" {
+            self.microsoft_resources(ui);
+            return Ok(None);
+        }
         if self.section == "People" && matches!(action, "import-contacts" | "export-csv" | "export-vcf" | "people-directory" | "sync-contacts") {
             let op = if action == "sync-contacts" { "refresh-organizer" } else { action };
             return Ok(Some(json!({"op":op,"kind":"people","query":ui.get_search().as_str()})));
@@ -9972,6 +9985,12 @@ impl Workspace {
             return self.submit_server(action,ui);
         }
         let form = ui.get_form().to_string();
+        if form == exchange::FORM {
+            return self.submit_exchange(ui);
+        }
+        if form == "Event" && action == "Find times" {
+            return self.find_times().map(Some);
+        }
         if form == "New message" && self.attaching == 0 {
             // A picture deleted by an edit not yet reported must leave the plan too.
             self.edit_body(ui.get_editor_body().as_str(), ui);
@@ -11003,7 +11022,21 @@ impl Workspace {
                 let run_now = ui.get_rule_run_now();
                 return Ok(Some(json!({"op":"rule","runNow":run_now,"body":rule})));
             }
-            "Event" => self.event_data()?,
+            "Event" => {
+                let mut event = self.event_data()?;
+                if let Some(owner) = self.draft_base["sharedOwner"].as_str() {
+                    if self.draft_base["account"] != self.current().id {
+                        return Err(crate::i18n::tr("Select a Microsoft resource.").into());
+                    }
+                    if val(&event, "/title").trim().is_empty() {
+                        return Err(crate::i18n::tr("Enter a subject.").into());
+                    }
+                    return Ok(Some(self.exchange_job(json!({"action":"addEvent","owner":owner,
+                        "transactionId":self.draft_base["transactionId"],"event":event}))));
+                }
+                self.apply_slot(&mut event)?;
+                event
+            }
             "Calendar settings" => {
                 self.save_calendar_settings(ui)?;
                 return Ok(None);
@@ -12393,6 +12426,7 @@ impl Workspace {
             String::new()
         };
         self.draft_base = match action {
+            "Vote" => json!({"replySource":id,"replyMethod":"reply","voteResponse":v["voteResponse"]}),
             "Mail link" => json!({"cc":v["cc"],"bcc":v["bcc"]}),
             "Reply" => json!({"replySource":id,"replyMethod":"reply"}),
             "Reply all" => {
@@ -12418,6 +12452,11 @@ impl Workspace {
         };
         let (to, subject, body) = match action {
             "Compose" => (val(&v, "/contactRecipient"), String::new(), String::new()),
+            "Vote" => (
+                val(&v, "/from/emailAddress/address"),
+                format!("{}: {}", val(&v, "/voteResponse"), crate::bidi::strip_bidi_controls(&val(&v, "/subject"))),
+                val(&v, "/voteResponse"),
+            ),
             "Mail link" => (val(&v, "/to"), val(&v, "/subject"), val(&v, "/body")),
             "Edit" => (
                 // C1: keep stored recipient strings verbatim (never strip bidi/format chars
@@ -12558,7 +12597,8 @@ impl Workspace {
             };
             files.extend(signature_files);
             let accounts = self.compose_account_choices();
-            let can_switch = action != "Edit" && accounts.len() > 1;
+            // A vote counts only from the mailbox that was asked.
+            let can_switch = !matches!(action, "Edit" | "Vote") && accounts.len() > 1;
             crate::compose_pane::open_draft(
                 crate::compose_pane::DraftInit {
                     account: account.id.clone(),
@@ -16431,6 +16471,9 @@ fn more_actions(ui: &Desktop, overflow: bool) -> ModelRc<SharedString> {
         if ui.get_can_create_rule() { items.push("Create rule from this message"); }
         if ui.get_ribbon_unplaced() { items.extend(["Retry placing", "Discard waiting changes"]); }
     }
+    if ui.get_microsoft_account() {
+        items.push(exchange::FORM);
+    }
     for item in items {
         if !commands.iter().any(|command| command == item) { commands.push(item.into()); }
     }
@@ -18339,6 +18382,7 @@ mod view_tests {
     mod list_parity;
     mod reading;
     mod ribbon_tabs;
+    mod exchange;
     mod nested_actions;
     mod meetings;
     mod sorting;

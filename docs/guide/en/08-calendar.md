@@ -75,6 +75,22 @@ A reminder shows as a system notification and in a list in the window. Choose **
 - In English, the week starts on Monday. In Arabic, it starts on Sunday.
 - To show Hijri dates, open **Settings** > **Language** and turn on **Hijri dates (Umm al-Qura)**.
 
+## Share or open a Microsoft calendar
+
+In **Microsoft resources**, choose **Share my calendar**, select a calendar you own and enter one email address. Choose **Can view** or **Can edit**, then **Share**. To publish a link, choose **Publish a calendar in Outlook**. Check your account and select a calendar and level of detail in Outlook's shared calendar settings. Publish only if your organization allows it. Anyone with a public link may see what you publish.
+
+For a work or school account, choose **Open a shared calendar** and enter the owner's address. Review the next 30 days in UTC. **New event** appears if you can edit. Check the owner's address before saving. If access changes, reopen the calendar to see your current rights.
+
+## Find a time and room
+
+1. Open a timed, nonrecurring meeting in a Microsoft work or school calendar. Set its start and end and enter required and optional attendees.
+2. To include rooms, choose **Yes** for **Find rooms**. Enter a building name or minimum capacity to narrow the search. Bareed checks the first 100 matching rooms.
+3. Choose **Find times**. **Availability by time** lists the organizer, invitees and rooms for the next four hours at half-hour intervals. Unknown availability never counts as free.
+4. In **Suggested time and room**, choose a time alone or a room and time. Times use the start time zone. If you change the participants or filters, run the search again.
+5. Choose **Save**. Bareed checks the selected room again before sending the invitation. If it is busy or availability is unknown, choose another slot. Check the room's reply for final acceptance.
+
+Use <kbd>Tab</kbd> and <kbd>Shift+Tab</kbd> to move between controls. Use the arrow keys to explore choices, <kbd>Enter</kbd> to choose and <kbd>Esc</kbd> to close the list or cancel the form.
+
 ## Import events or follow a calendar
 
 Open **Manage calendars**, choose **Import, feeds, holidays, and weather**, then choose **Continue**.

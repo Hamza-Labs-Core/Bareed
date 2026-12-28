@@ -11,6 +11,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 /// Profile key for calendar, task and contact records kept on this computer
 /// when no mailbox is connected. Never stored as an account.
 pub const LOCAL: &str = "local";
+pub(crate) mod availability;
 pub mod editor;
 pub mod extras;
 

@@ -132,6 +132,10 @@ jobs:
           '
       - if: runner.os == 'macOS'
         run: |
+          # The app, its unit tests and the title bar test each compile the whole UI. Side by
+          # side they swap heavily on hosted macOS runners, so build them one after the other.
+          cargo test --release --locked --bin bareed-desktop --no-run
+          cargo test --release --locked -j 1 --no-run
           cargo test --release --locked -- --include-ignored --skip vault:: --skip searching_fifty_thousand_messages_stays_bounded --skip a_thousand_rules_over_two_hundred_thousand_messages_stay_bounded
           cargo test --release --locked -- searching_fifty_thousand_messages_stays_bounded a_thousand_rules_over_two_hundred_thousand_messages_stay_bounded --test-threads=1 --nocapture
           cargo test --release --locked --bin bareed-desktop vault:: -- --include-ignored --test-threads=1

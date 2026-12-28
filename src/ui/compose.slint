@@ -104,6 +104,10 @@ export struct ComposeView {
     signature: bool,
     title: string,
     delivery-supported: bool,
+    microsoft: bool,
+    voting: string,
+    vote-response: string,
+    mention-preview: string,
     microsoft-mail: bool,
     protection-index: int,
     file-link-prompt: string,
@@ -1458,6 +1462,54 @@ export component ComposePane inherits Rectangle {
                             picked(i, _) => { root.field-edited("isDeliveryReceiptRequested", "" + i); }
                         }
                     }
+                    if root.view.microsoft && root.view.vote-response == "": FlexboxLayout {
+                        flex-direction: Dir.row; spacing: 6px; height: 30px;
+                        DropDown {
+                            label: @tr("Voting options"); enabled: !root.locked;
+                            model: [@tr("No voting"), @tr("Approve;Reject"), @tr("Yes;No;Maybe"), @tr("Custom choices")];
+                            index: root.view.voting == "" ? 0 : root.view.voting == @tr("Approve;Reject") ? 1
+                                : root.view.voting == @tr("Yes;No;Maybe") ? 2 : 3;
+                            picked(i, s) => {
+                                if (i == 3) { choices.focus(); }
+                                else { root.field-edited("voting", i == 0 ? "" : s); }
+                            }
+                        }
+                        choices := LineEdit {
+                            accessible-label: @tr("Custom voting choices");
+                            accessible-description: @tr("Separate choices with semicolons");
+                            placeholder-text: @tr("Separate choices with semicolons");
+                            read-only: root.locked;
+                            property <string> shown: root.view.voting;
+                            text: self.shown;
+                            changed shown => { if (self.text != self.shown) { self.text = self.shown; } }
+                            edited(s) => { root.field-edited("voting", s); }
+                        }
+                    }
+                    if root.view.microsoft: FlexboxLayout {
+                        flex-direction: Dir.row; spacing: 6px; height: 30px;
+                        mention := LineEdit {
+                            accessible-label: @tr("Mention an email address");
+                            accessible-description: @tr("Insert a mention and add the address to To");
+                            placeholder-text: @tr("Mention an email address");
+                            read-only: root.locked;
+                            accepted(s) => { if (!root.locked && s != "") { root.field-edited("mention", s); self.text = ""; } }
+                        }
+                        Action {
+                            text: @tr("@Mention"); enabled: !root.locked && mention.text != "";
+                            description: @tr("Insert a mention and add the address to To");
+                            trigger => { root.field-edited("mention", mention.text); mention.text = ""; mention.focus(); }
+                        }
+                    }
+                }
+                if root.view.microsoft && root.view.mention-preview != "": Label {
+                    text: root.view.mention-preview; accessible-role: text;
+                    accessible-label: self.text; accessible-live-region: polite;
+                    horizontal-alignment: Dir.start; overflow: elide; height: 24px;
+                }
+                if root.view.microsoft && root.view.vote-response != "": Label {
+                    text: @tr("Your vote: {}", root.view.vote-response);
+                    accessible-role: text; accessible-label: self.text;
+                    horizontal-alignment: Dir.start; overflow: elide; height: 24px;
                 }
                 if !root.view.signature: FlexboxLayout {
                     flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; spacing: 6px;

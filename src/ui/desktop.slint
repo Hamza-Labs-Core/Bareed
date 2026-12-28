@@ -2489,6 +2489,7 @@ export component Desktop inherits Window {
         if (name == "View message source") { return @tr("View message source"); }
         if (name == "Message details") { return @tr("Message details"); }
         if (name == "New folder") { return @tr("New folder"); }
+        if (name == "Microsoft resources") { return @tr("Microsoft resources"); }
         if (name == "New event") { return @tr("New event"); }
         if (name == "New contact") { return @tr("New contact"); }
         if (name == "New task") { return @tr("New task"); }
@@ -2646,6 +2647,7 @@ export component Desktop inherits Window {
     in property <string> profile-error;
     in property <bool> updates-enabled;
     callback choose-profile();
+    in property <bool> microsoft-account;
     in property <bool> can-manage-calendars;
     in property <string> cal-forecast;
     in property <string> cal-title; in property <string> cal-account;
@@ -3152,10 +3154,11 @@ export component Desktop inherits Window {
         if (id == "Back up account") { return @tr("Back up account"); }
         if (id == "Restore backup") { return @tr("Restore backup"); }
         if (id == "Back up") { return @tr("Back up"); }
-        if (id == "Restore") { return @tr("Restore"); }
         if (id == "Remove account") { return @tr("Remove account"); }
         if (id == "Mark all as read") { return @tr("Mark all as read"); }
         if (id == "New") { return @tr("New"); }
+        if (id == "Share") { return @tr("Share"); }
+        if (id == "Find times") { return @tr("Find times"); }
         if (id == "New event") { return @tr("New event"); }
         if (id == "Edit") { return @tr("Edit"); }
         if (id == "Resume") { return @tr("Resume"); }
@@ -4975,6 +4978,11 @@ export component Desktop inherits Window {
                             }
                         }
                         Rectangle { height:1px; background:Colors.edge; }
+                        if root.microsoft-account: Action {
+                            text: @tr("Microsoft resources"); height: 30px;
+                            description: @tr("Share or open a Microsoft calendar");
+                            trigger => { root.cmd("Microsoft resources"); }
+                        }
                         if root.can-manage-calendars: Action {
                             focus-id: "Manage calendars"; text: @tr("Manage calendars"); height: 30px;
                             trigger => { root.cmd("Manage calendars"); }
@@ -7845,7 +7853,7 @@ export component Desktop inherits Window {
                             property <bool> searchable: ((root.form == "Event" || root.form == "Calendar settings") && field.choices.length > 100)
                                 || root.mode == "Rules" || root.form == "New rule" || root.form == "Edit rule" || root.form == "Run rule now";
                             function reveal-calendar-field() {
-                                if (root.form == "Event" || root.form == "Calendar settings") {
+                                if (root.form == "Event" || root.form == "Calendar settings" || root.form == "Microsoft resources") {
                                     let top = field-row.y;
                                     let bottom = top + field-row.height;
                                     if (top + form-scroll.content-y < 0px) {
@@ -8090,7 +8098,7 @@ export component Desktop inherits Window {
                                     }
                                 }
                             }
-                            if field.choices.length==0 && field.multiline && !field.advanced: TextEdit{horizontal-alignment:Dir.start;read-only:form-modal.conflict-locked || root.form=="Unsubscribe";accessible-enabled:!form-modal.conflict-locked;preferred-height:120px;text:field.value;wrap:word-wrap;accessible-label:field.label;
+                            if field.choices.length==0 && field.multiline && !field.advanced: TextEdit{horizontal-alignment:Dir.start;read-only:form-modal.conflict-locked || root.form=="Unsubscribe" || field.key=="Availability by time" || (root.form=="Microsoft resources" && field.key=="Shared message");accessible-enabled:!form-modal.conflict-locked;preferred-height:120px;text:field.value;wrap:word-wrap;accessible-label:field.label;
                                 changed has-focus => { if (self.has-focus) { field-row.reveal-calendar-field(); } }
                                 accessible-description: is-err ? root.rule-error : "";
                                 property <int> focus-tick: root.form-focus-tick;
@@ -8114,6 +8122,9 @@ export component Desktop inherits Window {
                             }
                             if i==root.rule-error-index && root.rule-error!="": Label {horizontal-alignment:Dir.start;text:root.rule-error;color:Colors.dark ? #ff9288 : #b42318;font-weight:600;wrap:word-wrap;}
                             if field.choices.length>0 && !field.editable-choices && field-row.searchable: SearchableCombo {
+                                property <int> focus-tick: root.form-focus-tick;
+                                init => { if (root.form-focus-target == ("field-" + i) || (root.form-focus-target == "first-field" && i == 0)) { self.restore-focus(); } }
+                                changed focus-tick => { if (root.form-focus-target == ("field-" + i) || (root.form-focus-target == "first-field" && i == 0)) { self.restore-focus(); } }
                                 changed has-focus => { if (self.has-focus) { field-row.reveal-calendar-field(); } }
                                 label: field.label;
                                 value: field.value;
@@ -8139,9 +8150,9 @@ export component Desktop inherits Window {
                                 property <int> err-focus-tick: root.rule-error-focus;
                                 init => {
                                     if (i == root.rule-error-index && root.rule-error != "" && root.rule-error-focus-pending && !form-modal.conflict-locked) { root.rule-error-focus-pending = false; self.focus(); }
-                                    else if (root.form-focus-target == "first-field" && root.form-focus-tick > 0 && i == 0 && !form-modal.conflict-locked) { self.focus(); }
+                                    else if ((root.form-focus-target == ("field-" + i) || (root.form-focus-target == "first-field" && i == 0)) && root.form-focus-tick > 0 && !form-modal.conflict-locked) { self.focus(); }
                                 }
-                                changed focus-tick => { if (root.form-focus-target == "first-field" && i == 0 && !form-modal.conflict-locked) { self.focus(); } }
+                                changed focus-tick => { if ((root.form-focus-target == ("field-" + i) || (root.form-focus-target == "first-field" && i == 0)) && !form-modal.conflict-locked) { self.focus(); } }
                                 changed err-focus-tick => { if (i == root.rule-error-index && root.rule-error != "" && root.rule-error-focus-pending && !form-modal.conflict-locked) { root.rule-error-focus-pending = false; self.focus(); } }
                                 picked(at, s) => {
                                     if (!form-modal.conflict-locked) {
@@ -9086,7 +9097,7 @@ export component Desktop inherits Window {
                     accessible-role: text;
                     accessible-label: root.sweep-preview;
                 }
-                if root.form-actions.length > 0: formactions := FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:end;spacing:8px;for action[i] in root.form-actions: form-action-btn := Action{modal:true;enabled:action=="Cancel" ? !(root.busy && root.form-lock-dismiss) : ((!root.busy && !root.form-contact-photo-busy) || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue")));text:root.tr-action(action);description:root.form == "Delete permanently" ? root.status : (root.form == "Unsupported account type" || root.form == "IMAP / SMTP" || root.form == "Mark all as read" || root.form == "Read receipt" || root.form == "Review calendar changes" || root.form == "Confirm calendar change" || root.form == "Review retention" || root.form == "Review transfer") ? root.form-message : root.form == "Unsubscribe" ? root.form-message + " " + root.fields[0].value : (root.rule-reconcile-kind != "" && (action == "Refresh" || action == "Reconnect")) ? form-modal.reconcile-announcement : "";primary:root.form == "Google" ? i == 1 : form-modal.unsaved-question ? i == 0 : i == root.form-actions.length - 1;property <int> focus-tick: root.form-focus-tick;init => { if (root.form-focus-target == action && root.form-focus-tick > 0) { self.focus(); } }changed focus-tick => { if (root.form-focus-target == action && root.form-focus-tick > 0) { self.focus(); } }trigger=>{if ((form-modal.unsaved-question || form-modal.came-by-itself) && !form-modal.readable && self.hovered) { return; } if ((!root.busy && !root.form-contact-photo-busy) || (action=="Cancel" && !root.form-lock-dismiss) || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue"))){root.submit(action);}}}}
+                if root.form-actions.length > 0: formactions := FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:end;spacing:8px;for action[i] in root.form-actions: form-action-btn := Action{modal:true;enabled:action=="Cancel" ? !(root.busy && root.form-lock-dismiss) : ((!root.busy && !root.form-contact-photo-busy) || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue")));text:root.tr-action(action);description:root.form == "Delete permanently" ? root.status : (root.form == "Microsoft resources" || root.form == "Event" || root.form == "Unsupported account type" || root.form == "IMAP / SMTP" || root.form == "Mark all as read" || root.form == "Read receipt" || root.form == "Review calendar changes" || root.form == "Confirm calendar change" || root.form == "Review retention" || root.form == "Review transfer") ? root.form-message : root.form == "Unsubscribe" ? root.form-message + " " + root.fields[0].value : (root.rule-reconcile-kind != "" && (action == "Refresh" || action == "Reconnect")) ? form-modal.reconcile-announcement : "";primary:root.form == "Google" ? i == 1 : form-modal.unsaved-question ? i == 0 : i == root.form-actions.length - 1;property <int> focus-tick: root.form-focus-tick;init => { if (root.form-focus-target == action && root.form-focus-tick > 0) { self.focus(); } }changed focus-tick => { if (root.form-focus-target == action && root.form-focus-tick > 0) { self.focus(); } }trigger=>{if ((form-modal.unsaved-question || form-modal.came-by-itself) && !form-modal.readable && self.hovered) { return; } if ((!root.busy && !root.form-contact-photo-busy) || (action=="Cancel" && !root.form-lock-dismiss) || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue"))){root.submit(action);}}}}
                 }
             }
         }
