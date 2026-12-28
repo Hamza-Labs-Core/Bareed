@@ -5592,3 +5592,44 @@ fn compact_privacy_chips_and_streamlined_thread_cards_render_in_ltr_and_rtl() {
         ui.hide().unwrap();
     }
 }
+
+#[test]
+fn sync_failure_preserves_sync_state_and_exposes_translated_sync_error() {
+    let _guard = LANG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    init_testing_backend();
+    i18n::set_lang(i18n::Lang::En);
+    let tmp = tempfile::tempdir().unwrap();
+    let store = std::sync::Arc::new(store::Store::open(tmp.path()).unwrap());
+    let id = store
+        .connect_account(json!({"provider": "outlook", "email": "me@outlook.com", "folders": []}))
+        .unwrap();
+    let ui = Desktop::new().unwrap();
+    let mut w = workspace::Workspace::open(store).unwrap();
+    w.boot(&ui).unwrap();
+
+    w.sync_finished_with_error(
+        &id,
+        Some(Err("Microsoft sign-in expired. Reconnect this account.")),
+        &ui,
+    );
+    assert_eq!(ui.get_sync_state().as_str(), "Sync failed");
+    assert_eq!(
+        ui.get_sync_error().as_str(),
+        "Microsoft sign-in expired. Reconnect this account."
+    );
+
+    i18n::set_lang(i18n::Lang::Ar);
+    w.retranslate(&ui).unwrap();
+    assert_eq!(ui.get_sync_state().as_str(), "فشلت المزامنة");
+    assert!(
+        !ui.get_sync_error().is_empty()
+            && ui.get_sync_error().as_str() != "Microsoft sign-in expired. Reconnect this account.",
+        "sync_error must translate in Arabic: {}",
+        ui.get_sync_error()
+    );
+
+    i18n::set_lang(i18n::Lang::En);
+    w.sync_finished_with_error(&id, Some(Ok(())), &ui);
+    assert!(ui.get_sync_state().starts_with("Synced "));
+    assert_eq!(ui.get_sync_error().as_str(), "");
+}

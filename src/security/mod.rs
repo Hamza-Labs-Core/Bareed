@@ -276,6 +276,7 @@ pub fn profile(root: &Path, custom: bool) -> Result<()> {
                 && (custom
                     || (name != ".DS_Store"
                         && name != "updates"
+                        && name != "logs"
                         && !name.as_encoded_bytes().starts_with(b".tmp")))
             {
                 // Another process may have published the vault during enumeration.

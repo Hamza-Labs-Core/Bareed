@@ -20,6 +20,7 @@ mod compose;
 mod compose_pane;
 mod compose_recipients;
 mod connectivity;
+mod diagnostics;
 mod drop_down;
 mod file_search;
 mod focused;

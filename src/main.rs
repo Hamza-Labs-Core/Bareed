@@ -17,6 +17,7 @@ mod compose;
 mod compose_pane;
 mod compose_recipients;
 mod connectivity;
+mod diagnostics;
 mod drop_down;
 mod file_search;
 mod focused;
@@ -1709,17 +1710,48 @@ fn workers(
                         return;
                     }
                     if op == "sync" {
-                        let ok = result.as_ref().is_ok_and(|v| !v["error"].is_string());
+                        let sync_err = match &result {
+                            Err(e) => Some(e.as_str()),
+                            Ok(v) => v["error"].as_str(),
+                        };
                         if offline {
+                            tracing::warn!(event = "sync.offline", "Mailbox sync went offline");
                             w.sync_offline(&account, &ui);
                             return;
                         }
-                        w.sync_finished(&account, (!sync_busy).then_some(ok), &ui);
-                        if !sync_busy && w.current().id == account
-                            && (ui.get_status().as_str() == i18n::tr("Reconnecting…")
-                                || ui.get_status().as_str() == i18n::tr("Offline. Choose Reconnect to retry sync."))
-                        {
-                            ui.set_status(ui.get_sync_state());
+                        if !sync_busy {
+                            match sync_err {
+                                Some(err) => tracing::warn!(
+                                    event = "sync.failed",
+                                    error = err,
+                                    "Mailbox sync failed"
+                                ),
+                                None => tracing::info!(
+                                    event = "sync.completed",
+                                    "Mailbox sync completed"
+                                ),
+                            }
+                        }
+                        w.sync_finished_with_error(
+                            &account,
+                            (!sync_busy).then_some(match sync_err {
+                                None => Ok(()),
+                                Some(err) => Err(err),
+                            }),
+                            &ui,
+                        );
+                        if !sync_busy && w.current().id == account {
+                            if let Some(err) = sync_err {
+                                // Surface the failure reason even if the user clicked
+                                // another message or folder while foreground sync ran.
+                                if !ui.get_work_offline() && ui.get_form().is_empty() {
+                                    ui.set_status(i18n::tr_str(err).into());
+                                }
+                            } else if ui.get_status().as_str() == i18n::tr("Reconnecting…")
+                                || ui.get_status().as_str() == i18n::tr("Offline. Choose Reconnect to retry sync.")
+                            {
+                                ui.set_status(ui.get_sync_state());
+                            }
                         }
                     }
                     if op == "check-invitation" {
@@ -3022,7 +3054,13 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     std::thread::spawn(move || {
         let open = guard_open(|| -> Result<_> {
             let (resolved_root, store) = open_after_update(&root, custom, update_failed)?;
+            diagnostics::enable_profile_log(&resolved_root);
             let accounts = store.accounts()?;
+            tracing::info!(
+                event = "app.profile_opened",
+                accounts = accounts.len(),
+                "Unlocked Bareed profile"
+            );
             let local_categories = store.categories(calendar::LOCAL)?;
             let theme = store.theme()?;
             let _ = save_theme_hint(&resolved_root, &theme);
@@ -5990,6 +6028,7 @@ fn stop_background() -> Option<Arc<store::Store>> {
     if let Some((timer, _)) = RULE_CHECKER.with(|c| c.borrow_mut().take()) {
         timer.stop();
     }
+    diagnostics::close_profile_log();
     DB.with(|d| d.borrow_mut().take())
 }
 fn install_diagnostics() {

@@ -2613,6 +2613,7 @@ export component Desktop inherits Window {
     callback snooze-reminder(int, int);
     callback dismiss-reminder(int); callback dismiss-reminders();
     in property <string> sync-state;
+    in property <string> sync-error;
     in property <bool> syncing;
     in property <bool> busy;
     in property <string> sign-in-status;
@@ -3694,14 +3695,46 @@ export component Desktop inherits Window {
             }
             if root.has-account: Action {
                 bar-ink: title-bar.bar-ink; preserve-focus: root.keys-in-draft; text: root.work-offline || root.connection-lost ? @tr("Reconnect") : @tr("Sync"); show-tip: true; height: 28px;
-                hint: root.work-offline || root.connection-lost ? @tr("Reconnect") : root.syncing ? @tr("Syncing this mailbox") : (@tr("Sync this mailbox now") + (Toolbar.mac ? " (Cmd+K)" : " (F9)"));
+                hint: root.work-offline || root.connection-lost ? @tr("Reconnect") : root.syncing ? @tr("Syncing this mailbox") : ((root.sync-error != "" ? root.sync-error + " — " : "") + @tr("Sync this mailbox now") + (Toolbar.mac ? " (Cmd+K)" : " (F9)"));
                 trigger => {
                     if (root.work-offline || root.connection-lost) {
                         root.connection-settings(false, root.reduced-data, root.history-months, true);
                     } else if (!root.syncing) { root.cmd("Refresh"); }
                 } }
-            Label { accessible-role: text; accessible-label: root.sync-state; text: root.sync-state;
-                color: title-bar.bar-ink == transparent ? Colors.muted : title-bar.bar-ink; width: root.mode == "Mail" && root.width < 1100px ? 60px : root.syncing ? 205px : 110px; overflow: elide; font-size: 11px; vertical-alignment: center; }
+            Rectangle {
+                width: root.mode == "Mail" && root.width < 1100px ? 60px : root.syncing ? 205px : 110px;
+                height: 28px;
+                Label {
+                    width: parent.width;
+                    height: parent.height;
+                    accessible-role: AccessibleRole.text;
+                    accessible-label: root.sync-error != "" ? root.sync-state + ": " + root.sync-error : root.sync-state;
+                    text: root.sync-state;
+                    color: root.sync-error != "" ? Colors.danger : (title-bar.bar-ink == transparent ? Colors.muted : title-bar.bar-ink);
+                    overflow: elide;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                }
+                TouchArea {
+                    enabled: root.sync-error != "";
+                    mouse-cursor: root.sync-error != "" ? pointer : default;
+                    changed has-hover => {
+                        Tips.dismiss();
+                        if (self.has-hover && root.sync-error != "") {
+                            Tips.center = self.absolute-position.x + self.width / 2;
+                            Tips.top = self.absolute-position.y;
+                            Tips.bottom = Tips.top + self.height;
+                            Tips.message = root.sync-error;
+                        }
+                    }
+                    clicked => {
+                        Tips.dismiss();
+                        if (root.sync-error != "") {
+                            root.status = root.sync-error;
+                        }
+                    }
+                }
+            }
             if root.profile-loaded && (root.available != "" || root.update-blocked): Action {
                 bar-ink: title-bar.bar-ink; preserve-focus: root.keys-in-draft;
                 ribbon: true; width: self.ribbon-width; height: 28px;

@@ -157,7 +157,40 @@ fn json_size(v: &Value) -> u64 {
     count.0
 }
 pub fn status_of(e: &(dyn std::error::Error + 'static)) -> Option<u16> {
-    e.downcast_ref::<Status>().map(|s| s.0)
+    e.downcast_ref::<Status>()
+        .map(|s| s.0)
+        .or_else(|| e.source().and_then(status_of))
+}
+
+fn is_stale_delta_cursor(e: &(dyn std::error::Error + 'static)) -> bool {
+    let Some(s) = e.downcast_ref::<Status>() else {
+        return false;
+    };
+    if super::throttled(&s.1) {
+        return false;
+    }
+    if matches!(s.0, 400 | 404 | 410) {
+        return true;
+    }
+    matches!(
+        s.1.to_ascii_lowercase().as_str(),
+        "syncstatenotfound"
+            | "errorsyncstatenotfound"
+            | "errorinvalidsyncstatedata"
+            | "errorsyncstateinvalid"
+            | "syncstateinvalid"
+            | "invaliddeltatoken"
+            | "resyncrequired"
+            | "syncfolderhierarchyrequired"
+    )
+}
+
+fn is_missing_folder(e: &(dyn std::error::Error + 'static)) -> bool {
+    e.downcast_ref::<Status>().is_some_and(|s| {
+        s.0 == 404
+            && (s.1.eq_ignore_ascii_case("ErrorFolderNotFound")
+                || s.1.eq_ignore_ascii_case("ErrorItemNotFound"))
+    })
 }
 
 #[derive(Clone)]
@@ -452,7 +485,11 @@ impl Graph {
     pub(super) fn source(&self, io: &mut super::Io, remote: &str, export: bool) -> Result<()> {
         let path = format!("/me/messages/{}/$value", quote(remote));
         let mut response = self.call("GET", &path, &[], None)??;
-        if response.status().as_u16() != 200 {
+        let status = response.status().as_u16();
+        if status == 401 {
+            return Err(Box::new(Status(401, String::new())));
+        }
+        if status != 200 {
             return Err(crate::i18n::tr1("Could not download message source (HTTP {}).", &response.status()).into());
         }
         if !export && response.headers().get("content-length")
@@ -576,9 +613,12 @@ impl Graph {
                         }
                     }
                 }
-                Err(e) if status_of(e.as_ref()) == Some(404) && role != "inbox" => {}
+                Err(e)
+                    if role != "inbox"
+                        && matches!(status_of(e.as_ref()), Some(400 | 403 | 404))
+                        && !e.downcast_ref::<Status>().is_some_and(|s| super::throttled(&s.1)) => {}
                 // Only keeps rules out of it, which its name does too.
-                Err(_) if role == "outbox" => {}
+                Err(e) if role == "outbox" && status_of(e.as_ref()) != Some(401) => {}
                 Err(e) => return Err(e),
             }
         }
@@ -623,13 +663,17 @@ impl Graph {
             Ok(())
         })?;
         for (id, name) in children {
-            self.visit(
+            match self.visit(
                 &format!("/me/mailFolders/{}/childFolders", quote(&id)),
                 &format!("{name} / "),
                 &id,
                 roles,
                 out,
-            )?;
+            ) {
+                Ok(()) => {}
+                Err(e) if status_of(e.as_ref()) == Some(404) => {}
+                Err(e) => return Err(e),
+            }
         }
         Ok(())
     }
@@ -990,16 +1034,16 @@ impl Graph {
                     Ok(v) => v,
                     Err(e) => {
                         // Only per-subrequest statuses inside a 200 `$batch` response may
-                        // produce per-message Refused or Gone; an outer error keeps throttle
-                        // handling (429/503 or throttled 400/403) and is otherwise retryable.
-                        let outer_throttle = e.downcast_ref::<Status>().and_then(|s| {
-                            let is_throttle = matches!(s.0, 429 | 503)
+                        // produce per-message Refused or Gone; an outer error keeps auth (401)
+                        // and throttle handling (429/503 or throttled 400/403) and is otherwise retryable.
+                        let outer_status = e.downcast_ref::<Status>().and_then(|s| {
+                            let keep = matches!(s.0, 401 | 429 | 503)
                                 || (matches!(s.0, 400 | 403) && super::throttled(&s.1));
-                            is_throttle.then(|| (s.0, s.1.clone()))
+                            keep.then(|| (s.0, s.1.clone()))
                         });
                         let msg = e.to_string();
                         for (idx, _, _) in pending {
-                            results[idx] = Some(match &outer_throttle {
+                            results[idx] = Some(match &outer_status {
                                 Some((code, tag)) => Err(Box::new(Status(*code, tag.clone()))),
                                 None => Err(msg.clone().into()),
                             });
@@ -1994,10 +2038,11 @@ impl Graph {
         // won't say which that is, nothing is created: an event stored without
         // its calendar would ignore that calendar being switched off.
         if kind == "calendar" && calendar.is_empty() && id.is_empty() && data["remove"] != true {
-            calendar = self
-                .req("GET", "/me/calendar", &[("$select", "id")], None)
-                .map(|c| val(&c, "/id"))
-                .unwrap_or_default();
+            calendar = match self.req("GET", "/me/calendar", &[("$select", "id")], None) {
+                Ok(c) => val(&c, "/id"),
+                Err(e) if status_of(e.as_ref()) == Some(401) => return Err(e),
+                Err(_) => String::new(),
+            };
             if calendar.is_empty() {
                 return Err(NO_DEFAULT_CALENDAR.into());
             }
@@ -2271,15 +2316,16 @@ pub fn sync_pages(io: &mut Io, g: &mut Graph, folders: &[Value], cursors: &Value
             }
             let page = match response {
                 Ok(p) => p,
-                Err(e) if path != entry && !reset && (status_of(e.as_ref()) == Some(410)
-                    || e.downcast_ref::<Status>().is_some_and(|s| matches!(s.1.as_str(),
-                        "SyncStateNotFound" | "InvalidDeltaToken" | "resyncRequired"))) => {
+                Err(e) if path != entry && !reset && is_stale_delta_cursor(e.as_ref()) => {
                     reset = true;
                     count = 0;
                     path = entry.clone();
                     full = true;
                     io.emit(&json!({"begin":fid}))?;
                     continue;
+                }
+                Err(e) if folder["role"] != "inbox" && is_missing_folder(e.as_ref()) => {
+                    break;
                 }
                 Err(e) => return Err(e),
             };

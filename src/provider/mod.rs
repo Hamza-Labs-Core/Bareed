@@ -229,6 +229,7 @@ pub const MAX_IPC_LINE: usize = 256 * 1024 * 1024;
 pub struct Io {
     input: Arc<Mutex<Box<dyn BufRead + Send>>>,
     output: Arc<Mutex<Box<dyn Write + Send>>>,
+    emitted: Arc< std::sync::atomic::AtomicUsize >,
     coordinate_refresh: bool,
 }
 impl Io {
@@ -236,8 +237,12 @@ impl Io {
         Self {
             input: Arc::new(Mutex::new(Box::new(input))),
             output: Arc::new(Mutex::new(Box::new(output))),
+            emitted: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             coordinate_refresh: false,
         }
+    }
+    pub fn emitted(&self) -> usize {
+        self.emitted.load(std::sync::atomic::Ordering::Relaxed)
     }
     /// Ask the desktop to serialize exchanges for this mailbox. A sibling
     /// may already have replaced the rejected or expired token while we waited.
@@ -279,6 +284,7 @@ impl Io {
         serde_json::to_writer(&mut *output, v)?;
         output.write_all(b"\n")?;
         output.flush()?;
+        self.emitted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
     pub fn receive(&mut self) -> Result<Value> {
@@ -627,6 +633,33 @@ fn queue(io: &mut Io, config: &Value, c: &mut imap::Imap) -> Result<()> {
     io.emit(&json!({"ok":true}))
 }
 
+/// Runs one standard-scope Graph call. When Microsoft Graph rejects a cached
+/// access token early with HTTP 401 (Continuous Access Evaluation, network
+/// change, or sleep/resume before `expiresAt`), refreshes once through the
+/// shared per-account handshake, updates `config` and `g`, and retries.
+fn with_graph_auth<T>(
+    io: &mut Io,
+    config: &mut Value,
+    g: &mut graph::Graph,
+    env: &Env,
+    timeout_secs: Option<u64>,
+    mut f: impl FnMut(&graph::Graph) -> Result<T>,
+) -> Result<T> {
+    match f(g) {
+        Ok(v) => Ok(v),
+        Err(e) if graph::status_of(e.as_ref()) == Some(401) => {
+            io.refresh(config, false, |c| oauth::access(c, env))?;
+            let token = val(config, "/oauth/accessToken");
+            *g = match timeout_secs {
+                Some(secs) => graph::Graph::with_timeout(&token, env, secs),
+                None => graph::Graph::new(&token, env),
+            };
+            f(g)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Runs one Graph call that may require `MailboxSettings.ReadWrite`. On
 /// 401/403, refreshes using the latest rotated `config`, persists the new
 /// credentials, updates `config` and `g`, and retries only this single call.
@@ -754,32 +787,43 @@ fn queue_graph(io: &mut Io, g: &mut graph::Graph, config: &mut Value, env: &Env)
         if job.get("bulk").is_some() {
             let items = bulk_items(&job)?;
             let mut results = g.folder_batch(&items).unwrap_or_else(|e| bulk_error(&items, e.as_ref()));
+            let mut refresh_expired = false;
             if !refreshed && results.iter().any(|r| r["status"] == 401) {
                 refreshed = true;
                 // Refresh through the shared per-account handshake so another
                 // worker's newer sign-in is reused rather than rotated again.
-                if io.refresh(config, false, |c| oauth::access(c, env)).is_ok() {
-                    *g = graph::Graph::new(&val(config, "/oauth/accessToken"), env);
-                    let retry: Vec<_> = items
-                        .into_iter()
-                        .filter_map(|mut i| {
-                            let r = results
-                                .iter()
-                                .find(|r| r["sequence"] == i["sequence"] && r["status"] == 401)?;
-                            if r["verify"] == true {
-                                i["verify"] = json!(true);
-                            }
-                            Some(i)
-                        })
-                        .collect();
-                    results.retain(|r| r["status"] != 401);
-                    results.extend(g.folder_batch(&retry).unwrap_or_else(|e| bulk_error(&retry, e.as_ref())));
+                match io.refresh(config, false, |c| oauth::access(c, env)) {
+                    Ok(()) => {
+                        *g = graph::Graph::new(&val(config, "/oauth/accessToken"), env);
+                        let retry: Vec<_> = items
+                            .into_iter()
+                            .filter_map(|mut i| {
+                                let r = results
+                                    .iter()
+                                    .find(|r| r["sequence"] == i["sequence"] && r["status"] == 401)?;
+                                if r["verify"] == true {
+                                    i["verify"] = json!(true);
+                                }
+                                Some(i)
+                            })
+                            .collect();
+                        results.retain(|r| r["status"] != 401);
+                        results.extend(g.folder_batch(&retry).unwrap_or_else(|e| bulk_error(&retry, e.as_ref())));
+                    }
+                    Err(e) if e.to_string() == oauth::EXPIRED => {
+                        refresh_expired = true;
+                    }
+                    Err(_) => {}
                 }
             }
             for r in &mut results {
                 if r["status"] == 401 {
                     r["review"] = json!(true);
-                    r["error"] = json!("Sign in again to finish these changes.");
+                    r["error"] = json!(if refresh_expired {
+                        oauth::EXPIRED
+                    } else {
+                        "Sign in again to finish these changes."
+                    });
                 }
             }
             io.emit(&json!({"results":results}))?;
@@ -790,11 +834,51 @@ fn queue_graph(io: &mut Io, g: &mut graph::Graph, config: &mut Value, env: &Env)
                 .iter()
                 .map(|j| (val(j, "/remote"), j["action"].clone()))
                 .collect();
-            let list: Vec<Value> = g
-                .apply_batch_outcomes(&pairs)
+            let mut outcomes = g.apply_batch_outcomes(&pairs);
+            let mut refresh_expired = false;
+            if !refreshed
+                && outcomes
+                    .iter()
+                    .any(|r| r.as_ref().is_err_and(|e| graph::status_of(e.as_ref()) == Some(401)))
+            {
+                refreshed = true;
+                match io.refresh(config, false, |c| oauth::access(c, env)) {
+                    Ok(()) => {
+                        *g = graph::Graph::new(&val(config, "/oauth/accessToken"), env);
+                        let retry_indices: Vec<usize> = outcomes
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(idx, r)| {
+                                r.as_ref()
+                                    .err()
+                                    .filter(|e| graph::status_of(e.as_ref()) == Some(401))
+                                    .map(|_| idx)
+                            })
+                            .collect();
+                        let retry_pairs: Vec<(String, Value)> = retry_indices
+                            .iter()
+                            .map(|&idx| pairs[idx].clone())
+                            .collect();
+                        for (idx, retried) in retry_indices
+                            .into_iter()
+                            .zip(g.apply_batch_outcomes(&retry_pairs))
+                        {
+                            outcomes[idx] = retried;
+                        }
+                    }
+                    Err(e) if e.to_string() == oauth::EXPIRED => {
+                        refresh_expired = true;
+                    }
+                    Err(_) => {}
+                }
+            }
+            let list: Vec<Value> = outcomes
                 .into_iter()
                 .map(|r| match r {
                     Ok(answer) => answer,
+                    Err(e) if refresh_expired && graph::status_of(e.as_ref()) == Some(401) => {
+                        json!({"error": oauth::EXPIRED})
+                    }
                     Err(e) => failure(e.as_ref()),
                 })
                 .collect();
@@ -802,19 +886,47 @@ fn queue_graph(io: &mut Io, g: &mut graph::Graph, config: &mut Value, env: &Env)
             continue;
         }
         let remote = val(&job, "/remote");
-        let result = if job["reconcile"] == true {
-            g.locate(&remote)
-        } else {
-            g.apply_with_checkpoint(&remote, &job["action"], || {
-                io.emit(&json!({"prepared": true}))?;
-                if io.receive()?["continue"] != true {
-                    return Err("Timed move interrupted.".into());
-                }
-                Ok(())
-            })
+        let mut checkpoint_sent = false;
+        let mut run_single = |g: &graph::Graph, io: &mut Io| -> Result<Value> {
+            if job["reconcile"] == true {
+                g.locate(&remote)
+            } else {
+                g.apply_with_checkpoint(&remote, &job["action"], || {
+                    if !checkpoint_sent {
+                        io.emit(&json!({"prepared": true}))?;
+                        if io.receive()?["continue"] != true {
+                            return Err("Timed move interrupted.".into());
+                        }
+                        checkpoint_sent = true;
+                    }
+                    Ok(())
+                })
+            }
         };
+        let mut refresh_expired = false;
+        let mut result = run_single(g, io);
+        if !refreshed
+            && result
+                .as_ref()
+                .is_err_and(|e| graph::status_of(e.as_ref()) == Some(401))
+        {
+            refreshed = true;
+            match io.refresh(config, false, |c| oauth::access(c, env)) {
+                Ok(()) => {
+                    *g = graph::Graph::new(&val(config, "/oauth/accessToken"), env);
+                    result = run_single(g, io);
+                }
+                Err(e) if e.to_string() == oauth::EXPIRED => {
+                    refresh_expired = true;
+                }
+                Err(_) => {}
+            }
+        }
         match result {
             Ok(response) => io.emit(&response)?,
+            Err(e) if refresh_expired && graph::status_of(e.as_ref()) == Some(401) => {
+                io.emit(&json!({"error": oauth::EXPIRED}))?;
+            }
             Err(e) => io.emit(&failure(e.as_ref()))?,
         }
     }
@@ -984,30 +1096,74 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                     let res = io.borrow_mut().emit(&json!({"ok":true}));
                     res
                 }
-                "message-headers" => io.emit(&g.message_headers(&val(&data, "/remote"))?),
+                "message-headers" => {
+                    let headers = with_graph_auth(io, &mut config, &mut g, env, None, |g| {
+                        g.message_headers(&val(&data, "/remote"))
+                    })?;
+                    io.emit(&headers)
+                }
                 "message-sizes" => {
                     let remotes: Vec<String> =
                         data["remotes"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
-                    io.emit(&json!({"sizes":g.message_sizes(&remotes)?}))
+                    let sizes = with_graph_auth(io, &mut config, &mut g, env, None, |g| {
+                        g.message_sizes(&remotes)
+                    })?;
+                    io.emit(&json!({"sizes":sizes}))
                 }
-                "message-source" => g.source(io, &val(&data, "/remote"), data["export"] == true),
-                "attachments" if data["inline"] == true => io.emit(&g.inline_pictures(&val(&data, "/remote"))?),
+                "message-source" => {
+                    let remote = val(&data, "/remote");
+                    let export = data["export"] == true;
+                    let before = io.emitted();
+                    match g.source(io, &remote, export) {
+                        Err(e) if io.emitted() == before && graph::status_of(e.as_ref()) == Some(401) => {
+                            io.refresh(&mut config, false, |c| oauth::access(c, env))?;
+                            g = graph::Graph::with_timeout(&val(&config, "/oauth/accessToken"), env, 900);
+                            g.source(io, &remote, export)
+                        }
+                        other => other,
+                    }
+                }
+                "attachments" if data["inline"] == true => {
+                    let pics = with_graph_auth(io, &mut config, &mut g, env, Some(10), |g| {
+                        g.inline_pictures(&val(&data, "/remote"))
+                    })?;
+                    io.emit(&pics)
+                }
                 "contact-photo" => fetch_graph_contact_photo(io, &mut g, &mut config, env, &data),
-                "policy-headers" => io.emit(&json!({"policy": g.policy_headers(&val(&data, "/remote"))?})),
-                "schedule-state" => io.emit(&json!({"state":g.schedule_state(&val(&data,"/remote"))?})),
+                "policy-headers" => {
+                    let policy = with_graph_auth(io, &mut config, &mut g, env, Some(10), |g| {
+                        g.policy_headers(&val(&data, "/remote"))
+                    })?;
+                    io.emit(&json!({"policy": policy}))
+                }
+                "schedule-state" => {
+                    let state = with_graph_auth(io, &mut config, &mut g, env, None, |g| {
+                        g.schedule_state(&val(&data, "/remote"))
+                    })?;
+                    io.emit(&json!({"state":state}))
+                }
                 "cancel-schedule" => {
                     let deadline = data["deadline"].as_i64().ok_or("Missing cancellation deadline")?;
-                    io.emit(&json!({"state":g.cancel_schedule(&val(&data, "/remote"), deadline)?}))
+                    let state = with_graph_auth(io, &mut config, &mut g, env, None, |g| {
+                        g.cancel_schedule(&val(&data, "/remote"), deadline)
+                    })?;
+                    io.emit(&json!({"state":state}))
                 }
-                "attachments" => io.emit(&g.attachments(&val(&data, "/remote"))?),
+                "attachments" => {
+                    let files = with_graph_auth(io, &mut config, &mut g, env, Some(900), |g| {
+                        g.attachments(&val(&data, "/remote"))
+                    })?;
+                    io.emit(&files)
+                }
                 "queue" => queue_graph(io, &mut g, &mut config, env),
                 "folder-rename" | "folder-delete" | "folder-move" | "folder-copy" => {
                     let path = format!("/me/mailFolders/{}", graph::quote(&val(&data, "/id")));
                     let parent = val(&data, "/parent");
                     let destination = if parent.is_empty() { "msgfolderroot".to_owned() } else { parent };
-                    match op.as_str() {
+                    with_graph_auth(io, &mut config, &mut g, env, None, |g| match op.as_str() {
                         "folder-rename" => {
                             g.req("PATCH", &path, &[], Some(&json!({"displayName":val(&data, "/name")})))?;
+                            Ok(())
                         }
                         // Outlook moves a deleted folder, with its contents,
                         // into Deleted Items; one already there goes for good.
@@ -1026,32 +1182,39 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                                 .into());
                             }
                             g.req("DELETE", &path, &[], None)?;
+                            Ok(())
                         }
                         "folder-delete" => {
                             g.req("POST", &format!("{path}/move"), &[], Some(&json!({"destinationId":"deleteditems"})))?;
+                            Ok(())
                         }
                         _ => {
                             let verb = if op == "folder-move" { "move" } else { "copy" };
                             g.req("POST", &format!("{path}/{verb}"), &[], Some(&json!({"destinationId":destination})))?;
+                            Ok(())
                         }
-                    }
-                    io.emit(&json!({"folders":g.folders()?}))
+                    })?;
+                    let folders = with_graph_auth(io, &mut config, &mut g, env, None, |g| g.folders())?;
+                    io.emit(&json!({"folders":folders}))
                 }
                 // Items deleted from Deleted Items wait in the recoverable
                 // items folder; recovering puts them back in Deleted Items.
                 // What can be recovered, newest first, for the user to pick.
                 "recover-list" => {
-                    let mut items = vec![];
-                    g.pages(
-                        "/me/mailFolders/recoverableitemsdeletions/messages",
-                        &[("$select", "id,subject,from,receivedDateTime"), ("$top", "100")],
-                        |m| {
-                            items.push(json!({"id":val(&m, "/id"),"subject":val(&m, "/subject"),
-                                "from":val(&m, "/from/emailAddress/name"),"address":val(&m, "/from/emailAddress/address"),
-                                "received":val(&m, "/receivedDateTime")}));
-                            Ok(())
-                        },
-                    )?;
+                    let mut items = with_graph_auth(io, &mut config, &mut g, env, None, |g| {
+                        let mut out = vec![];
+                        g.pages(
+                            "/me/mailFolders/recoverableitemsdeletions/messages",
+                            &[("$select", "id,subject,from,receivedDateTime"), ("$top", "100")],
+                            |m| {
+                                out.push(json!({"id":val(&m, "/id"),"subject":val(&m, "/subject"),
+                                    "from":val(&m, "/from/emailAddress/name"),"address":val(&m, "/from/emailAddress/address"),
+                                    "received":val(&m, "/receivedDateTime")}));
+                                Ok(())
+                            },
+                        )?;
+                        Ok(out)
+                    })?;
                     items.sort_by(|a, b| val(b, "/received").cmp(&val(a, "/received")));
                     io.emit(&json!({"items":items}))
                 }
@@ -1133,12 +1296,14 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                     };
                     let mut created = false;
                     let mut created_id = String::new();
-                    match g.req(
-                        "POST",
-                        &path,
-                        &[],
-                        Some(&json!({"displayName":val(&data, "/name")})),
-                    ) {
+                    match with_graph_auth(io, &mut config, &mut g, env, None, |g| {
+                        g.req(
+                            "POST",
+                            &path,
+                            &[],
+                            Some(&json!({"displayName":val(&data, "/name")})),
+                        )
+                    }) {
                         Ok(made) => {
                             created_id = val(&made, "/id");
                             created = !created_id.is_empty();
@@ -1146,7 +1311,8 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                         Err(e) if data["ensure"] == true && graph::status_of(e.as_ref()) == Some(409) => {}
                         Err(e) => return Err(e),
                     }
-                    let mut out = json!({"folders":g.folders()?,"created":created});
+                    let folders = with_graph_auth(io, &mut config, &mut g, env, None, |g| g.folders())?;
+                    let mut out = json!({"folders":folders,"created":created});
                     if created {
                         out["createdId"] = json!(created_id);
                     }
@@ -1262,25 +1428,53 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                     let results = directory.req("GET", "/users", &[("$select","displayName,mail"), ("$filter",&filter), ("$top","10")], None)?;
                     io.emit(&json!({"matches":results["value"]}))
                 }
-                "list-organizer" => g.list_organizer(io, &data),
-                "calendar-source" => io.emit(&g.calendar_source(&data)?),
-                "organizer" => io.emit(&g.organizer(&data)?),
+                "list-organizer" => {
+                    let before = io.emitted();
+                    match g.list_organizer(io, &data) {
+                        Err(e) if io.emitted() == before && graph::status_of(e.as_ref()) == Some(401) => {
+                            io.refresh(&mut config, false, |c| oauth::access(c, env))?;
+                            g = graph::Graph::new(&val(&config, "/oauth/accessToken"), env);
+                            g.list_organizer(io, &data)
+                        }
+                        other => other,
+                    }
+                }
+                "calendar-source" => {
+                    let out = with_graph_auth(io, &mut config, &mut g, env, None, |g| g.calendar_source(&data))?;
+                    io.emit(&out)
+                }
+                "organizer" => {
+                    let out = with_graph_auth(io, &mut config, &mut g, env, None, |g| g.organizer(&data))?;
+                    io.emit(&out)
+                }
                 "copy-message" => {
                     let to = val(&data, "/destination");
                     io.emit(&copy_each(&data, COPY_TURN, |remote| Ok(json!({"remote":g.copy_message(remote, &to)?})))?)
                 }
                 "report-phishing" => {
-                    g.report_phishing(&val(&data, "/message"))?;
+                    with_graph_auth(io, &mut config, &mut g, env, None, |g| {
+                        g.report_phishing(&val(&data, "/message"))
+                    })?;
                     io.emit(&json!({"reported":true}))
                 }
-                "rsvp" => io.emit(&g.respond(&data)?),
-                "meeting" => io.emit(&g.meeting(&val(&data, "/message"))?),
+                "rsvp" => {
+                    let out = with_graph_auth(io, &mut config, &mut g, env, None, |g| g.respond(&data))?;
+                    io.emit(&out)
+                }
+                "meeting" => {
+                    let out = with_graph_auth(io, &mut config, &mut g, env, None, |g| {
+                        g.meeting(&val(&data, "/message"))
+                    })?;
+                    io.emit(&out)
+                }
                 "classification-override" => {
-                    let item = g.set_classification_override(
-                        &val(&data, "/address"),
-                        &val(&data, "/name"),
-                        &val(&data, "/classifyAs"),
-                    )?;
+                    let item = with_graph_auth(io, &mut config, &mut g, env, None, |g| {
+                        g.set_classification_override(
+                            &val(&data, "/address"),
+                            &val(&data, "/name"),
+                            &val(&data, "/classifyAs"),
+                        )
+                    })?;
                     io.emit(&json!({"override":item}))
                 }
                 "connect" => {
@@ -1288,7 +1482,7 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                     io.emit(&json!({"account":config}))
                 }
                 "sync" => {
-                    let folders = g.folders()?;
+                    let folders = with_graph_auth(io, &mut config, &mut g, env, None, |g| g.folders())?;
                     io.emit(&json!({"folders":folders}))?;
                     learn_tenant(io, &mut config, &g)?;
                     refresh_outlook_aliases(io, &mut config, &g)?;
@@ -1304,7 +1498,9 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                         io.refresh(&mut config, false, |c| oauth::access(c, env))?;
                         Ok(graph::Graph::new(&val(&config, "/oauth/accessToken"), env))
                     })?;
-                    if let Ok(overrides) = g.classification_overrides() {
+                    if let Ok(overrides) = with_graph_auth(io, &mut config, &mut g, env, None, |g| {
+                        g.classification_overrides()
+                    }) {
                         io.emit(&json!({"classificationOverrides":overrides}))?;
                     }
                     if let Some(done) = data["backfill"].as_array() {
