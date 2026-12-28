@@ -1791,9 +1791,12 @@ fn install_stops_provider_children_and_allows_cancelling_peer_wait() {
     let installed_exe = cfg
         .install_dir
         .join(current_exe.file_name().expect("test binary filename"));
-    fs::hard_link(&current_exe, &installed_exe)
-        .or_else(|_| fs::copy(&current_exe, &installed_exe).map(|_| ()))
-        .unwrap();
+    // Always copy (never hard-link): on macOS/XNU, hard-linking the running test
+    // binary into `install_dir` shares its kernel vnode, so `execve` on the link
+    // updates the vnode's cached path (`proc_pidpath`) for the outer parent test
+    // runner too and makes `wait_for_unregistered` treat the parent runner as an
+    // unregistered process inside `install_dir`.
+    fs::copy(&current_exe, &installed_exe).unwrap();
 
     let spawn_stand_in = || {
         kit::command_without_console(&installed_exe)
