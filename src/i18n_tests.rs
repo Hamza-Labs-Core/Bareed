@@ -5595,20 +5595,23 @@ fn compact_privacy_chips_and_streamlined_thread_cards_render_in_ltr_and_rtl() {
 
 #[test]
 fn sync_failure_preserves_sync_state_and_exposes_translated_sync_error() {
-    let _guard = LANG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    init_testing_backend();
-    i18n::set_lang(i18n::Lang::En);
+    i_slint_backend_testing::init_no_event_loop();
+    let _en = i18n::test_support::ScopedLang::new(i18n::Lang::En);
     let tmp = tempfile::tempdir().unwrap();
     let store = std::sync::Arc::new(store::Store::open(tmp.path()).unwrap());
-    let id = store
-        .connect_account(json!({"provider": "outlook", "email": "me@outlook.com", "folders": []}))
-        .unwrap();
     let ui = Desktop::new().unwrap();
-    let mut w = workspace::Workspace::open(store).unwrap();
-    w.boot(&ui).unwrap();
+    let reader = crate::reader::Reader::new(store.clone(), ui.as_weak());
+    let accounts = vec![store::Account {
+        id: "a".into(),
+        email: "me@outlook.com".into(),
+        provider: "outlook".into(),
+        folders: vec![("Inbox".into(), "Inbox".into(), "inbox".into(), false)],
+        ..Default::default()
+    }];
+    let mut w = workspace::Workspace::new(reader, accounts).unwrap();
 
     w.sync_finished_with_error(
-        &id,
+        "a",
         Some(Err("Microsoft sign-in expired. Reconnect this account.")),
         &ui,
     );
@@ -5629,7 +5632,7 @@ fn sync_failure_preserves_sync_state_and_exposes_translated_sync_error() {
     );
 
     i18n::set_lang(i18n::Lang::En);
-    w.sync_finished_with_error(&id, Some(Ok(())), &ui);
+    w.sync_finished_with_error("a", Some(Ok(())), &ui);
     assert!(ui.get_sync_state().starts_with("Synced "));
     assert_eq!(ui.get_sync_error().as_str(), "");
 }
