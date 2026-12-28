@@ -3058,6 +3058,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             let hijri = store.hijri_dates()?;
             let ask_pictures = store.ask_before_pictures()?;
             let ask_unknown_pictures = store.ask_pictures_unknown_senders()?;
+            let block_tracking_pictures = store.block_tracking_pictures()?;
             let picture_proxy = store.picture_proxy()?;
             let adapt_mail = store.adapt_mail()?;
             let auto_read = (store.auto_read()?, store.reading_preferences()?);
@@ -3093,8 +3094,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                     show_contact_photos,
                     language,
                     hijri,
-                    ask_pictures,
-                    ask_unknown_pictures,
+                    (ask_pictures, ask_unknown_pictures, block_tracking_pictures),
                     picture_proxy,
                     adapt_mail,
                     auto_read,
@@ -3128,8 +3128,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                     show_contact_photos,
                     (language, seen),
                     hijri,
-                    ask_pictures,
-                    ask_unknown_pictures,
+                    (ask_pictures, ask_unknown_pictures, block_tracking_pictures),
                     picture_proxy,
                     adapt_mail,
                     auto_read,
@@ -3173,6 +3172,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 show_writing(&ui, writing);
                 ui.set_ask_before_pictures(ask_pictures);
                 ui.set_ask_unknown_pictures(ask_unknown_pictures);
+                ui.set_block_tracking_pictures(block_tracking_pictures);
                 ui.set_picture_proxy(picture_proxy.into());
                 ui.set_show_sender_logos(show_logos);
                 ui.set_bimi_use_doh(bimi_use_doh);
@@ -3394,6 +3394,11 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                                     let on = parts.next() == Some("1");
                                     let rev = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
                                     settings_store.persist_ask_pictures_unknown_senders(on, rev)
+                                } else if let Some(rest) = mode.strip_prefix("block-tracking-pictures:") {
+                                    let mut parts = rest.splitn(2, ':');
+                                    let on = parts.next() == Some("1");
+                                    let rev = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                                    settings_store.persist_block_tracking_pictures(on, rev)
                                 } else if let Some(rest) = mode.strip_prefix("picture-proxy:") {
                                     let mut parts = rest.splitn(2, ':');
                                     let rev = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
@@ -3892,6 +3897,23 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                     with_state(|w| w.cancel_pending_pictures());
                 }
                 let _ = theme_tx.send(format!("ask-unknown-pictures:{}:{rev}", u8::from(on)));
+            }
+        }
+    });
+    ui.on_toggle_block_tracking_pictures({
+        let theme_tx = theme_tx.clone();
+        let weak = ui.as_weak();
+        move |on| {
+            if let Some(ui) = weak.upgrade() {
+                if !workspace_available(&ui) { return; }
+                ui.set_block_tracking_pictures(on);
+                let rev = DB.with(|db| db.borrow().as_ref()
+                    .map(|store| store.publish_block_tracking_pictures(on)).unwrap_or(0));
+                if on {
+                    with_state(|w| w.cancel_pending_pictures());
+                }
+                with_state(|w| w.rejudge_pictures(&ui));
+                let _ = theme_tx.send(format!("block-tracking-pictures:{}:{rev}", u8::from(on)));
             }
         }
     });

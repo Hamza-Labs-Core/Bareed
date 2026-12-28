@@ -254,13 +254,15 @@ pub fn is_tracking_pixel_dimensions(width: u32, height: u32) -> bool {
     width > 0 && height > 0 && width <= 2 && height <= 2
 }
 
-/// Inspects HTML `<img>` tags for known tracking-pixel URLs or explicit 1x1
-/// remote tracking pixels (SEC-16, note-only; never blocks pictures).
-pub fn html_has_tracking_picture(html: &str) -> bool {
+/// Returns every remote (`http://` / `https://`) `<img src="...">` URL in `html`
+/// that points to a known open-tracking endpoint or declares tracking-pixel
+/// (`<= 2x2`) dimensions in HTML attributes or inline CSS (`SEC-16`).
+pub fn tracking_picture_urls_in_html(html: &str) -> std::collections::HashSet<String> {
+    let mut urls = std::collections::HashSet::new();
     let mut rest = html;
     let mut seen = 0usize;
     while let Some(pos) = find_ascii_ci(rest, "<img") {
-        if seen >= 256 {
+        if seen >= 512 {
             break;
         }
         seen += 1;
@@ -270,9 +272,10 @@ pub fn html_has_tracking_picture(html: &str) -> bool {
         };
         let tag = &rest[..end];
         rest = &rest[end + 1..];
-        let Some(src) = extract_attr(tag, "src") else {
+        let Some(raw_src) = extract_attr(tag, "src") else {
             continue;
         };
+        let src = raw_src.trim();
         if !src
             .get(..8)
             .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
@@ -282,37 +285,48 @@ pub fn html_has_tracking_picture(html: &str) -> bool {
         {
             continue;
         }
-        if is_tracker_url(&src) {
-            return true;
+        let mut is_tracker = is_tracker_url(src);
+        if !is_tracker {
+            let w1 = extract_attr(tag, "width")
+                .and_then(|v| parse_px(&v))
+                .is_some_and(|n| n <= 2);
+            let h1 = extract_attr(tag, "height")
+                .and_then(|v| parse_px(&v))
+                .is_some_and(|n| n <= 2);
+            if w1 && h1 {
+                is_tracker = true;
+            }
         }
-        let w1 = extract_attr(tag, "width")
-            .and_then(|v| parse_px(&v))
-            .is_some_and(|n| n <= 2);
-        let h1 = extract_attr(tag, "height")
-            .and_then(|v| parse_px(&v))
-            .is_some_and(|n| n <= 2);
-        if w1 && h1 {
-            return true;
-        }
-        if let Some(style) = extract_attr(tag, "style") {
-            let mut sw = false;
-            let mut sh = false;
-            for decl in style.split(';') {
-                if let Some((k, v)) = decl.split_once(':') {
-                    let key = k.trim().to_ascii_lowercase();
-                    if key == "width" && parse_px(v).is_some_and(|n| n <= 2) {
-                        sw = true;
-                    } else if key == "height" && parse_px(v).is_some_and(|n| n <= 2) {
-                        sh = true;
+        if !is_tracker {
+            if let Some(style) = extract_attr(tag, "style") {
+                let mut sw = false;
+                let mut sh = false;
+                for decl in style.split(';') {
+                    if let Some((k, v)) = decl.split_once(':') {
+                        let key = k.trim().to_ascii_lowercase();
+                        if key == "width" && parse_px(v).is_some_and(|n| n <= 2) {
+                            sw = true;
+                        } else if key == "height" && parse_px(v).is_some_and(|n| n <= 2) {
+                            sh = true;
+                        }
                     }
                 }
-            }
-            if sw && sh {
-                return true;
+                if sw && sh {
+                    is_tracker = true;
+                }
             }
         }
+        if is_tracker {
+            urls.insert(src.to_owned());
+        }
     }
-    false
+    urls
+}
+
+/// Inspects HTML `<img>` tags for known tracking-pixel URLs or explicit `<= 2x2`
+/// remote tracking pixels (`SEC-16`).
+pub fn html_has_tracking_picture(html: &str) -> bool {
+    !tracking_picture_urls_in_html(html).is_empty()
 }
 
 fn parse_px(raw: &str) -> Option<u32> {
@@ -851,6 +865,18 @@ mod tests {
         assert!(!html_has_tracking_picture(
             r#"<img src="https://cdn.example.com/photo.jpg" width="600" height="400">"#
         ));
+        let mixed = r#"
+            <img src="https://cdn.example.com/hero.png" width="600" height="320">
+            <img src="https://t.mailtrack.io/trace/1.png?u=1&amp;m=2">
+            <img src="https://cdn.example.com/open.gif" width="1" height="1">
+            <img src="https://cdn.example.com/spacer.png" style="width:2px; height:2px">
+        "#;
+        let extracted = tracking_picture_urls_in_html(mixed);
+        assert_eq!(extracted.len(), 3);
+        assert!(extracted.contains("https://t.mailtrack.io/trace/1.png?u=1&m=2"));
+        assert!(extracted.contains("https://cdn.example.com/open.gif"));
+        assert!(extracted.contains("https://cdn.example.com/spacer.png"));
+        assert!(!extracted.contains("https://cdn.example.com/hero.png"));
     }
 
     /// Minimal Version-2-L QR encoder (25x25, up to 32 bytes, mask 0) used solely

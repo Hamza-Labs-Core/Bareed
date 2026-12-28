@@ -498,7 +498,7 @@ fn read_selected(
                 )?;
             }
             if kind == "Mail" && !thread.is_empty() {
-                let mut cards = store.thread(&account, &thread)?;
+                let mut cards = store.thread_for(&account, &thread, Some(&id))?;
                 if record["protonBody"] == true {
                     for card in &mut cards {
                         if cancelled() {

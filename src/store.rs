@@ -1436,6 +1436,10 @@ pub struct Store {
     /// written to (default false, SEC-16).
     ask_pictures_unknown_senders: std::sync::atomic::AtomicBool,
     ask_pictures_unknown_senders_rev: AtomicU64,
+    /// Default-on: automatically block remote open-tracking pixels while still
+    /// allowing ordinary message pictures (`settings/block-tracking-pictures`).
+    block_tracking_pictures: std::sync::atomic::AtomicBool,
+    block_tracking_pictures_rev: AtomicU64,
     /// Opt-in user proxy URL (SOCKS5 or HTTP) for picture fetches only (default empty, SEC-16).
     picture_proxy: Mutex<String>,
     picture_proxy_rev: AtomicU64,
@@ -2101,6 +2105,10 @@ impl Store {
             .get(key(&["settings", "ask-pictures-unknown-senders"]))?
             .as_deref()
             == Some(b"1");
+        let block_tracking_pictures = db
+            .get(key(&["settings", "block-tracking-pictures"]))?
+            .as_deref()
+            != Some(b"0");
         let picture_proxy_val = match db.get(key(&["settings", "picture-proxy"]))? {
             None => String::new(),
             Some(raw) => std::str::from_utf8(&raw)
@@ -2184,6 +2192,8 @@ impl Store {
             ask_before_pictures_rev: AtomicU64::new(0),
             ask_pictures_unknown_senders: std::sync::atomic::AtomicBool::new(ask_unknown_pictures),
             ask_pictures_unknown_senders_rev: AtomicU64::new(0),
+            block_tracking_pictures: std::sync::atomic::AtomicBool::new(block_tracking_pictures),
+            block_tracking_pictures_rev: AtomicU64::new(0),
             picture_proxy: Mutex::new(picture_proxy_val),
             picture_proxy_rev: AtomicU64::new(0),
             show_sender_logos: std::sync::atomic::AtomicBool::new(show_logos),
@@ -2283,6 +2293,8 @@ impl Store {
                 ask_before_pictures_rev,
                 ask_pictures_unknown_senders,
                 ask_pictures_unknown_senders_rev,
+                block_tracking_pictures,
+                block_tracking_pictures_rev,
                 picture_proxy,
                 picture_proxy_rev,
                 show_sender_logos,
@@ -2370,6 +2382,8 @@ impl Store {
                 ask_before_pictures_rev,
                 ask_pictures_unknown_senders,
                 ask_pictures_unknown_senders_rev,
+                block_tracking_pictures,
+                block_tracking_pictures_rev,
                 picture_proxy,
                 picture_proxy_rev,
                 show_sender_logos,
@@ -7554,13 +7568,29 @@ impl Store {
         })
     }
     /// The messages of one conversation in every folder, newest first, as
-    /// the reading pane lists them: at most `THREAD_SHOWN`.
+    /// the reading pane lists them: at most `THREAD_SHOWN`, deduplicating
+    /// cross-folder copies of the same RFC 5322 `Message-ID` (such as Gmail
+    /// `[Gmail]/All Mail` mirrors).
     pub fn thread(&self, account: &str, tag: &str) -> Result<Vec<Value>> {
+        self.thread_for(account, tag, None)
+    }
+    /// Same as [`Self::thread`], ensuring `preferred_id` wins whenever multiple
+    /// cross-folder records share the same RFC 5322 `Message-ID` so the active
+    /// reading-pane record is always retained in place.
+    pub fn thread_for(
+        &self,
+        account: &str,
+        tag: &str,
+        preferred_id: Option<&str>,
+    ) -> Result<Vec<Value>> {
         let tag = &self.root_tag(|k| Ok(self.db.get(k)?), account, tag)?;
         let mut ctx = WriteBatchCtx::default();
         let meta = self.account_meta(&mut ctx, account).clone();
-        let mut out = vec![];
-        for row in self.rows(key(&["members", account, tag])).take(THREAD_SHOWN) {
+        let mut out: Vec<Value> = vec![];
+        let mut seen_mids: std::collections::HashMap<String, (usize, u8)> =
+            std::collections::HashMap::new();
+        let mut deduped = 0usize;
+        for row in self.rows(key(&["members", account, tag])).take(THREAD_SHOWN * 4) {
             let (k, _) = row?;
             let Some(id) = split_key(&k).get(4).map(|t| String::from_utf8_lossy(t).into_owned()) else {
                 continue;
@@ -7569,33 +7599,116 @@ impl Store {
                 continue;
             };
             let msg = self.unpack(&data)?;
-            let mut sender = val(&msg, "/from/emailAddress/name");
-            if sender.is_empty() {
-                sender = val(&msg, "/from/emailAddress/address");
-            }
             let folder = val(&msg, "/folder");
             let folder_is_junk = meta.is_junk_folder(&folder);
-            let folder_is_own = meta.is_own_mail(&folder, &val(&msg, "/from/emailAddress/address"));
-            let (suspicious, verdict_known, authorship) = Self::classify_mail_policy(
-                account,
-                &msg,
-                folder_is_junk,
-                folder_is_own,
-                meta.receiving_provider,
-                meta.trusted_auth_host.as_deref(),
-                &meta.own_domain,
-                meta.own_tenant.as_ref(),
-                &meta.own_addresses,
+            let folder_lower = folder.trim().to_ascii_lowercase();
+            let is_all_mail = meta.all_mail.contains(&folder)
+                || matches!(
+                    folder_lower.as_str(),
+                    "[gmail]/all mail" | "[google mail]/all mail" | "all mail"
+                );
+            let is_trash = matches!(
+                folder_lower.as_str(),
+                "trash"
+                    | "deleted"
+                    | "deleted items"
+                    | "deleted messages"
+                    | "[gmail]/trash"
+                    | "[gmail]/bin"
+                    | "[google mail]/trash"
+                    | "[google mail]/bin"
             );
-            let text: String = val(&msg, "/body/content").chars().take(4000).collect();
-            out.push(json!({"id":id,"folder":msg["folder"],"subject":msg["subject"],"sender":sender,
-                "address":val(&msg, "/from/emailAddress/address"),"date":msg["receivedDateTime"],
-                "read":msg["isRead"] == true,"flagged":msg["flagged"] == true,"pinned":msg["pinned"] == true,"text":text,
-                "categories":crate::categories::names_of(&msg),
-                "suspicious":suspicious,"verdictKnown":verdict_known,
-                "authorship":authorship.as_str()}));
+            let rank: u8 = if preferred_id == Some(id.as_str()) {
+                100
+            } else if folder_lower == "inbox" {
+                40
+            } else if !is_all_mail && !folder_is_junk && !is_trash {
+                30
+            } else if is_all_mail {
+                10
+            } else {
+                5
+            };
+            let mid = message_ids(&val(&msg, "/internetMessageId"))
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            if !mid.is_empty() {
+                if let Some(&(existing_idx, existing_rank)) = seen_mids.get(&mid) {
+                    deduped += 1;
+                    if rank <= existing_rank {
+                        continue;
+                    }
+                    let entry = Self::build_thread_entry(account, &id, &msg, &meta, folder_is_junk);
+                    out[existing_idx] = entry;
+                    seen_mids.insert(mid, (existing_idx, rank));
+                    continue;
+                }
+            }
+            if out.len() >= THREAD_SHOWN {
+                if preferred_id.is_none() || out.iter().any(|m| m["id"].as_str() == preferred_id) {
+                    break;
+                }
+                continue;
+            }
+            let entry = Self::build_thread_entry(account, &id, &msg, &meta, folder_is_junk);
+            let idx = out.len();
+            out.push(entry);
+            if !mid.is_empty() {
+                seen_mids.insert(mid, (idx, rank));
+            }
+        }
+        if deduped > 0 {
+            tracing::debug!(
+                account = %account,
+                unique_messages = out.len(),
+                deduped_mirrors = deduped,
+                "Deduplicated cross-folder message mirrors in conversation thread"
+            );
         }
         Ok(out)
+    }
+    fn build_thread_entry(
+        account: &str,
+        id: &str,
+        msg: &Value,
+        meta: &AccountMeta,
+        folder_is_junk: bool,
+    ) -> Value {
+        let mut sender = val(msg, "/from/emailAddress/name");
+        if sender.is_empty() {
+            sender = val(msg, "/from/emailAddress/address");
+        }
+        let folder = val(msg, "/folder");
+        let folder_is_own = meta.is_own_mail(&folder, &val(msg, "/from/emailAddress/address"));
+        let (suspicious, verdict_known, authorship) = Self::classify_mail_policy(
+            account,
+            msg,
+            folder_is_junk,
+            folder_is_own,
+            meta.receiving_provider,
+            meta.trusted_auth_host.as_deref(),
+            &meta.own_domain,
+            meta.own_tenant.as_ref(),
+            &meta.own_addresses,
+        );
+        let text: String = val(msg, "/body/content").chars().take(4000).collect();
+        json!({
+            "id": id,
+            "folder": msg["folder"],
+            "subject": msg["subject"],
+            "sender": sender,
+            "address": val(msg, "/from/emailAddress/address"),
+            "date": msg["receivedDateTime"],
+            "read": msg["isRead"] == true,
+            "flagged": msg["flagged"] == true,
+            "pinned": msg["pinned"] == true,
+            "text": text,
+            "categories": crate::categories::names_of(msg),
+            "suspicious": suspicious,
+            "verdictKnown": verdict_known,
+            "authorship": authorship.as_str()
+        })
     }
     /// Applies one change to the messages of a conversation the user saw in
     /// one folder (`ids`, as its list row carried them), in one transaction:
@@ -11200,6 +11313,37 @@ impl Store {
     pub fn set_ask_pictures_unknown_senders(&self, ask: bool) -> Result<()> {
         let rev = self.publish_ask_pictures_unknown_senders(ask);
         self.persist_ask_pictures_unknown_senders(ask, rev)
+    }
+    /// Default-on (`true`): automatically block remote open-tracking pixels
+    /// while allowing ordinary message pictures (`SEC-16`).
+    pub fn block_tracking_pictures(&self) -> Result<bool> {
+        Ok(self.block_tracking_pictures.load(Ordering::Acquire))
+    }
+    pub fn publish_block_tracking_pictures(&self, block: bool) -> u64 {
+        self.block_tracking_pictures.store(block, Ordering::Release);
+        self.bump_picture_policy_epoch();
+        let rev = self.block_tracking_pictures_rev.fetch_add(1, Ordering::AcqRel) + 1;
+        tracing::info!(
+            block_tracking_pictures = block,
+            revision = rev,
+            "Published tracking-picture blocking setting"
+        );
+        rev
+    }
+    pub fn persist_block_tracking_pictures(&self, block: bool, rev: u64) -> Result<()> {
+        if rev != 0 && self.block_tracking_pictures_rev.load(Ordering::Acquire) != rev {
+            return Ok(());
+        }
+        self.db.put(
+            key(&["settings", "block-tracking-pictures"]),
+            if block { b"1" } else { b"0" },
+        )?;
+        Ok(())
+    }
+    #[cfg(test)]
+    pub fn set_block_tracking_pictures(&self, block: bool) -> Result<()> {
+        let rev = self.publish_block_tracking_pictures(block);
+        self.persist_block_tracking_pictures(block, rev)
     }
     /// Optional SOCKS5 or HTTP proxy URL for picture fetches only (empty = off, SEC-16).
     pub fn picture_proxy(&self) -> Result<String> {
@@ -22922,5 +23066,100 @@ mod review_probe_tests {
         s.db.put(Store::record_key("b", "drafts", "o059"), s.pack(&o59)).unwrap();
         assert_eq!(s.items("a", "drafts", "", 1, &|| false).unwrap().len(), 10);
         assert_eq!(s.items("b", "waiting", "", 1, &|| false).unwrap().len(), 10);
+    }
+
+    #[test]
+    fn block_tracking_pictures_defaults_on_and_persists_across_reopen() {
+        let tmp = tempfile::tempdir().unwrap();
+        {
+            let s = Store::open(tmp.path()).unwrap();
+            assert!(
+                s.block_tracking_pictures().unwrap(),
+                "tracking-picture blocking must be enabled by default"
+            );
+            s.set_block_tracking_pictures(false).unwrap();
+            assert!(!s.block_tracking_pictures().unwrap());
+        }
+        {
+            let s = Store::open(tmp.path()).unwrap();
+            assert!(!s.block_tracking_pictures().unwrap());
+            s.set_block_tracking_pictures(true).unwrap();
+            assert!(s.block_tracking_pictures().unwrap());
+        }
+        let s = Store::open(tmp.path()).unwrap();
+        assert!(s.block_tracking_pictures().unwrap());
+    }
+
+    #[test]
+    fn thread_deduplicates_gmail_all_mail_mirrors_while_preserving_selected_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = Store::open(tmp.path()).unwrap();
+        let folders = json!([
+            {"id": "INBOX", "name": "Inbox", "role": "inbox"},
+            {"id": "[Gmail]/Sent Mail", "name": "Sent Mail", "role": "sent"},
+            {"id": "[Gmail]/All Mail", "name": "All Mail", "role": "all"}
+        ]);
+        s.save_config(
+            "g",
+            &json!({"id": "g", "email": "me@gmail.test", "provider": "imap", "folders": folders}),
+        )
+        .unwrap();
+
+        // 1. Single newsletter mirrored in INBOX and [Gmail]/All Mail must NOT become a 2-card thread.
+        let single = |id: &str, folder: &str| {
+            json!({
+                "id": id,
+                "folder": folder,
+                "subject": "Treecko is back!",
+                "receivedDateTime": "2026-12-28T06:34:00Z",
+                "internetMessageId": "<treecko-2026@pokemongo.test>",
+                "isRead": false,
+                "from": {"emailAddress": {"name": "Pokémon GO", "address": "email@email.pokemongo.test"}},
+                "body": {"content": "Update January Community Day Classic: Treecko"}
+            })
+        };
+        s.ingest("g", "inbox-1", single("inbox-1", "INBOX"), &[]).unwrap();
+        s.ingest("g", "allmail-1", single("allmail-1", "[Gmail]/All Mail"), &[]).unwrap();
+
+        let inbox_rows = s.items("g", "INBOX", "", 0, &|| false).unwrap();
+        assert_eq!(inbox_rows.len(), 1);
+        let tag = &inbox_rows[0].conversation;
+        let dedup_default = s.thread("g", tag).unwrap();
+        assert_eq!(
+            dedup_default.len(),
+            1,
+            "All Mail duplicate of single message must collapse to 1 item"
+        );
+        assert_eq!(dedup_default[0]["id"], "inbox-1", "INBOX copy outranks [Gmail]/All Mail");
+
+        let dedup_from_allmail = s.thread_for("g", tag, Some("allmail-1")).unwrap();
+        assert_eq!(dedup_from_allmail.len(), 1);
+        assert_eq!(
+            dedup_from_allmail[0]["id"],
+            "allmail-1",
+            "opening from [Gmail]/All Mail retains the active record id"
+        );
+
+        // 2. Real 2-message conversation mirrored into [Gmail]/All Mail (4 IMAP records) -> 2 unique items.
+        let reply = |id: &str, folder: &str| {
+            json!({
+                "id": id,
+                "folder": folder,
+                "subject": "Re: Treecko is back!",
+                "receivedDateTime": "2026-12-28T07:10:00Z",
+                "internetMessageId": "<reply-2026@gmail.test>",
+                "inReplyTo": "<treecko-2026@pokemongo.test>",
+                "references": "<treecko-2026@pokemongo.test>",
+                "isRead": true,
+                "from": {"emailAddress": {"name": "Me", "address": "me@gmail.test"}},
+                "body": {"content": "Count me in!"}
+            })
+        };
+        s.ingest("g", "sent-2", reply("sent-2", "[Gmail]/Sent Mail"), &[]).unwrap();
+        s.ingest("g", "allmail-2", reply("allmail-2", "[Gmail]/All Mail"), &[]).unwrap();
+
+        let conv = s.thread_for("g", tag, Some("inbox-1")).unwrap();
+        let ids: Vec<&str> = conv.iter().filter_map(|m| m["id"].as_str()).collect();
+        assert_eq!(ids, vec!["sent-2", "inbox-1"]);
     }
 }

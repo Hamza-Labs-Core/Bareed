@@ -24,7 +24,7 @@ When pictures are downloaded, the sender and the picture's host can see your IP 
 
 ### Tracking and QR codes
 
-Bareed tells you when it finds a tracking picture in a message. It also tells you when it finds a QR code in a picture, and where the code leads.
+Bareed blocks known open-tracking pictures and `1×1` tracking pixels by default while showing ordinary pictures in the message, and shows a compact **Tracking picture blocked** chip in the message header. It also shows a chip when it finds a QR code in a picture, and where the code leads.
 
 ## Pretend senders and links
 
@@ -58,6 +58,7 @@ The lists are kept encrypted on this computer, and each holds up to 5,000 entrie
 
 Open **Settings** > **Privacy**:
 
+- **Block tracking pictures** (on by default) blocks known open-tracking services and `1×1` tracking pixels while still loading normal pictures in the message.
 - **Ask before downloading pictures** asks before it downloads pictures from senders you have not trusted.
 - **Ask before loading pictures from senders I have never written to**.
 - **Load pictures through a proxy** sends picture downloads, and nothing else, through your proxy. Type a **Proxy URL (empty to turn off)**, then choose **Save proxy** or **Clear proxy**.
