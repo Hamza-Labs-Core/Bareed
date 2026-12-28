@@ -5823,6 +5823,49 @@ export component Desktop inherits Window {
                         }
                     }
                     if root.mode == "Rules" && root.rule-pick-source >= 0 && (root.rule-pick-count > 0 || root.search != ""): Rectangle { height: 1px; vertical-stretch: 0; background: Colors.edge; }
+                    if root.focus-open && (
+                        (!root.junk-message && root.tracking-picture)
+                        || (!root.junk-message && root.qr-note-message != "")
+                        || (root.dark && root.adapt-mail && root.mail-adaptable)
+                    ): FlexboxLayout {
+                        padding-left: 24px;
+                        padding-right: 24px;
+                        padding-top: 8px;
+                        padding-bottom: 2px;
+                        flex-direction: Dir.row;
+                        flex-wrap: wrap;
+                        spacing: 6px;
+                        alignment: start;
+                        if !root.junk-message && root.tracking-picture: StatusChip {
+                            icon: Icons.info;
+                            text: root.tracking-picture-blocked ? @tr("Tracking picture blocked") : @tr("Tracking picture");
+                            screen-reader-label: root.tracking-picture-blocked ? @tr("Tracking picture blocked") : @tr("This message contains a tracking picture.");
+                            rtl: root.rtl;
+                            max-chip-width: max(160px, readerscroll.width - 48px);
+                        }
+                        if !root.junk-message && root.qr-note-message != "": StatusChip {
+                            icon: Icons.info;
+                            text: root.qr-note-kind == "url" ? @tr("QR link: {}", root.qr-note-host) : @tr("Contains QR code");
+                            screen-reader-label: root.qr-note-message;
+                            rtl: root.rtl;
+                            max-chip-width: max(160px, readerscroll.width - 48px);
+                        }
+                        // Junk is adapted like any other message, and has the chip too.
+                        // Pinned above the scroll area at one constant width and height so
+                        // scrolling keeps it reachable and toggling moves nothing.
+                        if root.dark && root.adapt-mail && root.mail-adaptable: StatusChip {
+                            icon: Icons.contrast;
+                            text: root.mail-original ? @tr("Original colors") : @tr("Dark theme colors");
+                            text-other: root.mail-original ? @tr("Dark theme colors") : @tr("Original colors");
+                            screen-reader-label: root.mail-original ? @tr("This message is shown in its original colors.") : @tr("Colors were adapted to the dark theme.");
+                            action-text: root.mail-original ? @tr("Adapt colors") : @tr("Show original");
+                            action-other: root.mail-original ? @tr("Show original") : @tr("Adapt colors");
+                            action-hint: root.mail-original ? @tr("Adapt the colors of this message to the dark theme") : @tr("Show this message in the colors its sender chose");
+                            rtl: root.rtl;
+                            max-chip-width: max(220px, readerscroll.width - 48px);
+                            action => { root.mail-original = !root.mail-original; }
+                        }
+                    }
                     readerscroll := ScrollView{content-width:self.width;vertical-stretch:1;
                         property <int> scroll-tick: root.reader-scroll-tick;
                         changed scroll-tick => {
@@ -6175,44 +6218,6 @@ export component Desktop inherits Window {
                                 }
                             }
                             if root.thread-focus < 0 && root.mode != "Rules" && root.mode != "Accounts": Text{text:root.subject;color:Colors.ink;font-size:22px;font-weight:600;wrap:word-wrap;horizontal-alignment:root.subject-rtl ? right : left;}
-                            if root.focus-open && (
-                                (!root.junk-message && root.tracking-picture)
-                                || (!root.junk-message && root.qr-note-message != "")
-                                || (root.dark && root.adapt-mail && root.mail-adaptable)
-                            ): FlexboxLayout {
-                                flex-direction: Dir.row;
-                                flex-wrap: wrap;
-                                spacing: 6px;
-                                alignment: start;
-                                if !root.junk-message && root.tracking-picture: StatusChip {
-                                    icon: Icons.info;
-                                    text: root.tracking-picture-blocked ? @tr("Tracking picture blocked") : @tr("Tracking picture");
-                                    screen-reader-label: root.tracking-picture-blocked ? @tr("Tracking picture blocked") : @tr("This message contains a tracking picture.");
-                                    rtl: root.rtl;
-                                    max-chip-width: max(160px, readerscroll.visible-width - 48px);
-                                }
-                                if !root.junk-message && root.qr-note-message != "": StatusChip {
-                                    icon: Icons.info;
-                                    text: root.qr-note-kind == "url" ? @tr("QR link: {}", root.qr-note-host) : @tr("Contains QR code");
-                                    screen-reader-label: root.qr-note-message;
-                                    rtl: root.rtl;
-                                    max-chip-width: max(160px, readerscroll.visible-width - 48px);
-                                }
-                                // Junk is adapted like any other message, and has the chip too.
-                                // Both states share one constant width and height so toggling moves nothing.
-                                if root.dark && root.adapt-mail && root.mail-adaptable: StatusChip {
-                                    icon: Icons.contrast;
-                                    text: root.mail-original ? @tr("Original colors") : @tr("Dark theme colors");
-                                    text-other: root.mail-original ? @tr("Dark theme colors") : @tr("Original colors");
-                                    screen-reader-label: root.mail-original ? @tr("This message is shown in its original colors.") : @tr("Colors were adapted to the dark theme.");
-                                    action-text: root.mail-original ? @tr("Adapt colors") : @tr("Show original");
-                                    action-other: root.mail-original ? @tr("Show original") : @tr("Adapt colors");
-                                    action-hint: root.mail-original ? @tr("Adapt the colors of this message to the dark theme") : @tr("Show this message in the colors its sender chose");
-                                    rtl: root.rtl;
-                                    max-chip-width: max(220px, readerscroll.visible-width - 48px);
-                                    action => { root.mail-original = !root.mail-original; }
-                                }
-                            }
                             if root.reading-chips.length > 0: FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; spacing:6px; alignment:start; height:24px;
                                 for c in root.reading-chips: Rectangle {
                                     height:24px; border-radius:12px;

@@ -5579,6 +5579,7 @@ fn compact_privacy_chips_and_streamlined_thread_cards_render_in_ltr_and_rtl() {
         assert_eq!(picked_card.get(), Some(0));
 
         // 4. Settings > Privacy exposes "Block tracking pictures" checked by default.
+        ui.window().set_size(slint::LogicalSize::new(1180., 1800.));
         ui.set_mode("Settings".into());
         slint::platform::update_timers_and_animations();
         let chk = ElementHandle::find_by_accessible_label(&ui, i18n::tr("Block tracking pictures"))

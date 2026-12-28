@@ -12967,7 +12967,14 @@ mod authorship_published {
         let (blocked2, failed2) = done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(!blocked2 && !failed2);
         let seen2 = TRACKER_FETCHED.lock().unwrap().clone();
-        assert_eq!(seen2.len(), 3, "opting out fetches all 3 URLs: {seen2:?}");
+        assert_eq!(
+            seen2,
+            vec![
+                "https://t.mailtrack.io/trace/mail/open.png".to_owned(),
+                "https://cdn.example.test/beacon.gif".to_owned(),
+            ],
+            "hero.png hits worker cache while the 2 previously-blocked trackers are now fetched: {seen2:?}"
+        );
         drop(worker);
         thread.join().unwrap();
     }

@@ -23121,7 +23121,7 @@ mod review_probe_tests {
         s.ingest("g", "inbox-1", single("inbox-1", "INBOX"), &[]).unwrap();
         s.ingest("g", "allmail-1", single("allmail-1", "[Gmail]/All Mail"), &[]).unwrap();
 
-        let inbox_rows = s.items("g", "INBOX", "", 0, &|| false).unwrap();
+        let inbox_rows = s.conversations("g", "INBOX", 0, "", &|| false).unwrap();
         assert_eq!(inbox_rows.len(), 1);
         let tag = &inbox_rows[0].conversation;
         let dedup_default = s.thread("g", tag).unwrap();
