@@ -270,6 +270,10 @@ fn form_unsaved(ui: &Desktop) -> bool {
 pub fn close_requested(ui: Option<&Desktop>) -> CloseRequestResponse {
     DROPPED.set(None);
     let by_user = USER_CLOSES.take();
+    if ui.is_some_and(|ui| ui.get_restarting() && ui.get_update_can_cancel()) {
+        crate::update::cancel_install();
+        return CloseRequestResponse::KeepWindowShown;
+    }
     if let Some(ui) = ui.filter(|ui| {
         by_user
             && !EXIT_MENU.get()

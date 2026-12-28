@@ -109,7 +109,7 @@ impl Target {
         let mut cards = if self.thread.is_empty() {
             vec![]
         } else {
-            store.thread(&self.account, &self.thread)?
+            store.thread_for(&self.account, &self.thread, Some(&self.id))?
         };
         let mut selected = json!({"id": self.id, "sender":record["from"]["emailAddress"]["name"],
             "address":record["from"]["emailAddress"]["address"], "date":record["receivedDateTime"],

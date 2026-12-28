@@ -142,7 +142,7 @@ export component ToolbarToggle inherits IconAction {
     checkable: true;
     checked: self.selected;
 }
-component InfoLink inherits Rectangle {
+export component InfoLink inherits Rectangle {
     in property <string> text;
     in property <string> hint: text;
     in property <bool> emphasized;
@@ -389,6 +389,135 @@ export component InfoBar inherits Rectangle {
         x: root.a2-pos-x;
         preserve-focus: root.preserve-focus;
         trigger => { root.action2(); }
+    }
+}
+
+export component StatusChip inherits Rectangle {
+    in property <string> text;
+    in property <string> text-other;
+    in property <string> screen-reader-label: text;
+    in property <image> icon: Icons.info;
+    in property <string> action-text;
+    in property <string> action-other;
+    in property <string> action-hint: action-text;
+    in property <bool> rtl;
+    in property <bool> preserve-focus;
+    in property <length> max-chip-width: 560px;
+    callback action;
+    property <bool> has-action: root.action-text != "";
+    property <length> pad: 8px;
+    property <length> icon-size: 12px;
+    property <length> gap: 5px;
+    property <length> text-nat: max(
+        txt-measure.preferred-width,
+        root.text-other != "" ? txt-other-measure.preferred-width : 0px
+    );
+    property <length> act-w: root.has-action
+        ? min(
+            148px,
+            max(
+                act-measure.preferred-width,
+                root.action-other != "" ? act-other-measure.preferred-width : 0px
+            ) + 8px
+        )
+        : 0px;
+    property <length> dot-w: root.has-action ? dot-measure.preferred-width + 6px : 0px;
+    height: 22px;
+    preferred-width: root.pad * 2 + root.icon-size + root.gap + root.text-nat + root.dot-w + root.act-w;
+    width: min(max(96px, root.max-chip-width), self.preferred-width);
+    clip: true;
+    border-radius: 11px;
+    border-width: 1px;
+    border-color: Colors.edge;
+    background: Colors.list;
+    accessible-role: AccessibleRole.text;
+    accessible-label: root.screen-reader-label;
+    txt-measure := Text { visible: false; width: 0px; height: 0px; text: root.text; font-size: 11px; font-weight: 500; }
+    txt-other-measure := Text { visible: false; width: 0px; height: 0px; text: root.text-other; font-size: 11px; font-weight: 500; }
+    dot-measure := Text { visible: false; width: 0px; height: 0px; text: "·"; font-size: 11px; }
+    act-measure := Text { visible: false; width: 0px; height: 0px; text: root.action-text; font-size: 11.5px; font-weight: 600; }
+    act-other-measure := Text { visible: false; width: 0px; height: 0px; text: root.action-other; font-size: 11.5px; font-weight: 600; }
+    glyph := Image {
+        width: root.icon-size;
+        height: root.icon-size;
+        x: root.rtl ? root.width - root.pad - root.icon-size : root.pad;
+        y: (parent.height - self.height) / 2;
+        source: root.icon;
+        colorize: Colors.accent;
+        accessible-role: none;
+    }
+    property <length> act-x: root.rtl ? root.pad : root.width - root.pad - root.act-w;
+    property <length> txt-start: root.rtl
+        ? root.pad + root.act-w + root.dot-w
+        : root.pad + root.icon-size + root.gap;
+    property <length> txt-avail: max(
+        0px,
+        root.rtl
+            ? glyph.x - root.gap - root.txt-start
+            : (root.has-action ? root.act-x - root.dot-w : root.width - root.pad) - root.txt-start
+    );
+    txt := Label {
+        x: root.txt-start;
+        y: 0px;
+        width: root.txt-avail;
+        height: parent.height;
+        text: root.text;
+        font-size: 11px;
+        font-weight: 500;
+        color: Colors.muted;
+        horizontal-alignment: root.rtl ? right : left;
+        overflow: elide;
+        accessible-role: none;
+    }
+    if root.has-action: Text {
+        x: root.rtl ? root.pad + root.act-w : root.act-x - root.dot-w;
+        y: 0px;
+        width: root.dot-w;
+        height: parent.height;
+        text: "·";
+        font-size: 11px;
+        color: Colors.muted;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+    property <int> tip-req: -1;
+    Timer {
+        interval: 500ms;
+        running: root.tip-req == Tips.generation && Tips.message == "";
+        triggered => {
+            if (root.tip-req == Tips.generation && chip-hit.has-hover) {
+                Tips.center = txt.absolute-position.x + txt.width / 2;
+                Tips.top = root.absolute-position.y;
+                Tips.bottom = Tips.top + root.height;
+                Tips.message = root.screen-reader-label;
+            }
+        }
+    }
+    chip-hit := TouchArea {
+        x: txt.x;
+        y: 0px;
+        width: txt.width;
+        height: parent.height;
+        changed has-hover => {
+            if (self.has-hover && root.screen-reader-label != "") {
+                Tips.dismiss();
+                root.tip-req = Tips.generation;
+            } else if (root.tip-req == Tips.generation) {
+                Tips.dismiss();
+            }
+        }
+    }
+    if root.has-action: InfoLink {
+        x: root.act-x;
+        y: (parent.height - self.height) / 2;
+        height: 18px;
+        width: root.act-w;
+        max-link-width: root.act-w;
+        text: root.action-text;
+        hint: root.action-hint;
+        preserve-focus: root.preserve-focus;
+        trigger => { root.action(); }
     }
 }
 

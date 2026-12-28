@@ -1355,6 +1355,7 @@ fn restart_without_workspace_preserves_verified_setup() {
     let host = Host {
         ui: ui.as_weak(),
         preparation: RefCell::default(),
+        installing: Cell::new(false),
     };
     let controller = UpdateController::new(cfg, true, InstallMode::Supervised, host).unwrap();
     CONTROLLER.set(Rc::downgrade(&controller));
@@ -1715,4 +1716,175 @@ fn production_config_uses_bareed_release_and_profile() {
             format!("https://github.com/Hamza-Labs-Core/Bareed/releases/download/v1.0.0/{name}")
         );
     }
+}
+
+#[test]
+fn provider_stand_in_child() {
+    if std::env::var_os("BAREED_FAKE_PROVIDER_CHILD").is_none() {
+        return;
+    }
+    let mut sink = Vec::new();
+    let _ = std::io::stdin().read_to_end(&mut sink);
+}
+
+#[test]
+fn install_stops_provider_children_and_allows_cancelling_peer_wait() {
+    if !in_own_process(
+        "update::tests::install_stops_provider_children_and_allows_cancelling_peer_wait",
+    ) {
+        return;
+    }
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = Desktop::new().unwrap();
+    ui.on_cancel_update(|| {
+        cancel_install();
+    });
+
+    let key = SigningKey::from_bytes(&[0x44; 32]);
+    let payload = b"bareed-0.6.94-provider-hang-regression-payload".to_vec();
+    let expected_sha = format!("{:x}", Sha256::digest(&payload));
+    let body = json!({
+        "published": publication_floor().saturating_add(120),
+        "version": "99.0.2",
+        "assets": {
+            (TARGET): {
+                "size": payload.len(),
+                "sha256": expected_sha,
+            }
+        }
+    })
+    .to_string();
+    let sig: String = key
+        .sign(body.as_bytes())
+        .to_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let feed_bytes = serde_json::to_vec(&json!({"body": body, "signature": sig})).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let payload_clone = payload.clone();
+    let server = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut sock, head) = request(&listener);
+            let req_line = head.lines().next().unwrap();
+            let body_out: &[u8] = if req_line.contains("/release.json") {
+                &feed_bytes
+            } else {
+                &payload_clone
+            };
+            write!(
+                sock,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"v99-2\"\r\nConnection: close\r\n\r\n",
+                body_out.len()
+            )
+            .unwrap();
+            let _ = sock.write_all(body_out);
+        }
+    });
+
+    let cache = tempfile::tempdir().unwrap();
+    let cfg = local_config(cache.path(), &format!("http://{addr}"), &key);
+    fs::create_dir_all(&cfg.install_dir).unwrap();
+    let current_exe = std::env::current_exe().unwrap();
+    let installed_exe = cfg
+        .install_dir
+        .join(current_exe.file_name().expect("test binary filename"));
+    // Always copy (never hard-link): on macOS/XNU, hard-linking the running test
+    // binary into `install_dir` shares its kernel vnode, so `execve` on the link
+    // updates the vnode's cached path (`proc_pidpath`) for the outer parent test
+    // runner too and makes `wait_for_unregistered` treat the parent runner as an
+    // unregistered process inside `install_dir`.
+    fs::copy(&current_exe, &installed_exe).unwrap();
+
+    let spawn_stand_in = || {
+        kit::command_without_console(&installed_exe)
+            .args([
+                "update::tests::provider_stand_in_child",
+                "--exact",
+                "--nocapture",
+            ])
+            .env("BAREED_FAKE_PROVIDER_CHILD", "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+
+    let host = Host {
+        ui: ui.as_weak(),
+        preparation: RefCell::default(),
+        installing: Cell::new(false),
+    };
+    let controller = UpdateController::new(cfg, true, InstallMode::Supervised, host).unwrap();
+    CONTROLLER.set(Rc::downgrade(&controller));
+    controller.check();
+    assert!(settles(|| {
+        controller.poll();
+        !ui.get_update_busy()
+    }));
+    assert_eq!(ui.get_available(), "99.0.2");
+    finish_server(server);
+
+    // 1. A `--provider` helper running from `install_dir` must be stopped as soon
+    //    as `install_now` begins, before `wait_for_unregistered` blocks `Host::prepare`.
+    let mut provider_child = spawn_stand_in();
+    let provider_stdin = provider_child.stdin.take();
+    let watcher = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !crate::updating() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(provider_stdin);
+        let _ = provider_child.kill();
+        let _ = provider_child.wait();
+    });
+
+    install_now(&ui);
+    assert!(ui.get_restarting());
+    assert!(
+        settles(|| {
+            controller.poll();
+            !ui.get_restarting() && !ui.get_update_busy()
+        }),
+        "install_now hung behind --provider child in install_dir"
+    );
+    watcher.join().unwrap();
+    assert!(ui.get_update_blocked());
+    assert!(!crate::updating());
+
+    // 2. When a genuinely separate unregistered process runs from `install_dir`,
+    //    the UI exposes `update_can_cancel` and cancelling unblocks the window
+    //    and resets `UPDATING` cleanly.
+    ui.set_update_blocked(false);
+    NOTICE.set(None);
+    let mut foreign_child = spawn_stand_in();
+    let foreign_stdin = foreign_child.stdin.take();
+
+    install_now(&ui);
+    assert!(ui.get_restarting());
+    assert!(crate::updating());
+    assert!(
+        settles(|| {
+            controller.poll();
+            ui.get_update_can_cancel()
+        }),
+        "update_can_cancel never became true while waiting on unregistered peer"
+    );
+    ui.invoke_cancel_update();
+    assert!(
+        settles(|| {
+            controller.poll();
+            !ui.get_restarting() && !ui.get_update_busy() && !ui.get_update_can_cancel()
+        }),
+        "cancel_update did not release restarting state"
+    );
+    assert!(!crate::updating());
+    assert_eq!(ui.get_available(), "99.0.2");
+
+    drop(foreign_stdin);
+    let _ = foreign_child.kill();
+    let _ = foreign_child.wait();
 }

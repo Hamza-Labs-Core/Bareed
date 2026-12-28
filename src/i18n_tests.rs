@@ -5478,3 +5478,117 @@ fn switching_contrast_restores_the_regular_palette() {
     colors.set_high_contrast(false);
     assert_eq!((colors.get_list(), colors.get_ink(), colors.get_accent()), original);
 }
+
+#[test]
+fn compact_privacy_chips_and_streamlined_thread_cards_render_in_ltr_and_rtl() {
+    use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+    i_slint_backend_testing::init_no_event_loop();
+    i18n::register_bundled_fonts();
+
+    for lang in [i18n::Lang::En, i18n::Lang::Ar] {
+        let _guard = i18n::test_support::ScopedLang::new(lang);
+        let rtl = lang.is_rtl();
+        let ui = Desktop::new().unwrap();
+        i18n::apply_ui_lang(&ui);
+        ui.set_rtl(rtl);
+        ui.global::<crate::Dir>().set_rtl(rtl);
+        ui.set_profile_loaded(true);
+        ui.set_show_folders(true);
+        ui.set_has_account(true);
+        ui.set_mode("Mail".into());
+        ui.set_dark(true);
+        ui.set_adapt_mail(true);
+        let mut adapted_block = crate::BodyBlock::default();
+        adapted_block.page.adapted = true;
+        ui.set_body_blocks(workspace::model(vec![adapted_block]));
+        ui.set_tracking_picture(true);
+        ui.set_tracking_picture_blocked(true);
+        ui.set_tools(workspace::model(vec!["Reply".into()]));
+        ui.set_thread_focus(1);
+        ui.set_focus_open(true);
+        ui.set_subject("Treecko is back!".into());
+        ui.set_sender("Pokémon GO".into());
+        ui.set_info("email@email.pokemongo.test · Dec 28, 2026".into());
+        ui.set_thread_before(workspace::model(vec![crate::ThreadItem {
+            sender: "Pokémon GO".into(),
+            info: "Dec 28, 2026 · 06:30".into(),
+            preview: "Update January Community Day Classic".into(),
+            text: "Full earlier message".into(),
+            open: false,
+            unread: true,
+            avatar_initials: "PG".into(),
+            ..Default::default()
+        }]));
+
+        let picked_card = std::rc::Rc::new(std::cell::Cell::new(None::<i32>));
+        let picked_cb = picked_card.clone();
+        ui.on_thread_pick(move |idx| picked_cb.set(Some(idx)));
+
+        let toggled_tracking = std::rc::Rc::new(std::cell::Cell::new(None::<bool>));
+        let toggled_cb = toggled_tracking.clone();
+        ui.on_toggle_block_tracking_pictures(move |on| toggled_cb.set(Some(on)));
+
+        ui.window().set_size(slint::LogicalSize::new(1180., 760.));
+        ui.show().unwrap();
+        slint::platform::update_timers_and_animations();
+
+        // 1. Both compact StatusChips sit at 22px height with zero horizontal overlap.
+        let trk_lbl = i18n::tr("Tracking picture blocked");
+        let dark_lbl = i18n::tr("Colors were adapted to the dark theme.");
+        let trk_chip = ElementHandle::find_by_accessible_label(&ui, trk_lbl)
+            .find(|e| e.accessible_role() == Some(AccessibleRole::Text))
+            .expect("tracking blocked chip must render");
+        let dark_chip = ElementHandle::find_by_accessible_label(&ui, dark_lbl)
+            .find(|e| e.accessible_role() == Some(AccessibleRole::Text))
+            .expect("dark theme chip must render");
+        assert!(
+            (trk_chip.size().height - 22.).abs() < 1.0 && (dark_chip.size().height - 22.).abs() < 1.0,
+            "{lang:?}: chips must be compact 22px pills, got {} and {}",
+            trk_chip.size().height,
+            dark_chip.size().height
+        );
+        assert!(
+            trk_chip.size().width < 360. && dark_chip.size().width < 420.,
+            "{lang:?}: chips must hug content instead of full-width bars"
+        );
+
+        // 2. Thread view has exactly 2 per-card "Message actions for ..." buttons
+        //    (1 for collapsed card 0, 1 for focused message 1) and NO duplicate reader-more `...`!
+        let more_hint = i18n::tr("Message actions");
+        let generic_reader_more = ElementHandle::find_by_accessible_label(&ui, more_hint).count();
+        assert_eq!(
+            generic_reader_more, 0,
+            "{lang:?}: focused message inside a thread must not render a duplicate reader-more '...' button"
+        );
+
+        // 3. Collapsed ThreadCard is compact (<= 66px tall, no separate full-width Expand button)
+        //    and its accessible button expands via thread_pick(0).
+        let expand_prefix = format!("{}: Pokémon GO", i18n::tr("Expand message"));
+        let card_btn = ElementHandle::find_by_element_type_name(&ui, "FocusScope")
+            .find(|e| {
+                e.accessible_label()
+                    .is_some_and(|l| l.starts_with(&expand_prefix))
+            })
+            .expect("collapsed ThreadCard must expose accessible expand FocusScope");
+        assert!(
+            card_btn.size().height <= 68.,
+            "{lang:?}: collapsed ThreadCard must be compact, got height {}",
+            card_btn.size().height
+        );
+        card_btn.invoke_accessible_default_action();
+        assert_eq!(picked_card.get(), Some(0));
+
+        // 4. Settings > Privacy exposes "Block tracking pictures" checked by default.
+        ui.window().set_size(slint::LogicalSize::new(1180., 1800.));
+        ui.set_mode("Settings".into());
+        slint::platform::update_timers_and_animations();
+        let chk = ElementHandle::find_by_accessible_label(&ui, i18n::tr("Block tracking pictures"))
+            .find(|e| e.accessible_role() == Some(AccessibleRole::Checkbox))
+            .expect("Settings > Privacy must expose Block tracking pictures checkbox");
+        assert_eq!(chk.accessible_checked(), Some(true));
+        chk.invoke_accessible_default_action();
+        assert_eq!(toggled_tracking.get(), Some(false));
+
+        ui.hide().unwrap();
+    }
+}

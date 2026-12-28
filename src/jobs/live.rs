@@ -37,6 +37,16 @@ fn drain(pending: &AtomicBool, enqueue: impl FnOnce() -> bool) {
 }
 
 impl Watchers {
+    pub(crate) fn stop(&mut self) {
+        if !self.0.is_empty() {
+            tracing::info!(
+                watchers = self.0.len(),
+                "Stopping live mail watchers before update"
+            );
+            self.0.clear();
+        }
+    }
+
     pub(crate) fn tick(
         &mut self,
         store: &Arc<Store>,
@@ -45,8 +55,9 @@ impl Watchers {
         mut enqueue: impl FnMut(&str) -> bool,
     ) {
         let eligible = |provider: &str| enabled && matches!(provider, "imap" | "proton");
-        self.0
-            .retain(|id, _| accounts.iter().any(|(a, p)| a == id && eligible(p)));
+        self.0.retain(|id, w| {
+            !w.worker.is_finished() && accounts.iter().any(|(a, p)| a == id && eligible(p))
+        });
         for (id, provider) in accounts {
             if !eligible(provider) {
                 continue;

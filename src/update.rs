@@ -89,6 +89,7 @@ fn config(install: PathBuf, profile: PathBuf) -> Result<UpdateConfig> {
 struct Host {
     ui: slint::Weak<Desktop>,
     preparation: RefCell<Option<Rc<Preparation>>>,
+    installing: Cell<bool>,
 }
 
 // Only the active peer round owns this object. A Release invalidates pending
@@ -145,8 +146,17 @@ impl UpdateHost for Host {
     }
 
     fn render(&self, view: UpdateView) {
+        let was_installing = self.installing.replace(view.installing);
+        if was_installing && !view.installing && self.preparation.borrow().is_none() {
+            tracing::info!(
+                phase = ?view.phase,
+                "Update install wait ended before restart; resuming background sync"
+            );
+            crate::UPDATING.store(false, Ordering::Release);
+        }
         let Some(ui) = self.ui.upgrade() else { return };
         ui.set_update_installing(view.installing);
+        ui.set_update_can_cancel(view.can_cancel);
         ui.set_update_busy(view.busy);
         ui.set_available(view.version.clone().into());
         let local = NOTICE.with_borrow(Clone::clone);
@@ -265,6 +275,7 @@ fn before_restart(
 }
 fn blocked(ui: &Desktop, state: StatusState) {
     crate::UPDATING.store(false, std::sync::atomic::Ordering::Release);
+    ui.set_update_can_cancel(false);
     ui.set_update_busy(false);
     ui.set_update_blocked(true);
     notice(ui, state);
@@ -454,9 +465,26 @@ impl Preparation {
 pub fn install_now(ui: &Desktop) {
     if !ui.get_update_busy() && !ui.get_available().is_empty() {
         if let Some(controller) = CONTROLLER.with_borrow(Weak::upgrade) {
+            tracing::info!("Starting supervised update; stopping helper subprocesses");
+            crate::UPDATING.store(true, Ordering::Release);
+            crate::stop_update_children();
             controller.install();
+            if !ui.get_update_installing() {
+                crate::UPDATING.store(false, Ordering::Release);
+            }
         }
     }
+}
+
+pub fn cancel_install() -> bool {
+    if let Some(controller) = CONTROLLER.with_borrow(Weak::upgrade) {
+        if controller.view().can_cancel {
+            tracing::info!("Cancelling pending update while waiting for other processes");
+            controller.dismiss();
+            return true;
+        }
+    }
+    false
 }
 
 pub fn bind(ui: &Desktop, installed: bool, profile: PathBuf, failed: bool) {
@@ -471,6 +499,7 @@ pub fn bind(ui: &Desktop, installed: bool, profile: PathBuf, failed: bool) {
         let host = Host {
             ui: ui.as_weak(),
             preparation: RefCell::default(),
+            installing: Cell::new(false),
         };
         Ok(UpdateController::new(
             cfg,
@@ -512,6 +541,9 @@ pub fn bind(ui: &Desktop, installed: bool, profile: PathBuf, failed: bool) {
         }
     };
     slint::Timer::single_shot(Duration::from_secs(5), start);
+    ui.on_cancel_update(|| {
+        cancel_install();
+    });
     let weak = ui.as_weak();
     ui.on_update(move |install| {
         timer.get_or_init(|| controller.start_slint());

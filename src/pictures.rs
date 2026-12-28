@@ -5011,9 +5011,11 @@ pub(crate) fn set_picture_reason(
 pub(crate) fn set_privacy_notes(
     ui: &Desktop,
     tracking_picture: bool,
+    tracking_blocked: bool,
     qr_note: Option<&crate::privacy::QrFinding>,
 ) {
     ui.set_tracking_picture(tracking_picture);
+    ui.set_tracking_picture_blocked(tracking_picture && tracking_blocked);
     match qr_note {
         Some(crate::privacy::QrFinding::UrlHost(host)) => {
             ui.set_qr_note_kind("url".into());
@@ -5203,8 +5205,10 @@ pub(crate) fn render_judged_fixture(
         enriched_policy: None,
         enrichment_pending: false,
     };
+    let tracking_blocked =
+        block_reason.is_some() || store.block_tracking_pictures().unwrap_or(true);
     install_with_banner(w, ui, banner, version(&job.html, &blocks), job.prepared.structured, blocks);
-    set_privacy_notes(ui, tracking_picture, None);
+    set_privacy_notes(ui, tracking_picture, tracking_blocked, None);
     (decision, detail)
 }
 
@@ -6568,13 +6572,40 @@ impl Worker {
                             }
                         }
                     }
+                    let mut html_tracker_set =
+                        crate::privacy::tracking_picture_urls_in_html(&job.html);
+                    if !job.policy.picture_html.is_empty() {
+                        html_tracker_set.extend(crate::privacy::tracking_picture_urls_in_html(
+                            &job.policy.picture_html,
+                        ));
+                    }
+                    if !job.policy.html.is_empty() {
+                        html_tracker_set
+                            .extend(crate::privacy::tracking_picture_urls_in_html(&job.policy.html));
+                    }
+                    let html_trackers = Arc::new(html_tracker_set);
+                    let is_html_tracker = |src: &str| -> bool {
+                        let trimmed = src.trim();
+                        https(trimmed)
+                            && (crate::privacy::is_tracker_url(trimmed)
+                                || html_trackers.contains(trimmed))
+                    };
+                    let block_trackers_at_start =
+                        store.block_tracking_pictures().unwrap_or(true);
+                    let mut blocked_tracker_indices = std::collections::HashSet::new();
                     let start = std::time::Instant::now();
                     per_message(|| {
-                        for block in &mut blocks {
+                        for (block_idx, block) in blocks.iter_mut().enumerate() {
                             if stale() || start.elapsed() > Duration::from_secs(15) {
                                 break;
                             }
                             if !block.src.is_empty() {
+                                let tracker_tag = is_html_tracker(&block.src);
+                                if tracker_tag && block_trackers_at_start {
+                                    blocked_tracker_indices.insert(block_idx);
+                                    continue;
+                                }
+                                let html_trackers_inner = html_trackers.clone();
                                 block.resolve(|src| {
                                     cache.load_with(&job.files, src, allowed, &job.account, || {
                                         if stale() {
@@ -6611,6 +6642,14 @@ impl Worker {
                                             // spawned closure right before the HTTP request, using
                                             // the same consent and read-error rules as `Worker`.
                                             if cancelled_now() {
+                                                return None;
+                                            }
+                                            let trimmed_src = src.trim();
+                                            if (tracker_tag
+                                                || crate::privacy::is_tracker_url(trimmed_src)
+                                                || html_trackers_inner.contains(trimmed_src))
+                                                && st.block_tracking_pictures().unwrap_or(true)
+                                            {
                                                 return None;
                                             }
                                             match st.junk_senders(&acct) {
@@ -6705,20 +6744,36 @@ impl Worker {
                     if stale() {
                         return;
                     }
-                    for b in &mut blocks {
-                        b.failed |= allowed && b.pixels.is_none() && https(&b.src);
+                    if !blocked_tracker_indices.is_empty() {
+                        tracing::debug!(
+                            account = %job.account,
+                            blocked_trackers = blocked_tracker_indices.len(),
+                            "Blocked remote tracking picture(s) before network fetch"
+                        );
+                    }
+                    let block_trackers_now = store.block_tracking_pictures().unwrap_or(true);
+                    for (idx, b) in blocks.iter_mut().enumerate() {
+                        let tracker_skipped = blocked_tracker_indices.contains(&idx)
+                            || (block_trackers_now && is_html_tracker(&b.src));
+                        b.failed |= allowed && !tracker_skipped && b.pixels.is_none() && https(&b.src);
                     }
                     let failed_pictures = blocks.iter().any(|b| b.failed);
-                    let tracking_picture = crate::privacy::html_has_tracking_picture(&job.html)
-                        || blocks.iter().any(|b| {
-                            https(&b.src)
-                                && b.pixels.as_ref().is_some_and(|p| {
-                                    crate::privacy::is_tracking_pixel_dimensions(
-                                        p.pixels.width(),
-                                        p.pixels.height(),
-                                    )
-                                })
-                        });
+                    let html_has_tracker = !html_trackers.is_empty();
+                    let decoded_tracker = blocks.iter().any(|b| {
+                        https(&b.src)
+                            && b.pixels.as_ref().is_some_and(|p| {
+                                crate::privacy::is_tracking_pixel_dimensions(
+                                    p.pixels.width(),
+                                    p.pixels.height(),
+                                )
+                            })
+                    });
+                    let tracking_picture = html_has_tracker || decoded_tracker;
+                    let tracking_blocked = tracking_picture
+                        && (blocked
+                            || (html_has_tracker
+                                && !decoded_tracker
+                                && (!blocked_tracker_indices.is_empty() || block_trackers_now)));
                     let qr_note = match crate::privacy::scan_message_qr_images(
                         blocks.iter().filter_map(|b| {
                             b.pixels.as_ref().map(|p| {
@@ -6778,7 +6833,12 @@ impl Worker {
                                 structured,
                                 blocks,
                             );
-                            set_privacy_notes(&ui, tracking_picture, qr_note.as_ref());
+                            set_privacy_notes(
+                                &ui,
+                                tracking_picture,
+                                tracking_blocked,
+                                qr_note.as_ref(),
+                            );
                         });
                     });
                 }));
@@ -6842,7 +6902,7 @@ mod tests {
         .unwrap();
         output.into_inner()
     }
-    fn sized_png(w: u32, h: u32) -> Vec<u8> {
+    pub(super) fn sized_png(w: u32, h: u32) -> Vec<u8> {
         let mut output = Cursor::new(Vec::new());
         image::write_buffer_with_format(
             &mut output,
@@ -12805,6 +12865,118 @@ mod authorship_published {
             crate::privacy::resolve_stored_picture_proxy("invalid://corrupt-picture-proxy"),
             None
         );
+    }
+
+    #[test]
+    fn sec16_default_blocks_tracking_pixels_while_loading_normal_images_without_failure_bar() {
+        static TRACKER_FETCHED: std::sync::LazyLock<Mutex<Vec<String>>> =
+            std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
+        TRACKER_FETCHED.lock().unwrap().clear();
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        assert!(
+            store.block_tracking_pictures().unwrap(),
+            "block_tracking_pictures must default to true"
+        );
+        let account = store
+            .connect_account(json!({
+                "provider": "imap",
+                "email": "me@example.test",
+                "folders": [{"id": "INBOX", "name": "Inbox", "role": "inbox"}]
+            }))
+            .unwrap();
+        let epoch = Arc::new(AtomicU64::new(1));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let (worker, thread) = Worker::start(
+            store.clone(),
+            Default::default(),
+            epoch.clone(),
+            |src| {
+                TRACKER_FETCHED.lock().unwrap().push(src.to_owned());
+                Some(super::tests::sized_png(120, 80))
+            },
+            move |blocked, failed| {
+                let _ = done_tx.send((blocked, failed));
+            },
+        );
+        let html = concat!(
+            r#"<p>Newsletter</p>"#,
+            r#"<img width="320" height="180" src="https://cdn.example.test/hero.png">"#,
+            r#"<img src="https://t.mailtrack.io/trace/mail/open.png">"#,
+            r#"<img width="1" height="1" src="https://cdn.example.test/beacon.gif">"#,
+        )
+        .to_owned();
+        worker.request(Request {
+            prepared: layout(&html).unwrap(),
+            account: account.clone(),
+            id: "m-track-1".into(),
+            sender: "news@example.test".into(),
+            once: false,
+            html: html.clone(),
+            files: Value::Null,
+            policy: PolicyInput {
+                folder: "INBOX".into(),
+                folder_role: "inbox".into(),
+                has_policy_evidence: true,
+                html: html.clone(),
+                picture_html: html.clone(),
+                ..Default::default()
+            },
+            generation: 1,
+            picture_generation: 0,
+            selection: 1,
+        });
+        let (blocked, failed) = done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(!blocked, "ordinary message pictures remain allowed");
+        assert!(
+            !failed,
+            "blocked tracking pixels must NOT mark failed_pictures / Retry bar"
+        );
+        let seen = TRACKER_FETCHED.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            vec!["https://cdn.example.test/hero.png".to_owned()],
+            "only the normal image may be requested; tracker URL and 1x1 pixel must be skipped"
+        );
+
+        // Turning off `block_tracking_pictures` allows all 3 URLs when explicitly opted out.
+        TRACKER_FETCHED.lock().unwrap().clear();
+        store.set_block_tracking_pictures(false).unwrap();
+        epoch.store(2, Ordering::Release);
+        worker.request(Request {
+            prepared: layout(&html).unwrap(),
+            account,
+            id: "m-track-2".into(),
+            sender: "news@example.test".into(),
+            once: false,
+            html: html.clone(),
+            files: Value::Null,
+            policy: PolicyInput {
+                folder: "INBOX".into(),
+                folder_role: "inbox".into(),
+                has_policy_evidence: true,
+                html: html.clone(),
+                picture_html: html,
+                ..Default::default()
+            },
+            generation: 2,
+            picture_generation: 0,
+            selection: 2,
+        });
+        let (blocked2, failed2) = done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(!blocked2 && !failed2);
+        let seen2 = TRACKER_FETCHED.lock().unwrap().clone();
+        assert_eq!(
+            seen2,
+            vec![
+                "https://t.mailtrack.io/trace/mail/open.png".to_owned(),
+                "https://cdn.example.test/beacon.gif".to_owned(),
+            ],
+            "hero.png hits worker cache while the 2 previously-blocked trackers are now fetched: {seen2:?}"
+        );
+        drop(worker);
+        thread.join().unwrap();
     }
 
     /// SEC-03: Raw mail with two `From` headers (or one `From` with multiple

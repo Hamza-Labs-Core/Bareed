@@ -6688,6 +6688,7 @@ impl Workspace {
         ui.set_picture_warning(Default::default());
         ui.set_authorship_note(Default::default());
         ui.set_tracking_picture(false);
+        ui.set_tracking_picture_blocked(false);
         ui.set_qr_note_kind("".into());
         ui.set_qr_note_host("".into());
         ui.set_multiple_from_banner(false);
@@ -6946,6 +6947,7 @@ impl Workspace {
                 ui.set_picture_warning(Default::default());
                 ui.set_authorship_note(Default::default());
                 ui.set_tracking_picture(false);
+        ui.set_tracking_picture_blocked(false);
                 ui.set_qr_note_kind("".into());
                 ui.set_qr_note_host("".into());
                 ui.set_multiple_from_banner(false);

@@ -3058,6 +3058,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             let hijri = store.hijri_dates()?;
             let ask_pictures = store.ask_before_pictures()?;
             let ask_unknown_pictures = store.ask_pictures_unknown_senders()?;
+            let block_tracking_pictures = store.block_tracking_pictures()?;
             let picture_proxy = store.picture_proxy()?;
             let adapt_mail = store.adapt_mail()?;
             let auto_read = (store.auto_read()?, store.reading_preferences()?);
@@ -3093,8 +3094,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                     show_contact_photos,
                     language,
                     hijri,
-                    ask_pictures,
-                    ask_unknown_pictures,
+                    (ask_pictures, ask_unknown_pictures, block_tracking_pictures),
                     picture_proxy,
                     adapt_mail,
                     auto_read,
@@ -3128,8 +3128,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                     show_contact_photos,
                     (language, seen),
                     hijri,
-                    ask_pictures,
-                    ask_unknown_pictures,
+                    (ask_pictures, ask_unknown_pictures, block_tracking_pictures),
                     picture_proxy,
                     adapt_mail,
                     auto_read,
@@ -3173,6 +3172,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 show_writing(&ui, writing);
                 ui.set_ask_before_pictures(ask_pictures);
                 ui.set_ask_unknown_pictures(ask_unknown_pictures);
+                ui.set_block_tracking_pictures(block_tracking_pictures);
                 ui.set_picture_proxy(picture_proxy.into());
                 ui.set_show_sender_logos(show_logos);
                 ui.set_bimi_use_doh(bimi_use_doh);
@@ -3394,6 +3394,11 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                                     let on = parts.next() == Some("1");
                                     let rev = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
                                     settings_store.persist_ask_pictures_unknown_senders(on, rev)
+                                } else if let Some(rest) = mode.strip_prefix("block-tracking-pictures:") {
+                                    let mut parts = rest.splitn(2, ':');
+                                    let on = parts.next() == Some("1");
+                                    let rev = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                                    settings_store.persist_block_tracking_pictures(on, rev)
                                 } else if let Some(rest) = mode.strip_prefix("picture-proxy:") {
                                     let mut parts = rest.splitn(2, ':');
                                     let rev = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
@@ -3892,6 +3897,23 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                     with_state(|w| w.cancel_pending_pictures());
                 }
                 let _ = theme_tx.send(format!("ask-unknown-pictures:{}:{rev}", u8::from(on)));
+            }
+        }
+    });
+    ui.on_toggle_block_tracking_pictures({
+        let theme_tx = theme_tx.clone();
+        let weak = ui.as_weak();
+        move |on| {
+            if let Some(ui) = weak.upgrade() {
+                if !workspace_available(&ui) { return; }
+                ui.set_block_tracking_pictures(on);
+                let rev = DB.with(|db| db.borrow().as_ref()
+                    .map(|store| store.publish_block_tracking_pictures(on)).unwrap_or(0));
+                if on {
+                    with_state(|w| w.cancel_pending_pictures());
+                }
+                with_state(|w| w.rejudge_pictures(&ui));
+                let _ = theme_tx.send(format!("block-tracking-pictures:{}:{rev}", u8::from(on)));
             }
         }
     });
@@ -5544,7 +5566,6 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     });
     let updates = Timer::default();
     let tick = Cell::new(0u32);
-    let live = RefCell::new(jobs::live::Watchers::default());
     let scheduled = RefCell::new(std::collections::VecDeque::<(String, Value)>::new());
     let last_calendar = RefCell::new(std::collections::HashMap::new());
     let last_auto_reply = RefCell::new(std::collections::HashMap::new());
@@ -5636,14 +5657,18 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                             queue.extend(background_work(&accounts, clock, every, &mut last_calendar.borrow_mut()));
                             queue.extend(autoreply::checks(&accounts, clock, &mut last_auto_reply.borrow_mut()));
                         }
-                        live.borrow_mut().tick(store, &accounts, every != 0, |id| {
-                            if w.is_syncing(id) {
-                                return false;
-                            }
-                            if !queue.iter().any(|(a, r)| a == id && r["op"] == "sync") {
-                                queue.push_back((id.to_owned(), json!({"op":"sync"})));
-                            }
-                            true
+                        LIVE_WATCHERS.with(|live| {
+                            live.borrow_mut()
+                                .get_or_insert_with(jobs::live::Watchers::default)
+                                .tick(store, &accounts, every != 0, |id| {
+                                    if w.is_syncing(id) {
+                                        return false;
+                                    }
+                                    if !queue.iter().any(|(a, r)| a == id && r["op"] == "sync") {
+                                        queue.push_back((id.to_owned(), json!({"op":"sync"})));
+                                    }
+                                    true
+                                });
                         });
                         while let Some((account, request)) = queue.front() {
                             let syncs = request["op"] == "sync";
@@ -5924,7 +5949,18 @@ thread_local! {
     static AUTOCOMPLETE: RefCell<Option<Arc<avatar::AutocompleteWorker>>> = const { RefCell::new(None) };
     /// Finds the people suggested under the search box.
     static SEARCH_PEOPLE: RefCell<Option<avatar::AutocompleteWorker>> = const { RefCell::new(None) };
+    static LIVE_WATCHERS: RefCell<Option<jobs::live::Watchers>> = const { RefCell::new(None) };
     static LAST_COMPOSE_AC_SESSION: Cell<Option<u64>> = const { Cell::new(None) };
+}
+/// Ends helper subprocesses (`--provider` live watchers and attachment viewer
+/// engines) before `UpdateController::install` scans running copies of `Bareed`.
+fn stop_update_children() {
+    LIVE_WATCHERS.with(|live| {
+        if let Some(mut watchers) = live.borrow_mut().take() {
+            watchers.stop();
+        }
+    });
+    viewer_pane::close_all();
 }
 /// Stops every background part that keeps the mailbox open, and lets go of
 /// the window's own handles on it. An update calls this before it waits for
@@ -5938,6 +5974,7 @@ thread_local! {
 /// running give up at their next check of `updating()`, and no new background
 /// job is accepted.
 fn stop_background() -> Option<Arc<store::Store>> {
+    stop_update_children();
     if let Some(clock) = CLOCK.with(|c| c.borrow_mut().take()) {
         clock.stop();
     }
