@@ -6902,7 +6902,7 @@ mod tests {
         .unwrap();
         output.into_inner()
     }
-    fn sized_png(w: u32, h: u32) -> Vec<u8> {
+    pub(super) fn sized_png(w: u32, h: u32) -> Vec<u8> {
         let mut output = Cursor::new(Vec::new());
         image::write_buffer_with_format(
             &mut output,
@@ -12869,6 +12869,10 @@ mod authorship_published {
 
     #[test]
     fn sec16_default_blocks_tracking_pixels_while_loading_normal_images_without_failure_bar() {
+        static TRACKER_FETCHED: std::sync::LazyLock<Mutex<Vec<String>>> =
+            std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
+        TRACKER_FETCHED.lock().unwrap().clear();
+
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(dir.path()).unwrap());
         assert!(
@@ -12883,16 +12887,14 @@ mod authorship_published {
             }))
             .unwrap();
         let epoch = Arc::new(AtomicU64::new(1));
-        let fetched: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let fetched_cb = fetched.clone();
-        let (done_tx, done_rx) = mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
         let (worker, thread) = Worker::start(
             store.clone(),
             Default::default(),
             epoch.clone(),
-            move |src| {
-                fetched_cb.lock().unwrap().push(src.to_owned());
-                Some(sized_png(120, 80))
+            |src| {
+                TRACKER_FETCHED.lock().unwrap().push(src.to_owned());
+                Some(super::tests::sized_png(120, 80))
             },
             move |blocked, failed| {
                 let _ = done_tx.send((blocked, failed));
@@ -12931,7 +12933,7 @@ mod authorship_published {
             !failed,
             "blocked tracking pixels must NOT mark failed_pictures / Retry bar"
         );
-        let seen = fetched.lock().unwrap().clone();
+        let seen = TRACKER_FETCHED.lock().unwrap().clone();
         assert_eq!(
             seen,
             vec!["https://cdn.example.test/hero.png".to_owned()],
@@ -12939,7 +12941,7 @@ mod authorship_published {
         );
 
         // Turning off `block_tracking_pictures` allows all 3 URLs when explicitly opted out.
-        fetched.lock().unwrap().clear();
+        TRACKER_FETCHED.lock().unwrap().clear();
         store.set_block_tracking_pictures(false).unwrap();
         epoch.store(2, Ordering::Release);
         worker.request(Request {
@@ -12964,7 +12966,7 @@ mod authorship_published {
         });
         let (blocked2, failed2) = done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(!blocked2 && !failed2);
-        let seen2 = fetched.lock().unwrap().clone();
+        let seen2 = TRACKER_FETCHED.lock().unwrap().clone();
         assert_eq!(seen2.len(), 3, "opting out fetches all 3 URLs: {seen2:?}");
         drop(worker);
         thread.join().unwrap();

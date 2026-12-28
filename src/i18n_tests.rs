@@ -5498,7 +5498,9 @@ fn compact_privacy_chips_and_streamlined_thread_cards_render_in_ltr_and_rtl() {
         ui.set_mode("Mail".into());
         ui.set_dark(true);
         ui.set_adapt_mail(true);
-        ui.set_mail_adaptable(true);
+        let mut adapted_block = crate::BodyBlock::default();
+        adapted_block.page.adapted = true;
+        ui.set_body_blocks(workspace::model(vec![adapted_block]));
         ui.set_tracking_picture(true);
         ui.set_tracking_picture_blocked(true);
         ui.set_tools(workspace::model(vec!["Reply".into()]));
