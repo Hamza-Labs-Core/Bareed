@@ -430,7 +430,7 @@ export component StatusChip inherits Rectangle {
     border-width: 1px;
     border-color: Colors.edge;
     background: Colors.list;
-    accessible-role: text;
+    accessible-role: AccessibleRole.text;
     accessible-label: root.screen-reader-label;
     txt-measure := Text { visible: false; width: 0px; height: 0px; text: root.text; font-size: 11px; font-weight: 500; }
     txt-other-measure := Text { visible: false; width: 0px; height: 0px; text: root.text-other; font-size: 11px; font-weight: 500; }
