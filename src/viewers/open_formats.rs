@@ -1023,12 +1023,14 @@ fn extract_epub(bytes: &[u8]) -> Result<OpenPreview, Refusal> {
         }
     }
 
-    let spine_ids: Vec<String> = opf_doc
+    let mut spine_ids: Vec<String> = opf_doc
         .descendants()
         .filter(|n| n.is_element() && n.tag_name().name() == "itemref")
         .filter_map(|n| n.attribute("idref").map(str::to_owned))
-        .take(MAX_EPUB_CHAPTERS)
+        .take(MAX_EPUB_CHAPTERS + 1)
         .collect();
+    let chapters_truncated = spine_ids.len() > MAX_EPUB_CHAPTERS;
+    spine_ids.truncate(MAX_EPUB_CHAPTERS);
 
     for (idx, idref) in spine_ids.iter().enumerate() {
         if out.truncated {
@@ -1056,6 +1058,9 @@ fn extract_epub(bytes: &[u8]) -> Result<OpenPreview, Refusal> {
         }
         let html = super::text::decode(&chapter_bytes);
         extract_sanitized_html_into(&html, &mut out);
+    }
+    if chapters_truncated {
+        out.truncated = true;
     }
     Ok(out.finish())
 }
