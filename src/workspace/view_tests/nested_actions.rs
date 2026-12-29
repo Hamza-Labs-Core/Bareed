@@ -220,7 +220,8 @@ fn message_menu_offers_markdown_and_mbox_export_in_english_and_arabic() {
             assert_ne!(md_caption.as_str(), "Export as Markdown");
             assert_ne!(mbox_caption.as_str(), "Export as mbox");
         }
-        v.w.take_message_action(0, "Export as Markdown", &v.ui).unwrap();
+        v.w.take_message_action(0, "Export as Markdown", &v.ui)
+            .unwrap();
         assert!(v.run(Lane::Detail));
         let job = v.w.take_pending_deferred_job().unwrap();
         assert_eq!(job["op"], "export-markdown");

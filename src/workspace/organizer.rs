@@ -42,6 +42,7 @@ impl Workspace {
             "sources" => {
                 let mut choices = options(&[
                     ("import", "Import calendar file"),
+                    ("export-ics", "Export calendar file"),
                     ("subscribe", "Subscribe to calendar"),
                     ("holidays", "Country holidays"),
                     ("weather", "Calendar forecast"),
@@ -214,6 +215,7 @@ impl Workspace {
                         &["Cancel", "Continue"],
                     );
                 }
+                "export-ics" => return job(json!({"action":"export-ics"})),
                 "subscribe" => {
                     self.dialog(
                         ui,

@@ -527,13 +527,10 @@ fn odf_collect_text(
                 "line-break" => out.push(' '),
                 "a" => {
                     if first_link.is_none() {
-                        if let Some(href) = child
+                        *first_link = child
                             .attributes()
                             .find(|a| a.name() == "href")
-                            .map(|a| a.value())
-                        {
-                            *first_link = safe_link(href);
-                        }
+                            .and_then(|a| safe_link(a.value()));
                     }
                     odf_collect_text(child, depth + 1, out, first_link);
                 }
@@ -682,8 +679,7 @@ fn walk_odf_text_node(
                     }
                 }
             }
-            "list" => walk_odf_text_node(child, depth + 1, true, out),
-            "list-item" => walk_odf_text_node(child, depth + 1, true, out),
+            "list" | "list-item" => walk_odf_text_node(child, depth + 1, true, out),
             "table" => extract_odf_table(child, out, false),
             "notes" => {
                 let mut text = String::new();
@@ -714,12 +710,9 @@ fn walk_odf_text_node(
 
 fn extract_odf_meta(doc: &roxmltree::Document<'_>, out: &mut PreviewBuilder) {
     for node in doc.descendants().filter(|n| n.is_element()) {
-        if node.tag_name().name() == "title" {
-            if let Some(t) = node.text() {
-                out.set_title(t);
-            }
-        } else if node.tag_name().name() == "creator" {
-            if let Some(t) = node.text() {
+        match (node.tag_name().name(), node.text()) {
+            ("title", Some(t)) => out.set_title(t),
+            ("creator", Some(t)) => {
                 let author = clean_inline(t);
                 if !author.is_empty() {
                     out.push_block(PreviewBlock::Note {
@@ -727,6 +720,7 @@ fn extract_odf_meta(doc: &roxmltree::Document<'_>, out: &mut PreviewBuilder) {
                     });
                 }
             }
+            _ => {}
         }
     }
 }
@@ -758,6 +752,19 @@ fn extract_odf_body(
     Ok(())
 }
 
+fn load_odf_meta(zip: &mut BoundedZip<'_>, out: &mut PreviewBuilder) -> Result<(), Refusal> {
+    let Some(meta_bytes) = zip.read_entry("meta.xml")? else {
+        return Ok(());
+    };
+    let Ok(meta_text) = decode_xml_bytes(&meta_bytes) else {
+        return Ok(());
+    };
+    if let Ok(meta_doc) = parse_xml(&meta_text) {
+        extract_odf_meta(&meta_doc, out);
+    }
+    Ok(())
+}
+
 fn extract_odf_zip(format: &'static str, bytes: &[u8]) -> Result<OpenPreview, Refusal> {
     let mut zip = BoundedZip::open(bytes)?;
     let mime = zip.read_entry("mimetype")?.ok_or(Refusal::Mismatch)?;
@@ -768,13 +775,7 @@ fn extract_odf_zip(format: &'static str, bytes: &[u8]) -> Result<OpenPreview, Re
         return Err(Refusal::Mismatch);
     }
     let mut out = PreviewBuilder::new(format);
-    if let Some(meta_bytes) = zip.read_entry("meta.xml")? {
-        if let Ok(meta_text) = decode_xml_bytes(&meta_bytes) {
-            if let Ok(meta_doc) = parse_xml(&meta_text) {
-                extract_odf_meta(&meta_doc, &mut out);
-            }
-        }
-    }
+    load_odf_meta(&mut zip, &mut out)?;
     let content_bytes = zip.read_entry("content.xml")?.ok_or(Refusal::Unreadable)?;
     let content_text = decode_xml_bytes(&content_bytes)?;
     let content_doc = parse_xml(&content_text)?;
@@ -1221,7 +1222,6 @@ fn extract_markdown(bytes: &[u8]) -> Result<OpenPreview, Refusal> {
                     active_link = safe_link(&dest_url);
                 }
             }
-            Event::End(TagEnd::Link) => {}
             Event::Start(Tag::Table(_)) => {
                 in_table = true;
                 table_rows.clear();
@@ -1294,7 +1294,7 @@ fn extract_markdown(bytes: &[u8]) -> Result<OpenPreview, Refusal> {
                     buf.push(' ');
                 }
             }
-            Event::Html(_) | Event::InlineHtml(_) => {}
+            // Raw HTML, inline HTML, images, and link ends are intentionally ignored.
             _ => {}
         }
     }
@@ -1733,8 +1733,9 @@ pub fn extract_preview(name: &str, bytes: &[u8]) -> Result<OpenPreview, Refusal>
             let blocks: usize = preview.sections.iter().map(|s| s.blocks.len()).sum();
             tracing::info!(
                 event = "attachment.preview.extracted",
-                format,
+                format = preview.format,
                 bytes = bytes.len(),
+                chars = preview.plain_text.len(),
                 sections = preview.sections.len(),
                 blocks,
                 rtl = preview.rtl,

@@ -529,6 +529,8 @@ impl Source {
                 .set_title(title.as_str())
                 .set_file_name("message.eml")
                 .add_filter("EML", &["eml"])
+                .add_filter("MBOX", &["mbox"])
+                .add_filter("Markdown", &["md"])
                 .add_filter("MSG", &["msg"])
                 .add_filter("TXT", &["txt"])
                 .add_filter("HTML", &["html"])

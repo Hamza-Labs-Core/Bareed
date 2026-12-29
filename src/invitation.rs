@@ -930,6 +930,68 @@ pub(crate) fn calendar_file(event: &Value) -> Option<String> {
     Some(render_event(event, None, &[], false, Utc::now())?.replace("METHOD:PUBLISH\r\n", ""))
 }
 
+/// Exports a slice of calendar event records into a single RFC 5545 `.ics`
+/// file, stripping untrusted bidi controls from user-visible text fields.
+pub(crate) fn calendar_export(events: &[Value]) -> Option<String> {
+    if events.is_empty() {
+        return None;
+    }
+    let now = Utc::now();
+    let mut lines = vec![
+        "BEGIN:VCALENDAR".to_owned(),
+        "PRODID:-//Hamza Labs//Bareed//EN".to_owned(),
+        "VERSION:2.0".to_owned(),
+        "CALSCALE:GREGORIAN".to_owned(),
+    ];
+    let mut rendered = 0usize;
+    for event in events.iter().take(5_000) {
+        let mut clean = event.clone();
+        if let Some(subj) = clean["subject"].as_str() {
+            clean["subject"] = json!(crate::bidi::strip_bidi_controls(subj));
+        }
+        if let Some(loc) = clean.pointer("/location/displayName").and_then(Value::as_str) {
+            clean["location"]["displayName"] = json!(crate::bidi::strip_bidi_controls(loc));
+        }
+        let Some(single) = render_event(&clean, None, &[], false, now) else {
+            continue;
+        };
+        let mut inside = false;
+        for line in single.split("\r\n") {
+            if line == "BEGIN:VEVENT" {
+                inside = true;
+            }
+            if inside {
+                lines.push(line.to_owned());
+            }
+            if line == "END:VEVENT" {
+                break;
+            }
+        }
+        if inside {
+            rendered += 1;
+        }
+    }
+    if rendered == 0 {
+        return None;
+    }
+    lines.push("END:VCALENDAR".to_owned());
+    let mut out = String::new();
+    for line in lines {
+        let mut room = 75;
+        for c in line.chars() {
+            if c.len_utf8() > room {
+                out.push_str("\r\n ");
+                room = 74;
+            }
+            room -= c.len_utf8();
+            out.push(c);
+        }
+        out.push_str("\r\n");
+    }
+    tracing::info!(event = "calendar.exported", count = rendered, bytes = out.len());
+    Some(out)
+}
+
 fn render_event(
     event: &Value,
     me: Option<&Person>,

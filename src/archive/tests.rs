@@ -203,7 +203,11 @@ fn mbox_selection_export_and_bounded_decode_with_redacted_logging() {
 
     let log = std::fs::read_to_string(tmp.path().join("logs").join("bareed.log")).unwrap();
     assert!(log.contains("event=archive.completed"), "{log}");
-    for leaked in ["Canary Selected One", "canary.one@example.test", "canary-selection.mbox"] {
+    for leaked in [
+        "Canary Selected One",
+        "canary.one@example.test",
+        "canary-selection.mbox",
+    ] {
         assert!(!log.contains(leaked), "log leaked {leaked:?}: {log}");
     }
 }

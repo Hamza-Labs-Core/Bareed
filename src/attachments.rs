@@ -299,6 +299,29 @@ pub enum Category {
     Other,
 }
 
+impl Category {
+    /// Stable lowercase tag for UI badges and serialized attachment summaries.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Category::Document => "document",
+            Category::Spreadsheet => "spreadsheet",
+            Category::Presentation => "presentation",
+            Category::Drawing => "drawing",
+            Category::Publication => "publication",
+            Category::Data => "data",
+            Category::Mail => "mail",
+            Category::Calendar => "calendar",
+            Category::Contact => "contact",
+            Category::Pdf => "pdf",
+            Category::Image => "image",
+            Category::Audio => "audio",
+            Category::Video => "video",
+            Category::Archive => "archive",
+            Category::Other => "other",
+        }
+    }
+}
+
 /// Normalizes a MIME media type by stripping parameters (e.g. `; charset=utf-8`).
 fn normalized_mime(mime: &str) -> String {
     mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase()
@@ -511,8 +534,20 @@ pub fn summary(files: &Value) -> Value {
         .enumerate()
         .map(|(i, a)| {
             let name = val(a, "/name");
-            json!({"id":file_id(a, i),"protonSignature":a["protonSignature"],"name":safe_name(&name),"inline":crate::pictures::inline_id(a).is_some(),"size":decoded_size(&val(a, "/contentBytes")),
-                   "contentType":val(a, "/contentType"),"risky":!openable(&name)})
+            let mime = val(a, "/contentType");
+            let opt_mime = (!mime.is_empty()).then_some(mime.as_str());
+            let cat = category(&name, opt_mime);
+            json!({
+                "id": file_id(a, i),
+                "protonSignature": a["protonSignature"],
+                "name": safe_name(&name),
+                "inline": crate::pictures::inline_id(a).is_some(),
+                "size": decoded_size(&val(a, "/contentBytes")),
+                "contentType": mime,
+                "category": cat.as_str(),
+                "openFormat": is_open_document_format(&name, opt_mime),
+                "risky": !openable(&name),
+            })
         })
         .collect::<Vec<_>>())
 }

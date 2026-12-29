@@ -500,7 +500,7 @@ fn mutates(op:&str) -> bool {
     !matches!(op, "sync" | "organizer-periodic" | "calendar-master" | "calendar-range" | "refresh-organizer" | "categories-sync" | "auto-replies-read"
         | "check-invitation" | "autoconfig" | "download-attachments" | "open-attachment"
         | "message-source" | "message-details" | "sweep-preview" | "local-rule-preview"
-        | "save-attachment" | "print-message" | "print-conversation" | "print-calendar" | "folder-check"
+        | "save-attachment" | "print-message" | "print-conversation" | "print-calendar" | "export-markdown" | "folder-check"
         | "folder-properties")
 }
 
@@ -790,7 +790,7 @@ impl WorkQueues {
             Some("copy-message" | "proton-purge" | "ribbon-delete" | "remove-account" | "backup-and-remove-account" | "backup-account" | "inspect-backup" | "restore-backup" | "report-phishing"
                 | "mark-folder-read" | "recover-deleted" | "recover-list") => true,
             Some("folder-rename" | "folder-delete" | "folder-move" | "folder-copy") => provider != "local",
-            Some("draft" | "print-message" | "print-conversation") => provider == "proton-native",
+            Some("draft" | "print-message" | "print-conversation" | "export-markdown") => provider == "proton-native",
             Some("classification-override") => provider == "outlook",
             Some("send" | "folder" | "item" | "remove-item" | "download-attachments" | "rsvp") => provider != "local",
             _ => false,

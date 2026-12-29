@@ -160,9 +160,11 @@ pub fn cards(input: &str) -> Result<Vec<Contact>> {
             _ => {
                 let c = current.as_mut().ok_or_else(invalid)?;
                 match property(key).as_str() {
-                    "FN" => c.name = unescape(v),
-                    "EMAIL" if c.email.is_empty() => c.email = unescape(v.trim()),
-                    "ORG" => c.company = unescape(v),
+                    "FN" => c.name = crate::bidi::strip_bidi_controls(&unescape(v)),
+                    "EMAIL" if c.email.is_empty() => {
+                        c.email = crate::bidi::strip_bidi_controls(&unescape(v.trim()))
+                    }
+                    "ORG" => c.company = crate::bidi::strip_bidi_controls(&unescape(v)),
                     _ => {}
                 }
             }
@@ -281,9 +283,11 @@ fn csv(input: &str) -> Result<Vec<Contact>> {
         .iter()
         .skip(1)
         .map(|r| Contact {
-            name: r.get(name).cloned().unwrap_or_default(),
-            email: r.get(email).cloned().unwrap_or_default(),
-            company: org.and_then(|i| r.get(i)).cloned().unwrap_or_default(),
+            name: crate::bidi::strip_bidi_controls(r.get(name).map(String::as_str).unwrap_or("")),
+            email: crate::bidi::strip_bidi_controls(r.get(email).map(String::as_str).unwrap_or("")),
+            company: crate::bidi::strip_bidi_controls(
+                org.and_then(|i| r.get(i)).map(String::as_str).unwrap_or(""),
+            ),
         })
         .collect())
 }
@@ -328,6 +332,25 @@ fn saved(s: &Store, account: &str) -> Result<Vec<Contact>> {
     }
     Ok(rows)
 }
+/// Maximum size of an imported `.vcf` or `.csv` contact file.
+pub const MAX_CONTACT_FILE_BYTES: u64 = 16 << 20;
+
+/// Reads a contact file up to [`MAX_CONTACT_FILE_BYTES`] as UTF-8.
+pub(crate) fn read_contact_file(path: &std::path::Path) -> Result<String> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .map_err(|_| i18n::tr("Could not read the contact file as UTF-8."))?
+        .take(MAX_CONTACT_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| i18n::tr("Could not read the contact file as UTF-8."))?;
+    if bytes.len() as u64 > MAX_CONTACT_FILE_BYTES {
+        return Err(i18n::tr("The contact file is too large.").into());
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| i18n::tr("Could not read the contact file as UTF-8.").into())
+}
+
 pub fn transfer(s: &Store, account: &str, action: &str) -> Result<Value> {
     use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult};
     let cancel = json!({"ok":true,"note":i18n::tr("Contact transfer cancelled.")});
@@ -342,6 +365,11 @@ pub fn transfer(s: &Store, account: &str, action: &str) -> Result<Value> {
         let rows = saved(s, account)?;
         std::fs::write(path, export(&rows, vcf))
             .map_err(|_| i18n::tr("Could not write the contact file."))?;
+        tracing::info!(
+            event = "contacts.exported",
+            format = if vcf { "vcf" } else { "csv" },
+            count = rows.len()
+        );
         return Ok(json!({"ok":true,"note":i18n::tr_fmt("Contacts exported: {}", &[&rows.len()])}));
     }
     let Some(path) = FileDialog::new()
@@ -350,8 +378,7 @@ pub fn transfer(s: &Store, account: &str, action: &str) -> Result<Value> {
     else {
         return Ok(cancel);
     };
-    let text = std::fs::read_to_string(path)
-        .map_err(|_| i18n::tr("Could not read the contact file as UTF-8."))?;
+    let text = read_contact_file(&path)?;
     let input = text.trim_start_matches('\u{feff}');
     let rows = if input
         .get(..11)
@@ -541,7 +568,8 @@ END:VCARD</c:address-data></prop></propstat></response></multistatus>"#.to_owned
         assert_eq!(list[0].company, "LabsX");
         assert!(!list[0].name.chars().any(crate::bidi::is_bidi_control));
 
-        let csv_spoofed = "Name,Email,Company\r\nTariq\u{202E} One,tariq@example.test,Org\u{061C}Two\r\n";
+        let csv_spoofed =
+            "Name,Email,Company\r\nTariq\u{202E} One,tariq@example.test,Org\u{061C}Two\r\n";
         let rows = csv(csv_spoofed).unwrap();
         assert_eq!(rows[0].name, "Tariq One");
         assert_eq!(rows[0].company, "OrgTwo");

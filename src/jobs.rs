@@ -836,7 +836,14 @@ pub(crate) fn import_mail(s: &Store, account: &str, folder: &str, path: &std::pa
     {
         return Err(crate::i18n::tr("Folder unavailable").into());
     }
-    s.import_mail(account, message)
+    let attachment_count = message["attachments"].as_array().map_or(0, Vec::len);
+    s.import_mail(account, message)?;
+    tracing::info!(
+        event = "mail.import",
+        bytes = bytes.len(),
+        attachments = attachment_count
+    );
+    Ok(())
 }
 
 pub fn message_source(s: &std::sync::Arc<Store>, account: &str, id: &str) -> Result<crate::message_view::Source> {
@@ -5328,6 +5335,56 @@ pub(crate) fn run_with_clock(
             let path = crate::print::write_document(&s.root, account, &html)?;
             let note = crate::print::launch(&path)?;
             return Ok(json!({"message":note,"path":path.to_string_lossy(),"count":count}));
+        }
+        "export-markdown" => {
+            let markdown = if let Some(ids) = req["messages"].as_array().or_else(|| b["messages"].as_array()) {
+                if ids.len() > crate::print::MAX_CONVERSATION_MESSAGES {
+                    return Err(crate::i18n::tr("Conversation too large to export.").into());
+                }
+                let mut seen = HashSet::new();
+                let mut records = Vec::new();
+                for item in ids {
+                    let mid = item.as_str().ok_or(crate::i18n::tr("Invalid conversation message ID."))?;
+                    if seen.insert(mid) {
+                        let mut m = s.record(account, "Mail", mid)?;
+                        proton_body_locked(s, account, &mut m, None)?;
+                        records.push(m);
+                    }
+                }
+                crate::mail_files::export_thread_markdown(&records)?
+            } else {
+                let mut record = s.record(account, &kind, &id)?;
+                proton_body_locked(s, account, &mut record, None)?;
+                let raw = if let Some(src) = record["importedSource"].as_str() {
+                    use base64::Engine as _;
+                    base64::engine::general_purpose::STANDARD.decode(src)?
+                } else {
+                    crate::message_view::local(&record, true)?
+                };
+                crate::mail_files::export_markdown(&raw)?
+            };
+            let dest = if let Some(p) = b["path"].as_str().filter(|p| !p.is_empty()) {
+                std::path::PathBuf::from(p)
+            } else {
+                let Some(p) = rfd::FileDialog::new()
+                    .set_file_name("message.md")
+                    .add_filter("Markdown", &["md"])
+                    .save_file()
+                else {
+                    return Ok(json!({}));
+                };
+                p
+            };
+            crate::message_view::atomic_save(
+                &dest,
+                &crate::message_view::Cancellation::default(),
+                |file| {
+                    use std::io::Write as _;
+                    file.write_all(markdown.as_bytes())?;
+                    Ok(())
+                },
+            )?;
+            return Ok(json!({"note": crate::i18n::tr("Exported as Markdown.")}));
         }
         "print-calendar" => {
             let day = NaiveDate::parse_from_str(&required(b, "/day")?, "%Y-%m-%d")?;

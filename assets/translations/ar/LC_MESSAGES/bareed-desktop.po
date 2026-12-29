@@ -11445,3 +11445,55 @@ msgstr "تظهر الصور تلقائيًا في رسائل البريد الو
 
 msgid "Proton refused a change. Bareed will try again on the next sync."
 msgstr "رفض بروتون تغييرًا. سيحاول بريد مرة أخرى عند المزامنة التالية."
+
+# Open-source document formats, preview, and portability
+msgid "Author"
+msgstr "المؤلف"
+
+msgid "Sheet"
+msgstr "ورقة"
+
+msgid "Slide"
+msgstr "شريحة"
+
+msgid "Page"
+msgstr "صفحة"
+
+msgid "Diagram"
+msgstr "مخطط"
+
+msgid "Start"
+msgstr "البداية"
+
+msgid "End"
+msgstr "النهاية"
+
+msgid "Field"
+msgstr "الحقل"
+
+msgid "Export as Markdown"
+msgstr "تصدير بصيغة Markdown"
+
+msgid "Export as mbox"
+msgstr "تصدير بصيغة mbox"
+
+msgid "Export calendar file"
+msgstr "تصدير ملف التقويم"
+
+msgid "Exported as Markdown."
+msgstr "تم التصدير بصيغة Markdown."
+
+msgid "Calendar exported."
+msgstr "تم تصدير التقويم."
+
+msgid "Could not export the calendar file."
+msgstr "تعذر تصدير ملف التقويم."
+
+msgid "No events to export."
+msgstr "لا توجد أحداث لتصديرها."
+
+msgid "Conversation too large to export."
+msgstr "المحادثة أكبر من أن يتم تصديرها."
+
+msgid "The contact file is too large."
+msgstr "ملف جهات الاتصال كبير جدًا."

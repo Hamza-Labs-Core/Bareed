@@ -61,6 +61,46 @@ pub(super) fn action(s: &Store, a: &str, b: &Value, now: i64) -> Result<Value> {
             let count = extras::import(s, a, &target, &data)?;
             return Ok(json!({"note":tr1("Events imported: {}",&count)}));
         }
+        "export-ics" => {
+            let mut events = Vec::new();
+            for page in 0.. {
+                let items = s.items(a, "calendar", "", page, &|| false)?;
+                let more = items.len() > crate::store::PAGE;
+                for entry in items.into_iter().take(crate::store::PAGE) {
+                    if let Ok(rec) = s.record(a, "calendar", &entry.id) {
+                        events.push(rec);
+                    }
+                }
+                if !more || events.len() >= 5_000 {
+                    break;
+                }
+            }
+            let ics =
+                crate::invitation::calendar_export(&events).ok_or(tr("No events to export."))?;
+            let path = if let Some(p) = b["path"].as_str().filter(|p| !p.is_empty()) {
+                std::path::PathBuf::from(p)
+            } else {
+                let Some(p) = rfd::FileDialog::new()
+                    .set_file_name("calendar.ics")
+                    .add_filter(tr("Calendar files"), &["ics"])
+                    .save_file()
+                else {
+                    return Ok(json!({}));
+                };
+                p
+            };
+            crate::message_view::atomic_save(
+                &path,
+                &crate::message_view::Cancellation::default(),
+                |file| {
+                    use std::io::Write as _;
+                    file.write_all(ics.as_bytes())?;
+                    Ok(())
+                },
+            )
+            .map_err(|_| tr("Could not export the calendar file."))?;
+            return Ok(json!({"note": tr("Calendar exported.")}));
+        }
         "subscribe" => {
             extras::subscribe(s, &val(b, "/url"))?;
         }
