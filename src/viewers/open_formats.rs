@@ -164,7 +164,7 @@ impl PreviewBuilder {
     }
 
     fn push_block(&mut self, block: PreviewBlock) -> bool {
-        if self.truncated || self.blocks_count >= MAX_PREVIEW_BLOCKS {
+        if self.blocks_count >= MAX_PREVIEW_BLOCKS || self.plain.len() >= MAX_PREVIEW_BYTES {
             self.truncated = true;
             return false;
         }
