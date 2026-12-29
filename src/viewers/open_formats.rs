@@ -34,6 +34,9 @@ pub const MAX_COMPRESSION_RATIO: usize = 100;
 const RATIO_THRESHOLD_BYTES: usize = 64 << 10;
 /// Maximum XML DOM nodes parsed by `roxmltree`.
 const MAX_XML_NODES: u32 = 200_000;
+/// Maximum `=` attribute signs permitted inside any single `<...>` XML tag
+/// before calling `roxmltree` (guards against quadratic pairwise attribute checks).
+pub const MAX_XML_TAG_ATTRIBUTES: usize = 4_096;
 /// Maximum XML element nesting depth walked during extraction.
 const MAX_XML_DEPTH: usize = 64;
 /// Maximum total UTF-8 bytes accumulated in an extracted preview.
@@ -468,9 +471,65 @@ fn contains_dtd_or_entity(xml: &str) -> bool {
     false
 }
 
+/// Rejects any single `<...>` XML tag containing more than
+/// [`MAX_XML_TAG_ATTRIBUTES`] unquoted `=` signs before calling `roxmltree`.
+fn has_excessive_tag_attributes(xml: &str) -> bool {
+    let bytes = xml.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            if bytes[i..].starts_with(b"<!--") {
+                if let Some(end) = bytes[i + 4..].windows(3).position(|w| w == b"-->") {
+                    i += 4 + end + 3;
+                    continue;
+                }
+                return false;
+            }
+            if bytes[i..].starts_with(b"<![CDATA[") {
+                if let Some(end) = bytes[i + 9..].windows(3).position(|w| w == b"]]>") {
+                    i += 9 + end + 3;
+                    continue;
+                }
+                return false;
+            }
+            let mut eq_count = 0usize;
+            let mut quote: Option<u8> = None;
+            i += 1;
+            while i < bytes.len() {
+                let b = bytes[i];
+                i += 1;
+                match quote {
+                    Some(q) => {
+                        if b == q {
+                            quote = None;
+                        }
+                    }
+                    None => match b {
+                        b'"' | b'\'' => quote = Some(b),
+                        b'=' => {
+                            eq_count += 1;
+                            if eq_count > MAX_XML_TAG_ATTRIBUTES {
+                                return true;
+                            }
+                        }
+                        b'>' => break,
+                        _ => {}
+                    },
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
 fn parse_xml(xml: &str) -> Result<roxmltree::Document<'_>, Refusal> {
     if contains_dtd_or_entity(xml) {
         return Err(Refusal::Unreadable);
+    }
+    if has_excessive_tag_attributes(xml) {
+        return Err(Refusal::TooMuch);
     }
     let options = roxmltree::ParsingOptions {
         allow_dtd: false,

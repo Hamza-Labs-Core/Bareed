@@ -565,19 +565,17 @@ pub fn export_thread_markdown(records: &[Value]) -> Result<String> {
     if records.len() > crate::print::MAX_CONVERSATION_MESSAGES {
         return Err(crate::i18n::tr("Conversation too large to export.").into());
     }
+    fn sort_key(v: &Value) -> (&str, &str) {
+        let ts = v["receivedDateTime"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or_else(|| v["sentDateTime"].as_str())
+            .unwrap_or("");
+        let id = v["id"].as_str().unwrap_or("");
+        (ts, id)
+    }
     let mut order: Vec<usize> = (0..records.len()).collect();
-    order.sort_by(|&a, &b| {
-        let key = |v: &Value| {
-            let ts = v["receivedDateTime"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .or_else(|| v["sentDateTime"].as_str())
-                .unwrap_or("");
-            let id = v["id"].as_str().unwrap_or("");
-            (ts, id)
-        };
-        key(&records[a]).cmp(&key(&records[b]))
-    });
+    order.sort_by(|&a, &b| sort_key(&records[a]).cmp(&sort_key(&records[b])));
 
     let first_subject = sanitize_export_text(records[order[0]]["subject"].as_str().unwrap_or(""));
     let heading = if first_subject.is_empty() {
