@@ -414,6 +414,10 @@ impl<'a> Transport<'a> {
                     if let Some(next) = patch["oauth"]["refreshToken"].as_str() {
                         self.refresh = Some(next.to_owned());
                     }
+                    tracing::info!(
+                        event = "oauth.token_refreshed",
+                        "Persisted refreshed account credentials"
+                    );
                 }
                 refresh_guard = None;
                 if event["ok"] == true { return Ok(event); }
@@ -3019,6 +3023,12 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
     if config["provider"] == "sample" {
         return Ok(json!({}));
     }
+    let provider_kind = val(&config, "/provider");
+    tracing::info!(
+        event = "sync.mail.start",
+        provider = %provider_kind,
+        "Starting mailbox sync"
+    );
     require_connection()?;
     let months = crate::connectivity::POLICY.months();
     s.prepare_history(account, months)?;
@@ -3454,7 +3464,15 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
     } else {
         RuleSendReport::default()
     };
-    queue_result?;
+    if let Err(e) = queue_result {
+        tracing::warn!(
+            event = "sync.mail.queue_error",
+            provider = %provider_kind,
+            error = %e,
+            "Queued mail action failed during sync"
+        );
+        return Err(e);
+    }
     if recover_images {
         // Only advance the account migration marker when every requested existing
         // message was stored with the current policyEvidenceVersion, or has gone
@@ -3503,10 +3521,30 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
             }
         }
     }
-    cal_queue_result?;
+    if let Err(e) = cal_queue_result {
+        tracing::warn!(
+            event = "sync.mail.calendar_queue_error",
+            provider = %provider_kind,
+            error = %e,
+            "Queued calendar update failed during sync"
+        );
+        return Err(e);
+    }
     if let Some(error) = rename_error {
+        tracing::warn!(
+            event = "sync.mail.category_rename_error",
+            provider = %provider_kind,
+            error = %error,
+            "Category rename migration failed during sync"
+        );
         return Err(error);
     }
+    tracing::info!(
+        event = "sync.mail.done",
+        provider = %provider_kind,
+        fresh = fresh.len(),
+        "Completed mailbox sync"
+    );
     Ok(json!({
         "newMail": fresh,
         "unplaced": s.unplaced_count(account)?,

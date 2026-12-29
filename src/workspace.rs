@@ -532,7 +532,7 @@ struct CapturedCompose {
 enum SyncNote {
     Offline,
     Synced(String),
-    Failed,
+    Failed(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2974,17 +2974,26 @@ impl Workspace {
     /// `None` means the sync never ran because another one held the
     /// mailbox; that one's own result decides the note.
     pub fn sync_finished(&mut self, account: &str, ok: Option<bool>, ui: &Desktop) {
+        self.sync_finished_with_error(account, ok, None, ui);
+    }
+    pub fn sync_finished_with_error(
+        &mut self,
+        account: &str,
+        ok: Option<bool>,
+        error: Option<&str>,
+        ui: &Desktop,
+    ) {
         if let Some(n) = self.syncing.get_mut(account) {
             *n = n.saturating_sub(1);
         }
-        let Some(ok) = ok else {
+        let Some(succeeded) = ok else {
             self.show_sync_state(ui);
             return;
         };
-        let note = if ok {
+        let note = if succeeded {
             SyncNote::Synced(Local::now().format("%H:%M").to_string())
         } else {
-            SyncNote::Failed
+            SyncNote::Failed(error.unwrap_or_default().trim().to_owned())
         };
         self.sync_note.insert(account.to_owned(), note);
         self.show_sync_state(ui);
@@ -3014,27 +3023,46 @@ impl Workspace {
         );
         if ui.get_work_offline() {
             ui.set_syncing(false);
+            ui.set_sync_error("".into());
             ui.set_sync_state(crate::i18n::tr("Working offline").into());
             return;
         }
         if !self.connected() {
             ui.set_syncing(false);
+            ui.set_sync_error("".into());
             ui.set_sync_state(crate::i18n::tr("On this computer").into());
             return;
         }
         let id = &self.current().id;
         let busy = self.syncing.get(id).copied().unwrap_or(0) > 0;
         ui.set_syncing(busy);
-        ui.set_sync_state(if busy {
-            crate::i18n::tr("Syncing...").into()
+        if busy {
+            ui.set_sync_error("".into());
+            ui.set_sync_state(crate::i18n::tr("Syncing...").into());
         } else {
             match self.sync_note.get(id) {
-                Some(SyncNote::Synced(at)) => crate::i18n::tr1("Synced {}", at).into(),
-                Some(SyncNote::Offline) => crate::i18n::tr("Offline").into(),
-                Some(SyncNote::Failed) => crate::i18n::tr("Sync failed").into(),
-                None => "".into(),
+                Some(SyncNote::Synced(at)) => {
+                    ui.set_sync_error("".into());
+                    ui.set_sync_state(crate::i18n::tr1("Synced {}", at).into());
+                }
+                Some(SyncNote::Offline) => {
+                    ui.set_sync_error("".into());
+                    ui.set_sync_state(crate::i18n::tr("Offline").into());
+                }
+                Some(SyncNote::Failed(reason)) => {
+                    ui.set_sync_error(if reason.is_empty() {
+                        "".into()
+                    } else {
+                        crate::i18n::tr_str(reason).into()
+                    });
+                    ui.set_sync_state(crate::i18n::tr("Sync failed").into());
+                }
+                None => {
+                    ui.set_sync_error("".into());
+                    ui.set_sync_state("".into());
+                }
             }
-        });
+        }
     }
     /// Whether a mail sync for `account` is already in the background.
     pub fn is_syncing(&self, account: &str) -> bool {

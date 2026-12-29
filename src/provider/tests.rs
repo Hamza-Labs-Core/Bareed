@@ -5353,3 +5353,231 @@ fn t8_oversized_graph_message_refused_before_network_and_draft_kept() {
     assert!(still_there["serverSent"].is_null());
     assert_eq!(val(&still_there, "/subject"), "Huge Outlook mail");
 }
+
+#[test]
+fn outlook_sync_refreshes_early_401_on_folders_and_heals_400_stale_delta_cursor() {
+    let base = Arc::new(Mutex::new(String::new()));
+    let b2 = base.clone();
+    let (url, log) = http(move |r| {
+        let base = b2.lock().unwrap().clone();
+        let (method, path, _, _) = parts(r);
+        if path.ends_with("/token") {
+            return (
+                200,
+                json!({
+                    "access_token": "fresh",
+                    "refresh_token": "r2",
+                    "expires_in": 3600
+                })
+                .to_string(),
+            );
+        }
+        if !r.headers.contains("Bearer fresh") {
+            return (
+                401,
+                json!({"error": {"code": "InvalidAuthenticationToken"}}).to_string(),
+            );
+        }
+        match (method.as_str(), path.as_str()) {
+            ("GET", "/v1.0/me/mailFolders/inbox") => (
+                200,
+                json!({"id": "inbox-id", "displayName": "Inbox"}).to_string(),
+            ),
+            // Optional unprovisioned well-known Archive folder returning HTTP 400 must not abort sync.
+            ("GET", "/v1.0/me/mailFolders/archive") => (
+                400,
+                json!({"error": {"code": "ErrorFolderNotFound"}}).to_string(),
+            ),
+            ("GET", p) if p.starts_with("/v1.0/me/mailFolders/") && !p.contains("/messages") => (
+                404,
+                json!({"error": {"code": "ErrorFolderNotFound"}}).to_string(),
+            ),
+            ("GET", "/v1.0/me/mailFolders") => (
+                200,
+                json!({
+                    "value": [
+                        {"id": "inbox-id", "displayName": "Inbox", "childFolderCount": 0},
+                        {"id": "vanished-id", "displayName": "Old Project", "childFolderCount": 0}
+                    ]
+                })
+                .to_string(),
+            ),
+            // Exchange Online returns HTTP 400 ErrorSyncStateNotFound on expired delta tokens.
+            ("GET", "/v1.0/stale-delta") => (
+                400,
+                json!({"error": {"code": "ErrorSyncStateNotFound"}}).to_string(),
+            ),
+            ("GET", "/v1.0/me/mailFolders/inbox-id/messages/delta") => (
+                200,
+                json!({
+                    "value": [{"id": "m-healed", "isRead": false, "body": {"contentType": "html", "content": "<p>Recovered</p>"}}],
+                    "@odata.deltaLink": format!("{base}/v1.0/fresh-delta")
+                })
+                .to_string(),
+            ),
+            // Non-inbox folder deleted concurrently between folders() and sync_pages().
+            ("GET", "/v1.0/me/mailFolders/vanished-id/messages/delta") => (
+                404,
+                json!({"error": {"code": "ErrorFolderNotFound"}}).to_string(),
+            ),
+            ("GET", "/v1.0/me/inferenceClassification/overrides") => {
+                (200, json!({"value": []}).to_string())
+            }
+            ("GET", "/v1.0/me") => (
+                200,
+                json!({"mail": "me@outlook.com", "userPrincipalName": "me@outlook.com"}).to_string(),
+            ),
+            _ => (404, "{}".into()),
+        }
+    });
+    *base.lock().unwrap() = url.clone();
+    let mut config = outlook(&url, &url);
+    // Access token appears locally unexpired (+3600s), simulating Microsoft CAE early invalidation.
+    config["oauth"]["accessToken"] = json!("stale");
+    config["categoryConsentMissing"] = json!(true);
+    config["providerAliasesFetchedAt"] = json!(chrono::Utc::now().timestamp());
+    let (events, result) = run_with(
+        json!({
+            "op": "sync",
+            "config": config,
+            "cursors": {"inbox-id": format!("{url}/v1.0/stale-delta")},
+            "skip": {}
+        }),
+        &[],
+    );
+    result.expect("Outlook sync must refresh early 401 and heal HTTP 400 stale delta cursor");
+    assert!(
+        events
+            .iter()
+            .any(|e| e["credentials"]["oauth"]["accessToken"] == "fresh"
+                && e["credentials"]["oauth"]["refreshToken"] == "r2"),
+        "rotated OAuth credentials must be emitted: {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| e["message"]["remote"] == "m-healed"),
+        "restarted inbox delta must emit recovered message: {events:?}"
+    );
+    assert_eq!(
+        events.last(),
+        Some(&json!({"ok": true})),
+        "sync must complete with ok:true: {events:?}"
+    );
+    assert!(
+        log.lock().unwrap().iter().any(|r| r.path.ends_with("/token")),
+        "token refresh endpoint must have been called after early 401"
+    );
+}
+
+#[test]
+fn outlook_queue_and_organizer_refresh_on_early_401_and_surface_revoked_grant() {
+    let revoked = Arc::new(Mutex::new(false));
+    let rev2 = revoked.clone();
+    let (url, _log) = http(move |r| {
+        let (method, path, _, _) = parts(r);
+        if path.ends_with("/token") {
+            if *rev2.lock().unwrap() {
+                return (
+                    400,
+                    json!({"error": "invalid_grant", "error_description": "AADSTS700082: expired"})
+                        .to_string(),
+                );
+            }
+            return (
+                200,
+                json!({
+                    "access_token": "fresh",
+                    "refresh_token": "r2",
+                    "expires_in": 3600
+                })
+                .to_string(),
+            );
+        }
+        if !r.headers.contains("Bearer fresh") {
+            return (
+                401,
+                json!({"error": {"code": "InvalidAuthenticationToken"}}).to_string(),
+            );
+        }
+        match (method.as_str(), path.as_str()) {
+            ("POST", "/v1.0/$batch") => (
+                200,
+                json!({
+                    "responses": [
+                        {"id": "0", "status": 200, "body": {"id": "m1"}},
+                        {"id": "1", "status": 200, "body": {"id": "m2"}}
+                    ]
+                })
+                .to_string(),
+            ),
+            ("PATCH", "/v1.0/me/messages/m3") => (200, json!({"id": "m3"}).to_string()),
+            ("GET", "/v1.0/me/calendars") => (
+                200,
+                json!({"value": [{"id": "cal-1", "name": "Calendar", "isDefaultCalendar": true}]})
+                    .to_string(),
+            ),
+            ("GET", "/v1.0/me/calendars/cal-1/calendarView") => {
+                (200, json!({"value": []}).to_string())
+            }
+            _ => (404, "{}".into()),
+        }
+    });
+
+    let mut cfg = outlook(&url, &url);
+    cfg["oauth"]["accessToken"] = json!("stale");
+    let (events, result) = run_with(
+        json!({"op": "queue", "config": cfg.clone()}),
+        &[
+            json!({"batch": [
+                {"remote": "m1", "action": {"type": "classify", "value": "focused"}},
+                {"remote": "m2", "action": {"type": "classify", "value": "other"}}
+            ]}),
+            json!({"remote": "m3", "action": {"type": "mark read"}}),
+            Value::Null,
+        ],
+    );
+    result.expect("queue_graph must refresh early 401 on batch and single actions");
+    let batch_reply = events
+        .iter()
+        .find(|e| e["results"].is_array())
+        .expect("batch results must be emitted");
+    assert_eq!(
+        batch_reply["results"],
+        json!([{"remote": "m1"}, {"remote": "m2"}])
+    );
+    assert!(events.contains(&json!({"remote": "m3"})));
+
+    // Calendar organizer listing also refreshes early 401 cleanly before any events are emitted.
+    let (cal_events, cal_res) = run_with(
+        json!({
+            "op": "list-organizer",
+            "kind": "calendar",
+            "start": "2026-12-01T00:00:00Z",
+            "end": "2026-12-31T23:59:59Z",
+            "config": cfg.clone()
+        }),
+        &[],
+    );
+    cal_res.expect("list-organizer must refresh early 401");
+    assert_eq!(
+        cal_events.iter().filter(|e| e["calendars"].is_array()).count(),
+        1,
+        "calendars must be emitted once after 401 refresh: {cal_events:?}"
+    );
+
+    // When the refresh token itself is revoked, queue_graph surfaces oauth::EXPIRED clearly.
+    *revoked.lock().unwrap() = true;
+    let (rev_events, rev_res) = run_with(
+        json!({"op": "queue", "config": cfg}),
+        &[
+            json!({"remote": "m3", "action": {"type": "mark read"}}),
+            Value::Null,
+        ],
+    );
+    rev_res.unwrap();
+    assert!(
+        rev_events
+            .iter()
+            .any(|e| e["error"] == oauth::EXPIRED),
+        "revoked refresh token must surface EXPIRED message: {rev_events:?}"
+    );
+}
