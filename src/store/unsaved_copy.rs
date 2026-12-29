@@ -51,6 +51,47 @@ impl Store {
     pub fn stop_autosave(&self, save: &str) {
         self.copies().over.insert(save.to_owned());
     }
+    /// All attachment bytes, including embedded pictures, are inside the
+    /// encrypted draft record. Never expose a draft under both accounts.
+    pub fn move_local_draft(&self, from: &str, to: &str, id: &str, revision: u64) -> Result<u64> {
+        let next = self.retrying(|| {
+            let tx = self.synced_tx();
+            for account in [from, to] {
+                if tx.get_for_update(key(&["account", account]), true)?.is_none() {
+                    return Err(terminal_err(crate::i18n::tr("Account not found")));
+                }
+            }
+            let source = Self::record_key(from, "drafts", id);
+            let target = Self::record_key(to, "drafts", id);
+            let bytes = tx.get_for_update(&source, true)?
+                .ok_or_else(|| terminal_err(crate::i18n::tr("Draft no longer exists.")))?;
+            let mut draft = self.unpack(&bytes)?;
+            if draft["revision"].as_u64().unwrap_or(0) != revision
+                || tx.get_for_update(&target, true)?.is_some()
+                || on_its_way(&draft) || draft["outbox"] == true || draft["quoted"] == true
+                || ["protonDraft", "replySource", "forwardSource", "protonParent", "replyMethod", "attachedMessage", "attachedMessages"]
+                    .iter().any(|field| !draft[*field].is_null())
+            {
+                return Err(terminal_err(crate::i18n::tr(STALE_DRAFT)));
+            }
+            let next = revision.saturating_add(1);
+            draft["revision"] = json!(next);
+            if let Some(fields) = draft.as_object_mut() {
+                for name in ["deliveryFrom", "voting", "voteResponse", "mentionRecipients", "messageReplyTo"] {
+                    fields.remove(name);
+                }
+            }
+            tx.put(target, self.pack(&draft))?;
+            self.drop_copies(&tx, from, id)?;
+            tx.delete(source)?;
+            tx.commit()?;
+            Ok(next)
+        })?;
+        tracing::info!("Moved a local draft between accounts");
+        self.changed("drafts");
+        Ok(next)
+    }
+
     /// Stores a draft as `store_item` does, and removes its `copies` with the same write.
     /// `by_itself`: the ID of the automatic save, if it is one.
     pub fn store_draft(

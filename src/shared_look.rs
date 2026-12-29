@@ -80,11 +80,22 @@ fn read_seen(seen: &str) -> Choices {
     }
 }
 
+// Like the Kit's settings hub, scoped to the UI thread. An explicit System
+// looks exactly like an unset choice in Look, so retain the presence bits.
+thread_local! {
+    static EXPLICIT: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+}
+
+fn remember(file: Choices) {
+    EXPLICIT.set((file.theme.is_some(), file.language.is_some()));
+}
+
 /// Once the mailbox is open: hand over what was chosen in Bareed. The first
 /// time only choices that differ from Bareed's defaults, and only where the
 /// shared settings have none. Later only a choice that could not be shared
 /// when it was made, unless another app has chosen since.
 pub fn hand_over(shared: Option<&Store>, kept: &Kept) {
+    remember(kept.seen.as_deref().map(read_seen).unwrap_or_default());
     let mine = (theme(&kept.theme), language(&kept.language));
     let own = Choices {
         theme: Some(mine.0).filter(|t| *t != Theme::System),
@@ -114,10 +125,12 @@ pub fn hand_over(shared: Option<&Store>, kept: &Kept) {
 /// Bareed is open, the other choice Bareed shows goes with it: alone in a new
 /// file, this one would send the other back to the system's.
 pub fn choose(shared: Option<&Store>, choice: Choices) -> bool {
-    let gone = shared.is_some_and(|s| matches!(s.read(), Err(NotRead::Missing)));
+    let gone = shared.is_some_and(|s| matches!(s.read(), Err(NotRead::Missing | NotRead::Damaged)));
+    let (had_theme, had_language) = EXPLICIT.get();
+    tracing::debug!(gone, had_theme, had_language, "Sharing appearance preferences");
     let shown = settings::look().filter(|_| gone).map_or(Choices::default(), |look| Choices {
-        theme: Some(look.theme).filter(|t| *t != Theme::System),
-        language: Some(look.language).filter(|l| *l != Language::System),
+        theme: Some(look.theme).filter(|t| had_theme || *t != Theme::System),
+        language: Some(look.language).filter(|l| had_language || *l != Language::System),
         ..Choices::default()
     });
     settings::change(choice.or(shown))
@@ -126,6 +139,7 @@ pub fn choose(shared: Option<&Store>, choice: Choices) -> bool {
 /// What to keep as `seen`, when the shared settings say what Bareed shows.
 pub fn seen(shared: Option<&Store>, look: &Look) -> Option<String> {
     let file = read(shared?)?;
+    remember(file);
     let values = file.values();
     (values.theme == look.theme && values.language == look.language).then(|| write_seen(file))
 }

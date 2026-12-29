@@ -1157,7 +1157,7 @@ fn junk_actions_move_to_spam_and_reconcile_refusals_and_gone() {
     let sync_pass = AtomicUsize::new(0);
     let (base, log) = fixtures::http(move |r| {
         let m = mode_http.lock().unwrap().clone();
-        if m == "session" || (m == "labels" && r.path == "/core/v4/labels?Type=1") {
+        if m == "session" || (m == "change" && r.method == "PUT") || (m == "labels" && r.path == "/core/v4/labels?Type=1") {
             return (403, json!({"Code":403}).to_string());
         }
         let mut reply = match (r.method.as_str(), r.path.as_str()) {
@@ -1288,6 +1288,9 @@ fn junk_actions_move_to_spam_and_reconcile_refusals_and_gone() {
 
     *mode.lock().unwrap() = "session".into();
     store.mail_action("a", &id1, json!({"type":"flag"})).unwrap();
+    assert!(jobs::drain_at(&store, "a", &cfg, 103).is_err());
+    assert_eq!(store.queue_count("a", &id1).unwrap(), 1);
+    *mode.lock().unwrap() = "change".into();
     assert!(jobs::drain_at(&store, "a", &cfg, 103).is_err());
     assert_eq!(store.queue_count("a", &id1).unwrap(), 1);
     *mode.lock().unwrap() = "ok".into();

@@ -250,6 +250,23 @@ fn a_draft_has_the_keyboard_when_it_opens_and_when_its_tab_is_chosen() {
 }
 
 #[test]
+fn a_reply_loaded_after_typing_in_search_leaves_the_keys_there() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = desktop();
+    let (_guard, _jobs, _) = install_controlled_host(&ui);
+    ui.click_in("Search current view");
+    ui.type_text("trip");
+    let mut reply = draft();
+    reply.draft_base["replySource"] = json!("original");
+    let id = open_draft(reply, None);
+    wait();
+    ui.type_text("s");
+    assert_eq!(ui.get_search(), "trips");
+    assert_eq!(body(id), "Hello");
+}
+
+#[test]
 fn a_menu_or_a_dialog_gives_the_keyboard_back_to_the_field() {
     let _lock = lock_ui_test();
     ensure_headless_slint();

@@ -2322,6 +2322,18 @@ fn drain_tracking(
                     }
                     continue;
                 }
+                if ack["queueRefusal"] == true && config["provider"] == "proton-native" {
+                    let attempts = s.count_queue_refusal(&key)?;
+                    tracing::warn!(attempts, "Proton refused a queued change");
+                    if attempts == 0 { continue; }
+                    if attempts < 3 {
+                        first_error.get_or_insert_with(|| crate::i18n::tr("Proton refused a change. Bareed will try again on the next sync.").to_owned());
+                        // A session-wide 403 must not consume every waiting job's budget.
+                        stop_queue = true;
+                        break;
+                    }
+                    ack["refused"] = json!(true);
+                }
                 let Some(raw) = ack["error"].as_str() else {
                     let remote = if archive && ack["gone"] == true { String::new() } else { required(&ack, "/remote")? };
                     let folder = ack["folder"].as_str();
@@ -4588,6 +4600,12 @@ pub(crate) fn run_with_clock(
     let id = val(&req, "/id");
     let kind = val(&req, "/kind");
     match op.as_str() {
+        "move-draft" => {
+            let target = required(&req, "/target")?;
+            let revision = req["revision"].as_u64().ok_or_else(|| crate::i18n::tr(crate::store::STALE_DRAFT))?;
+            let next = s.move_local_draft(account, &target, &id, revision)?;
+            Ok(json!({"id":id,"revision":next}))
+        }
         "read-receipt" => {
             use crate::provider::delivery::{decision, Decision};
             let config = s.config(account)?;
@@ -7407,7 +7425,7 @@ pub(crate) fn run_with_clock(
                         draft["serverDraftTags"] = saved["serverDraftTags"].clone();
                     }
                     let saved = s.store_item(account, "drafts", draft, false)?;
-                    return Ok(json!({"id":id,"revision":saved["revision"]}));
+                    return Ok(json!({"id":id,"revision":saved["revision"],"protonSaved":true}));
                 }
                 return Ok(json!({"id":id,"revision":revision}));
             }

@@ -12628,7 +12628,15 @@ impl Workspace {
             files.extend(signature_files);
             let accounts = self.compose_account_choices();
             // A vote counts only from the mailbox that was asked.
-            let can_switch = !matches!(action, "Edit" | "Vote") && accounts.len() > 1;
+            let can_switch = accounts.len() > 1 && match action {
+                "Edit" => self.draft_base["localNewMessage"] == true
+                    && self.draft_base["protonDraft"].is_null()
+                    && self.draft_base["outbox"] != true
+                    && self.draft_base["delivery"].is_null()
+                    && self.draft_base["sendAt"].is_null(),
+                "Vote" => false,
+                _ => true,
+            };
             crate::compose_pane::open_draft(
                 crate::compose_pane::DraftInit {
                     account: account.id.clone(),

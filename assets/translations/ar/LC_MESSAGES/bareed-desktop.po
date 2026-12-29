@@ -11442,3 +11442,6 @@ msgstr "الألوان الأصلية"
 
 msgid "Normal inbox mail shows pictures automatically while blocking open-tracking pixels by default. Downloading pictures lets the sender and image host see your IP address. Junk, blocked senders, and suspicious messages are always blocked."
 msgstr "تظهر الصور تلقائيًا في رسائل البريد الوارد العادية مع حظر صور التتبع افتراضيًا. يتيح تنزيل الصور للمرسِل وللجهة التي تستضيفها معرفة عنوان IP الخاص بك. ويُحظر دائمًا البريد العشوائي والمرسِلون المحظورون والرسائل المشبوهة."
+
+msgid "Proton refused a change. Bareed will try again on the next sync."
+msgstr "رفض بروتون تغييرًا. سيحاول بريد مرة أخرى عند المزامنة التالية."

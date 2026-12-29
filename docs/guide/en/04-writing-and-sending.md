@@ -6,7 +6,7 @@ Press <kbd>Ctrl+N</kbd>, or choose **New mail**.
 
 ## Fill in the message
 
-- **From** is the account you send from. Choose it first: you can change it in a new message until Bareed saves the draft for the first time, a few seconds after you start writing. The signature changes with it, as long as you have not edited or removed it.
+- **From** is the account you send from. In a new message, changing it moves the local draft and its attachments to the chosen account. Wait for any save to finish first. The signature changes with it unless you edited or removed it. Once the draft is saved on Proton, the account stays fixed.
 - Type names or addresses in **To**. Choose **Cc/Bcc** to show **Cc** and **Bcc**.
 - Type the **Subject**.
 - Write the **Message body**.

@@ -1014,7 +1014,7 @@ fn unfinished<W: Writing>(w: &W) -> String {
     input.expect("a field has the keyboard").as_pin_ref().preedit_text().to_string()
 }
 
-/// With the first save the account cannot be changed any more. The fields and the text
+/// The account picker is available again after the save. The fields and the text
 /// stay where they are, as someone may be typing.
 fn nothing_moves_with_the_first_save<W: Writing>(w: &W, id: u64, jobs: &CapturedJobList) {
     jobs.borrow_mut().clear();
@@ -1030,7 +1030,7 @@ fn nothing_moves_with_the_first_save<W: Writing>(w: &W, id: u64, jobs: &Captured
     assert_eq!(places(), before, "while it is saved");
     on_job_done(id, "draft", true, stored(&json!({})));
     update_timers_and_animations();
-    assert!(!with_session(id, |s| s.can_switch_account).unwrap());
+    assert!(with_session(id, |s| s.can_switch_account).unwrap());
     assert_eq!(places(), before, "after it");
 }
 

@@ -818,7 +818,7 @@ export component ComposePane inherits Rectangle {
     }
 
     // One of the fields has the keyboard, not a button.
-    property <bool> in-a-field: root.editor-focused || root.focused-recipient >= 0
+    out property <bool> in-a-field: root.editor-focused || root.focused-recipient >= 0
         || root.subject-focused || (root.view.alt-open && root.alt-focused)
         || root.library-focused
         || (root.view.link-open && root.link-focused) || (root.view.scheduling && root.schedule-focused);
