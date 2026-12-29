@@ -1216,4 +1216,34 @@ mod tests {
         assert_eq!(mail_address("mailto:a@example.test,b@example.test"), None);
         assert_eq!(mail_address("mailto:a@example.test?subject=x").as_deref(), Some("a@example.test"));
     }
+
+    #[test]
+    fn calendar_export_produces_valid_multi_event_ics_round_trip() {
+        let events = vec![
+            json!({
+                "iCalUId": "exp-1@example.test",
+                "sequence": 0,
+                "subject": "Sprint\u{202E} Planning",
+                "isAllDay": false,
+                "start": {"dateTime": "2026-12-20T09:00:00", "timeZone": "UTC"},
+                "end": {"dateTime": "2026-12-20T10:00:00", "timeZone": "UTC"},
+                "location": {"displayName": "Room A"}
+            }),
+            json!({
+                "iCalUId": "exp-2@example.test",
+                "sequence": 0,
+                "subject": "مراجعة المشروع",
+                "isAllDay": false,
+                "start": {"dateTime": "2026-12-21T13:00:00", "timeZone": "UTC"},
+                "end": {"dateTime": "2026-12-21T14:00:00", "timeZone": "UTC"}
+            }),
+        ];
+        let ics = calendar_export(&events).unwrap();
+        assert!(!ics.chars().any(crate::bidi::is_bidi_control));
+        let parsed = calendar_items(ics.as_bytes()).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].subject, "Sprint Planning");
+        assert_eq!(parsed[1].subject, "مراجعة المشروع");
+        assert!(calendar_export(&[]).is_none());
+    }
 }

@@ -592,4 +592,75 @@ mod tests {
             MIME
         );
     }
+
+    #[test]
+    fn markdown_export_sanitizes_headers_strips_bidi_and_formats_single_and_thread() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sub = crate::diagnostics::RedactedFileSubscriber::for_profile(tmp.path()).unwrap();
+        let raw = concat!(
+            "From: Alice \u{202E}Spoof <canary.alice@example.test>\r\n",
+            "To: Bob <canary.bob@example.test>\r\n",
+            "Subject: Canary Plan\u{202E}2026\r\n",
+            "Date: Sun, 20 Dec 2026 09:00:00 +0000\r\n",
+            "Message-ID: <canary-msg-1@example.test>\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: text/html; charset=utf-8\r\n\r\n",
+            "<h1>مرحبا\u{202E}</h1><p>See <a href=\"https://example.test/doc\">docs</a> and <a href=\"javascript:steal()\">trap</a>.</p><script>evil()</script>"
+        );
+        let md = tracing::subscriber::with_default(sub, || {
+            let single = String::from_utf8(convert(raw.as_bytes(), "md").unwrap()).unwrap();
+            let thread = export_thread_markdown(&[
+                json!({
+                    "id": "m2",
+                    "subject": "Re: Canary Thread\u{202E}",
+                    "receivedDateTime": "2026-12-20T10:00:00Z",
+                    "from": {"emailAddress": {"name": "Bob", "address": "canary.bob@example.test"}},
+                    "toRecipients": [{"emailAddress": {"name": "Alice", "address": "canary.alice@example.test"}}],
+                    "body": {"contentType": "text", "content": "Second reply\u{202E} line"}
+                }),
+                json!({
+                    "id": "m1",
+                    "subject": "Canary Thread\u{202E}",
+                    "receivedDateTime": "2026-12-20T09:00:00Z",
+                    "from": {"emailAddress": {"name": "Alice\u{202E}", "address": "canary.alice@example.test"}},
+                    "toRecipients": [{"emailAddress": {"name": "Bob", "address": "canary.bob@example.test"}}],
+                    "body": {"contentType": "html", "content": "<p>First <b>message</b></p><script>bad()</script>"}
+                }),
+            ])
+            .unwrap();
+            (single, thread)
+        });
+        assert!(md.0.starts_with("---\n"), "{}", md.0);
+        assert!(!md.0.chars().any(crate::bidi::is_bidi_control));
+        assert!(md.0.contains("Canary Plan2026"), "{}", md.0);
+        assert!(md.0.contains("مرحبا"), "{}", md.0);
+        assert!(md.0.contains("[docs](https://example.test/doc)"), "{}", md.0);
+        assert!(!md.0.contains("javascript:") && !md.0.contains("evil()"), "{}", md.0);
+
+        // Thread is ordered chronologically (m1 before m2) with zero RLO controls or scripts.
+        assert!(!md.1.chars().any(crate::bidi::is_bidi_control));
+        let first_pos = md.1.find("First **message**").expect("first message body");
+        let second_pos = md.1.find("Second reply line").expect("second message body");
+        assert!(first_pos < second_pos, "thread must be chronological");
+        assert!(!md.1.contains("bad()"));
+
+        let log = std::fs::read_to_string(tmp.path().join("logs").join("bareed.log")).unwrap();
+        assert!(log.contains("event=export.markdown"), "{log}");
+        for leaked in ["canary.alice@example.test", "canary.bob@example.test", "Canary Plan", "Canary Thread"] {
+            assert!(!log.contains(leaked), "log leaked {leaked:?}: {log}");
+        }
+    }
+
+    #[test]
+    fn mbox_single_export_escapes_from_lines_and_normalizes_cr() {
+        let raw = b"From: Pat <p@example.test>\r\nTo: a@example.test\r\nDate: Sun, 20 Dec 2026 09:00:00 +0000\r\nSubject: Injection test\r\n\r\nLine 1\r\nFrom fake@attacker\r\n>From nested\r\nLone\rFrom cr-injected\r\n";
+        let mbox = convert(raw, "mbox").unwrap();
+        let text = String::from_utf8(mbox.clone()).unwrap();
+        assert!(text.starts_with("From MAILER-DAEMON "), "{text}");
+        assert!(text.contains("\n>From fake@attacker"), "{text}");
+        assert!(text.contains("\n>>From nested"), "{text}");
+        assert!(text.contains("\n>From cr-injected"), "{text}");
+        let decoded = crate::archive::decode_mbox_bytes(&mbox, "Inbox").unwrap();
+        assert_eq!(decoded.len(), 1);
+    }
 }

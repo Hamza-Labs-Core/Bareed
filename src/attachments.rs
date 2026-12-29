@@ -1206,4 +1206,49 @@ mod tests {
         assert_eq!(body.matches("create_new(true).open(&part)").count(), 1);
         assert!(!body.contains(".open(&path)"));
     }
+
+    #[test]
+    fn open_document_and_open_source_mime_and_categories() {
+        let cases = [
+            ("doc.odt", "application/vnd.oasis.opendocument.text", Category::Document),
+            ("tpl.ott", "application/vnd.oasis.opendocument.text-template", Category::Document),
+            ("flat.fodt", "application/vnd.oasis.opendocument.text-flat-xml", Category::Document),
+            ("sheet.ods", "application/vnd.oasis.opendocument.spreadsheet", Category::Spreadsheet),
+            ("tpl.ots", "application/vnd.oasis.opendocument.spreadsheet-template", Category::Spreadsheet),
+            ("flat.fods", "application/vnd.oasis.opendocument.spreadsheet-flat-xml", Category::Spreadsheet),
+            ("deck.odp", "application/vnd.oasis.opendocument.presentation", Category::Presentation),
+            ("tpl.otp", "application/vnd.oasis.opendocument.presentation-template", Category::Presentation),
+            ("flat.fodp", "application/vnd.oasis.opendocument.presentation-flat-xml", Category::Presentation),
+            ("draw.odg", "application/vnd.oasis.opendocument.graphics", Category::Drawing),
+            ("tpl.otg", "application/vnd.oasis.opendocument.graphics-template", Category::Drawing),
+            ("flat.fodg", "application/vnd.oasis.opendocument.graphics-flat-xml", Category::Drawing),
+            ("book.epub", "application/epub+zip", Category::Publication),
+            ("flow.drawio", "application/vnd.jgraph.mxfile", Category::Drawing),
+            ("icon.svg", "image/svg+xml", Category::Drawing),
+            ("notes.md", "text/markdown", Category::Document),
+            ("notes.markdown", "text/markdown", Category::Document),
+            ("table.csv", "text/csv", Category::Spreadsheet),
+            ("table.tsv", "text/tab-separated-values", Category::Spreadsheet),
+            ("form.xfdf", "application/vnd.adobe.xfdf", Category::Data),
+            ("archive.mbox", "application/mbox", Category::Mail),
+            ("mail.eml", "message/rfc822", Category::Mail),
+            ("event.ics", "text/calendar", Category::Calendar),
+            ("card.vcf", "text/vcard", Category::Contact),
+        ];
+        for (name, expected_mime, expected_cat) in cases {
+            assert_eq!(content_type(name), expected_mime, "{name}");
+            assert_eq!(category(name, None), expected_cat, "ext category for {name}");
+            assert_eq!(category("unnamed.bin", Some(expected_mime)), expected_cat, "mime category for {expected_mime}");
+            assert!(is_open_document_format(name, None), "open format ext: {name}");
+            assert!(is_open_document_format("unnamed.bin", Some(expected_mime)), "open format mime: {expected_mime}");
+        }
+        // Alternate XFDF MIME type recognized too.
+        assert_eq!(category("unnamed.bin", Some("application/xfdf")), Category::Data);
+        assert!(is_open_document_format("unnamed.bin", Some("application/xfdf; charset=utf-8")));
+        assert!(!is_open_document_format("program.exe", Some("application/octet-stream")));
+        // Macro-capable OpenDocument formats remain save-only for external OS launchers.
+        for name in ["a.odt", "a.ott", "a.fodt", "a.ods", "a.odp", "a.odg", "a.epub", "a.drawio", "a.mbox"] {
+            assert!(!openable(name), "{name}");
+        }
+    }
 }

@@ -531,4 +531,24 @@ END:VCARD</c:address-data></prop></propstat></response></multistatus>"#.to_owned
             .unwrap()
             .is_empty());
     }
+
+    #[test]
+    fn vcard_import_strips_bidi_controls_and_respects_size_limit() {
+        let spoofed = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Nadia\u{202E} Admin\r\nEMAIL:nadia@example.test\r\nORG:Labs\u{2066}X\u{2069}\r\nEND:VCARD\r\n";
+        let list = cards(spoofed).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "Nadia Admin");
+        assert_eq!(list[0].company, "LabsX");
+        assert!(!list[0].name.chars().any(crate::bidi::is_bidi_control));
+
+        let csv_spoofed = "Name,Email,Company\r\nTariq\u{202E} One,tariq@example.test,Org\u{061C}Two\r\n";
+        let rows = csv(csv_spoofed).unwrap();
+        assert_eq!(rows[0].name, "Tariq One");
+        assert_eq!(rows[0].company, "OrgTwo");
+
+        let dir = tempfile::tempdir().unwrap();
+        let small = dir.path().join("ok.vcf");
+        std::fs::write(&small, spoofed).unwrap();
+        assert!(read_contact_file(&small).is_ok());
+    }
 }

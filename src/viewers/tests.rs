@@ -2336,7 +2336,11 @@ fn a_web_page_or_a_saved_message_never_asks_the_network_or_runs_a_script() {
 
 #[test]
 fn the_text_and_message_readers_touch_no_file_network_or_program() {
-    for (file, source) in [("text.rs", include_str!("text.rs")), ("msg.rs", include_str!("msg.rs"))] {
+    for (file, source) in [
+        ("text.rs", include_str!("text.rs")),
+        ("msg.rs", include_str!("msg.rs")),
+        ("open_formats.rs", include_str!("open_formats.rs")),
+    ] {
         for banned in [
             "std::net", "std::fs", "std::process", "std::env", "TcpStream", "UdpSocket", "Command", "open_browser", "open_link",
             "reqwest", "File::", "handoff", "unsafe",
@@ -2386,4 +2390,49 @@ fn a_picture_a_drawing_points_at_is_never_fetched() {
         }
         Err(e) => panic!("{e}"),
     }
+}
+
+#[test]
+fn open_source_document_formats_are_detected_and_viewable() {
+    for (name, expected) in [
+        ("template.ott", Kind::Text),
+        ("template.ots", Kind::Text),
+        ("template.otp", Kind::Text),
+        ("template.otg", Kind::Text),
+        ("flat.fodt", Kind::Text),
+        ("flat.fods", Kind::Text),
+        ("flat.fodp", Kind::Text),
+        ("flat.fodg", Kind::Text),
+        ("book.epub", Kind::Text),
+        ("readme.md", Kind::Text),
+        ("readme.markdown", Kind::Text),
+        ("form.xfdf", Kind::Text),
+        ("archive.mbox", Kind::Text),
+        ("invite.ics", Kind::Text),
+        ("card.vcf", Kind::Text),
+    ] {
+        assert_eq!(Kind::of_name(name), Some(expected), "{name}");
+        assert!(viewable(name), "{name}");
+    }
+
+    assert_eq!(detect("t.ott", &open_document_zip(b"application/vnd.oasis.opendocument.text-template")), Ok(Kind::Text));
+    assert_eq!(detect("t.ots", &open_document_zip(b"application/vnd.oasis.opendocument.spreadsheet-template")), Ok(Kind::Text));
+    assert_eq!(detect("t.otp", &open_document_zip(b"application/vnd.oasis.opendocument.presentation-template")), Ok(Kind::Text));
+    assert_eq!(detect("t.otg", &open_document_zip(b"application/vnd.oasis.opendocument.graphics-template")), Ok(Kind::Text));
+    assert_eq!(detect("book.epub", &open_document_zip(b"application/epub+zip")), Ok(Kind::Text));
+    assert_eq!(detect("book.epub", &open_document_zip(b"application/vnd.oasis.opendocument.text")), Err(Refusal::Mismatch));
+    assert_eq!(detect("book.epub", b"not a zip"), Err(Refusal::Mismatch));
+    assert_eq!(detect("a.fodt", b"<?xml version=\"1.0\"?><office:document/>"), Ok(Kind::Text));
+    assert_eq!(detect("a.fodt", b"PK\x03\x04"), Err(Refusal::Mismatch));
+    assert_eq!(detect("a.xfdf", b"<xfdf/>"), Ok(Kind::Text));
+    assert_eq!(detect("a.xfdf", b"plain text"), Err(Refusal::Mismatch));
+    assert_eq!(detect("notes.md", b"# Hello\n"), Ok(Kind::Text));
+    assert_eq!(detect("notes.markdown", b"## World\n"), Ok(Kind::Text));
+    assert_eq!(detect("notes.md", b"PK\x03\x04"), Err(Refusal::Mismatch));
+    assert_eq!(detect("mail.mbox", b"From a@b Mon Jan 1 00:00:00 2026\nSubject: Hi\n\nBody\n"), Ok(Kind::Text));
+    assert_eq!(detect("mail.mbox", b"Not an mbox"), Err(Refusal::Mismatch));
+    assert_eq!(detect("event.ics", b"BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n"), Ok(Kind::Text));
+    assert_eq!(detect("event.ics", b"not a calendar"), Err(Refusal::Mismatch));
+    assert_eq!(detect("card.vcf", b"BEGIN:VCARD\r\nEND:VCARD\r\n"), Ok(Kind::Text));
+    assert_eq!(detect("card.vcf", b"not a vcard"), Err(Refusal::Mismatch));
 }
