@@ -28,6 +28,8 @@ pub enum Form {
     Outlook,
     /// Rich text (.rtf): its words and simple looks, nothing it embeds.
     Rich,
+    /// Open-source documents, publications, Markdown, forms, archives, calendar, and contacts.
+    OpenFormat,
 }
 
 impl Form {
@@ -38,6 +40,8 @@ impl Form {
             "eml" => Form::Mail,
             "msg" => Form::Outlook,
             "rtf" => Form::Rich,
+            "ott" | "ots" | "otp" | "otg" | "fodt" | "fods" | "fodp" | "fodg" | "epub" | "md" | "markdown"
+            | "xfdf" | "mbox" | "ics" | "vcf" => Form::OpenFormat,
             _ => return None,
         })
     }
@@ -200,6 +204,9 @@ fn direction(c: char) -> Option<bool> {
 /// was left out.
 pub fn open(name: &str, bytes: &[u8]) -> Result<(Document, bool), Refusal> {
     let form = Form::of_extension(&crate::attachments::extension(name)).ok_or(Refusal::NotViewable)?;
+    if form == Form::OpenFormat {
+        return super::open_formats::write_to_document(name, bytes);
+    }
     let mut out = Writer::new(form == Form::Plain);
     match form {
         Form::Plain => plain(&mut out, &decode(bytes)),
@@ -207,6 +214,7 @@ pub fn open(name: &str, bytes: &[u8]) -> Result<(Document, bool), Refusal> {
         Form::Mail => mail(&mut out, bytes)?,
         Form::Outlook => outlook(&mut out, bytes)?,
         Form::Rich => rich(&mut out, bytes),
+        Form::OpenFormat => unreachable!(),
     }
     Ok(out.finish())
 }

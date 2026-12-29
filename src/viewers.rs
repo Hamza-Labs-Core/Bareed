@@ -16,6 +16,7 @@ pub mod engines;
 #[cfg(windows)]
 mod leftovers;
 pub mod msg;
+pub mod open_formats;
 pub mod reading;
 pub mod text;
 
@@ -68,28 +69,43 @@ const EXTENSIONS: &[(&str, Kind)] = &[
     ("docx", Kind::Document),
     ("docm", Kind::Document),
     ("odt", Kind::Document),
+    ("ott", Kind::Text),
+    ("fodt", Kind::Text),
     ("xlsx", Kind::Sheet),
     ("xlsm", Kind::Sheet),
     ("ods", Kind::Sheet),
+    ("ots", Kind::Text),
+    ("fods", Kind::Text),
     ("csv", Kind::Sheet),
     ("tsv", Kind::Sheet),
     ("pptx", Kind::Slides),
     ("pptm", Kind::Slides),
     ("odp", Kind::Slides),
+    ("otp", Kind::Text),
+    ("fodp", Kind::Text),
     ("pdf", Kind::Pdf),
     ("drawio", Kind::Drawing),
     ("vsdx", Kind::Drawing),
     ("odg", Kind::Drawing),
+    ("otg", Kind::Text),
+    ("fodg", Kind::Text),
     ("svg", Kind::Drawing),
+    ("epub", Kind::Text),
     ("png", Kind::Picture),
     ("jpg", Kind::Picture),
     ("jpeg", Kind::Picture),
     ("gif", Kind::Picture),
     ("webp", Kind::Picture),
     ("txt", Kind::Text),
+    ("md", Kind::Text),
+    ("markdown", Kind::Text),
     ("html", Kind::Text),
     ("htm", Kind::Text),
+    ("xfdf", Kind::Text),
     ("eml", Kind::Text),
+    ("mbox", Kind::Text),
+    ("ics", Kind::Text),
+    ("vcf", Kind::Text),
     ("msg", Kind::Text),
     ("rtf", Kind::Text),
 ];
@@ -216,11 +232,15 @@ pub fn detect(name: &str, bytes: &[u8]) -> Result<Kind, Refusal> {
     let pdf = bytes[..bytes.len().min(1024)].windows(5).any(|w| w == b"%PDF-");
     let agrees = match ext.as_str() {
         "pdf" => pdf,
-        "docx" | "xlsx" | "pptx" | "docm" | "xlsm" | "pptm" | "vsdx" | "odt" | "ods" | "odp" | "odg" => zip,
+        "docx" | "xlsx" | "pptx" | "docm" | "xlsm" | "pptm" | "vsdx" | "odt" | "ods" | "odp" | "odg" | "ott"
+        | "ots" | "otp" | "otg" | "epub" => zip,
         "rtf" => bytes.starts_with(b"{\\rtf"),
-        "csv" | "tsv" | "txt" | "html" | "htm" | "eml" => !zip && !pdf && text_like(bytes),
+        "csv" | "tsv" | "txt" | "md" | "markdown" | "html" | "htm" | "eml" => !zip && !pdf && text_like(bytes),
+        "mbox" => !zip && !pdf && bytes.starts_with(b"From "),
+        "ics" => !zip && !pdf && text_like(bytes) && starts_with_ascii_marker(bytes, b"BEGIN:VCALENDAR"),
+        "vcf" => !zip && !pdf && text_like(bytes) && starts_with_ascii_marker(bytes, b"BEGIN:VCARD"),
         "msg" => msg::looks_like(bytes),
-        "drawio" | "svg" => !zip && markup_like(bytes),
+        "drawio" | "svg" | "fodt" | "fods" | "fodp" | "fodg" | "xfdf" => !zip && markup_like(bytes),
         "png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
         "jpg" | "jpeg" => bytes.starts_with(&[0xFF, 0xD8, 0xFF]),
         "gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
@@ -231,10 +251,16 @@ pub fn detect(name: &str, bytes: &[u8]) -> Result<Kind, Refusal> {
         return Err(Refusal::Mismatch);
     }
     if zip {
+        if ext == "epub" {
+            if zip_mimetype(bytes) != Some(Ok(b"application/epub+zip".as_slice())) {
+                return Err(Refusal::Mismatch);
+            }
+            return Ok(Kind::Text);
+        }
         match (open_document(bytes), ext.as_str()) {
             (Some(found), _) => kind = found?,
             // An OpenDocument name on a ZIP that does not say what it is.
-            (None, "odt" | "ods" | "odp" | "odg") => return Err(Refusal::Mismatch),
+            (None, "odt" | "ods" | "odp" | "odg" | "ott" | "ots" | "otp" | "otg") => return Err(Refusal::Mismatch),
             (None, _) => {}
         }
         if bytes.len() as u64 > kind.max_bytes() {
@@ -244,9 +270,8 @@ pub fn detect(name: &str, bytes: &[u8]) -> Result<Kind, Refusal> {
     Ok(kind)
 }
 
-/// What an OpenDocument package says it is: its first entry is `mimetype`,
-/// stored without compression. `None` for any other ZIP.
-fn open_document(bytes: &[u8]) -> Option<Result<Kind, Refusal>> {
+/// Reads the first stored `mimetype` entry of a ZIP package, if present.
+fn zip_mimetype(bytes: &[u8]) -> Option<Result<&[u8], Refusal>> {
     let header = bytes.get(..30)?;
     let method = u16::from_le_bytes([header[8], header[9]]);
     let size = u32::from_le_bytes([header[18], header[19], header[20], header[21]]) as usize;
@@ -260,13 +285,35 @@ fn open_document(bytes: &[u8]) -> Option<Result<Kind, Refusal>> {
     }
     let start = 30 + name_len + extra_len;
     let Some(kind) = bytes.get(start..start + size) else { return Some(Err(Refusal::Mismatch)) };
+    Some(Ok(kind))
+}
+
+/// What an OpenDocument package says it is: its first entry is `mimetype`,
+/// stored without compression. `None` for any other ZIP.
+fn open_document(bytes: &[u8]) -> Option<Result<Kind, Refusal>> {
+    let kind = match zip_mimetype(bytes)? {
+        Ok(k) => k,
+        Err(e) => return Some(Err(e)),
+    };
     Some(match kind {
         b"application/vnd.oasis.opendocument.text" => Ok(Kind::Document),
         b"application/vnd.oasis.opendocument.spreadsheet" => Ok(Kind::Sheet),
         b"application/vnd.oasis.opendocument.presentation" => Ok(Kind::Slides),
         b"application/vnd.oasis.opendocument.graphics" => Ok(Kind::Drawing),
+        b"application/vnd.oasis.opendocument.text-template"
+        | b"application/vnd.oasis.opendocument.spreadsheet-template"
+        | b"application/vnd.oasis.opendocument.presentation-template"
+        | b"application/vnd.oasis.opendocument.graphics-template" => Ok(Kind::Text),
         _ => Err(Refusal::Mismatch),
     })
+}
+
+/// True if `bytes` (after optional UTF-8 BOM and ASCII whitespace) starts with
+/// `marker` (case-insensitive).
+fn starts_with_ascii_marker(bytes: &[u8], marker: &[u8]) -> bool {
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let pos = bytes.iter().take(4096).position(|b| !b.is_ascii_whitespace()).unwrap_or(bytes.len());
+    bytes.get(pos..pos + marker.len()).is_some_and(|w| w.eq_ignore_ascii_case(marker))
 }
 
 /// Text in some encoding: UTF-16 with its mark, or no NUL bytes at the start.
