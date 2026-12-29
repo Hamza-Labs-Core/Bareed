@@ -91,7 +91,14 @@ impl Client {
             }
             let files = items.iter().filter(|m| m["NumAttachments"].as_u64().unwrap_or(0) > 0).count();
             let names: Vec<Value> = items.iter().filter_map(|m| Some(json!([m["ID"], listed_names(m)?]))).collect();
-            io.emit(&json!({"names":names,"files":files,"index":index,"end":end,"done":index >= LISTED.len()}))?;
+            // Oldest first in the stack so pop() uses the nearest cursor.
+            // Never carry a cursor from a completed folder into the next.
+            let mut earlier: Vec<&str> = items.iter().rev().skip(1)
+                .filter_map(|m| m["ID"].as_str())
+                .filter(|id| !end.is_empty() && !id.is_empty() && *id != end)
+                .take(4).collect();
+            earlier.reverse();
+            io.emit(&json!({"names":names,"files":files,"index":index,"end":end,"earlier":earlier,"done":index >= LISTED.len()}))?;
         }
         Ok(())
     }
