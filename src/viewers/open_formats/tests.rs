@@ -264,12 +264,10 @@ fn ods_ots_and_fods_extract_sheets_and_bound_repeated_cells() {
         .plain_text
         .contains("Revenue"));
 
-    let fods = format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
+    let fods = r#"<?xml version="1.0" encoding="UTF-8"?>
 <office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" office:mimetype="application/vnd.oasis.opendocument.spreadsheet">
   <office:body><office:spreadsheet><table:table table:name="Sheet1"><table:table-row><table:table-cell><text:p>Alpha</text:p></table:table-cell><table:table-cell><text:p>99</text:p></table:table-cell></table:table-row></table:table></office:spreadsheet></office:body>
-</office:document>"#
-    );
+</office:document>"#;
     let p = extract_preview("sheet.fods", fods.as_bytes()).unwrap();
     assert_eq!(p.format, "fods");
     assert!(p.plain_text.contains("Alpha") && p.plain_text.contains("99"));
@@ -543,6 +541,27 @@ fn security_rejects_zip_bombs_dtd_xxe_traversal_and_encrypted_entries() {
         extract_preview("xxe.drawio", xxe_drawio).err(),
         Some(Refusal::Unreadable)
     );
+}
+
+#[test]
+fn security_rejects_excessive_xml_tag_attributes() {
+    use std::fmt::Write as _;
+    let mut attrs = String::new();
+    for i in 0..=MAX_XML_TAG_ATTRIBUTES {
+        let _ = write!(attrs, " a{i}=\"1\"");
+    }
+    let bomb_xfdf = format!(r#"<?xml version="1.0"?><xfdf{attrs}><fields/></xfdf>"#);
+    assert_eq!(
+        extract_preview("attrs.xfdf", bomb_xfdf.as_bytes()).err(),
+        Some(Refusal::TooMuch)
+    );
+
+    // Quoted `=` characters inside a single attribute value do not trip the guard.
+    let quoted_eqs = "k=1;".repeat(MAX_XML_TAG_ATTRIBUTES + 10);
+    let ok_xfdf = format!(
+        r#"<?xml version="1.0"?><xfdf><fields><field name="{quoted_eqs}"><value>ok</value></field></fields></xfdf>"#
+    );
+    assert!(extract_preview("ok.xfdf", ok_xfdf.as_bytes()).is_ok());
 }
 
 #[test]
