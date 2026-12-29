@@ -1,7 +1,7 @@
 //! Every way out of Bareed asks about what is not saved (Maktab-Kit#121), and none asks
 //! when there is nothing to lose. All names and mail are made up.
 
-use super::empty_clicks::{desktop, draft, Writing};
+use super::empty_clicks::{desktop, Writing};
 use super::unsaved_question::{session_ends, stored};
 use super::*;
 use crate::leaving::{self, GONE};

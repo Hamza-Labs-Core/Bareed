@@ -883,6 +883,7 @@ export component ComposePane inherits Rectangle {
         root.writing = true;
         // A question in the pane takes the keyboard itself.
         if (root.reviewing-file || root.asking || root.view.key-change-open || root.view.send-guard-open) { return; }
+        root.field-active = true;
         if (field == 0 || ((field == 1 || field == 2) && root.view.show-cc-bcc)) { root.wanted-field = field; }
         root.focus-field(field);
         // Nor can the subject.

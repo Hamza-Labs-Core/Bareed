@@ -1939,6 +1939,7 @@ export component Desktop inherits Window {
     in-out property <int> compose-last-field;
     property <bool> draft-field-active;
     changed draft-shown => {
+        if (!root.draft-shown) { root.draft-field-active = false; }
         if (root.draft-shown) {
             if (root.draft-waits == root.compose-view.session-id && root.compose-focus-ask == "") { root.compose-focus-ask = "back"; }
             root.draft-waits = -1;
