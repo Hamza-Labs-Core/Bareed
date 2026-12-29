@@ -2439,7 +2439,7 @@ fn a_few_messages_without_names_do_not_end_the_way_through_the_list() {
 }
 
 #[test]
-fn a_refused_page_begins_its_folder_once_more_before_the_list_is_left() {
+fn a_deleted_cursor_uses_an_earlier_message_even_for_old_mail() {
     for lasting in [false, true] {
         let refusals = std::sync::atomic::AtomicUsize::new(0);
         let (base, log) = quiet(move |r| {
@@ -2454,14 +2454,11 @@ fn a_refused_page_begins_its_folder_once_more_before_the_list_is_left() {
             })
         });
         let (_tmp, store) = quiet_store(&base, 15_000);
-        unlisted(&store, "m120", 1);
+        let old = unlisted(&store, "m120", 800);
         assert_eq!(asked(&store, &log), (vec!["messages".to_owned(); 2], 1));
-        if lasting {
-            assert_eq!(asked(&store, &log), (vec!["messages".to_owned(); 2], 1));
-            assert_eq!(asked(&store, &log), (messages(&["m120"]), 0));
-        } else {
-            assert_eq!(asked(&store, &log), (vec!["messages".to_owned(); 4], 0));
-        }
+        assert_eq!(store.names_place("a")["end"], "m98");
+        assert_eq!(asked(&store, &log), (vec!["messages".to_owned(); 3], 0));
+        assert_eq!(found(&store, "roof120"), [old]);
     }
 }
 
@@ -2565,11 +2562,13 @@ fn a_slow_proton_message_gets_one_longer_try() {
     unlisted(&store, "gone", 5);
     let fine = unlisted(&store, "fine", 9);
     assert_eq!(asked(&store, &log), (messages(&["huge"]), 3));
-    // While another job waits for a worker, the slow one gets no longer try.
+    // Give way before even the quick requests. Leave every marker intact.
     jobs::job_waits(true);
-    assert_eq!(asked(&store, &log), (messages(&["gone", "fine"]), 1));
+    let deferred = asked(&store, &log);
     jobs::job_waits(false);
-    assert_eq!(asked(&store, &log), (messages(&["huge"]), 0));
+    assert_eq!(deferred, (vec![], 3));
+    assert_eq!(asked(&store, &log), (messages(&["gone", "fine", "huge"]), 0));
+
     assert_eq!(asked(&store, &log), (vec![], 0));
     assert_eq!(found(&store, "roof"), [fine]);
 }

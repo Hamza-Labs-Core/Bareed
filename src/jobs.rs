@@ -126,7 +126,27 @@ pub(crate) fn job_waits(begins: bool) {
 fn some_job_waits() -> bool {
     WAITING_JOBS.get() > 0
 }
-/// A patient request was given up as another job waits. That says nothing
+// Optional indexing can yield while waiting on the network. A refresh
+// request must still finish and commit its token rotation.
+fn can_yield(request: &Value) -> bool {
+    match request["op"].as_str() {
+        Some("message-sizes" | "file-names" | "list-names") => true,
+        Some("policy-headers" | "body") => request["quick"] == true || request["patient"] == true,
+        _ => false,
+    }
+}
+
+#[test]
+fn only_optional_metadata_yields() {
+    for op in ["message-sizes", "file-names", "list-names", "policy-headers", "body"] {
+        assert!(can_yield(&json!({"op":op,"quick":true})));
+    }
+    assert!(!can_yield(&json!({"op":"refresh","quick":true})));
+    assert!(!can_yield(&json!({"op":"body"})));
+    assert!(!can_yield(&json!({"op":"send"})));
+}
+
+/// A background request was given up as another job waits. That says nothing
 /// about the message.
 #[derive(Debug)]
 struct GaveWay;
@@ -379,7 +399,7 @@ impl<'a> Transport<'a> {
             input: Box::new(input),
             lines: spawn_ipc_reader(Box::new(reader)),
             read_timeout,
-            gives_way: request.0["patient"] == true,
+            gives_way: can_yield(request.0),
             background: request.0["quick"] == true || request.0["patient"] == true,
             child: std::sync::Arc::new(Mutex::new(child)),
             #[cfg(windows)]
@@ -412,7 +432,7 @@ impl<'a> Transport<'a> {
             input: Box::new(to_worker),
             lines: spawn_ipc_reader(Box::new(BufReader::new(from_worker))),
             read_timeout,
-            gives_way: request.0["patient"] == true,
+            gives_way: can_yield(request.0),
             background: request.0["quick"] == true || request.0["patient"] == true,
         };
         io.start(config, request.0)?;
@@ -460,6 +480,7 @@ impl<'a> Transport<'a> {
                 return Err(crate::i18n::tr("Closing Bareed to finish the update...").into());
             }
             if self.gives_way && refresh_guard.is_none() && some_job_waits() {
+                tracing::debug!("Metadata fetch yielded to waiting work");
                 return Err(Box::new(GaveWay));
             }
             let wait = provider_wait(remaining, cancel.is_some(), interruptible || self.gives_way);
@@ -2995,13 +3016,17 @@ fn sync(s: &Store, account: &str, now: DateTime<Utc>) -> Result<Value> {
 /// Asks for what the server does not tell with the mail and the search needs.
 /// An error means that the server is away or busy, or Bareed closes.
 fn ask_for_the_rest(s: &Store, account: &str) -> Result<()> {
+    if some_job_waits() { return Ok(()); }
     match read_sizes(s, account) {
+        Err(e) if e.is::<GaveWay>() => return Ok(()),
         Ok(false) => return Ok(()),
         // A server that is too slow, away or busy is not asked for more now.
         Err(e) if e.is::<WorkerLost>() || e.is::<Offline>() || pause_after(e.as_ref()).is_some() => return Err(e),
         _ => {}
     }
+    if some_job_waits() { return Ok(()); }
     let headers = fetch_headers_for_files(s, account)?;
+    if some_job_waits() { return Ok(()); }
     let names = list_file_names(s, account)?;
     // A server that is slow or busy now is not given a longer try as well.
     if headers && names && !crate::updating() && !some_job_waits() {
@@ -3077,7 +3102,7 @@ fn fetch_headers_for_files(s: &Store, account: &str) -> Result<bool> {
         }
         match policy_headers_locked(s, account, &id, None, None, false, Wait::Quick) {
             Ok(_) => judged = true,
-            Err(e) if e.is::<Offline>() || crate::updating() => {
+            Err(e) if e.is::<GaveWay>() || e.is::<Offline>() || crate::updating() => {
                 away = Some(e);
                 break;
             }
@@ -3177,14 +3202,24 @@ fn go_through_proton_list(s: &Store, config: &Value, account: &str) -> Result<bo
         let page = match transport.read().and_then(checked) {
             Ok(page) => page,
             Err(e) => {
-                let refused = e.is::<Declined>() || is_refused(e.as_ref());
+                let refused = e.is::<Declined>();
                 let not_now = pause_after(e.as_ref()).is_some();
-                if e.is::<Offline>() || crate::updating() || not_now && !refused {
+                if e.is::<GaveWay>() || e.is::<Offline>() || crate::updating() || not_now {
                     return Err(e);
                 }
-                // The message it stopped at may be gone: the folder is begun
-                // once more. Refused again, or failing again and again, it
-                // goes on without the list.
+                // A deleted cursor need not cost a whole folder. Resume just
+                // before it, re-reading at most a few already indexed names.
+                // Never consume a cursor for a session-wide refusal.
+                if refused {
+                    if let Some(earlier) = place["earlier"].as_array_mut().and_then(Vec::pop) {
+                        tracing::info!("Retrying Proton list from an earlier message");
+                        place["end"] = earlier;
+                        s.save_names_place(account, &place)?;
+                        return Ok(false);
+                    }
+                }
+                // Older checkpoints have no earlier IDs. Restart once, then
+                // use the per-message fallback for persistent failures.
                 let failures = place["failures"].as_u64().unwrap_or(0) + 1;
                 let folder = json!(place["index"].as_u64().unwrap_or(0));
                 let again = refused && place["again"] != folder;
@@ -3199,7 +3234,7 @@ fn go_through_proton_list(s: &Store, config: &Value, account: &str) -> Result<bo
                 if done {
                     s.files_were_read();
                 }
-                return if not_now { Err(e) } else { Ok(false) };
+                return Ok(false);
             }
         };
         s.save_listed_names(account, &page["names"])?;
@@ -3209,7 +3244,7 @@ fn go_through_proton_list(s: &Store, config: &Value, account: &str) -> Result<bo
         // The newest mail comes first: when none of it has names, none has.
         let nameless = pages >= PROTON_PAGES_AT_ONCE as u64 && files >= NAMELESS && named == 0;
         let done = page["done"] == true || nameless;
-        place = json!({"index":page["index"],"end":page["end"],"pages":pages,"files":files,"named":named,"done":done,"again":place["again"]});
+        place = json!({"index":page["index"],"end":page["end"],"earlier":page["earlier"],"pages":pages,"files":files,"named":named,"done":done,"again":place["again"]});
         s.save_names_place(account, &place)?;
         if done {
             // What is too old for more counts no longer.
