@@ -3102,11 +3102,7 @@ fn fetch_headers_for_files(s: &Store, account: &str) -> Result<bool> {
         }
         match policy_headers_locked(s, account, &id, None, None, false, Wait::Quick) {
             Ok(_) => judged = true,
-            Err(e) if e.is::<GaveWay>() => {
-                away = Some(e);
-                break;
-            }
-            Err(e) if e.is::<Offline>() || crate::updating() => {
+            Err(e) if e.is::<GaveWay>() || e.is::<Offline>() || crate::updating() => {
                 away = Some(e);
                 break;
             }
@@ -3205,11 +3201,10 @@ fn go_through_proton_list(s: &Store, config: &Value, account: &str) -> Result<bo
         }
         let page = match transport.read().and_then(checked) {
             Ok(page) => page,
-            Err(e) if e.is::<GaveWay>() => return Err(e),
             Err(e) => {
-                let refused = e.is::<Declined>() || is_refused(e.as_ref());
+                let refused = e.is::<Declined>();
                 let not_now = pause_after(e.as_ref()).is_some();
-                if e.is::<Offline>() || crate::updating() || not_now {
+                if e.is::<GaveWay>() || e.is::<Offline>() || crate::updating() || not_now {
                     return Err(e);
                 }
                 // A deleted cursor need not cost a whole folder. Resume just
