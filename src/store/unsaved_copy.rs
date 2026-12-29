@@ -51,6 +51,51 @@ impl Store {
     pub fn stop_autosave(&self, save: &str) {
         self.copies().over.insert(save.to_owned());
     }
+    /// All attachment bytes, including embedded pictures, are inside the
+    /// encrypted draft record. Never expose a draft under both accounts.
+    pub fn move_local_draft(&self, from: &str, to: &str, id: &str, revision: u64) -> Result<u64> {
+        let next = self.retrying(|| {
+            let tx = self.synced_tx();
+            for account in [from, to] {
+                if tx.get_for_update(key(&["account", account]), true)?.is_none() {
+                    return Err(terminal_err(crate::i18n::tr("Account not found")));
+                }
+            }
+            let source = Self::record_key(from, "drafts", id);
+            let target = Self::record_key(to, "drafts", id);
+            let bytes = tx.get_for_update(&source, true)?
+                .ok_or_else(|| terminal_err(crate::i18n::tr("Draft no longer exists.")))?;
+            let mut draft = self.unpack(&bytes)?;
+            if draft["revision"].as_u64().unwrap_or(0) != revision
+                || tx.get_for_update(&target, true)?.is_some()
+                || on_its_way(&draft) || draft["outbox"] == true || draft["quoted"] == true
+                || ["protonDraft", "replySource", "forwardSource", "protonParent", "replyMethod", "attachedMessage", "attachedMessages"]
+                    .iter().any(|field| !draft[*field].is_null())
+            {
+                return Err(terminal_err(crate::i18n::tr(STALE_DRAFT)));
+            }
+            let next = revision.saturating_add(1);
+            draft["revision"] = json!(next);
+            if let Some(fields) = draft.as_object_mut() {
+                for name in ["deliveryFrom", "voting", "voteResponse", "mentionRecipients", "messageReplyTo"] {
+                    fields.remove(name);
+                }
+            }
+            tx.put(target, self.pack(&draft))?;
+            #[cfg(test)]
+            if self.copies().refuses_removal {
+                return Err("disk full".into());
+            }
+            self.drop_copies(&tx, from, id)?;
+            tx.delete(source)?;
+            self.commit(tx)?;
+            Ok(next)
+        })?;
+        tracing::info!("Moved a local draft between accounts");
+        self.changed("drafts");
+        Ok(next)
+    }
+
     /// Stores a draft as `store_item` does, and removes its `copies` with the same write.
     /// `by_itself`: the ID of the automatic save, if it is one.
     pub fn store_draft(
@@ -332,6 +377,36 @@ mod tests {
             .collect();
         found.sort();
         found
+    }
+
+    #[test]
+    fn move_local_draft_is_atomic_and_keeps_all_files() {
+        let (dir, store) = own_store();
+        store.save_config("target", &json!({"provider":"sample","email":"other@example.test"})).unwrap();
+        let original = store.store_item(B, "drafts", json!({
+            "subject":"Example","attachments":[{"id":"a","data":"YWJj"},{"id":"b","inline":true,"data":"ZGVm"}]
+        }), false).unwrap();
+        let id = val(&original, "/id");
+        assert!(store.move_local_draft(B, "target", &id, 0).is_err());
+        assert_eq!(store.record(B, "drafts", &id).unwrap(), original);
+        assert!(store.record("target", "drafts", &id).is_err());
+        // Fail after the destination was staged and before the source can be deleted.
+        store.refuse_removal_for_test(true);
+        assert!(store.move_local_draft(B, "target", &id, 1).is_err());
+        store.refuse_removal_for_test(false);
+        assert_eq!(store.record(B, "drafts", &id).unwrap(), original);
+        assert!(store.record("target", "drafts", &id).is_err());
+        store.move_local_draft(B, "target", &id, 1).unwrap();
+        assert!(store.store_item(B, "drafts", original.clone(), false).is_err());
+        drop(store);
+        let store = Store::open(dir.path()).unwrap();
+        assert!(store.record(B, "drafts", &id).is_err());
+        let mut moved = store.record("target", "drafts", &id).unwrap();
+        assert_eq!(moved["attachments"], original["attachments"]);
+        moved["protonDraft"] = json!("remote");
+        let locked = store.store_item("target", "drafts", moved, false).unwrap();
+        assert!(store.move_local_draft("target", B, &id, locked["revision"].as_u64().unwrap()).is_err());
+        assert_eq!(store.record("target", "drafts", &id).unwrap(), locked);
     }
 
     #[test]

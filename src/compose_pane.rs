@@ -223,6 +223,11 @@ pub enum PendingSend {
 pub enum DraftIoState {
     #[default]
     Idle,
+    Moving {
+        account: String,
+        account_gen: u64,
+        target: String,
+    },
     Saving {
         autosave: bool,
         account: String,
@@ -284,7 +289,7 @@ impl DraftLifecycle {
     pub fn is_frozen(&self) -> bool {
         matches!(
             self.io,
-            DraftIoState::Sending { .. }
+            DraftIoState::Moving { .. } | DraftIoState::Sending { .. }
                 | DraftIoState::Saving {
                     queued_send: Some(_),
                     ..
@@ -305,7 +310,8 @@ impl DraftLifecycle {
     /// and account-switch generation.
     pub fn matches_account(&self, account: &str, account_gen: u64) -> bool {
         match &self.io {
-            DraftIoState::Saving {
+            DraftIoState::Moving { account: a, account_gen: g, .. }
+            | DraftIoState::Saving {
                 account: a,
                 account_gen: g,
                 ..
@@ -594,6 +600,7 @@ pub struct DraftSession {
     pub account: String,
     // Quotes and forwarded files still belong to the receiving mailbox after a From change.
     source_account: String,
+    last_inline_field: i32,
     pub account_gen: u64,
     pub account_label: String,
     pub provider: String,
@@ -764,6 +771,7 @@ impl DraftSession {
         let mut s = Self {
             id,
             source_account: init.account.clone(),
+            last_inline_field: 0,
             account: init.account,
             account_gen: 0,
             account_label: init.account_label,
@@ -979,7 +987,7 @@ impl DraftSession {
     /// Whether a running save or send has all changes with it.
     fn changes_on_their_way(&self) -> bool {
         match &self.lifecycle.io {
-            DraftIoState::Idle => false,
+            DraftIoState::Idle | DraftIoState::Moving { .. } => false,
             DraftIoState::Saving { edit_gen, .. } | DraftIoState::Sending { edit_gen, .. } => {
                 *edit_gen == self.lifecycle.edit_gen
             }
@@ -1126,6 +1134,14 @@ impl DraftSession {
         let mut d = self.draft_base.clone();
         if !d.is_object() {
             d = json!({});
+        }
+        // Remember that a reopened draft started as a new message, even
+        // after the source fields of a forward have been stripped.
+        if self.can_switch_account && !self.has_quote
+            && ["replySource", "forwardSource", "attachedMessage", "attachedMessages"]
+                .iter().all(|key| d[*key].is_null())
+        {
+            d["localNewMessage"] = json!(true);
         }
         if let Some(fields) = d.as_object_mut() {
             for key in [
@@ -1439,13 +1455,13 @@ impl DraftSession {
         }
     }
 
-    /// Switches the `From` account on an unsaved draft, locked during
+    /// Switches the `From` account on a local draft, locked during
     /// any active save/send (N2) or account removal (Q1), validating signature size
     /// through the unified projected-size gate (R6), and invalidating both layout
     /// and accessibility caches when swapping signature (N16 & Q7).
     pub fn switch_account(&mut self, idx: usize) -> bool {
         if self.attaching > 0 || !self.can_switch_account
-            || self.draft_id.is_some()
+            || !self.draft_base["protonDraft"].is_null()
             || self.is_locked()
             || self.lifecycle.has_active_io()
         {
@@ -1468,11 +1484,25 @@ impl DraftSession {
             .to_owned();
             return false;
         }
+        if self.draft_id.is_some() {
+            self.lifecycle.io = DraftIoState::Moving {
+                account: self.account.clone(),
+                account_gen: self.account_gen,
+                target: next.id,
+            };
+            return true;
+        }
+        self.apply_account(next)
+    }
+
+    fn apply_account(&mut self, next: ComposeAccountChoice) -> bool {
         if self.signature_follows() {
             let signature = next.signature.chosen(self.signed_as());
             if let Err(msg) = self.put_signature(signature.as_ref()) {
                 self.status = i18n::tr(msg).to_owned();
-                return false;
+                // The stored draft has already moved. Keep the original
+                // signature and show the size warning in that case.
+                if self.draft_id.is_none() { return false; }
             }
         } else {
             // Nor does the account after this one bring its own.
@@ -1490,6 +1520,10 @@ impl DraftSession {
                     fields.remove(key);
                 }
             }
+        }
+        if self.draft_id.is_some() {
+            self.source_account.clone_from(&next.id);
+            self.mark_dirty();
         }
         self.account = next.id;
         self.library = Default::default();
@@ -2226,6 +2260,8 @@ pub fn open_draft(init: DraftInit, workspace: Option<&crate::workspace::Workspac
         }
     }
 
+    let leave_search = init.draft_base["replySource"].is_string()
+        && main_ui().is_some_and(|ui| ui.get_search_focused());
     let blank = |text: &str| text.trim().is_empty();
     // A new message or a forward: it has nobody to go to yet.
     let needs_recipient = init.draft_id.is_none()
@@ -2250,7 +2286,10 @@ pub fn open_draft(init: DraftInit, workspace: Option<&crate::workspace::Workspac
     if with_session(id, |s| s.window.is_none()).unwrap_or(false) {
         activate_inline(id);
         refresh_all_with(workspace);
-        give_keys(if needs_recipient { "to" } else { "text" });
+        tracing::debug!(leave_search, "Opening inline draft");
+        if !leave_search {
+            give_keys(if needs_recipient { "to" } else { "text" });
+        }
     } else {
         refresh_session_with(id, workspace);
     }
@@ -2330,7 +2369,8 @@ pub fn check_close_safety(account: Option<&str>) -> CloseSafety {
     SESSIONS.with(|s| {
         let list = s.borrow();
         let any_active = list.iter().any(|d| {
-            account.is_none_or(|a| d.account == a)
+            account.is_none_or(|a| d.account == a
+                || matches!(&d.lifecycle.io, DraftIoState::Moving { target, .. } if target == a))
                 && (d.lifecycle.has_active_io()
                     || d.attaching > 0
                     || d.pending_close_after_attach
@@ -2383,6 +2423,7 @@ pub fn running_jobs() -> RunningJobs {
         for d in s.borrow().iter() {
             let send = match &d.lifecycle.io {
                 DraftIoState::Idle => continue,
+                DraftIoState::Moving { .. } => None,
                 DraftIoState::Saving { queued_send, .. } => *queued_send,
                 DraftIoState::Sending { kind, .. } => Some(*kind),
             };
@@ -3107,6 +3148,22 @@ pub fn on_job_done(session_id: u64, op: &str, autosave: bool, result: Result<Val
         }
         s.failed = result.as_ref().map_or(true, |v| v["error"].is_string());
         match (op, result) {
+            ("move-draft", result) => {
+                let DraftIoState::Moving { target, .. } = &s.lifecycle.io else { return };
+                let next = s.accounts.iter().find(|choice| choice.id == *target).cloned();
+                s.lifecycle.io = DraftIoState::Idle;
+                match (result, next) {
+                    (Ok(saved), Some(next)) => {
+                        s.draft_base["revision"] = saved["revision"].clone();
+                        s.apply_account(next);
+                    }
+                    (Err(error), _) => {
+                        tracing::warn!("Local draft transfer failed");
+                        s.status = error;
+                    }
+                    _ => s.status = i18n::tr("Account not found").into(),
+                }
+            }
             ("draft", Ok(v)) if v["held"] == true => {
                 held = true;
                 s.unsaved_since.get_or_insert_with(Instant::now);
@@ -3128,7 +3185,9 @@ pub fn on_job_done(session_id: u64, op: &str, autosave: bool, result: Result<Val
                 }
                 if let Some(id) = v["id"].as_str().or_else(|| v["draftId"].as_str()) {
                     s.draft_id = Some(id.to_owned());
-                    s.can_switch_account = false;
+                    s.can_switch_account &= v["protonSaved"] != true && !s.has_quote
+                        && ["replySource", "forwardSource", "attachedMessage", "attachedMessages", "protonDraft"]
+                            .iter().all(|field| s.draft_base[*field].is_null());
                     s.copies_were_saved();
                 }
                 if let Some(rev) = v["revision"].as_u64() {
@@ -3412,6 +3471,7 @@ fn focus_inline_session(id: u64) {
 }
 
 fn focus_inline_session_with(id: u64, workspace: Option<&crate::workspace::Workspace>) {
+    let same_tab = ACTIVE_INLINE.with(|active| active.get() == Some(id));
     activate_inline(id);
     with_session(id, |s| {
         s.last_chips_rev = 0;
@@ -3419,7 +3479,14 @@ fn focus_inline_session_with(id: u64, workspace: Option<&crate::workspace::Works
         s.last_static_models_rev = 0;
     });
     refresh_all_with(workspace);
-    give_keys("last");
+    if same_tab {
+        give_keys("last");
+        return;
+    }
+    if let Some(ui) = main_ui() {
+        ui.set_compose_last_field(with_session(id, |s| s.last_inline_field).unwrap_or_default());
+    }
+    give_keys("back");
 }
 
 /// The draft in the main window gets the keyboard: in "to", in the "text" or
@@ -4203,6 +4270,15 @@ fn handle_action(id: u64, name: &str, arg: &str) {
 fn handle_switch_account(id: u64, idx: usize) {
     let switched = with_session(id, |s| s.switch_account(idx)).unwrap_or(false);
     if switched {
+        if let Some((account, request)) = with_session(id, |s| {
+            let DraftIoState::Moving { target, .. } = &s.lifecycle.io else { return None };
+            Some((s.account.clone(), json!({"op":"move-draft", "target":target,
+                "id":s.draft_id, "revision":s.draft_base["revision"].as_u64().unwrap_or(0)})))
+        }).flatten() {
+            tracing::info!("Starting local draft transfer");
+            refresh_session(id);
+            run_job(id, account, request, vec![], false);
+        }
         let cancel = HOST.with(|h| {
             h.borrow()
                 .as_ref()
@@ -4357,6 +4433,9 @@ fn activate_inline(id: u64) {
         .with(|a| a.replace(Some(id)))
         .filter(|before| *before != id)
     {
+        if let Some(ui) = main_ui() {
+            with_session(before, |s| s.last_inline_field = ui.get_compose_last_field());
+        }
         leave_recipient_field(before);
     }
     INLINE_VISIBLE.with(|v| v.set(true));
@@ -6349,8 +6428,8 @@ fn refresh_session_with(id: u64, workspace: Option<&crate::workspace::Workspace>
             delivery_receipt: d["isDeliveryReceiptRequested"]==true,
             account_label: s.account_label.as_str().into(),
             can_switch_account: s.can_switch_account
-                && s.draft_id.is_none()
-                && !s.lifecycle.has_active_io(),
+                && s.draft_base["protonDraft"].is_null()
+                && !s.lifecycle.has_active_io() && s.attaching == 0,
             from_row: s.from_row,
             account_index,
             to: s.recipient_inputs[0].as_str().into(),

@@ -1336,6 +1336,17 @@ fn clicks_under_the_folders_leave_the_keys_to_the_folder_pane() {
             "{clicks} clicks"
         );
     }
+    keys.borrow_mut().clear();
+    let mut view = v.ui.get_compose_view();
+    view.open = true;
+    v.ui.set_compose_view(view);
+    v.ui.set_compose_focus_ask("text".into());
+    update_timers_and_animations();
+    assert!(v.ui.get_keys_in_draft());
+    click(empty, PointerEventButton::Left);
+    press_keys(&v, &[Key::Delete.into()]);
+    assert!(keys.borrow().is_empty());
+    assert!(v.ui.get_keys_in_draft());
     v.ui.hide().unwrap();
 }
 

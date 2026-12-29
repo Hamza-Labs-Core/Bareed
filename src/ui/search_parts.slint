@@ -10,6 +10,8 @@ export struct SearchHint { kind: string, text: string, detail: string }
 
 // A filter that is on. A click, Enter, Space or Delete takes it away.
 export component FilterChipButton inherits FocusScope {
+    in property <bool> preserve-focus;
+    focus-on-click: !root.preserve-focus;
     in property <string> text;
     callback remove();
     width: min(230px, label.preferred-width + 34px);

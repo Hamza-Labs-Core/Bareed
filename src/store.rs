@@ -16383,6 +16383,21 @@ impl Store {
             Ok(Some(was_attempted))
         })
     }
+    /// Keep the budget with this particular queued operation across restarts.
+    /// A concurrent undo or replacement must never recreate the old job.
+    pub fn count_queue_refusal(&self, k: &[u8]) -> Result<u64> {
+        self.retrying(|| {
+            let tx = self.tx();
+            let Some(bytes) = tx.get_for_update(k, true)? else { return Ok(0) };
+            let mut job = self.unpack(&bytes)?;
+            let attempts = job["refusals"].as_u64().unwrap_or(0).saturating_add(1);
+            job["refusals"] = json!(attempts);
+            tx.put(k, self.pack(&job))?;
+            self.commit(tx)?;
+            Ok(attempts)
+        })
+    }
+
     /// Clears the `attempted` marker on queued timed move `k` after the server
     /// definitively rejected the MOVE without executing it (e.g. Graph 4xx or
     /// IMAP tagged NO/BAD), so a subsequent manual move is never mistaken for

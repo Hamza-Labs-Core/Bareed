@@ -203,9 +203,22 @@ fn is_throttled(e: &(dyn std::error::Error + 'static)) -> bool {
         .downcast_ref::<graph::Status>()
         .is_some_and(|s| s.0 == 429 || (matches!(s.0, 400 | 403) && throttled(&s.1)))
 }
+/// Refusal of a queued Proton request that may apply to the entire session.
+#[derive(Debug)]
+struct QueueRefusal;
+impl std::fmt::Display for QueueRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(crate::i18n::tr("Proton rejected this change."))
+    }
+}
+impl std::error::Error for QueueRefusal {}
+
 /// The queue's answer for a change that failed.
 fn failure(e: &(dyn std::error::Error + 'static)) -> Value {
     let mut answer = provider_error(e);
+    if e.is::<QueueRefusal>() {
+        answer["queueRefusal"] = json!(true);
+    }
     if e.downcast_ref::<MoveNotExecuted>().is_some() {
         answer["notExecuted"] = json!(true);
     }

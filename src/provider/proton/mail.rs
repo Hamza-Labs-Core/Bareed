@@ -382,6 +382,18 @@ impl Client {
             "categories": msg["categories"],
         }))
     }
+    // Only label requests in the mutation queue have a retry budget. Keep
+    // other uses of the labels API and transport failures on their own paths.
+    fn queue_label(&self, method: &str, path: &str, body: Value) -> Result<Value> {
+        let bytes = Zeroizing::new(if body.is_null() { vec![] } else { serde_json::to_vec(&body)? });
+        let (status, data) = self.raw(method, path, "application/json", &bytes)?;
+        if matches!(status, 400 | 403 | 409 | 422) {
+            tracing::warn!(status, "Proton refused queued label lookup or creation");
+            return Err(super::super::QueueRefusal.into());
+        }
+        self.parse(status, &data)
+    }
+
     pub(super) fn apply(&self, id: &str, a: &Value) -> Result<Value> {
         let kind = val(a, "/type");
         let mut label = val(a, "/value");
@@ -398,7 +410,7 @@ impl Client {
                     label = "10".into()
                 }
                 if matches!(kind.as_str(), "categorize" | "uncategorize") {
-                    let labels = self.get("/core/v4/labels?Type=1")?;
+                    let labels = self.queue_label("GET", "/core/v4/labels?Type=1", Value::Null)?;
                     label = if let Some(l) = list(&labels, "Labels")?
                         .iter()
                         .find(|l| crate::categories::same_name(&val(l, "/Name"), &label))
@@ -408,7 +420,7 @@ impl Client {
                         return Ok(json!({"remote":id}));
                     } else {
                         required(
-                            &self.request(
+                            &self.queue_label(
                                 "POST",
                                 "/core/v4/labels",
                                 json!({"Name":label,"Type":1,"Color":"#808080"}),
@@ -440,7 +452,10 @@ impl Client {
         if status == 404 || (status == 422 && parsed["Code"] == 2501) {
             return Err(super::super::Gone("Proton message not found.".into()).into());
         }
-        if matches!(status, 400 | 403 | 409 | 422)
+        if status == 403 {
+            return Err(super::super::QueueRefusal.into());
+        }
+        if matches!(status, 400 | 409 | 422)
             && !matches!(parsed["Code"].as_u64(), Some(5001..=5003))
         {
             return Err(super::super::Refused(format!(

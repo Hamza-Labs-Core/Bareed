@@ -23,6 +23,7 @@ export global DropDownKeys {
 // two are only read. A pick is told by `picked` and shown at once.
 export component DropDown inherits Rectangle {
     in property <[string]> model;
+    in property <bool> preserve-focus;
     in property <int> index: -1;
     in property <string> value: root.model[root.index];
     in property <bool> enabled: true;
@@ -90,7 +91,7 @@ export component DropDown inherits Rectangle {
     function drop() {
         if (root.enabled && root.model.length > 0) {
             // Where the keyboard returns to, also when a screen reader opened it.
-            keys.focus();
+            if (!root.preserve-focus) { keys.focus(); }
             root.mark = root.place;
             root.moved = false;
             list.show();

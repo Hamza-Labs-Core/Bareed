@@ -637,6 +637,31 @@ fn typing_goes_on_in_the_draft_when_the_message_behind_it_goes_away() {
     assert_eq!(body(id), "Hello");
 }
 
+#[test]
+fn each_inline_tab_remembers_its_own_field() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = desktop();
+    let (_guard, _jobs, _) = install_controlled_host(&ui);
+    let first = open_draft(draft(), None);
+    wait();
+    ui.click_in("Subject");
+    ui.type_text("q");
+    wait();
+    let second = open_draft(draft(), None);
+    wait();
+    give_keys("text");
+    wait();
+    focus_inline_session(first);
+    wait();
+    ui.type_text("z");
+    assert!(with_session(first, |s| s.subject.contains("qz")).unwrap());
+    focus_inline_session(second);
+    wait();
+    ui.type_text("x");
+    assert!(body(second).contains('x'));
+}
+
 /// Cmd+Q on macOS ends in `ask-to-quit`, from the app menu of any window.
 #[test]
 fn quitting_from_any_window_goes_through_the_close_question() {
@@ -989,7 +1014,7 @@ fn unfinished<W: Writing>(w: &W) -> String {
     input.expect("a field has the keyboard").as_pin_ref().preedit_text().to_string()
 }
 
-/// With the first save the account cannot be changed any more. The fields and the text
+/// The account picker is available again after the save. The fields and the text
 /// stay where they are, as someone may be typing.
 fn nothing_moves_with_the_first_save<W: Writing>(w: &W, id: u64, jobs: &CapturedJobList) {
     jobs.borrow_mut().clear();
@@ -1005,7 +1030,7 @@ fn nothing_moves_with_the_first_save<W: Writing>(w: &W, id: u64, jobs: &Captured
     assert_eq!(places(), before, "while it is saved");
     on_job_done(id, "draft", true, stored(&json!({})));
     update_timers_and_animations();
-    assert!(!with_session(id, |s| s.can_switch_account).unwrap());
+    assert!(with_session(id, |s| s.can_switch_account).unwrap());
     assert_eq!(places(), before, "after it");
 }
 

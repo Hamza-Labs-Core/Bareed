@@ -226,6 +226,27 @@ fn folders_and_incremental_events() {
 }
 
 #[test]
+fn queued_proton_refusal_budget_is_only_for_ambiguous_changes_and_label_requests() {
+    for (status, label, bounded) in [
+        (400, false, false), (403, false, true), (422, false, false),
+        (400, true, true), (403, true, true), (422, true, true),
+        (429, true, false), (503, false, false),
+    ] {
+        let (base, _) = fixtures::http(move |r| {
+            if r.method == "GET" {
+                return (200, json!({"Code":1000,"Labels":[]}).to_string());
+            }
+            (status, json!({"Code":2000}).to_string())
+        });
+        let kind = if label { "categorize" } else { "flag" };
+        let err = api(&config(&base)).apply("m", &json!({"type":kind,"value":"Blue"})).unwrap_err();
+        let reply = super::super::failure(err.as_ref());
+        assert_eq!(reply["queueRefusal"] == true, bounded, "{status} {kind}");
+        assert_eq!(reply["refused"] == true, !label && matches!(status, 400 | 422));
+    }
+}
+
+#[test]
 fn actions_and_empty_respect_folder_membership() {
     let (base, log) = fixtures::http(|r| {
         let headers = r.headers.to_ascii_lowercase();
@@ -1157,6 +1178,9 @@ fn junk_actions_move_to_spam_and_reconcile_refusals_and_gone() {
     let sync_pass = AtomicUsize::new(0);
     let (base, log) = fixtures::http(move |r| {
         let m = mode_http.lock().unwrap().clone();
+        if m == "session" || (m == "change" && r.method == "PUT") || (m == "labels" && r.path == "/core/v4/labels?Type=1") {
+            return (403, json!({"Code":403}).to_string());
+        }
         let mut reply = match (r.method.as_str(), r.path.as_str()) {
             ("GET", "/core/v4/users") => json!({}),
             ("GET", "/core/v4/labels?Type=3") | ("GET", "/core/v4/labels?Type=1") => {
@@ -1282,6 +1306,27 @@ fn junk_actions_move_to_spam_and_reconcile_refusals_and_gone() {
     assert!(val(&trusted, "/status").contains("Moved back to the inbox"));
     jobs::drain_at(&store, "a", &cfg, 103).unwrap();
     assert_eq!(store.record("a", "Mail", &id1).unwrap()["folder"], "0");
+
+    *mode.lock().unwrap() = "session".into();
+    store.mail_action("a", &id1, json!({"type":"flag"})).unwrap();
+    assert!(jobs::drain_at(&store, "a", &cfg, 103).is_err());
+    assert_eq!(store.queue_count("a", &id1).unwrap(), 1);
+    *mode.lock().unwrap() = "change".into();
+    assert!(jobs::drain_at(&store, "a", &cfg, 103).is_err());
+    assert_eq!(store.queue_count("a", &id1).unwrap(), 1);
+    *mode.lock().unwrap() = "ok".into();
+    jobs::drain_at(&store, "a", &cfg, 103).unwrap();
+    assert_eq!(store.queue_count("a", &id1).unwrap(), 0);
+
+    *mode.lock().unwrap() = "labels".into();
+    store.mail_action("a", &id1, json!({"type":"categorize","value":"Travel"})).unwrap();
+    for remaining in [1, 1, 0] {
+        let message = jobs::drain_at(&store, "a", &cfg, 103).unwrap_err().to_string();
+        assert_eq!(store.queue_count("a", &id1).unwrap(), remaining);
+        assert!(message.contains("refused"), "{message}");
+    }
+    *mode.lock().unwrap() = "ok".into();
+    jobs::drain_at(&store, "a", &cfg, 103).unwrap();
 
     // 6. Refused move on Proton reconciles via locate back to server folder ("0") and clears queue.
     *mode.lock().unwrap() = "refuse".into();

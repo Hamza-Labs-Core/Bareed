@@ -216,6 +216,37 @@ fn no_list_or_menu_changes_the_size_of_the_window_or_of_its_content() {
     }
 }
 
+#[test]
+fn tab_and_backtab_reveal_sweep_fields() {
+    crate::i18n::register_bundled_fonts();
+    for lang in [crate::i18n::Lang::En, crate::i18n::Lang::Ar] {
+        for scale_factor in [1., 1.5] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+            let v = sweep();
+            v.ui.window().dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor });
+            v.ui.window().set_size(LogicalSize::new(870., 510.));
+            settled(&v);
+            for key in [Key::Tab, Key::Backtab] {
+                let mut fields = std::collections::HashSet::new();
+                for _ in 0..100 {
+                    press_keys(&v, &[key.into()]);
+                    settled(&v);
+                    let label = v.ui.get_sweep_focus_label();
+                    if label.is_empty() { continue; }
+                    let field = find(&v, label.as_str(), i_slint_backend_testing::AccessibleRole::Combobox).unwrap();
+                    let (p, s) = bounds(&field);
+                    let (top, area) = bounds(&by_id(&v, "Desktop::form-scroll"));
+                    assert!(p.y >= top.y - 0.5 && p.y + s.height <= top.y + area.height + 0.5, "{label} at {p:?}");
+                    fields.insert(label.to_string());
+                    if fields.len() == 5 { break; }
+                }
+                assert_eq!(fields.len(), 5, "{fields:?}");
+            }
+            v.ui.hide().unwrap();
+        }
+    }
+}
+
 /// From a click on the field to the folder chosen, in small windows too.
 #[test]
 fn a_folder_is_chosen_from_a_long_list_inside_the_window() {
