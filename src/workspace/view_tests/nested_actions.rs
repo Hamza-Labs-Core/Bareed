@@ -201,3 +201,29 @@ fn training_and_sender_actions_stay_with_the_card_and_its_folder() {
     assert_eq!(job["body"]["messages"], json!(["b"]));
     assert_eq!(job["body"]["address"], "bob@x.test");
 }
+
+#[test]
+fn message_menu_offers_markdown_and_mbox_export_in_english_and_arabic() {
+    for lang in [crate::i18n::Lang::En, crate::i18n::Lang::Ar] {
+        let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+        let mut v = parity_view();
+        crate::i18n::apply_ui_lang(&v.ui);
+        let _roots = v.w.begin_message_menu(0, false, &v.ui);
+        let read_items = v.w.message_children(">read");
+        assert!(read_items.iter().any(|s| s == "Export as Markdown"));
+        assert!(read_items.iter().any(|s| s == "Export as mbox"));
+        let md_caption = v.ui.invoke_row_caption("Export as Markdown".into());
+        let mbox_caption = v.ui.invoke_row_caption("Export as mbox".into());
+        assert_eq!(md_caption.as_str(), crate::i18n::tr("Export as Markdown"));
+        assert_eq!(mbox_caption.as_str(), crate::i18n::tr("Export as mbox"));
+        if lang == crate::i18n::Lang::Ar {
+            assert_ne!(md_caption.as_str(), "Export as Markdown");
+            assert_ne!(mbox_caption.as_str(), "Export as mbox");
+        }
+        v.w.take_message_action(0, "Export as Markdown", &v.ui)
+            .unwrap();
+        assert!(v.run(Lane::Detail));
+        let job = v.w.take_pending_deferred_job().unwrap();
+        assert_eq!(job["op"], "export-markdown");
+    }
+}

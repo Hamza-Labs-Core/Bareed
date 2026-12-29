@@ -296,11 +296,421 @@ fn outlook(m: &mail_parser::Message<'_>) -> Result<Vec<u8>> {
     Ok(file.into_inner().into_inner())
 }
 
+fn sanitize_export_text(raw: &str) -> String {
+    let stripped = crate::bidi::strip_bidi_controls(raw);
+    let mut out = String::with_capacity(stripped.len());
+    for c in stripped.chars() {
+        match c {
+            '\r' | '\n' | '\t' => out.push(' '),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn yaml_quote(raw: &str) -> String {
+    let clean = sanitize_export_text(raw);
+    let mut out = String::with_capacity(clean.len() + 2);
+    out.push('"');
+    for c in clean.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn md_table_cell(raw: &str) -> String {
+    sanitize_export_text(raw).replace('|', "\\|")
+}
+
+fn sanitize_multiline_markdown(raw: &str) -> String {
+    let stripped = crate::bidi::strip_bidi_controls(raw);
+    let normalized = stripped.replace("\r\n", "\n").replace('\r', "\n");
+    normalized
+        .chars()
+        .filter(|&c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .collect()
+}
+
+fn html_to_markdown(html: &str) -> String {
+    let safe = crate::provider::mime::safe_html(html);
+    let mut rest = safe.as_str();
+    let mut out = String::new();
+    let mut link_stack: Vec<Option<String>> = Vec::new();
+    let mut in_pre = false;
+
+    while !rest.is_empty() {
+        let Some(at) = rest.find('<') else {
+            let text = crate::bidi::strip_bidi_controls(&crate::rich::decode(rest));
+            out.push_str(&text);
+            break;
+        };
+        if at > 0 {
+            let text = crate::bidi::strip_bidi_controls(&crate::rich::decode(&rest[..at]));
+            out.push_str(&text);
+        }
+        rest = &rest[at..];
+        if let Some(after) = rest.strip_prefix("<!--") {
+            rest = after.find("-->").map_or("", |e| &after[e + 3..]);
+            continue;
+        }
+        let Some(end) = rest.find('>') else {
+            break;
+        };
+        let tag = &rest[1..end];
+        rest = &rest[end + 1..];
+        let closing = tag.starts_with('/');
+        let tag = tag.trim_start_matches('/').trim_end_matches('/');
+        let (raw_name, attrs) = tag
+            .split_once(|c: char| c.is_ascii_whitespace())
+            .unwrap_or((tag, ""));
+        let name = raw_name.to_ascii_lowercase();
+        match name.as_str() {
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                let level = usize::from(name.as_bytes()[1].saturating_sub(b'0')).clamp(1, 6);
+                if closing {
+                    out.push_str("\n\n");
+                } else {
+                    if !out.is_empty() && !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                    for _ in 0..level {
+                        out.push('#');
+                    }
+                    out.push(' ');
+                }
+            }
+            "b" | "strong" => out.push_str("**"),
+            "i" | "em" => out.push('*'),
+            "code" if !in_pre => out.push('`'),
+            "pre" => {
+                in_pre = !closing;
+                if closing {
+                    out.push_str("\n```\n\n");
+                } else {
+                    out.push_str("\n```\n");
+                }
+            }
+            "blockquote" => {
+                if closing {
+                    out.push_str("\n\n");
+                } else {
+                    out.push_str("\n> ");
+                }
+            }
+            "li" => {
+                if closing {
+                    out.push('\n');
+                } else {
+                    out.push_str("- ");
+                }
+            }
+            "br" => out.push('\n'),
+            "hr" => out.push_str("\n---\n\n"),
+            "p" | "div" | "tr" => {
+                if closing && !out.ends_with("\n\n") {
+                    out.push_str("\n\n");
+                }
+            }
+            "td" | "th" if closing => out.push_str(" | "),
+            "a" => {
+                if closing {
+                    if let Some(Some(url)) = link_stack.pop() {
+                        out.push_str("](");
+                        out.push_str(&url);
+                        out.push(')');
+                    }
+                } else {
+                    let safe_url = crate::rich::attribute(attrs, "href")
+                        .and_then(|href| viewers::safe_link(href.trim()));
+                    if safe_url.is_some() {
+                        out.push('[');
+                    }
+                    link_stack.push(safe_url);
+                }
+            }
+            _ => {}
+        }
+    }
+    sanitize_multiline_markdown(&out).trim().to_owned()
+}
+
+fn push_metadata_table(out: &mut String, rows: &[(&str, &str)]) {
+    let field_hdr = crate::i18n::tr("Field");
+    let value_hdr = crate::i18n::tr("Value");
+    out.push_str(&format!("| {field_hdr} | {value_hdr} |\n| --- | --- |\n"));
+    for (label, value) in rows {
+        let cell = md_table_cell(value);
+        if !cell.is_empty() {
+            out.push_str(&format!("| {} | {cell} |\n", md_table_cell(label)));
+        }
+    }
+    out.push('\n');
+}
+
+/// Exports one RFC 5322 message as sanitized Markdown with YAML frontmatter
+/// and a metadata table, stripping all untrusted bidi controls.
+pub fn export_markdown(raw: &[u8]) -> Result<String> {
+    use mail_parser::MimeHeaders;
+    use viewers::text::people;
+    if raw.len() as u64 > viewers::MAX_BYTES {
+        return Err(crate::i18n::tr("Message too large").into());
+    }
+    let m = mail_parser::MessageParser::default()
+        .parse(raw)
+        .ok_or(crate::i18n::tr("Invalid message"))?;
+    let from = sanitize_export_text(&people(m.from()));
+    let to = sanitize_export_text(&people(m.to()));
+    let cc = sanitize_export_text(&people(m.cc()));
+    let date = sanitize_export_text(&m.date().map(|d| d.to_rfc822()).unwrap_or_default());
+    let subject = sanitize_export_text(m.subject().unwrap_or_default());
+    let message_id = sanitize_export_text(m.message_id().unwrap_or_default());
+    let attachments: Vec<String> = m
+        .attachments()
+        .filter_map(|a| a.attachment_name())
+        .map(sanitize_export_text)
+        .filter(|s| !s.is_empty())
+        .take(200)
+        .collect();
+    let files_joined = attachments.join(", ");
+
+    let mut out = String::new();
+    out.push_str("---\n");
+    out.push_str(&format!("subject: {}\n", yaml_quote(&subject)));
+    if !from.is_empty() {
+        out.push_str(&format!("from: {}\n", yaml_quote(&from)));
+    }
+    if !to.is_empty() {
+        out.push_str(&format!("to: {}\n", yaml_quote(&to)));
+    }
+    if !cc.is_empty() {
+        out.push_str(&format!("cc: {}\n", yaml_quote(&cc)));
+    }
+    if !date.is_empty() {
+        out.push_str(&format!("date: {}\n", yaml_quote(&date)));
+    }
+    if !message_id.is_empty() {
+        out.push_str(&format!("message_id: {}\n", yaml_quote(&message_id)));
+    }
+    if !files_joined.is_empty() {
+        out.push_str(&format!("attachments: {}\n", yaml_quote(&files_joined)));
+    }
+    out.push_str("---\n\n");
+
+    let heading = if subject.is_empty() {
+        crate::i18n::tr("Message").to_owned()
+    } else {
+        subject
+    };
+    out.push_str(&format!("# {heading}\n\n"));
+    push_metadata_table(
+        &mut out,
+        &[
+            (crate::i18n::tr("From"), &from),
+            (crate::i18n::tr("To"), &to),
+            (crate::i18n::tr("Cc"), &cc),
+            (crate::i18n::tr("Date"), &date),
+            (crate::i18n::tr("Attachments"), &files_joined),
+        ],
+    );
+
+    let is_html = m.html_body_count() > 0
+        && m.html_part(0)
+            .is_some_and(|part| part.is_content_type("text", "html"));
+    let body = match m.body_html(0).filter(|_| is_html) {
+        Some(html) => html_to_markdown(&html),
+        None => sanitize_multiline_markdown(&m.body_text(0).unwrap_or_default())
+            .trim()
+            .to_owned(),
+    };
+    out.push_str(&body);
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    tracing::info!(event = "export.markdown", messages = 1usize, bytes = out.len());
+    Ok(out)
+}
+
+fn record_person_list(v: &Value, key: &str) -> String {
+    let mut parts = Vec::new();
+    for entry in v[key]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(std::slice::from_ref(&v[key]))
+    {
+        let name = sanitize_export_text(entry["emailAddress"]["name"].as_str().unwrap_or(""));
+        let addr = sanitize_export_text(entry["emailAddress"]["address"].as_str().unwrap_or(""));
+        match (name.is_empty(), addr.is_empty()) {
+            (true, true) => {}
+            (true, false) => parts.push(addr),
+            (false, true) => parts.push(name),
+            (false, false) if name.eq_ignore_ascii_case(&addr) => parts.push(addr),
+            (false, false) => parts.push(format!("{name} <{addr}>")),
+        }
+    }
+    parts.join(", ")
+}
+
+/// Exports a thread of stored message records chronologically as sanitized
+/// Markdown with YAML frontmatter and per-message metadata tables.
+pub fn export_thread_markdown(records: &[Value]) -> Result<String> {
+    if records.is_empty() {
+        return Err(crate::i18n::tr("Invalid message").into());
+    }
+    if records.len() > crate::print::MAX_CONVERSATION_MESSAGES {
+        return Err(crate::i18n::tr("Conversation too large to export.").into());
+    }
+    fn sort_key(v: &Value) -> (&str, &str) {
+        let ts = v["receivedDateTime"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or_else(|| v["sentDateTime"].as_str())
+            .unwrap_or("");
+        let id = v["id"].as_str().unwrap_or("");
+        (ts, id)
+    }
+    let mut order: Vec<usize> = (0..records.len()).collect();
+    order.sort_by(|&a, &b| sort_key(&records[a]).cmp(&sort_key(&records[b])));
+
+    let first_subject = sanitize_export_text(records[order[0]]["subject"].as_str().unwrap_or(""));
+    let heading = if first_subject.is_empty() {
+        crate::i18n::tr("Messages").to_owned()
+    } else {
+        first_subject
+    };
+
+    let mut out = String::new();
+    out.push_str("---\n");
+    out.push_str(&format!("subject: {}\n", yaml_quote(&heading)));
+    out.push_str(&format!("message_count: {}\n", order.len()));
+    out.push_str("format: \"bareed-thread-markdown\"\n");
+    out.push_str("---\n\n");
+    out.push_str(&format!("# {heading}\n\n"));
+
+    for (pos, &idx) in order.iter().enumerate() {
+        let rec = &records[idx];
+        let from = record_person_list(rec, "from");
+        let to = record_person_list(rec, "toRecipients");
+        let cc = record_person_list(rec, "ccRecipients");
+        let date = sanitize_export_text(
+            rec["receivedDateTime"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .or_else(|| rec["sentDateTime"].as_str())
+                .unwrap_or(""),
+        );
+        let files: Vec<String> = rec["attachments"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|a| a["name"].as_str())
+            .map(sanitize_export_text)
+            .filter(|s| !s.is_empty())
+            .take(200)
+            .collect();
+        let files_joined = files.join(", ");
+
+        if pos > 0 {
+            out.push_str("---\n\n");
+        }
+        let sender_title = if from.is_empty() {
+            crate::i18n::tr("Message").to_owned()
+        } else {
+            from.clone()
+        };
+        out.push_str(&format!("## {}. {sender_title}\n\n", pos + 1));
+        push_metadata_table(
+            &mut out,
+            &[
+                (crate::i18n::tr("From"), &from),
+                (crate::i18n::tr("To"), &to),
+                (crate::i18n::tr("Cc"), &cc),
+                (crate::i18n::tr("Date"), &date),
+                (crate::i18n::tr("Attachments"), &files_joined),
+            ],
+        );
+
+        let content = rec["body"]["content"].as_str().unwrap_or("");
+        let is_html = rec["body"]["contentType"]
+            .as_str()
+            .is_some_and(|ct| ct.eq_ignore_ascii_case("html"));
+        let body = if is_html {
+            html_to_markdown(content)
+        } else {
+            sanitize_multiline_markdown(content).trim().to_owned()
+        };
+        out.push_str(&body);
+        out.push_str("\n\n");
+        if out.len() > crate::print::MAX_CONVERSATION_BYTES {
+            return Err(crate::i18n::tr("Conversation too large to export.").into());
+        }
+    }
+    tracing::info!(event = "export.markdown", messages = order.len(), bytes = out.len());
+    Ok(out)
+}
+
+/// Converts a single RFC 5322 message to an injection-safe RFC 4155 `mboxrd`
+/// payload with normalized line endings and `>*From ` escaping.
+pub fn export_mbox_single(raw: &[u8]) -> Result<Vec<u8>> {
+    if raw.len() as u64 > viewers::MAX_BYTES {
+        return Err(crate::i18n::tr("Message too large").into());
+    }
+    let m = mail_parser::MessageParser::default()
+        .parse(raw)
+        .ok_or(crate::i18n::tr("Invalid message"))?;
+    let ts = m.date().map_or(0, |d| d.to_timestamp());
+    let at = chrono::DateTime::<chrono::Utc>::from_timestamp(ts, 0)
+        .unwrap_or(chrono::DateTime::<chrono::Utc>::UNIX_EPOCH);
+    let mut normalized = Vec::with_capacity(raw.len() + 64);
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'\r' {
+            if raw.get(i + 1) == Some(&b'\n') {
+                normalized.push(b'\r');
+                normalized.push(b'\n');
+                i += 2;
+            } else {
+                normalized.push(b'\n');
+                i += 1;
+            }
+        } else {
+            normalized.push(raw[i]);
+            i += 1;
+        }
+    }
+    let mut out = Vec::with_capacity(normalized.len() + 96);
+    writeln!(out, "From MAILER-DAEMON {}", at.format("%a %b %e %T %Y"))?;
+    for line in normalized.split_inclusive(|b| *b == b'\n') {
+        let start = line.iter().take_while(|&&b| b == b'>').count();
+        if line[start..].starts_with(b"From ") {
+            out.push(b'>');
+        }
+        out.extend_from_slice(line);
+    }
+    if !out.ends_with(b"\n") {
+        out.push(b'\n');
+    }
+    out.push(b'\n');
+    tracing::info!(event = "export.mbox", messages = 1usize, bytes = out.len());
+    Ok(out)
+}
+
 pub fn convert(raw: &[u8], extension: &str) -> Result<Vec<u8>> {
     use mail_parser::MimeHeaders;
     use viewers::text::people;
     if raw.len() as u64 > viewers::MAX_BYTES {
         return Err(crate::i18n::tr("Message too large").into());
+    }
+    if extension == "md" || extension == "markdown" {
+        return Ok(export_markdown(raw)?.into_bytes());
+    }
+    if extension == "mbox" {
+        return export_mbox_single(raw);
     }
     if extension == "pdf" {
         let (pages, partial) =
@@ -316,13 +726,17 @@ pub fn convert(raw: &[u8], extension: &str) -> Result<Vec<u8>> {
                 &crate::spool::jpeg(&frame).ok_or(crate::i18n::tr("Cannot encode page"))?,
             )?;
         }
-        return Ok(pdf.finish()?);
+        let bytes = pdf.finish()?;
+        tracing::info!(event = "mail.export", format = "pdf", bytes = bytes.len());
+        return Ok(bytes);
     }
     let m = mail_parser::MessageParser::default()
         .parse(raw)
         .ok_or(crate::i18n::tr("Invalid message"))?;
     if extension == "msg" {
-        return outlook(&m);
+        let bytes = outlook(&m)?;
+        tracing::info!(event = "mail.export", format = "msg", bytes = bytes.len());
+        return Ok(bytes);
     }
     let mut text = String::new();
     for (name, value) in [
@@ -348,11 +762,17 @@ pub fn convert(raw: &[u8], extension: &str) -> Result<Vec<u8>> {
     }
     text.push('\n');
     text.push_str(&m.body_text(0).unwrap_or_default());
-    match extension{
-        "txt"=>Ok(text.into_bytes()),
-        "html"=>Ok(format!("<!doctype html><meta charset=utf-8><pre dir=auto style=\"white-space:pre-wrap;unicode-bidi:plaintext\">{}</pre>",crate::print::escape_html(&text)).into_bytes()),
-        _=>Err(crate::i18n::tr("Invalid format").into())
-    }
+    let out = match extension {
+        "txt" => text.into_bytes(),
+        "html" => format!(
+            "<!doctype html><meta charset=utf-8><pre dir=auto style=\"white-space:pre-wrap;unicode-bidi:plaintext\">{}</pre>",
+            crate::print::escape_html(&text)
+        )
+        .into_bytes(),
+        _ => return Err(crate::i18n::tr("Invalid format").into()),
+    };
+    tracing::info!(event = "mail.export", format = extension, bytes = out.len());
+    Ok(out)
 }
 
 #[cfg(windows)]
@@ -591,5 +1011,76 @@ mod tests {
                 .unwrap(),
             MIME
         );
+    }
+
+    #[test]
+    fn markdown_export_sanitizes_headers_strips_bidi_and_formats_single_and_thread() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sub = crate::diagnostics::RedactedFileSubscriber::for_profile(tmp.path()).unwrap();
+        let raw = concat!(
+            "From: Alice \u{202E}Spoof <canary.alice@example.test>\r\n",
+            "To: Bob <canary.bob@example.test>\r\n",
+            "Subject: Canary Plan\u{202E}2026\r\n",
+            "Date: Sun, 20 Dec 2026 09:00:00 +0000\r\n",
+            "Message-ID: <canary-msg-1@example.test>\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: text/html; charset=utf-8\r\n\r\n",
+            "<h1>مرحبا\u{202E}</h1><p>See <a href=\"https://example.test/doc\">docs</a> and <a href=\"javascript:steal()\">trap</a>.</p><script>evil()</script>"
+        );
+        let md = tracing::subscriber::with_default(sub, || {
+            let single = String::from_utf8(convert(raw.as_bytes(), "md").unwrap()).unwrap();
+            let thread = export_thread_markdown(&[
+                json!({
+                    "id": "m2",
+                    "subject": "Re: Canary Thread\u{202E}",
+                    "receivedDateTime": "2026-12-20T10:00:00Z",
+                    "from": {"emailAddress": {"name": "Bob", "address": "canary.bob@example.test"}},
+                    "toRecipients": [{"emailAddress": {"name": "Alice", "address": "canary.alice@example.test"}}],
+                    "body": {"contentType": "text", "content": "Second reply\u{202E} line"}
+                }),
+                json!({
+                    "id": "m1",
+                    "subject": "Canary Thread\u{202E}",
+                    "receivedDateTime": "2026-12-20T09:00:00Z",
+                    "from": {"emailAddress": {"name": "Alice\u{202E}", "address": "canary.alice@example.test"}},
+                    "toRecipients": [{"emailAddress": {"name": "Bob", "address": "canary.bob@example.test"}}],
+                    "body": {"contentType": "html", "content": "<p>First <b>message</b></p><script>bad()</script>"}
+                }),
+            ])
+            .unwrap();
+            (single, thread)
+        });
+        assert!(md.0.starts_with("---\n"), "{}", md.0);
+        assert!(!md.0.chars().any(crate::bidi::is_bidi_control));
+        assert!(md.0.contains("Canary Plan2026"), "{}", md.0);
+        assert!(md.0.contains("مرحبا"), "{}", md.0);
+        assert!(md.0.contains("[docs](https://example.test/doc)"), "{}", md.0);
+        assert!(!md.0.contains("javascript:") && !md.0.contains("evil()"), "{}", md.0);
+
+        // Thread is ordered chronologically (m1 before m2) with zero RLO controls or scripts.
+        assert!(!md.1.chars().any(crate::bidi::is_bidi_control));
+        let first_pos = md.1.find("First **message**").expect("first message body");
+        let second_pos = md.1.find("Second reply line").expect("second message body");
+        assert!(first_pos < second_pos, "thread must be chronological");
+        assert!(!md.1.contains("bad()"));
+
+        let log = std::fs::read_to_string(tmp.path().join("logs").join("bareed.log")).unwrap();
+        assert!(log.contains("event=export.markdown"), "{log}");
+        for leaked in ["canary.alice@example.test", "canary.bob@example.test", "Canary Plan", "Canary Thread"] {
+            assert!(!log.contains(leaked), "log leaked {leaked:?}: {log}");
+        }
+    }
+
+    #[test]
+    fn mbox_single_export_escapes_from_lines_and_normalizes_cr() {
+        let raw = b"From: Pat <p@example.test>\r\nTo: a@example.test\r\nDate: Sun, 20 Dec 2026 09:00:00 +0000\r\nSubject: Injection test\r\n\r\nLine 1\r\nFrom fake@attacker\r\n>From nested\r\nLone\rFrom cr-injected\r\n";
+        let mbox = convert(raw, "mbox").unwrap();
+        let text = String::from_utf8(mbox.clone()).unwrap();
+        assert!(text.starts_with("From MAILER-DAEMON "), "{text}");
+        assert!(text.contains("\n>From fake@attacker"), "{text}");
+        assert!(text.contains("\n>>From nested"), "{text}");
+        assert!(text.contains("\n>From cr-injected"), "{text}");
+        let decoded = crate::archive::decode_mbox_bytes(&mbox, "Inbox").unwrap();
+        assert_eq!(decoded.len(), 1);
     }
 }

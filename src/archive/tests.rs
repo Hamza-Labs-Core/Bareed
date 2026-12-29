@@ -156,3 +156,58 @@ fn previewed_pst_imports_both_formats_into_a_fresh_local_mailbox() {
         assert_eq!(std::fs::read(&path).unwrap(), source);
     }
 }
+
+#[test]
+fn mbox_selection_export_and_bounded_decode_with_redacted_logging() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    store
+        .save_config(
+            "a",
+            &json!({"id":"a","provider":"local","folders":[{"id":"Inbox","name":"Inbox"}]}),
+        )
+        .unwrap();
+    let mut m1 = sample("Inbox");
+    m1.subject = "Canary Selected One".into();
+    m1.from = "canary.one@example.test".into();
+    m1.body = "Start\rFrom cr-line\nFrom plain-line\n>From quoted-line".into();
+    let mut r1 = m1.record().unwrap();
+    r1["id"] = json!("sel-1");
+    let mut m2 = sample("Inbox");
+    m2.subject = "Canary Excluded Two".into();
+    m2.mid = "second-excl@example.test".into();
+    let mut r2 = m2.record().unwrap();
+    r2["id"] = json!("sel-2");
+    store.import_backup_test_mail("a", r1.clone()).unwrap();
+    store.import_backup_test_mail("a", r2).unwrap();
+
+    let sub = crate::diagnostics::RedactedFileSubscriber::for_profile(tmp.path()).unwrap();
+    let out_path = tmp.path().join("canary-selection.mbox");
+    tracing::subscriber::with_default(sub, || {
+        let preview = transfer(
+            &store,
+            "a",
+            &json!({"path": out_path, "format": "mbox", "messages": ["sel-1"]}),
+        )
+        .unwrap();
+        assert_eq!(preview["messages"], 1);
+        transfer(&store, "a", &preview["request"]).unwrap();
+    });
+    let raw = std::fs::read(&out_path).unwrap();
+    let decoded = decode_mbox_bytes(&raw, "Inbox").unwrap();
+    assert_eq!(decoded.len(), 1);
+    assert_eq!(decoded[0]["subject"], "Canary Selected One");
+
+    let direct = encode_mbox_records(&[("Inbox".into(), r1)]).unwrap();
+    assert_eq!(decode_mbox_bytes(&direct, "Inbox").unwrap().len(), 1);
+
+    let log = std::fs::read_to_string(tmp.path().join("logs").join("bareed.log")).unwrap();
+    assert!(log.contains("event=archive.completed"), "{log}");
+    for leaked in [
+        "Canary Selected One",
+        "canary.one@example.test",
+        "canary-selection.mbox",
+    ] {
+        assert!(!log.contains(leaked), "log leaked {leaked:?}: {log}");
+    }
+}

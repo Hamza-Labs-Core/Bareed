@@ -109,6 +109,26 @@ jobs:
       # THIRD-PARTY-NOTICES.txt must match Cargo.lock, and every shipped
       # dependency's licence must be on the MPL-compatible allowlist.
       - run: cargo xtask notices --check
+      # Build and smoke-test the debug binary (opt-level=0, debug_assert!, and
+      # arithmetic overflow checks active) with live RSS memory bounds, then
+      # reclaim debug artifacts before the full release build.
+      - name: Debug build, crash/overflow tests, and memory smoke test
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          RUST_MIN_STACK: "8388608"
+        run: |
+          cargo build --locked --bin bareed-desktop
+          cargo test --locked --bin bareed-desktop --no-run
+          cargo test --locked --bin bareed-desktop -- viewers::open_formats:: archive::tests:: mail_files::
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            dbus-run-session -- bash -ec '
+              eval "$(printf test | gnome-keyring-daemon --unlock --components=secrets)"
+              xvfb-run -a env -u RUST_MIN_STACK cargo xtask smoke --debug
+            '
+          else
+            env -u RUST_MIN_STACK cargo xtask smoke --debug
+          fi
+          rm -rf target/debug/deps target/debug/incremental target/debug/bareed-desktop target/debug/bareed-desktop.exe target/debug/bareed-desktop.pdb target/debug/bareed_desktop*
       - run: cargo build --release --locked
       # The nightly fuzz targets build this library, which lists the app's
       # modules a second time. Compile it here so a new module cannot break them.

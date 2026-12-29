@@ -211,6 +211,16 @@ impl RedactedFileSubscriber {
 
     #[cfg(test)]
     pub(crate) fn for_profile(profile_root: &Path) -> crate::Result<Self> {
+        // Keep two live test Dispatches so tracing-core's callsite registry
+        // always leaves `has_just_one = false` and never caches
+        // `Interest::never()` from a concurrent test thread using `NoSubscriber`.
+        static KEEP_DYNAMIC: OnceLock<[tracing::Dispatch; 2]> = OnceLock::new();
+        let _ = KEEP_DYNAMIC.get_or_init(|| {
+            [
+                tracing::Dispatch::new(Self::new(Arc::new(Mutex::new(None)))),
+                tracing::Dispatch::new(Self::new(Arc::new(Mutex::new(None)))),
+            ]
+        });
         let state = SinkState::open_dir(profile_root)?;
         Ok(Self::new(Arc::new(Mutex::new(Some(state)))))
     }
@@ -287,6 +297,13 @@ impl tracing::field::Visit for RedactingVisitor {
 }
 
 impl tracing::Subscriber for RedactedFileSubscriber {
+    fn register_callsite(
+        &self,
+        _metadata: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        tracing::subscriber::Interest::sometimes()
+    }
+
     fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
         let guard = self.sink.lock().unwrap_or_else(|e| e.into_inner());
         let Some(state) = guard.as_ref() else {

@@ -163,11 +163,15 @@ impl Workspace {
             for command in [
                 "Message details",
                 "Export message",
+                "Export as Markdown",
+                "Export as mbox",
                 "Reading window",
                 "Focused reading",
             ] {
                 menu.push(">read", command);
             }
+        } else {
+            menu.push(">read", "Export as mbox");
         }
         Some(menu)
     }
@@ -302,6 +306,12 @@ impl Workspace {
                 return Ok(Some(
                     target.job(&source, json!({"type":"classify","value":tab})),
                 ));
+            }
+            "Export as mbox" => {
+                return Ok(Some(organizer::request(
+                    &menu.account,
+                    json!({"action": "transfer", "format": "mbox", "messages": target.messages}),
+                )));
             }
             "Ignore conversation" => {
                 let trash = self

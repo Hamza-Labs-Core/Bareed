@@ -22,6 +22,7 @@ mod pst;
 mod tests;
 
 const LIMIT: usize = 256 << 20;
+const MAX_MBOX_MESSAGES: usize = 50_000;
 const BAD: &str = "Unsupported, incomplete, or damaged archive.";
 const CHANGED: &str = "The archive or mailbox changed. Preview again.";
 const MISSING: &str = "Download all attachments before exporting.";
@@ -170,7 +171,12 @@ fn counts(mail: &[Mail]) -> (usize, usize) {
     )
 }
 fn verify(before: &[Mail], after: &[Mail]) -> Result<()> {
-    let normalize = |s: &str| s.replace("\r\n", "\n").trim_end_matches('\n').to_owned();
+    let normalize = |s: &str| {
+        s.replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .trim_end_matches('\n')
+            .to_owned()
+    };
     if counts(before) != counts(after)
         || before.iter().zip(after).any(|(a, b)| {
             a.folder != b.folder
@@ -188,6 +194,21 @@ fn verify(before: &[Mail], after: &[Mail]) -> Result<()> {
     }
     Ok(())
 }
+fn normalize_bare_cr(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'\r' && raw.get(i + 1) != Some(&b'\n') {
+            out.push(b'\n');
+            i += 1;
+        } else {
+            out.push(raw[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
 fn encode(items: &[Mail], format: &str) -> Result<Vec<u8>> {
     if matches!(format, "pst" | "ansi") {
         return pst::write(items, format == "pst");
@@ -201,7 +222,8 @@ fn encode(items: &[Mail], format: &str) -> Result<Vec<u8>> {
             "X-Bareed-Folder: {}\r",
             B64.encode(m.folder.as_bytes())
         )?;
-        for line in m.mime()?.split_inclusive(|b| *b == b'\n') {
+        let normalized = normalize_bare_cr(&m.mime()?);
+        for line in normalized.split_inclusive(|b| *b == b'\n') {
             if from_line(line) {
                 out.push(b'>')
             }
@@ -272,6 +294,9 @@ fn decode(bytes: &[u8], folder: &str) -> Result<Vec<Mail>> {
     for line in bytes.split_inclusive(|b| *b == b'\n') {
         if line.starts_with(b"From ") {
             if !raw.is_empty() {
+                if out.len() >= MAX_MBOX_MESSAGES {
+                    return Err(tr(LARGE).into());
+                }
                 out.push(message(std::mem::take(&mut raw), folder)?);
             }
         } else {
@@ -280,12 +305,56 @@ fn decode(bytes: &[u8], folder: &str) -> Result<Vec<Mail>> {
         }
     }
     if !raw.is_empty() {
+        if out.len() >= MAX_MBOX_MESSAGES {
+            return Err(tr(LARGE).into());
+        }
         out.push(message(raw, folder)?);
     }
     if out.is_empty() {
         return Err(tr(BAD).into());
     }
     Ok(out)
+}
+
+/// Encodes `(folder_name, mail_record)` pairs into deterministic, injection-safe
+/// RFC 4155 `mboxrd` bytes.
+#[cfg(test)]
+pub(crate) fn encode_mbox_records(records: &[(String, Value)]) -> Result<Vec<u8>> {
+    if records.is_empty() {
+        return Err(tr(BAD).into());
+    }
+    let mut items = Vec::with_capacity(records.len());
+    for (folder, record) in records {
+        items.push(Mail::from_record(folder.clone(), record)?);
+    }
+    let out = encode(&items, "mbox")?;
+    tracing::info!(
+        event = "archive.export",
+        format = "mbox",
+        messages = items.len(),
+        bytes = out.len()
+    );
+    Ok(out)
+}
+
+/// Decodes bounded RFC 4155 `mboxrd` bytes into stored Bareed mail records.
+#[cfg(test)]
+pub(crate) fn decode_mbox_bytes(bytes: &[u8], default_folder: &str) -> Result<Vec<Value>> {
+    if bytes.len() > LIMIT {
+        return Err(tr(LARGE).into());
+    }
+    let items = decode(bytes, default_folder)?;
+    let mut records = Vec::with_capacity(items.len());
+    for item in &items {
+        records.push(item.record()?);
+    }
+    tracing::info!(
+        event = "archive.import",
+        format = "mbox",
+        messages = records.len(),
+        bytes = bytes.len()
+    );
+    Ok(records)
 }
 
 fn read_path(path: &Path) -> Result<Vec<Mail>> {
@@ -389,13 +458,23 @@ pub(crate) fn transfer(s: &Store, a: &str, b: &Value) -> Result<Value> {
     let path = Path::new(b["path"].as_str().ok_or(tr(BAD))?);
     let format = val(b, "/format");
     let importing = format == "import";
+    let _span = tracing::info_span!("archive.transfer", format = format.as_str(), importing).entered();
+    let selected: Option<std::collections::HashSet<&str>> = b["messages"]
+        .as_array()
+        .filter(|arr| !arr.is_empty())
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect());
     let items = if importing {
         read_path(path)?
     } else {
         let mut items = vec![];
         let mut remaining = LIMIT;
         s.visit_mail(a, |record, name| {
-            if b["folder"]
+            if let Some(ids) = &selected {
+                let id = record["id"].as_str().unwrap_or("");
+                if !ids.contains(id) {
+                    return Ok(());
+                }
+            } else if b["folder"]
                 .as_str()
                 .filter(|id| !id.is_empty())
                 .is_some_and(|id| record["folder"] != id)

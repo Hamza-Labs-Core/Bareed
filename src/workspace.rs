@@ -6163,6 +6163,7 @@ impl Workspace {
                 | "Never block sender"
                 | "Message details"
                 | "Export message"
+                | "Export as Markdown"
                 | "Reading window"
                 | "Focused reading"
                 | "Unblock sender"
@@ -15133,6 +15134,20 @@ impl Workspace {
                 let job = self.inspect_message("View message source", &intent.id, ui)?;
                 ui.set_export_source(true);
                 return Ok(job);
+            }
+            "Export as Markdown" => {
+                if !intent.child && intent.captured_ids.len() > 1 && !intent.captured_conversation.is_empty() {
+                    return Ok(Some(json!({
+                        "op": "export-markdown",
+                        "conversation": intent.captured_conversation,
+                        "messages": intent.captured_ids,
+                    })));
+                }
+                return Ok(Some(json!({
+                    "op": "export-markdown",
+                    "kind": self.kind(),
+                    "id": intent.id,
+                })));
             }
             "Message details" | "View message source" => return self.inspect_message(action, &intent.id, ui),
             _ => return Ok(None),

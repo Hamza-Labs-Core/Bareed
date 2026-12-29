@@ -279,20 +279,198 @@ fn registry_len() -> usize {
     PICKED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |r| r.files.len())
 }
 
+/// Broad attachment category used for icons, badges, and open-format handling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Category {
+    Document,
+    Spreadsheet,
+    Presentation,
+    Drawing,
+    Publication,
+    Data,
+    Mail,
+    Calendar,
+    Contact,
+    Pdf,
+    Image,
+    Audio,
+    Video,
+    Archive,
+    Other,
+}
+
+impl Category {
+    /// Stable lowercase tag for UI badges and serialized attachment summaries.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Category::Document => "document",
+            Category::Spreadsheet => "spreadsheet",
+            Category::Presentation => "presentation",
+            Category::Drawing => "drawing",
+            Category::Publication => "publication",
+            Category::Data => "data",
+            Category::Mail => "mail",
+            Category::Calendar => "calendar",
+            Category::Contact => "contact",
+            Category::Pdf => "pdf",
+            Category::Image => "image",
+            Category::Audio => "audio",
+            Category::Video => "video",
+            Category::Archive => "archive",
+            Category::Other => "other",
+        }
+    }
+}
+
+/// Normalizes a MIME media type by stripping parameters (e.g. `; charset=utf-8`).
+fn normalized_mime(mime: &str) -> String {
+    mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase()
+}
+
+/// Classifies an attachment from its MIME type (when recognized) or file extension.
+pub fn category(name: &str, mime: Option<&str>) -> Category {
+    if let Some(raw) = mime {
+        match normalized_mime(raw).as_str() {
+            "application/pdf" => return Category::Pdf,
+            "application/vnd.oasis.opendocument.text"
+            | "application/vnd.oasis.opendocument.text-template"
+            | "application/vnd.oasis.opendocument.text-flat-xml"
+            | "application/msword"
+            | "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            | "application/rtf"
+            | "text/markdown"
+            | "text/x-markdown"
+            | "text/plain" => return Category::Document,
+            "application/vnd.oasis.opendocument.spreadsheet"
+            | "application/vnd.oasis.opendocument.spreadsheet-template"
+            | "application/vnd.oasis.opendocument.spreadsheet-flat-xml"
+            | "application/vnd.ms-excel"
+            | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            | "text/csv"
+            | "text/tab-separated-values" => return Category::Spreadsheet,
+            "application/vnd.oasis.opendocument.presentation"
+            | "application/vnd.oasis.opendocument.presentation-template"
+            | "application/vnd.oasis.opendocument.presentation-flat-xml"
+            | "application/vnd.ms-powerpoint"
+            | "application/vnd.openxmlformats-officedocument.presentationml.presentation" => {
+                return Category::Presentation;
+            }
+            "application/vnd.oasis.opendocument.graphics"
+            | "application/vnd.oasis.opendocument.graphics-template"
+            | "application/vnd.oasis.opendocument.graphics-flat-xml"
+            | "application/vnd.jgraph.mxfile"
+            | "image/svg+xml" => return Category::Drawing,
+            "application/epub+zip" => return Category::Publication,
+            "application/vnd.adobe.xfdf" | "application/xfdf" | "application/xml" | "application/json" => {
+                return Category::Data;
+            }
+            "application/mbox" | "message/rfc822" | "application/vnd.ms-outlook" => return Category::Mail,
+            "text/calendar" | "application/ics" | "text/x-vcalendar" => return Category::Calendar,
+            "text/vcard" | "text/x-vcard" => return Category::Contact,
+            m if m.starts_with("image/") => return Category::Image,
+            m if m.starts_with("audio/") => return Category::Audio,
+            m if m.starts_with("video/") => return Category::Video,
+            "application/zip" | "application/x-7z-compressed" | "application/gzip" => return Category::Archive,
+            _ => {}
+        }
+    }
+    match extension(name).as_str() {
+        "pdf" => Category::Pdf,
+        "odt" | "ott" | "fodt" | "doc" | "docx" | "docm" | "rtf" | "md" | "markdown" | "txt" | "log" => {
+            Category::Document
+        }
+        "ods" | "ots" | "fods" | "xls" | "xlsx" | "xlsm" | "csv" | "tsv" => Category::Spreadsheet,
+        "odp" | "otp" | "fodp" | "ppt" | "pptx" | "pptm" => Category::Presentation,
+        "odg" | "otg" | "fodg" | "drawio" | "svg" | "vsdx" => Category::Drawing,
+        "epub" => Category::Publication,
+        "xfdf" | "xml" | "json" => Category::Data,
+        "mbox" | "eml" | "msg" => Category::Mail,
+        "ics" => Category::Calendar,
+        "vcf" => Category::Contact,
+        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "heic" | "tif" | "tiff" => Category::Image,
+        "mp3" | "wav" | "m4a" => Category::Audio,
+        "mp4" | "mov" => Category::Video,
+        "zip" | "7z" | "gz" => Category::Archive,
+        _ => Category::Other,
+    }
+}
+
+/// True when the attachment belongs to the open-source document, publication,
+/// diagram, data, mail, calendar, or contact format ecosystem.
+pub fn is_open_document_format(name: &str, mime: Option<&str>) -> bool {
+    if let Some(raw) = mime {
+        let m = normalized_mime(raw);
+        if m.starts_with("application/vnd.oasis.opendocument.")
+            || matches!(
+                m.as_str(),
+                "application/epub+zip"
+                    | "application/vnd.jgraph.mxfile"
+                    | "image/svg+xml"
+                    | "text/markdown"
+                    | "text/x-markdown"
+                    | "text/csv"
+                    | "text/tab-separated-values"
+                    | "application/vnd.adobe.xfdf"
+                    | "application/xfdf"
+                    | "application/mbox"
+                    | "message/rfc822"
+                    | "text/calendar"
+                    | "application/ics"
+                    | "text/vcard"
+                    | "text/x-vcard"
+            )
+        {
+            return true;
+        }
+    }
+    matches!(
+        extension(name).as_str(),
+        "odt"
+            | "ott"
+            | "fodt"
+            | "ods"
+            | "ots"
+            | "fods"
+            | "odp"
+            | "otp"
+            | "fodp"
+            | "odg"
+            | "otg"
+            | "fodg"
+            | "epub"
+            | "drawio"
+            | "svg"
+            | "md"
+            | "markdown"
+            | "csv"
+            | "tsv"
+            | "xfdf"
+            | "mbox"
+            | "eml"
+            | "ics"
+            | "vcf"
+    )
+}
+
 /// A content type for an outgoing file, from its extension.
 pub fn content_type(name: &str) -> &'static str {
     match extension(name).as_str() {
         "pdf" => "application/pdf",
         "txt" | "log" => "text/plain",
         "csv" => "text/csv",
+        "tsv" => "text/tab-separated-values",
         "htm" | "html" => "text/html",
-        "md" => "text/markdown",
+        "md" | "markdown" => "text/markdown",
         "rtf" => "application/rtf",
         "xml" => "application/xml",
+        "xfdf" => "application/vnd.adobe.xfdf",
         "json" => "application/json",
         "ics" => "text/calendar",
         "vcf" => "text/vcard",
         "eml" => "message/rfc822",
+        "mbox" => "application/mbox",
+        "epub" => "application/epub+zip",
+        "drawio" => "application/vnd.jgraph.mxfile",
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "gif" => "image/gif",
@@ -316,8 +494,17 @@ pub fn content_type(name: &str) -> &'static str {
         "ppt" => "application/vnd.ms-powerpoint",
         "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
         "odt" => "application/vnd.oasis.opendocument.text",
+        "ott" => "application/vnd.oasis.opendocument.text-template",
+        "fodt" => "application/vnd.oasis.opendocument.text-flat-xml",
         "ods" => "application/vnd.oasis.opendocument.spreadsheet",
+        "ots" => "application/vnd.oasis.opendocument.spreadsheet-template",
+        "fods" => "application/vnd.oasis.opendocument.spreadsheet-flat-xml",
         "odp" => "application/vnd.oasis.opendocument.presentation",
+        "otp" => "application/vnd.oasis.opendocument.presentation-template",
+        "fodp" => "application/vnd.oasis.opendocument.presentation-flat-xml",
+        "odg" => "application/vnd.oasis.opendocument.graphics",
+        "otg" => "application/vnd.oasis.opendocument.graphics-template",
+        "fodg" => "application/vnd.oasis.opendocument.graphics-flat-xml",
         _ => "application/octet-stream",
     }
 }
@@ -347,8 +534,20 @@ pub fn summary(files: &Value) -> Value {
         .enumerate()
         .map(|(i, a)| {
             let name = val(a, "/name");
-            json!({"id":file_id(a, i),"protonSignature":a["protonSignature"],"name":safe_name(&name),"inline":crate::pictures::inline_id(a).is_some(),"size":decoded_size(&val(a, "/contentBytes")),
-                   "contentType":val(a, "/contentType"),"risky":!openable(&name)})
+            let mime = val(a, "/contentType");
+            let opt_mime = (!mime.is_empty()).then_some(mime.as_str());
+            let cat = category(&name, opt_mime);
+            json!({
+                "id": file_id(a, i),
+                "protonSignature": a["protonSignature"],
+                "name": safe_name(&name),
+                "inline": crate::pictures::inline_id(a).is_some(),
+                "size": decoded_size(&val(a, "/contentBytes")),
+                "contentType": mime,
+                "category": cat.as_str(),
+                "openFormat": is_open_document_format(&name, opt_mime),
+                "risky": !openable(&name),
+            })
         })
         .collect::<Vec<_>>())
 }
@@ -1205,5 +1404,50 @@ mod tests {
         assert!(body.contains(".bareed-part") && body.contains("sync_all") && body.contains("place(&part, &path)"));
         assert_eq!(body.matches("create_new(true).open(&part)").count(), 1);
         assert!(!body.contains(".open(&path)"));
+    }
+
+    #[test]
+    fn open_document_and_open_source_mime_and_categories() {
+        let cases = [
+            ("doc.odt", "application/vnd.oasis.opendocument.text", Category::Document),
+            ("tpl.ott", "application/vnd.oasis.opendocument.text-template", Category::Document),
+            ("flat.fodt", "application/vnd.oasis.opendocument.text-flat-xml", Category::Document),
+            ("sheet.ods", "application/vnd.oasis.opendocument.spreadsheet", Category::Spreadsheet),
+            ("tpl.ots", "application/vnd.oasis.opendocument.spreadsheet-template", Category::Spreadsheet),
+            ("flat.fods", "application/vnd.oasis.opendocument.spreadsheet-flat-xml", Category::Spreadsheet),
+            ("deck.odp", "application/vnd.oasis.opendocument.presentation", Category::Presentation),
+            ("tpl.otp", "application/vnd.oasis.opendocument.presentation-template", Category::Presentation),
+            ("flat.fodp", "application/vnd.oasis.opendocument.presentation-flat-xml", Category::Presentation),
+            ("draw.odg", "application/vnd.oasis.opendocument.graphics", Category::Drawing),
+            ("tpl.otg", "application/vnd.oasis.opendocument.graphics-template", Category::Drawing),
+            ("flat.fodg", "application/vnd.oasis.opendocument.graphics-flat-xml", Category::Drawing),
+            ("book.epub", "application/epub+zip", Category::Publication),
+            ("flow.drawio", "application/vnd.jgraph.mxfile", Category::Drawing),
+            ("icon.svg", "image/svg+xml", Category::Drawing),
+            ("notes.md", "text/markdown", Category::Document),
+            ("notes.markdown", "text/markdown", Category::Document),
+            ("table.csv", "text/csv", Category::Spreadsheet),
+            ("table.tsv", "text/tab-separated-values", Category::Spreadsheet),
+            ("form.xfdf", "application/vnd.adobe.xfdf", Category::Data),
+            ("archive.mbox", "application/mbox", Category::Mail),
+            ("mail.eml", "message/rfc822", Category::Mail),
+            ("event.ics", "text/calendar", Category::Calendar),
+            ("card.vcf", "text/vcard", Category::Contact),
+        ];
+        for (name, expected_mime, expected_cat) in cases {
+            assert_eq!(content_type(name), expected_mime, "{name}");
+            assert_eq!(category(name, None), expected_cat, "ext category for {name}");
+            assert_eq!(category("unnamed.bin", Some(expected_mime)), expected_cat, "mime category for {expected_mime}");
+            assert!(is_open_document_format(name, None), "open format ext: {name}");
+            assert!(is_open_document_format("unnamed.bin", Some(expected_mime)), "open format mime: {expected_mime}");
+        }
+        // Alternate XFDF MIME type recognized too.
+        assert_eq!(category("unnamed.bin", Some("application/xfdf")), Category::Data);
+        assert!(is_open_document_format("unnamed.bin", Some("application/xfdf; charset=utf-8")));
+        assert!(!is_open_document_format("program.exe", Some("application/octet-stream")));
+        // Macro-capable OpenDocument formats remain save-only for external OS launchers.
+        for name in ["a.odt", "a.ott", "a.fodt", "a.ods", "a.odp", "a.odg", "a.epub", "a.drawio", "a.mbox"] {
+            assert!(!openable(name), "{name}");
+        }
     }
 }

@@ -1848,6 +1848,8 @@ export component Desktop inherits Window {
         if (item == "Reading window") { return @tr("Open in a window"); }
         if (item == "Focused reading") { return @tr("Focused reading"); }
         if (item == "Export message") { return @tr("Save as"); }
+        if (item == "Export as Markdown") { return @tr("Export as Markdown"); }
+        if (item == "Export as mbox") { return @tr("Export as mbox"); }
         if (item == "Never block sender") { return @tr("Always trust this sender"); }
         if (item == "Snooze" && root.branch == ">later") { return @tr("Custom..."); }
         if (item == "Mark read") { return @tr("row" => "Mark as read"); }
@@ -1892,7 +1894,7 @@ export component Desktop inherits Window {
         if (item == "Report phishing") { return Icons.phishing; }
         if (item == "Find from sender") { return Icons.people; }
         if (item == "Find related") { return Icons.threads; }
-        if (item == "Export message") { return Icons.source; }
+        if (item == "Export message" || item == "Export as Markdown" || item == "Export as mbox") { return Icons.source; }
         if (item == "View message source") { return Icons.source; }
         if (item == "Delete permanently") { return Icons.trash; }
         return Toolbar.lookup(item).icon;

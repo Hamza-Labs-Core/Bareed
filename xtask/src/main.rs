@@ -40,7 +40,8 @@ const USAGE: &str = "usage: cargo xtask <task>
   setup <target> [--test] build dist/BareedSetup-<version>-<target>; on Windows, Authenticode-sign
                           the app and the setup when BAREED_SIGN_THUMBPRINT names a certificate
   test-setup <target>     install the setup program into a throwaway home, twice
-  smoke                   start target/release/bareed-desktop on an empty profile
+  smoke [--debug]         start target/{release,debug}/bareed-desktop on an empty profile,
+                          verify theme switching, crash resistance, and live RSS memory bounds
   sums <dir>              write <dir>/SHA256SUMS.txt
   version                 print the version in Cargo.toml
   site [version]          point the website's pages at a version's downloads (default: Cargo.toml)
@@ -70,7 +71,8 @@ fn run(args: &[&str]) -> Result {
         ["setup", t] => setup(target(t)?, false),
         ["setup", t, "--test"] => setup(target(t)?, true),
         ["test-setup", t] => test_setup(target(t)?),
-        ["smoke"] => smoke(),
+        ["smoke"] => smoke(false),
+        ["smoke", "--debug"] => smoke(true),
         ["sums", dir] => sums(Path::new(dir)),
         ["site"] => site(&version()?),
         ["site", v] if is_version(v) => site(v),
@@ -1364,58 +1366,329 @@ mod task_dialog {
     }
 }
 
-/// Start the built app on an empty profile and check it opens its mailbox and
-/// keeps running, and that it follows the theme another Maktab app chose.
-fn smoke() -> Result {
+const SMOKE_MIN_RSS_KIB: u64 = 1024;
+const SMOKE_MAX_RELEASE_RSS_KIB: u64 = 300 * 1024;
+const SMOKE_MAX_DEBUG_RSS_KIB: u64 = 420 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProcessMemory {
+    rss_kib: u64,
+    peak_kib: Option<u64>,
+}
+
+fn smoke_profile(debug: bool) -> (&'static str, String, u64) {
+    if debug {
+        (
+            "debug",
+            format!("target/debug/bareed-desktop{}", env::consts::EXE_SUFFIX),
+            SMOKE_MAX_DEBUG_RSS_KIB,
+        )
+    } else {
+        (
+            "release",
+            format!("target/release/bareed-desktop{}", env::consts::EXE_SUFFIX),
+            SMOKE_MAX_RELEASE_RSS_KIB,
+        )
+    }
+}
+
+#[allow(dead_code)]
+fn parse_proc_status_kib(text: &str) -> Result<ProcessMemory> {
+    let mut rss_kib = None;
+    let mut peak_kib = None;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            if let Some(tok) = rest.split_whitespace().next() {
+                rss_kib = Some(tok.parse::<u64>()?);
+            }
+        } else if let Some(rest) = line.strip_prefix("VmHWM:") {
+            if let Some(tok) = rest.split_whitespace().next() {
+                peak_kib = Some(tok.parse::<u64>()?);
+            }
+        }
+    }
+    let rss_kib = rss_kib.ok_or("Missing VmRSS in /proc/<pid>/status")?;
+    Ok(ProcessMemory { rss_kib, peak_kib })
+}
+
+#[allow(dead_code)]
+fn parse_ps_rss_kib(text: &str) -> Result<u64> {
+    let token = text
+        .split_whitespace()
+        .next()
+        .ok_or("Empty output from ps -o rss=")?;
+    Ok(token.parse::<u64>()?)
+}
+
+#[allow(dead_code)]
+fn parse_csv_fields(line: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' if in_quotes && chars.peek() == Some(&'"') => {
+                let _ = chars.next();
+                current.push('"');
+            }
+            '"' => in_quotes = !in_quotes,
+            ',' if !in_quotes => {
+                fields.push(std::mem::take(&mut current));
+            }
+            _ => current.push(c),
+        }
+    }
+    fields.push(current);
+    fields
+}
+
+#[allow(dead_code)]
+fn parse_tasklist_csv_kib(text: &str, pid: u32) -> Result<u64> {
+    let wanted = pid.to_string();
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let fields = parse_csv_fields(line);
+        if fields.len() >= 5 && fields[1].trim() == wanted {
+            let digits: String = fields[4].chars().filter(char::is_ascii_digit).collect();
+            if digits.is_empty() {
+                return Err(format!("No numeric memory value in tasklist row: {line}").into());
+            }
+            return Ok(digits.parse::<u64>()?);
+        }
+    }
+    Err(format!("PID {pid} not found in tasklist output: {}", text.trim()).into())
+}
+
+fn process_memory_kib(pid: u32) -> Result<ProcessMemory> {
+    #[cfg(target_os = "linux")]
+    {
+        let text = fs::read_to_string(format!("/proc/{pid}/status"))?;
+        parse_proc_status_kib(&text)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let out = crate::helper("ps")
+            .args(["-o", "rss=", "-p", &pid.to_string()])
+            .output()?;
+        if !out.status.success() {
+            return Err(format!("ps failed for pid {pid} with {}", out.status).into());
+        }
+        let rss_kib = parse_ps_rss_kib(&String::from_utf8_lossy(&out.stdout))?;
+        Ok(ProcessMemory {
+            rss_kib,
+            peak_kib: None,
+        })
+    }
+    #[cfg(windows)]
+    {
+        let out = crate::helper("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .output()?;
+        if !out.status.success() {
+            return Err(format!("tasklist failed for pid {pid} with {}", out.status).into());
+        }
+        let rss_kib = parse_tasklist_csv_kib(&String::from_utf8_lossy(&out.stdout), pid)?;
+        Ok(ProcessMemory {
+            rss_kib,
+            peak_kib: None,
+        })
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = pid;
+        Err("Unsupported OS for process memory measurement".into())
+    }
+}
+
+fn check_smoke_memory(
+    profile: &str,
+    mem: ProcessMemory,
+    limit_kib: u64,
+) -> std::result::Result<(), String> {
+    let rss_mib = mem.rss_kib as f64 / 1024.0;
+    let limit_mib = limit_kib / 1024;
+    if mem.rss_kib < SMOKE_MIN_RSS_KIB {
+        return Err(format!(
+            "smoke ({profile}): rss = {rss_mib:.1} MiB is below the 1 MiB minimum sanity range"
+        ));
+    }
+    if mem.rss_kib > limit_kib {
+        return Err(format!(
+            "smoke ({profile}): rss = {rss_mib:.1} MiB exceeded the {limit_mib} MiB limit"
+        ));
+    }
+    Ok(())
+}
+
+fn format_smoke_memory_line(profile: &str, mem: ProcessMemory, limit_kib: u64) -> String {
+    let rss_mib = mem.rss_kib as f64 / 1024.0;
+    let limit_mib = limit_kib / 1024;
+    match mem.peak_kib {
+        Some(peak_kib) => format!(
+            "smoke ({profile}): rss = {rss_mib:.1} MiB, peak = {:.1} MiB (limit {limit_mib} MiB)",
+            peak_kib as f64 / 1024.0
+        ),
+        None => format!("smoke ({profile}): rss = {rss_mib:.1} MiB (limit {limit_mib} MiB)"),
+    }
+}
+
+fn append_smoke_summary(
+    path: &Path,
+    profile: &str,
+    mem: ProcessMemory,
+    limit_kib: u64,
+    passed: bool,
+) -> Result {
+    use std::io::Write as _;
+    const HEADER: &str = "| Profile | OS | RSS (MiB) | Peak RSS (MiB) | Limit (MiB) | Status |";
+    let existing = fs::read_to_string(path).unwrap_or_default();
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    if !existing.contains(HEADER) {
+        writeln!(file)?;
+        writeln!(file, "### Smoke Memory Gate")?;
+        writeln!(file)?;
+        writeln!(file, "{HEADER}")?;
+        writeln!(file, "| --- | --- | ---: | ---: | ---: | --- |")?;
+    }
+    let peak = mem
+        .peak_kib
+        .map_or_else(|| "n/a".to_owned(), |k| format!("{:.1}", k as f64 / 1024.0));
+    let status = if passed { "pass" } else { "FAIL" };
+    writeln!(
+        file,
+        "| {profile} | {} | {:.1} | {peak} | {} | {status} |",
+        env::consts::OS,
+        mem.rss_kib as f64 / 1024.0,
+        limit_kib / 1024
+    )?;
+    Ok(())
+}
+
+/// Start the built app on an empty profile and check it opens its mailbox,
+/// keeps running without crashing, follows the theme another Maktab app chose,
+/// and stays within the live OS RSS memory range.
+fn smoke(debug: bool) -> Result {
     let profile = tempfile::tempdir()?;
     let shared = tempfile::tempdir()?;
-    let app = format!("target/release/bareed-desktop{}", env::consts::EXE_SUFFIX);
-    let mut child = crate::helper(&app).arg("--data-dir").arg(profile.path())
-        .env("MAKTAB_SETTINGS_DIR", shared.path()).spawn()?;
+    let (profile_name, app, limit_kib) = smoke_profile(debug);
+    let startup_timeout = Duration::from_secs(if debug { 120 } else { 60 });
+    let theme_timeout = Duration::from_secs(if debug { 10 } else { 2 });
+    let mut child = crate::helper(&app)
+        .arg("--data-dir")
+        .arg(profile.path())
+        .env("MAKTAB_SETTINGS_DIR", shared.path())
+        .spawn()
+        .map_err(|e| format!("Failed to start {app}: {e}"))?;
     let current = profile.path().join("mail.rocks/CURRENT");
     let start = Instant::now();
     let result = loop {
         if let Some(s) = child.try_wait()? {
-            break Err(format!("Bareed exited early with {s}"));
+            break Err(format!("Bareed ({profile_name}) exited early with {s}"));
         }
         if fs::metadata(&current).map(|m| m.len() > 0).unwrap_or(false) {
             thread::sleep(Duration::from_secs(2));
             break match child.try_wait()? {
-                Some(s) => Err(format!("Bareed exited after opening its mailbox with {s}")),
-                None => follows_theme(shared.path(), profile.path()),
+                Some(s) => Err(format!(
+                    "Bareed ({profile_name}) exited after opening its mailbox with {s}"
+                )),
+                None => follows_theme(shared.path(), profile.path(), &mut child, theme_timeout)
+                    .and_then(|()| {
+                        if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
+                            return Err(format!(
+                                "Bareed ({profile_name}) exited after theme checks with {s}"
+                            ));
+                        }
+                        let mem = process_memory_kib(child.id()).map_err(|e| e.to_string())?;
+                        if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
+                            return Err(format!(
+                                "Bareed ({profile_name}) exited while measuring memory with {s}"
+                            ));
+                        }
+                        println!("{}", format_smoke_memory_line(profile_name, mem, limit_kib));
+                        let check = check_smoke_memory(profile_name, mem, limit_kib);
+                        if let Some(summary) =
+                            env::var_os("GITHUB_STEP_SUMMARY").filter(|v| !v.is_empty())
+                        {
+                            if let Err(e) = append_smoke_summary(
+                                Path::new(&summary),
+                                profile_name,
+                                mem,
+                                limit_kib,
+                                check.is_ok(),
+                            ) {
+                                eprintln!("xtask: failed to append GITHUB_STEP_SUMMARY: {e}");
+                            }
+                        }
+                        check
+                    }),
             };
         }
-        if start.elapsed() > Duration::from_secs(60) {
-            break Err("Bareed did not open its mailbox within 60 seconds".into());
+        if start.elapsed() > startup_timeout {
+            break Err(format!(
+                "Bareed ({profile_name}) did not open its mailbox within {} seconds",
+                startup_timeout.as_secs()
+            ));
         }
         thread::sleep(Duration::from_millis(250));
     };
     let _ = child.kill();
     let _ = child.wait();
     result?;
-    println!("smoke test passed");
+    println!("smoke ({profile_name}) test passed");
     Ok(())
 }
 
 /// This program stands in for another Maktab app: it writes the shared file as
 /// Maktab-Kit does. Bareed notes the theme it shows in `theme.txt`, and must
 /// leave the other app's file as it is.
-fn follows_theme(shared: &Path, profile: &Path) -> std::result::Result<(), String> {
+fn follows_theme(
+    shared: &Path,
+    profile: &Path,
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> std::result::Result<(), String> {
     let file = shared.join("settings.json");
     for (word, language, shown) in [("dark", "arabic", "Dark"), ("light", "english", "Light")] {
         let new = shared.join("settings.json.new");
-        let text = format!(r#"{{"version":1,"language":"{language}","theme":"{word}","dark_page":"slate","dark_pages":true}}"#);
-        fs::write(&new, &text).and_then(|()| fs::rename(&new, &file)).map_err(|e| e.to_string())?;
+        let text = format!(
+            r#"{{"version":1,"language":"{language}","theme":"{word}","dark_page":"slate","dark_pages":true}}"#
+        );
+        fs::write(&new, &text)
+            .and_then(|()| fs::rename(&new, &file))
+            .map_err(|e| e.to_string())?;
         let start = Instant::now();
-        while fs::read_to_string(profile.join("theme.txt")).ok().as_deref() != Some(shown) {
-            if start.elapsed() > Duration::from_secs(2) {
-                return Err(format!("Bareed did not follow the shared {word} theme within 2 seconds"));
+        while fs::read_to_string(profile.join("theme.txt"))
+            .ok()
+            .as_deref()
+            != Some(shown)
+        {
+            if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
+                return Err(format!(
+                    "Bareed exited while following the shared {word} theme with {s}"
+                ));
+            }
+            if start.elapsed() > timeout {
+                return Err(format!(
+                    "Bareed did not follow the shared {word} theme within {} seconds",
+                    timeout.as_secs()
+                ));
             }
             thread::sleep(Duration::from_millis(20));
         }
-        println!("followed the shared {word} theme after {} ms", start.elapsed().as_millis());
+        println!(
+            "followed the shared {word} theme after {} ms",
+            start.elapsed().as_millis()
+        );
         // Bareed saves its own copy now; the shared file is not its to change.
         thread::sleep(Duration::from_millis(500));
+        if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
+            return Err(format!(
+                "Bareed exited after applying the shared {word} theme with {s}"
+            ));
+        }
         if fs::read_to_string(&file).ok().as_deref() != Some(text.as_str()) {
             return Err("Bareed changed the shared settings of another app".into());
         }
@@ -1918,5 +2191,116 @@ mod tests {
         assert_ne!(dir1, dir2, "target dir must change when kit rev changes");
         assert_eq!(dir2, base.join("maktab-kit-setup").join(rev2));
         assert!(!dir1.exists(), "previous kit rev folder must be pruned");
+    }
+
+    #[test]
+    fn smoke_memory_parsers_and_range_gate() {
+        assert_eq!(
+            smoke_profile(false),
+            (
+                "release",
+                format!("target/release/bareed-desktop{}", env::consts::EXE_SUFFIX),
+                SMOKE_MAX_RELEASE_RSS_KIB,
+            )
+        );
+        assert_eq!(
+            smoke_profile(true),
+            (
+                "debug",
+                format!("target/debug/bareed-desktop{}", env::consts::EXE_SUFFIX),
+                SMOKE_MAX_DEBUG_RSS_KIB,
+            )
+        );
+
+        let proc_status =
+            "Name:\tbareed-desktop\nVmPeak:\t412000 kB\nVmHWM:\t145200 kB\nVmRSS:\t120400 kB\n";
+        assert_eq!(
+            parse_proc_status_kib(proc_status).unwrap(),
+            ProcessMemory {
+                rss_kib: 120_400,
+                peak_kib: Some(145_200),
+            }
+        );
+        assert!(parse_proc_status_kib("Name:\tbareed-desktop\n").is_err());
+
+        assert_eq!(parse_ps_rss_kib("  98304 \n").unwrap(), 98_304);
+        assert!(parse_ps_rss_kib("   ").is_err());
+
+        let tasklist_out = "\"bareed-desktop.exe\",\"4242\",\"Console\",\"1\",\"128,512 K\"\r\n";
+        assert_eq!(parse_tasklist_csv_kib(tasklist_out, 4242).unwrap(), 128_512);
+        assert!(parse_tasklist_csv_kib(tasklist_out, 9999).is_err());
+        assert!(parse_tasklist_csv_kib(
+            "INFO: No tasks are running which match the specified criteria.\r\n",
+            4242
+        )
+        .is_err());
+
+        let ok_mem = ProcessMemory {
+            rss_kib: 128 * 1024,
+            peak_kib: Some(140 * 1024),
+        };
+        assert!(check_smoke_memory("release", ok_mem, SMOKE_MAX_RELEASE_RSS_KIB).is_ok());
+        assert!(check_smoke_memory(
+            "release",
+            ProcessMemory {
+                rss_kib: 512,
+                peak_kib: None,
+            },
+            SMOKE_MAX_RELEASE_RSS_KIB,
+        )
+        .is_err());
+        assert!(check_smoke_memory(
+            "release",
+            ProcessMemory {
+                rss_kib: SMOKE_MAX_RELEASE_RSS_KIB + 1,
+                peak_kib: None,
+            },
+            SMOKE_MAX_RELEASE_RSS_KIB,
+        )
+        .is_err());
+        assert!(check_smoke_memory(
+            "debug",
+            ProcessMemory {
+                rss_kib: 350 * 1024,
+                peak_kib: None,
+            },
+            SMOKE_MAX_DEBUG_RSS_KIB,
+        )
+        .is_ok());
+
+        let line = format_smoke_memory_line("release", ok_mem, SMOKE_MAX_RELEASE_RSS_KIB);
+        assert!(line.contains("smoke (release): rss = 128.0 MiB"), "{line}");
+        assert!(line.contains("limit 300 MiB"), "{line}");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let summary = tmp.path().join("summary.md");
+        append_smoke_summary(&summary, "debug", ok_mem, SMOKE_MAX_DEBUG_RSS_KIB, true).unwrap();
+        append_smoke_summary(
+            &summary,
+            "release",
+            ProcessMemory {
+                rss_kib: 96 * 1024,
+                peak_kib: None,
+            },
+            SMOKE_MAX_RELEASE_RSS_KIB,
+            true,
+        )
+        .unwrap();
+        let md = fs::read_to_string(&summary).unwrap();
+        assert_eq!(
+            md.matches("| Profile | OS | RSS (MiB) |").count(),
+            1,
+            "{md}"
+        );
+        assert!(md.contains("| debug |"), "{md}");
+        assert!(md.contains("| release |"), "{md}");
+
+        // Live OS process memory probe on the running xtask test binary itself.
+        let live = process_memory_kib(std::process::id()).unwrap();
+        assert!(
+            live.rss_kib >= SMOKE_MIN_RSS_KIB,
+            "expected live xtask RSS >= 1 MiB, got {} KiB",
+            live.rss_kib
+        );
     }
 }
