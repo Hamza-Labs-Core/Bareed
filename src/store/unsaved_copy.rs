@@ -335,6 +335,30 @@ mod tests {
     }
 
     #[test]
+    fn move_local_draft_is_atomic_and_keeps_all_files() {
+        let (dir, store) = own_store();
+        store.save_config("target", &json!({"provider":"sample","email":"other@example.test"})).unwrap();
+        let original = store.store_item(B, "drafts", json!({
+            "subject":"Example","attachments":[{"id":"a","data":"YWJj"},{"id":"b","inline":true,"data":"ZGVm"}]
+        }), false).unwrap();
+        let id = val(&original, "/id");
+        assert!(store.move_local_draft(B, "target", &id, 0).is_err());
+        assert_eq!(store.record(B, "drafts", &id).unwrap(), original);
+        assert!(store.record("target", "drafts", &id).is_err());
+        store.move_local_draft(B, "target", &id, 1).unwrap();
+        assert!(store.store_item(B, "drafts", original.clone(), false).is_err());
+        drop(store);
+        let store = Store::open(dir.path()).unwrap();
+        assert!(store.record(B, "drafts", &id).is_err());
+        let mut moved = store.record("target", "drafts", &id).unwrap();
+        assert_eq!(moved["attachments"], original["attachments"]);
+        moved["protonDraft"] = json!("remote");
+        let locked = store.store_item("target", "drafts", moved, false).unwrap();
+        assert!(store.move_local_draft("target", B, &id, locked["revision"].as_u64().unwrap()).is_err());
+        assert_eq!(store.record("target", "drafts", &id).unwrap(), locked);
+    }
+
+    #[test]
     fn a_copy_goes_into_drafts_once() {
         let (_dir, store) = store();
         let old = saved(&store, "Old");

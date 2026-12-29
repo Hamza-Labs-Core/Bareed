@@ -637,6 +637,31 @@ fn typing_goes_on_in_the_draft_when_the_message_behind_it_goes_away() {
     assert_eq!(body(id), "Hello");
 }
 
+#[test]
+fn each_inline_tab_remembers_its_own_field() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = desktop();
+    let (_guard, _jobs, _) = install_controlled_host(&ui);
+    let first = open_draft(draft(), None);
+    wait();
+    ui.click_in("Subject");
+    ui.type_text("q");
+    wait();
+    let second = open_draft(draft(), None);
+    wait();
+    give_keys("text");
+    wait();
+    focus_inline_session(first);
+    wait();
+    ui.type_text("z");
+    assert!(with_session(first, |s| s.subject.contains("qz")).unwrap());
+    focus_inline_session(second);
+    wait();
+    ui.type_text("x");
+    assert!(body(second).contains('x'));
+}
+
 /// Cmd+Q on macOS ends in `ask-to-quit`, from the app menu of any window.
 #[test]
 fn quitting_from_any_window_goes_through_the_close_question() {

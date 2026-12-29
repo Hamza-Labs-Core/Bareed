@@ -92,6 +92,36 @@ fn a_choice_after_the_shared_file_was_deleted_keeps_the_other_choice() {
 }
 
 #[test]
+fn explicit_system_survives_deletion_in_either_field() {
+    for (before, change, expected) in [
+        (chosen(Some(Theme::System), None), chosen(None, Some(Language::Arabic)), chosen(Some(Theme::System), Some(Language::Arabic))),
+        (chosen(None, Some(Language::System)), chosen(Some(Theme::Dark), None), chosen(Some(Theme::Dark), Some(Language::System))),
+    ] {
+        let (_dir, store) = shared();
+        store.change(&before).unwrap();
+        begin(&store, &kept("System", "system", Some(&write_seen(before))));
+        std::fs::remove_file(store.folder().join("settings.json")).unwrap();
+        settings::refresh();
+        assert!(choose(Some(&store), change));
+        assert_eq!(store.read().unwrap(), expected);
+    }
+}
+
+#[test]
+fn damaged_without_backup_preserves_either_theme() {
+    for theme in [Theme::Light, Theme::Dark] {
+        let (_dir, store) = shared();
+        let before = chosen(Some(theme), Some(Language::English));
+        store.change(&before).unwrap();
+        begin(&store, &kept(theme_mode(theme), "en", Some(&write_seen(before))));
+        std::fs::write(store.folder().join("settings.json"), b"{").unwrap();
+        settings::refresh();
+        assert!(choose(Some(&store), chosen(None, Some(Language::Arabic))));
+        assert_eq!(store.read().unwrap(), chosen(Some(theme), Some(Language::Arabic)));
+    }
+}
+
+#[test]
 fn a_first_choice_writes_only_itself() {
     let (_dir, store) = shared();
     begin(&store, &kept("System", "system", None));
