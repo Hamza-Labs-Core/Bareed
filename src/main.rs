@@ -4295,6 +4295,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     RULES_UI.with(|c| *c.borrow_mut() = Some(ui.as_weak()));
     let sweep_ui = ui.as_weak();
     ui.on_sweep_change(move |kind, val| {
+        tracing::debug!("Sweep selection changed");
         if let Some(ui) = sweep_ui.upgrade() {
             with_edit(|w| {
                 w.sweep_change(kind.as_str(), val.as_str(), &ui);

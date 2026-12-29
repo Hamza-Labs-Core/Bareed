@@ -4604,7 +4604,7 @@ pub(crate) fn run_with_clock(
             let target = required(&req, "/target")?;
             let revision = req["revision"].as_u64().ok_or_else(|| crate::i18n::tr(crate::store::STALE_DRAFT))?;
             let next = s.move_local_draft(account, &target, &id, revision)?;
-            Ok(json!({"id":id,"revision":next}))
+            return Ok(json!({"id":id,"revision":next}));
         }
         "read-receipt" => {
             use crate::provider::delivery::{decision, Decision};

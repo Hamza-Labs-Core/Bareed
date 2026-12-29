@@ -7289,7 +7289,7 @@ export component Desktop inherits Window {
                     focus-ask <=> root.compose-focus-ask;
                     may-take-keys: !root.modal-open;
                     writing <=> root.draft-last;
-                    changed in-a-field => { root.draft-field-active = self.in-a-field; }
+                    field-active <=> root.draft-field-active;
                     last-kept <=> root.compose-last-field;
                     tabs: root.compose-tabs;
                     account-choices: root.compose-account-choices;
@@ -8003,6 +8003,12 @@ export component Desktop inherits Window {
                     }
                 }
                 form-scroll := ScrollView {content-width:self.width;vertical-stretch:1;outside:14px;
+                    function sweep-focus(focused: bool, label: string, top: length, h: length) {
+                        if (focused) {
+                            root.sweep-focus-label = label;
+                            self.reveal-field(top, h);
+                        } else if (root.sweep-focus-label == label) { root.sweep-focus-label = ""; }
+                    }
                     // Use window coordinates because Sweep nests its fields in several layouts.
                     function reveal-field(y: length, h: length) {
                         let top = y - self.absolute-position.y;
@@ -8605,12 +8611,7 @@ export component Desktop inherits Window {
                                     spacing: 4px;
                                     Label { text: @tr("Move to"); color: Colors.body; font-weight: 500; height: 22px; horizontal-alignment: Dir.start; }
                                     SearchableCombo {
-                                        changed has-focus => {
-                                            if (self.has-focus) {
-                                                root.sweep-focus-label = self.label;
-                                                form-scroll.reveal-field(self.absolute-position.y, self.height);
-                                            } else if (root.sweep-focus-label == self.label) { root.sweep-focus-label = ""; }
-                                        }
+                                        changed has-focus => { form-scroll.sweep-focus(self.has-focus, self.label, self.absolute-position.y, self.height); }
                                         label: @tr("Move to");
                                         value: root.sweep-server-dest;
                                         choices: root.sweep-destinations;
@@ -8725,12 +8726,7 @@ export component Desktop inherits Window {
                                     spacing: 3px;
                                     Label { text: @tr("Folder"); color: Colors.body; height: 22px; horizontal-alignment: Dir.start; }
                                     SearchableCombo {
-                                        changed has-focus => {
-                                            if (self.has-focus) {
-                                                root.sweep-focus-label = self.label;
-                                                form-scroll.reveal-field(self.absolute-position.y, self.height);
-                                            } else if (root.sweep-focus-label == self.label) { root.sweep-focus-label = ""; }
-                                        }
+                                        changed has-focus => { form-scroll.sweep-focus(self.has-focus, self.label, self.absolute-position.y, self.height); }
                                         label: @tr("Folder");
                                         value: root.sweep-folder-value;
                                         choices: root.sweep-folder-choices;
@@ -8745,12 +8741,7 @@ export component Desktop inherits Window {
                                     spacing: 3px;
                                     Label { text: @tr("Messages to sweep"); color: Colors.body; height: 22px; horizontal-alignment: Dir.start; }
                                     SearchableCombo {
-                                        changed has-focus => {
-                                            if (self.has-focus) {
-                                                root.sweep-focus-label = self.label;
-                                                form-scroll.reveal-field(self.absolute-position.y, self.height);
-                                            } else if (root.sweep-focus-label == self.label) { root.sweep-focus-label = ""; }
-                                        }
+                                        changed has-focus => { form-scroll.sweep-focus(self.has-focus, self.label, self.absolute-position.y, self.height); }
                                         label: @tr("Messages to sweep");
                                         value: root.sweep-keep-value;
                                         choices: root.sweep-keep-choices;
@@ -8787,12 +8778,7 @@ export component Desktop inherits Window {
                                     spacing: 3px;
                                     Label { text: @tr("Action"); color: Colors.body; height: 22px; horizontal-alignment: Dir.start; }
                                     SearchableCombo {
-                                        changed has-focus => {
-                                            if (self.has-focus) {
-                                                root.sweep-focus-label = self.label;
-                                                form-scroll.reveal-field(self.absolute-position.y, self.height);
-                                            } else if (root.sweep-focus-label == self.label) { root.sweep-focus-label = ""; }
-                                        }
+                                        changed has-focus => { form-scroll.sweep-focus(self.has-focus, self.label, self.absolute-position.y, self.height); }
                                         label: @tr("Action");
                                         value: root.sweep-action-value;
                                         choices: root.sweep-action-choices;
@@ -8806,12 +8792,7 @@ export component Desktop inherits Window {
                                         spacing: 3px;
                                         Label { text: @tr("Destination folder"); color: Colors.body; height: 22px; horizontal-alignment: Dir.start; }
                                         SearchableCombo {
-                                        changed has-focus => {
-                                            if (self.has-focus) {
-                                                root.sweep-focus-label = self.label;
-                                                form-scroll.reveal-field(self.absolute-position.y, self.height);
-                                            } else if (root.sweep-focus-label == self.label) { root.sweep-focus-label = ""; }
-                                        }
+                                            changed has-focus => { form-scroll.sweep-focus(self.has-focus, self.label, self.absolute-position.y, self.height); }
                                             label: @tr("Destination folder");
                                             value: root.sweep-local-dest;
                                             choices: root.sweep-destinations;
@@ -8827,12 +8808,7 @@ export component Desktop inherits Window {
                                     spacing: 3px;
                                     Label { text: @tr("When"); color: Colors.body; height: 22px; horizontal-alignment: Dir.start; }
                                     SearchableCombo {
-                                        changed has-focus => {
-                                            if (self.has-focus) {
-                                                root.sweep-focus-label = self.label;
-                                                form-scroll.reveal-field(self.absolute-position.y, self.height);
-                                            } else if (root.sweep-focus-label == self.label) { root.sweep-focus-label = ""; }
-                                        }
+                                        changed has-focus => { form-scroll.sweep-focus(self.has-focus, self.label, self.absolute-position.y, self.height); }
                                         label: @tr("When");
                                         value: root.sweep-when-value;
                                         choices: root.sweep-when-choices;

@@ -226,6 +226,27 @@ fn folders_and_incremental_events() {
 }
 
 #[test]
+fn queued_proton_refusal_budget_is_only_for_ambiguous_changes_and_label_requests() {
+    for (status, label, bounded) in [
+        (400, false, false), (403, false, true), (422, false, false),
+        (400, true, true), (403, true, true), (422, true, true),
+        (429, true, false), (503, false, false),
+    ] {
+        let (base, _) = fixtures::http(move |r| {
+            if r.method == "GET" {
+                return (200, json!({"Code":1000,"Labels":[]}).to_string());
+            }
+            (status, json!({"Code":2000}).to_string())
+        });
+        let kind = if label { "categorize" } else { "flag" };
+        let err = api(&config(&base)).apply("m", &json!({"type":kind,"value":"Blue"})).unwrap_err();
+        let reply = super::super::failure(err.as_ref());
+        assert_eq!(reply["queueRefusal"] == true, bounded, "{status} {kind}");
+        assert_eq!(reply["refused"] == true, !label && matches!(status, 400 | 422));
+    }
+}
+
+#[test]
 fn actions_and_empty_respect_folder_membership() {
     let (base, log) = fixtures::http(|r| {
         let headers = r.headers.to_ascii_lowercase();

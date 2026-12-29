@@ -818,7 +818,7 @@ export component ComposePane inherits Rectangle {
     }
 
     // One of the fields has the keyboard, not a button.
-    out property <bool> in-a-field: root.editor-focused || root.focused-recipient >= 0
+    property <bool> in-a-field: root.editor-focused || root.focused-recipient >= 0
         || root.subject-focused || (root.view.alt-open && root.alt-focused)
         || root.library-focused
         || (root.view.link-open && root.link-focused) || (root.view.scheduling && root.schedule-focused);
@@ -872,7 +872,8 @@ export component ComposePane inherits Rectangle {
     property <int> wanted-field: -1;
     property <string> focus-due: root.may-take-keys ? root.focus-ask : "";
     changed focus-due => { root.take-keys(); }
-    changed in-a-field => { if (root.in-a-field) { root.writing = true; } }
+    in-out property <bool> field-active;
+    changed in-a-field => { root.field-active = root.in-a-field; if (root.in-a-field) { root.writing = true; } }
     function take-keys() {
         if (root.focus-due == "") { return; }
         let field = root.focus-ask == "to" ? 0 : root.focus-ask == "last" ? root.last-field

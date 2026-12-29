@@ -2161,6 +2161,9 @@ fn n2_from_account_locked_during_first_save_leaves_no_stray_draft() {
     handle_switch_account(id, 1);
     let request = jobs.borrow()[1].2.clone();
     assert_eq!(request["op"], "move-draft");
+    assert!(!begin_account_removal("acct2"));
+    assert!(!begin_account_removal("a1"));
+    assert!(!ui.get_compose_view().can_switch_account);
     let moved = crate::jobs::execute(&store, "a1", request).unwrap();
     on_job_done(id, "move-draft", false, Ok(moved));
     assert_eq!(with_session(id, |s| s.account.clone()).unwrap(), "acct2");

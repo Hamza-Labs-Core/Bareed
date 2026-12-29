@@ -82,9 +82,13 @@ impl Store {
                 }
             }
             tx.put(target, self.pack(&draft))?;
+            #[cfg(test)]
+            if self.copies().refuses_removal {
+                return Err("disk full".into());
+            }
             self.drop_copies(&tx, from, id)?;
             tx.delete(source)?;
-            tx.commit()?;
+            self.commit(tx)?;
             Ok(next)
         })?;
         tracing::info!("Moved a local draft between accounts");
@@ -384,6 +388,12 @@ mod tests {
         }), false).unwrap();
         let id = val(&original, "/id");
         assert!(store.move_local_draft(B, "target", &id, 0).is_err());
+        assert_eq!(store.record(B, "drafts", &id).unwrap(), original);
+        assert!(store.record("target", "drafts", &id).is_err());
+        // Fail after the destination was staged and before the source can be deleted.
+        store.refuse_removal_for_test(true);
+        assert!(store.move_local_draft(B, "target", &id, 1).is_err());
+        store.refuse_removal_for_test(false);
         assert_eq!(store.record(B, "drafts", &id).unwrap(), original);
         assert!(store.record("target", "drafts", &id).is_err());
         store.move_local_draft(B, "target", &id, 1).unwrap();

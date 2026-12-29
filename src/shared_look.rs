@@ -138,8 +138,14 @@ pub fn choose(shared: Option<&Store>, choice: Choices) -> bool {
 
 /// What to keep as `seen`, when the shared settings say what Bareed shows.
 pub fn seen(shared: Option<&Store>, look: &Look) -> Option<String> {
-    let file = read(shared?)?;
-    remember(file);
+    let file = match shared?.read() {
+        Ok(file) => {
+            remember(file);
+            file
+        }
+        Err(NotRead::Missing) if EXPLICIT.get() == (false, false) => Choices::default(),
+        Err(_) => return None,
+    };
     let values = file.values();
     (values.theme == look.theme && values.language == look.language).then(|| write_seen(file))
 }

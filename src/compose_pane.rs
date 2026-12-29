@@ -1137,7 +1137,7 @@ impl DraftSession {
         }
         // Remember that a reopened draft started as a new message, even
         // after the source fields of a forward have been stripped.
-        if self.draft_id.is_none() && self.can_switch_account && !self.has_quote
+        if self.can_switch_account && !self.has_quote
             && ["replySource", "forwardSource", "attachedMessage", "attachedMessages"]
                 .iter().all(|key| d[*key].is_null())
         {
@@ -1682,9 +1682,7 @@ pub(crate) fn update_mailboxes(choices: &[ComposeAccountChoice]) {
 /// and blocks switching `From` into `account` while removal runs (Q1).
 /// Returns `false` if any session for `account` currently has active work or unsaved edits.
 pub fn begin_account_removal(account: &str) -> bool {
-    if SESSIONS.with(|sessions| sessions.borrow().iter().any(|s|
-        matches!(&s.lifecycle.io, DraftIoState::Moving { target, .. } if target == account)))
-        || check_close_safety(Some(account)) != CloseSafety::Safe {
+    if check_close_safety(Some(account)) != CloseSafety::Safe {
         return false;
     }
     REMOVING_ACCOUNTS.with(|r| {
@@ -2371,7 +2369,8 @@ pub fn check_close_safety(account: Option<&str>) -> CloseSafety {
     SESSIONS.with(|s| {
         let list = s.borrow();
         let any_active = list.iter().any(|d| {
-            account.is_none_or(|a| d.account == a)
+            account.is_none_or(|a| d.account == a
+                || matches!(&d.lifecycle.io, DraftIoState::Moving { target, .. } if target == a))
                 && (d.lifecycle.has_active_io()
                     || d.attaching > 0
                     || d.pending_close_after_attach
@@ -3472,6 +3471,7 @@ fn focus_inline_session(id: u64) {
 }
 
 fn focus_inline_session_with(id: u64, workspace: Option<&crate::workspace::Workspace>) {
+    let same_tab = ACTIVE_INLINE.with(|active| active.get() == Some(id));
     activate_inline(id);
     with_session(id, |s| {
         s.last_chips_rev = 0;
@@ -3479,6 +3479,10 @@ fn focus_inline_session_with(id: u64, workspace: Option<&crate::workspace::Works
         s.last_static_models_rev = 0;
     });
     refresh_all_with(workspace);
+    if same_tab {
+        give_keys("last");
+        return;
+    }
     if let Some(ui) = main_ui() {
         ui.set_compose_last_field(with_session(id, |s| s.last_inline_field).unwrap_or_default());
     }
