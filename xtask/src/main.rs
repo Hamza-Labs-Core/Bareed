@@ -1919,4 +1919,104 @@ mod tests {
         assert_eq!(dir2, base.join("maktab-kit-setup").join(rev2));
         assert!(!dir1.exists(), "previous kit rev folder must be pruned");
     }
+
+    #[test]
+    fn smoke_memory_parsers_and_range_gate() {
+        assert_eq!(
+            smoke_profile(false),
+            (
+                "release",
+                format!("target/release/bareed-desktop{}", env::consts::EXE_SUFFIX),
+                SMOKE_MAX_RELEASE_RSS_KIB,
+            )
+        );
+        assert_eq!(
+            smoke_profile(true),
+            (
+                "debug",
+                format!("target/debug/bareed-desktop{}", env::consts::EXE_SUFFIX),
+                SMOKE_MAX_DEBUG_RSS_KIB,
+            )
+        );
+
+        let proc_status = "Name:\tbareed-desktop\nVmPeak:\t412000 kB\nVmHWM:\t145200 kB\nVmRSS:\t120400 kB\n";
+        assert_eq!(
+            parse_proc_status_kib(proc_status).unwrap(),
+            ProcessMemory {
+                rss_kib: 120_400,
+                peak_kib: Some(145_200),
+            }
+        );
+        assert!(parse_proc_status_kib("Name:\tbareed-desktop\n").is_err());
+
+        assert_eq!(parse_ps_rss_kib("  98304 \n").unwrap(), 98_304);
+        assert!(parse_ps_rss_kib("   ").is_err());
+
+        let tasklist_out = "\"bareed-desktop.exe\",\"4242\",\"Console\",\"1\",\"128,512 K\"\r\n";
+        assert_eq!(parse_tasklist_csv_kib(tasklist_out, 4242).unwrap(), 128_512);
+        assert!(parse_tasklist_csv_kib(tasklist_out, 9999).is_err());
+        assert!(parse_tasklist_csv_kib(
+            "INFO: No tasks are running which match the specified criteria.\r\n",
+            4242
+        )
+        .is_err());
+
+        let ok_mem = ProcessMemory {
+            rss_kib: 128 * 1024,
+            peak_kib: Some(140 * 1024),
+        };
+        assert!(check_smoke_memory("release", ok_mem, SMOKE_MAX_RELEASE_RSS_KIB).is_ok());
+        assert!(
+            check_smoke_memory(
+                "release",
+                ProcessMemory { rss_kib: 512, peak_kib: None },
+                SMOKE_MAX_RELEASE_RSS_KIB
+            )
+            .is_err()
+        );
+        assert!(
+            check_smoke_memory(
+                "release",
+                ProcessMemory { rss_kib: SMOKE_MAX_RELEASE_RSS_KIB + 1, peak_kib: None },
+                SMOKE_MAX_RELEASE_RSS_KIB
+            )
+            .is_err()
+        );
+        assert!(
+            check_smoke_memory(
+                "debug",
+                ProcessMemory { rss_kib: 350 * 1024, peak_kib: None },
+                SMOKE_MAX_DEBUG_RSS_KIB
+            )
+            .is_ok()
+        );
+
+        let line = format_smoke_memory_line("release", ok_mem, SMOKE_MAX_RELEASE_RSS_KIB);
+        assert!(line.contains("smoke (release): rss = 128.0 MiB"), "{line}");
+        assert!(line.contains("limit 300 MiB"), "{line}");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let summary = tmp.path().join("summary.md");
+        append_smoke_summary(&summary, "debug", ok_mem, SMOKE_MAX_DEBUG_RSS_KIB, true).unwrap();
+        append_smoke_summary(
+            &summary,
+            "release",
+            ProcessMemory { rss_kib: 96 * 1024, peak_kib: None },
+            SMOKE_MAX_RELEASE_RSS_KIB,
+            true,
+        )
+        .unwrap();
+        let md = fs::read_to_string(&summary).unwrap();
+        assert_eq!(md.matches("| Profile | OS | RSS (MiB) |").count(), 1, "{md}");
+        assert!(md.contains("| debug |"), "{md}");
+        assert!(md.contains("| release |"), "{md}");
+
+        // Live OS process memory probe on the running xtask test binary itself.
+        let live = process_memory_kib(std::process::id()).unwrap();
+        assert!(
+            live.rss_kib >= SMOKE_MIN_RSS_KIB,
+            "expected live xtask RSS >= 1 MiB, got {} KiB",
+            live.rss_kib
+        );
+    }
 }

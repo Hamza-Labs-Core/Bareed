@@ -590,3 +590,118 @@ fn preview_extraction_emits_redacted_file_log_events() {
         assert!(!log.contains(leaked), "log leaked {leaked:?}: {log}");
     }
 }
+
+#[test]
+fn large_bounded_open_formats_stay_within_memory_and_output_limits() {
+    use std::fmt::Write as _;
+
+    // 1. Multi-sheet .fods with huge repeat counts (exercises overflow/repeat clamping in debug & release).
+    let mut fods = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+    xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+    xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"
+    office:mimetype="application/vnd.oasis.opendocument.spreadsheet"><office:body><office:spreadsheet>"#,
+    );
+    for sheet in 0..8 {
+        let _ = write!(
+            fods,
+            r#"<table:table table:name="Budget-{sheet}"><table:table-row><table:table-cell><text:p>Sheet{sheet}</text:p></table:table-cell><table:table-cell><text:p>Total</text:p></table:table-cell></table:table-row><table:table-row table:number-rows-repeated="1048576"><table:table-cell table:number-columns-repeated="16384"><text:p>Cell</text:p></table:table-cell></table:table-row></table:table>"#
+        );
+    }
+    fods.push_str("</office:spreadsheet></office:body></office:document>");
+
+    // 2. Large .odt with 1,500 paragraphs (exceeds small documents, tests bounded plain text & layout blocks).
+    let mut odt_body = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+    xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:body><office:text>"#,
+    );
+    for i in 0..1_500 {
+        let _ = write!(
+            odt_body,
+            "<text:p>Paragraph {i}: bounded memory check for open document preview.</text:p>"
+        );
+    }
+    odt_body.push_str("</office:text></office:body></office:document-content>");
+    let odt = odf_zip(b"application/vnd.oasis.opendocument.text", &odt_body, None);
+
+    // 3. Large .epub with 160 chapters (> MAX_EPUB_CHAPTERS = 128).
+    let mut manifest = String::new();
+    let mut spine = String::new();
+    let mut epub_entries: Vec<(String, Vec<u8>)> = vec![
+        (
+            "mimetype".to_owned(),
+            b"application/epub+zip".to_vec(),
+        ),
+        (
+            "META-INF/container.xml".to_owned(),
+            br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#.to_vec(),
+        ),
+    ];
+    for ch in 0..160 {
+        let _ = write!(
+            manifest,
+            r#"<item id="c{ch}" href="c{ch}.xhtml" media-type="application/xhtml+xml"/>"#
+        );
+        let _ = write!(spine, r#"<itemref idref="c{ch}"/>"#);
+        epub_entries.push((
+            format!("OEBPS/c{ch}.xhtml"),
+            format!(
+                r#"<html xmlns="http://www.w3.org/1999/xhtml"><body><h1>Chapter {ch}</h1><p>Bounded EPUB chapter body {ch}.</p></body></html>"#
+            )
+            .into_bytes(),
+        ));
+    }
+    let opf = format!(
+        r#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Large Bounded Book</dc:title></metadata><manifest>{manifest}</manifest><spine>{spine}</spine></package>"#
+    );
+    epub_entries.push(("OEBPS/content.opf".to_owned(), opf.into_bytes()));
+    let epub_refs: Vec<ZipSpec<'_>> = epub_entries
+        .iter()
+        .map(|(k, v)| ZipSpec::deflated(k.as_str(), v.as_slice()))
+        .collect();
+    let epub = build_zip(&epub_refs);
+
+    // 4. Large .mbox with 80 messages (> MAX_MBOX_PREVIEW_MESSAGES = 50).
+    let mut mbox = String::new();
+    for m in 0..80 {
+        let _ = write!(
+            mbox,
+            "From sender{m}@example.test Mon Jan 01 00:00:00 2026\nFrom: sender{m}@example.test\nSubject: Bounded Mail {m}\n\nBody line for message {m}.\n\n"
+        );
+    }
+
+    for (name, bytes, expect_truncated) in [
+        ("large.fods", fods.as_bytes(), true),
+        ("large.odt", odt.as_slice(), false),
+        ("large.epub", epub.as_slice(), true),
+        ("large.mbox", mbox.as_bytes(), true),
+    ] {
+        let preview = extract_preview(name, bytes).unwrap();
+        assert!(
+            preview.plain_text.len() <= MAX_PREVIEW_BYTES,
+            "{name} plain_text exceeded MAX_PREVIEW_BYTES: {}",
+            preview.plain_text.len()
+        );
+        let block_count: usize = preview.sections.iter().map(|s| s.blocks.len()).sum();
+        assert!(
+            block_count <= MAX_PREVIEW_BLOCKS,
+            "{name} blocks exceeded MAX_PREVIEW_BLOCKS: {block_count}"
+        );
+        assert!(
+            !preview.plain_text.chars().any(crate::bidi::is_bidi_control),
+            "{name} leaked bidi control characters"
+        );
+        if expect_truncated {
+            assert!(preview.truncated, "{name} should be flagged as truncated");
+        }
+        let (doc, doc_truncated) = write_to_document(name, bytes).unwrap();
+        assert!(
+            doc.blocks.len() <= MAX_PREVIEW_BLOCKS,
+            "{name} layout blocks exceeded MAX_PREVIEW_BLOCKS: {}",
+            doc.blocks.len()
+        );
+        assert_eq!(doc_truncated, preview.truncated, "{name}");
+    }
+}
