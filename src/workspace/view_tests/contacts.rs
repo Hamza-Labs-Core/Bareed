@@ -284,8 +284,13 @@ fn a_contact_cached_by_an_older_version_shows_and_keeps_its_whole_card() {
     assert_eq!(merge["body"]["mergePrimary"], raw);
     assert_eq!(merge["body"]["mergeSource"]["displayName"], "Nadia Hashimi");
     assert!(merge["body"]["mergeSource"]["mobilePhone"].is_null());
-    let notes = val(&merge, "/body/contact/personalNotes");
-    assert!(notes.contains("+9665b"), "{notes}");
+    let contact = &merge["body"]["contact"];
+    assert_eq!(contact["mobilePhone"], "+9665a");
+    assert_eq!(
+        contact["morePhones"],
+        json!([{"type":"mobile","number":"+9665b"}])
+    );
+    assert_eq!(contact["personalNotes"], "From the card");
 }
 
 #[test]

@@ -552,8 +552,27 @@ mod tests {
         assert_eq!(emails(&result), ["one@x.test", "two@x.test"]);
         assert_eq!(result["categories"], json!([STAR, "Blue"]));
         assert_eq!(result["homeAddress"]["street"], "East");
-        assert!(val(&result, "/personalNotes").contains("West"));
-        assert!(val(&result, "/personalNotes").contains("456"));
+        assert_eq!(
+            result["moreAddresses"],
+            json!([{"type":"home","street":"West"}])
+        );
+        assert_eq!(
+            result["morePhones"],
+            json!([{"type":"mobile","number":"456"}])
+        );
+        assert!(result["personalNotes"].is_null(), "{result}");
+        let shown = summary(&json!({
+            "displayName":"Name","morePhones":result["morePhones"],
+            "moreAddresses":[{"type":"home","city":"Giza","street":"West","state":""},{"type":"work","street":"North"}]
+        }));
+        for (label, value) in [
+            ("Other phones", "456"),
+            ("Other address", "West, Giza"),
+            ("Other address", "North"),
+        ] {
+            let line = format!("{} · {}", tr(label), crate::bidi::isolate_auto(value));
+            assert!(shown.lines().any(|l| l == line), "no {line} in {shown}");
+        }
         assert_eq!(phones(&result, "businessPhones"), "234");
         assert!(result.get("photoPng").is_none() && result.get("id").is_none());
     }

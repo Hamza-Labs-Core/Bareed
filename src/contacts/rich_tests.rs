@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     jobs,
-    provider::fixtures::{http_with_headers, Request},
+    provider::fixtures::{http, http_with_headers, Request},
 };
 use std::{
     collections::BTreeMap,
@@ -760,15 +760,18 @@ fn birthdays_without_a_year_or_a_date_are_valid_in_both_versions() {
             }
         };
         let empty = format!("BEGIN:VCARD\r\nVERSION:{version}\r\nFN:Nadia\r\nEND:VCARD\r\n");
+        let text_only = |case: &(&str, &str, &str)| case.2.contains("VALUE=text");
         for case in &cases {
             let mut contact = cards(&empty).unwrap().remove(0);
             contact.birthday = case.0.to_owned();
+            contact.birthday_text = text_only(case);
             let text = card(&contact, &empty);
             assert_eq!(birthday_lines(&text), [line(case)], "{version}");
             assert_eq!(cards(&text).unwrap()[0].birthday, case.0, "{version}");
             assert_eq!(Contact::from_item(&contact.item()), contact);
             for next in &cases {
                 contact.birthday = next.0.to_owned();
+                contact.birthday_text = text_only(next);
                 let text = card(&contact, &text);
                 assert_eq!(birthday_lines(&text), [line(next)], "from {}", case.0);
             }
@@ -853,16 +856,16 @@ fn details_saved_here_win_over_the_card_and_neither_is_lost() {
     let whole = hydrated(&f.record(FIRST).unwrap());
     assert_eq!(whole["jobTitle"], "Director");
     assert_eq!(whole["mobilePhone"], "+966500000008");
-    assert_eq!(
-        whole["personalNotes"],
-        "Local note\nLead\n+966500000001\nFirst"
-    );
+    assert_eq!(whole["personalNotes"], "Local note\nLead\nFirst");
+    let card_phone = json!([{"type":"mobile","number":"+966500000001"}]);
+    assert_eq!(whole["morePhones"], card_phone);
 
     f.merge().unwrap();
     f.refresh();
     let saved = f.record(FIRST).unwrap();
     assert_eq!(saved["jobTitle"], "Director");
     assert_eq!(saved["mobilePhone"], "+966500000008");
+    assert_eq!(saved["morePhones"][0], card_phone[0]);
     let notes = saved["personalNotes"].as_str().unwrap();
     for kept in ["Local note", "Lead", "First", "ملاحظة"] {
         assert!(notes.contains(kept), "no {kept} in {notes}");
@@ -1020,5 +1023,273 @@ fn a_birthday_with_a_time_is_its_date() {
         let text =
             format!("BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Nadia\r\nBDAY:{value}\r\nEND:VCARD\r\n");
         assert_eq!(cards(&text).unwrap()[0].birthday, "1990-05-17", "{value}");
+    }
+}
+
+#[test]
+fn a_short_edit_keeps_details_of_the_card_that_differ_from_the_ones_saved_here() {
+    // Older versions read every unit of `ORG` as the company.
+    for (cached, typed) in [
+        ("Oasis", "Oasis"),
+        ("Oasis;Engineering", "Oasis;Engineering"),
+        ("Saved here", "Oasis"),
+    ] {
+        let f = Fixture::new();
+        f.make_legacy(SECOND);
+        f.change(SECOND, "jobTitle", json!("Director"));
+        f.change(SECOND, "companyName", json!(cached));
+        let body =
+            json!({"id":f.id(SECOND),"name":"ندى","email":"nadia@example.test","company":typed});
+        f.send(body).unwrap();
+        let book = f.book.lock().unwrap();
+        let card = &book.cards[SECOND].1;
+        for kept in [
+            "FN:ندى\r\n",
+            "TITLE:Director\r\n",
+            "EMAIL:nadia@example.test\r\n",
+            "EMAIL;TYPE=WORK:work@example.test\r\n",
+            "TEL;TYPE=WORK,VOICE:+966110000002\r\n",
+            "BDAY:1990-05-17\r\n",
+            "ORG:Oasis;Engineering\r\n",
+        ] {
+            assert!(card.contains(kept), "no {kept} in {card}");
+        }
+        let note = card.lines().find(|l| l.starts_with("NOTE:")).unwrap();
+        assert!(note.contains("ملاحظة سرية") && note.contains("Lead"));
+    }
+}
+
+#[test]
+fn a_short_edit_without_a_company_leaves_it_and_can_replace_the_first_address() {
+    let f = Fixture::new();
+    f.make_legacy(SECOND);
+    let body = json!({"id":f.id(SECOND),"name":"ندى","email":"new@example.test"});
+    f.send(body).unwrap();
+    let saved = f.record(SECOND).unwrap();
+    assert_eq!(
+        saved["emailAddresses"],
+        json!([{"address":"new@example.test"},{"address":"work@example.test"}])
+    );
+    assert_eq!(saved["companyName"], "Oasis");
+    assert_eq!(saved["department"], "Engineering");
+}
+
+#[test]
+fn a_mobile_number_and_an_address_that_differ_stay_a_number_and_an_address() {
+    let card = RICH_A.replace("NOTE:", "ADR;TYPE=HOME:;;West;Giza;;;\r\nNOTE:");
+    let edited = |clear: &[(&str, Value)]| {
+        let f = Fixture::with(&card, RICH_B);
+        f.make_legacy(FIRST);
+        f.change(FIRST, "mobilePhone", json!("+966500000099"));
+        let home = json!({"street":"East","city":"Cairo"});
+        f.change(FIRST, "homeAddress", home.clone());
+        let mut contact = hydrated(&f.record(FIRST).unwrap());
+        assert_eq!(contact["mobilePhone"], "+966500000099");
+        assert_eq!(
+            contact["morePhones"],
+            json!([{"type":"mobile","number":"+966500000001"}])
+        );
+        assert_eq!(contact["homeAddress"], home);
+        assert_eq!(
+            contact["moreAddresses"],
+            json!([{"type":"home","street":"West","city":"Giza"}])
+        );
+        assert_eq!(contact["personalNotes"], "First");
+        for (key, value) in clear {
+            contact[*key] = value.clone();
+        }
+        f.send(json!({"id":f.id(FIRST),"contact":contact})).unwrap();
+        let stored = f.book.lock().unwrap().cards[FIRST].1.clone();
+        assert!(stored.contains("NOTE:First\r\n"), "{stored}");
+        for place in [
+            "ADR;TYPE=HOME:;;East;Cairo;;;\r\n",
+            "ADR;TYPE=HOME:;;West;Giza;;;\r\n",
+        ] {
+            assert!(stored.contains(place), "no {place} in {stored}");
+        }
+        f.refresh();
+        (stored, f.record(FIRST).unwrap())
+    };
+    let (stored, saved) = edited(&[("mobilePhone", json!(""))]);
+    assert!(!stored.contains("+966500000099"), "{stored}");
+    assert_eq!(stored.matches("+966500000001").count(), 1, "{stored}");
+    assert_eq!(saved["mobilePhone"], "+966500000001");
+    assert!(saved["morePhones"].is_null());
+
+    let (stored, _) = edited(&[("mobilePhone", json!("")), ("morePhones", json!([]))]);
+    assert!(!stored.contains("TEL"), "{stored}");
+}
+
+#[test]
+fn a_merge_lists_each_number_and_address_once() {
+    let a = json!({
+        "displayName":"Nadia","mobilePhone":"1","homeAddress":{"street":"East"},
+        "morePhones":[{"type":"mobile","number":"2"}],
+        "moreAddresses":[{"type":"home","street":"West"}]
+    });
+    let b = json!({
+        "displayName":"Nadia","mobilePhone":"2","homeAddress":{"street":"West","city":""},
+        "businessAddress":{"street":""},
+        "morePhones":[{"type":"mobile","number":"1"},{"type":"pager","number":"3"}],
+        "moreAddresses":[{"type":"home","street":"East"},{"type":"work","street":"East"}]
+    });
+    let merged = merge_records(&a, &b);
+    assert_eq!(merged["mobilePhone"], "1");
+    assert_eq!(
+        merged["morePhones"],
+        json!([{"type":"mobile","number":"2"},{"type":"pager","number":"3"}])
+    );
+    assert_eq!(merged["homeAddress"], json!({"street":"East"}));
+    assert_eq!(
+        merged["moreAddresses"],
+        json!([{"type":"home","street":"West"},{"type":"work","street":"East"}])
+    );
+    assert!(merged["personalNotes"].is_null(), "{merged}");
+}
+
+#[test]
+fn microsoft_gets_what_it_has_no_field_for_as_readable_notes() {
+    let (url, log) = http(|r| match r.method.as_str() {
+        "PATCH" => {
+            let mut saved: Value = serde_json::from_str(&r.body).unwrap();
+            saved["id"] = json!("1");
+            (200, saved.to_string())
+        }
+        "DELETE" => (204, String::new()),
+        _ => (404, String::new()),
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.save_config("work",&json!({"id":"work","provider":"outlook","homeId":"alice.tenant","email":"a@example.test","oauth":{"accessToken":"fixture","expiresAt":chrono::Utc::now().timestamp()+3600},"testEnv":{"graph":format!("{url}/v1.0"),"authority":url}})).unwrap();
+    for contact in [
+        json!({"id":"1","displayName":"Nadia","emailAddresses":[{"address":"n@example.test"}],
+            "mobilePhone":"123","homeAddress":{"street":"East"},"personalNotes":""}),
+        json!({"id":"2","displayName":"Nadia","emailAddresses":[{"address":"n@example.test"}],
+            "mobilePhone":"456","homeAddress":{"street":"West","city":"Giza"},"personalNotes":"Second"}),
+    ] {
+        s.save_item("work", "people", contact).unwrap();
+    }
+    let record = |id: &str| s.record("work", "people", id).unwrap();
+    let (primary, source) = (record("1"), record("2"));
+    let mut contact = merge_records(&primary, &source);
+    assert_eq!(contact["morePhones"][0]["number"], "456");
+    contact["birthdayText"] = json!("--05-17");
+    // What the user cleared must reach Microsoft as it is.
+    contact["jobTitle"] = json!("");
+    contact["birthday"] = Value::Null;
+    contact["homePhones"] = json!([]);
+    let body = json!({"id":"1","contact":contact,"mergePrimary":primary,"mergeSource":source});
+    let request = json!({"op":"item","kind":"people","body":body});
+    jobs::execute(&s, "work", request).unwrap();
+
+    let log = log.lock().unwrap();
+    let patch = log.iter().find(|r| r.method == "PATCH").unwrap();
+    let sent: Value = serde_json::from_str(&patch.body).unwrap();
+    for key in ["morePhones", "moreAddresses", "birthdayText"] {
+        assert!(sent.get(key).is_none(), "{key} in {sent}");
+    }
+    assert_eq!(
+        sent["personalNotes"],
+        "Second\nMobile Phone: 456\nWest, Giza\n--05-17"
+    );
+    assert_eq!(sent["mobilePhone"], "123");
+    assert_eq!(sent["homeAddress"], json!({"street":"East"}));
+    assert_eq!(sent["jobTitle"], "");
+    assert_eq!(sent["homePhones"], json!([]));
+    assert_eq!(sent.get("birthday"), Some(&Value::Null));
+    assert!(log.iter().any(|r| r.method == "DELETE"));
+}
+
+/// An empty card of one version, and the same with one more line.
+fn card_with(version: &str, line: &str) -> (String, String) {
+    let empty = format!("BEGIN:VCARD\r\nVERSION:{version}\r\nFN:Nadia\r\nEND:VCARD\r\n");
+    let given = empty.replace("END:", &format!("{line}\r\nEND:"));
+    (empty, given)
+}
+
+#[test]
+fn a_birthday_marked_as_text_stays_text_even_when_it_reads_as_a_date() {
+    for text in ["1990-05-17", " 1990-05-17 ", "19900517", "--0517"] {
+        let lines = [
+            ("4.0", format!("BDAY;VALUE=text:{text}")),
+            ("3.0", format!("X-BAREED-BDAY-TEXT:{text}")),
+        ];
+        for (version, line) in &lines {
+            let (_, given) = card_with(version, line);
+            let contact = cards(&given).unwrap().remove(0);
+            assert_eq!(contact.birthday, text);
+            assert!(contact.birthday_text, "{line}");
+            let item = contact.item();
+            assert_eq!(item["birthdayText"], text);
+            assert!(item["birthday"].is_null(), "{item}");
+            let back = Contact::from_item(&item);
+            assert_eq!(back, contact);
+            assert_eq!(birthday_lines(&card(&back, &given)), [line.as_str()]);
+            for (version, line) in &lines {
+                let (empty, _) = card_with(version, "");
+                assert_eq!(birthday_lines(&card(&back, &empty)), [line.as_str()]);
+            }
+            let microsoft = back.for_microsoft();
+            assert_eq!(
+                (microsoft.birthday.as_str(), microsoft.birthday_text),
+                ("", false)
+            );
+            assert_eq!(microsoft.notes, text);
+        }
+    }
+    let (_, blank) = card_with("4.0", "BDAY;VALUE=text:  ");
+    let contact = cards(&blank).unwrap().remove(0);
+    assert_eq!(
+        (contact.birthday.as_str(), contact.birthday_text),
+        ("", false)
+    );
+}
+
+#[test]
+fn a_birthday_can_change_between_text_and_a_date_that_reads_the_same() {
+    for (version, text, date) in [
+        ("4.0", "BDAY;VALUE=text:1990-05-17", "BDAY:19900517"),
+        ("3.0", "X-BAREED-BDAY-TEXT:1990-05-17", "BDAY:1990-05-17"),
+    ] {
+        for (from, to, want) in [
+            (text, date, json!({"birthday":"1990-05-17T00:00:00Z"})),
+            (date, text, json!({"birthdayText":"1990-05-17"})),
+            (
+                date,
+                text,
+                json!({"birthday":null,"birthdayText":"1990-05-17"}),
+            ),
+        ] {
+            let (_, old) = card_with(version, from);
+            let seen = cards(&old).unwrap()[0].item();
+            let new = updated_card(&old, &seen, &want).unwrap();
+            assert_eq!(birthday_lines(&new), [to], "{version}: {want}");
+        }
+    }
+}
+
+#[test]
+fn a_birthday_that_is_a_date_stays_one_and_other_edits_leave_its_line() {
+    for (line, birthday) in [("BDAY:19900517", "1990-05-17"), ("BDAY:--0517", "--05-17")] {
+        let (empty, given) = card_with("4.0", line);
+        let contact = cards(&given).unwrap().remove(0);
+        assert_eq!(contact.birthday, birthday);
+        assert!(!contact.birthday_text, "{line}");
+        let back = Contact::from_item(&contact.item());
+        assert_eq!(back, contact);
+        assert_eq!(birthday_lines(&card(&back, &empty)), [line]);
+    }
+    for line in [
+        "BDAY:19900517",
+        "BDAY:--0517",
+        "BDAY;VALUE=text:1990-05-17",
+        "BDAY;VALUE=text:--05-17",
+        "BDAY;VALUE=text: spring ",
+    ] {
+        let (_, old) = card_with("4.0", line);
+        let seen = cards(&old).unwrap()[0].item();
+        let new = updated_card(&old, &seen, &json!({"jobTitle":"Lead"})).unwrap();
+        assert_eq!(birthday_lines(&new), [line]);
+        assert!(new.contains("TITLE:Lead"));
     }
 }
