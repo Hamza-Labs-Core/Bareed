@@ -48,7 +48,7 @@ pub(super) fn run_with(req: Value, input: &[Value]) -> (Vec<Value>, Result<()>) 
     (events(&out), result)
 }
 fn test_env(url: &str) -> Env {
-    Env { graph: format!("{url}/v1.0"), authority: url.to_owned(), https_only: false, browser: |_| Ok(()) }
+    Env { graph: format!("{url}/v1.0"), authority: url.to_owned(), https_only: false, browser: |_| Ok(()), mailboxes: Default::default() }
 }
 fn proton(cert: &Cert, imap: u16, smtp: u16) -> Value {
     json!({"provider":"proton","email":"local@example.test","username":"local","password":"fixture",

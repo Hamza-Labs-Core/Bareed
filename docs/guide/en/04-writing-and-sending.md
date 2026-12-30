@@ -123,4 +123,10 @@ Place the cursor in your message, then enter one email address in **Mention an e
 
 ## Send from a shared mailbox
 
-Under **More** choose **Microsoft resources** then **Send as or on behalf of a mailbox**. Enter the mailbox address, recipient, subject and message. Review both addresses before choosing **Send**. Exchange uses your delegated rights to determine whether recipients see the shared address alone or your name on behalf of that mailbox. If sending is not confirmed, check Sent Items before retrying. Bareed never switches the sender to your personal address.
+First allow **Send delegated mail** under **Enable Microsoft permissions** in **Microsoft resources**. The owner of the mailbox must also give you Send As or Send on Behalf permission in Microsoft 365.
+
+When you answer or forward a message in a shared mailbox, **From** is already set to that mailbox. In any other message, choose the mailbox under **From**. For a mailbox that is not in your folder pane, choose **More**, **Microsoft resources**, then **Send as or on behalf of a mailbox**, and enter its address.
+
+Choose **Send As** to show only the shared mailbox, or **Send on Behalf** to show your address too. The line below **From** shows what recipients see. If you have both permissions, Microsoft uses Send As.
+
+Formatting, Cc, Bcc, pictures, attachments, drafts and **Send later** work as in your own mail. Message protection is not available for a shared mailbox. If Microsoft refuses to send, Bareed keeps your draft and says so. If sending is not confirmed, check the sent mail before you try again. Bareed never switches the sender to your own address.

@@ -77,7 +77,7 @@ impl Store {
             let next = revision.saturating_add(1);
             draft["revision"] = json!(next);
             if let Some(fields) = draft.as_object_mut() {
-                for name in ["deliveryFrom", "voting", "voteResponse", "mentionRecipients", "messageReplyTo"] {
+                for name in ["deliveryFrom", "delegatedSender", "voting", "voteResponse", "mentionRecipients", "messageReplyTo"] {
                     fields.remove(name);
                 }
             }

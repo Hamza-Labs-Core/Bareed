@@ -7,6 +7,9 @@ use serde_json::{json, Value};
 pub(crate) mod exchange;
 #[cfg(test)]
 mod exchange_tests;
+pub(crate) mod mailbox;
+mod offline;
+use offline::mark_created;
 mod sizes;
 pub(crate) mod votes;
 mod notes;
@@ -200,6 +203,10 @@ pub struct Graph {
     token: String,
     /// The body format Graph returns: "text", or "html" for mail sync.
     body: &'static str,
+    /// Addresses of the mailboxes mounted beside this one, by mount.
+    mailboxes: std::sync::Arc<std::collections::BTreeMap<String, String>>,
+    /// Set when every request is about one of them.
+    scope: Option<mailbox::Scope>,
 }
 type Response = ureq::http::Response<ureq::Body>;
 fn missing_item(e: &(dyn std::error::Error + 'static)) -> bool {
@@ -338,6 +345,8 @@ impl Graph {
             base: env.graph.clone(),
             token: token.to_owned(),
             body: "text",
+            mailboxes: env.mailboxes.clone(),
+            scope: None,
         }
     }
     /// The same connection, asking for message bodies as HTML.
@@ -366,6 +375,8 @@ impl Graph {
         self.conditional_call(method, path, query, body, None)
     }
     fn conditional_call(&self, method: &str, path: &str, query: &[(&str, &str)], body: Option<&Value>, etag: Option<&str>) -> Result<std::result::Result<Response, ureq::Error>> {
+        let (path, body) = self.route(path, body)?;
+        let path = path.as_ref();
         let url = self.url(path)?;
         let auth = format!("Bearer {}", self.token);
         let mut prefer = format!(r#"IdType="ImmutableId", outlook.body-content-type="{}""#, self.body);
@@ -568,7 +579,12 @@ impl Graph {
                     continue;
                 }
             }
-            break Self::read(r)?;
+            let mut value = Self::read(r)?;
+            match body.filter(|_| path == "/$batch").and_then(|b| b["requests"].as_array()) {
+                Some(requests) => self.owned_batch(requests, &mut value)?,
+                None => self.owned(path, &mut value)?,
+            }
+            break value;
         };
         // Every GET Bareed makes returns a JSON object. Without one, a change
         // built on it (such as adding a category) would erase what was there.
@@ -712,6 +728,9 @@ impl Graph {
         action: &Value,
         before_move: impl FnOnce() -> Result<()>,
     ) -> Result<Value> {
+        if self.scope.is_none() && crate::store::mailboxes::split(remote).is_some() {
+            return self.for_id(remote)?.apply_with_checkpoint(remote, action, before_move);
+        }
         if let Some(source) = action["source"].as_str() {
             let lookup = || -> Result<Value> {
                 match self.req(
@@ -820,6 +839,9 @@ impl Graph {
         action: &Value,
         mut classify_budget: std::time::Duration,
     ) -> Result<(String, Option<String>)> {
+        if self.scope.is_none() && crate::store::mailboxes::split(remote).is_some() {
+            return self.for_id(remote)?.apply_with_budget(remote, action, classify_budget);
+        }
         let path = format!("/me/messages/{}", quote(remote));
         let value = val(action, "/value");
         let patch = match val(action, "/type").as_str() {
@@ -1319,13 +1341,16 @@ impl Graph {
         cleared: &mut std::collections::HashSet<String>,
         step: &mut dyn FnMut(Step) -> Result<()>,
     ) -> Result<()> {
+        // Each lies in the mailbox it was made in, whoever sends the message now.
+        let whole = Self { scope: None, ..self.clone() };
         for id in draft["serverDrafts"].as_array().into_iter().flatten().filter_map(Value::as_str) {
             if !cleared.insert(format!("id:{id}")) {
                 continue;
             }
+            let Ok(home) = whole.for_id(id) else { continue };
             let path = format!("/me/messages/{}", quote(id));
-            let gone = match self.req("GET", &path, &[("$select", "isDraft")], None) {
-                Ok(m) if m["isDraft"] == true => match self.req("DELETE", &path, &[], None) {
+            let gone = match home.req("GET", &path, &[("$select", "isDraft")], None) {
+                Ok(m) if m["isDraft"] == true => match home.req("DELETE", &path, &[], None) {
                     Ok(_) => true,
                     Err(e) => missing_item(e.as_ref()),
                 },
@@ -1347,14 +1372,17 @@ impl Graph {
             if !cleared.insert(format!("tag:{tag}")) {
                 continue;
             }
+            let step_tag = tag;
+            let Ok(home) = whole.for_id(tag) else { continue };
+            let tag = crate::store::mailboxes::split(tag).map_or(tag, |(_, raw)| raw);
             if tag.is_empty() || !tag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
-                step(Step::TagRemoved(tag))?;
+                step(Step::TagRemoved(step_tag))?;
                 continue;
             }
             let filter = format!(
                 "singleValueExtendedProperties/Any(ep: ep/id eq '{BAREED_DRAFT_TAG_PROP}' and ep/value eq '{tag}')"
             );
-            let listed = match self.req(
+            let listed = match home.req(
                 "GET",
                 "/me/mailFolders/drafts/messages",
                 &[("$select", "id,isDraft"), ("$filter", &filter)],
@@ -1362,12 +1390,12 @@ impl Graph {
             ) {
                 Ok(v) => v,
                 Err(e) if super::unreachable(e.as_ref()) => {
-                    cleared.remove(&format!("tag:{tag}"));
+                    cleared.remove(&format!("tag:{step_tag}"));
                     return Err(e);
                 }
                 Err(e) if missing_item(e.as_ref()) => json!({"value":[]}),
                 Err(_) => {
-                    cleared.remove(&format!("tag:{tag}"));
+                    cleared.remove(&format!("tag:{step_tag}"));
                     continue;
                 }
             };
@@ -1381,10 +1409,10 @@ impl Graph {
                     continue;
                 }
                 let path = format!("/me/messages/{}", quote(&id));
-                match self.req("DELETE", &path, &[], None) {
+                match home.req("DELETE", &path, &[], None) {
                     Ok(_) => {}
                     Err(e) if super::unreachable(e.as_ref()) => {
-                        cleared.remove(&format!("tag:{tag}"));
+                        cleared.remove(&format!("tag:{step_tag}"));
                         return Err(e);
                     }
                     Err(e) if missing_item(e.as_ref()) => {}
@@ -1392,9 +1420,9 @@ impl Graph {
                 }
             }
             if all_gone {
-                step(Step::TagRemoved(tag))?;
+                step(Step::TagRemoved(step_tag))?;
             } else {
-                cleared.remove(&format!("tag:{tag}"));
+                cleared.remove(&format!("tag:{step_tag}"));
             }
         }
         Ok(())
@@ -1629,7 +1657,12 @@ impl Graph {
         } else {
             Self::check_graph_payload_size(draft, &msg)?;
         }
-        step(Step::Creating(&tag))?;
+        // On record with the mailbox it is in, as the draft's ID will be.
+        let known_tag = match &self.scope {
+            Some(scope) => crate::store::mailboxes::qualify(&scope.mount, &tag),
+            None => tag.clone(),
+        };
+        step(Step::Creating(&known_tag))?;
         let ids = crate::pictures::references(&mime::outgoing(draft["html"].as_str().unwrap_or("")));
         let ids = &ids;
         let created = match reply {
@@ -1657,7 +1690,7 @@ impl Graph {
         }
         let path = format!("/me/messages/{}", quote(&id));
         let upload = || -> Result<()> {
-            step(Step::Created(&id, Some(&tag)))?;
+            step(Step::Created(&id, Some(&known_tag)))?;
             if patch_reply {
                 self.req("PATCH", &path, &[], Some(&msg))?;
             }
@@ -1818,7 +1851,7 @@ impl Graph {
             use base64::Engine;
             let bytes = mime::build(&val(draft, "/receiptSender"), draft)?;
             let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
-            let url = self.url("/me/sendMail")?;
+            let url = self.url(&self.route("/me/sendMail", None)?.0)?;
             let request = self.agent.post(&url)
                 .header("Authorization", &format!("Bearer {}", self.token))
                 .content_type("text/plain");
@@ -1833,7 +1866,7 @@ impl Graph {
 
     pub(super) fn send_protected(&self, encoded: &str, step: &mut dyn FnMut(Step) -> Result<()>) -> Result<()> {
         check_protected_size(encoded)?;
-        let request = self.agent.post(self.url("/me/sendMail")?)
+        let request = self.agent.post(self.url(&self.route("/me/sendMail", None)?.0)?)
             .header("Authorization", &format!("Bearer {}", self.token))
             .content_type("text/plain");
         step(Step::Handover(""))?;
@@ -2040,7 +2073,7 @@ impl Graph {
         if kind == "calendar" && calendar.is_empty() && id.is_empty() && data["remove"] != true {
             calendar = match self.req("GET", "/me/calendar", &[("$select", "id")], None) {
                 Ok(c) => val(&c, "/id"),
-                Err(e) if status_of(e.as_ref()) == Some(401) => return Err(e),
+                Err(e) if status_of(e.as_ref()) == Some(401) || super::unreachable(e.as_ref()) => return Err(e),
                 Err(_) => String::new(),
             };
             if calendar.is_empty() {
@@ -2076,6 +2109,12 @@ impl Graph {
         if !id.is_empty() {
             path = format!("{path}/{}", quote(&id));
         }
+        if data["probe"] == true {
+            return self.find_created(&kind, &path, data);
+        }
+        if data["current"] == true {
+            return self.current_item(&kind, &path, &list, &name);
+        }
         if kind == "calendar" && data["readMaster"] == true && !id.is_empty() {
             return self.req("GET", &path, &[("$select", EVENT_FIELDS)], None);
         }
@@ -2093,6 +2132,9 @@ impl Graph {
                 ("POST", Some(&body))
             } else { ("DELETE", None) };
             let response = self.conditional_call(method, &path, &[], payload, data["etag"].as_str())??;
+            if data["conditional"] == true && matches!(response.status().as_u16(), 404 | 409 | 412) {
+                return Ok(json!({"conflict":response.status().as_u16()}));
+            }
             if matches!(response.status().as_u16(), 404 | 409 | 412) {
                 tracing::warn!(provider="graph", "Calendar revision conflict");
                 return Err(crate::i18n::tr("This event changed remotely. Refresh and reopen it before editing.").into());
@@ -2113,6 +2155,9 @@ impl Graph {
             )?;
             return Ok(json!({"ok":true}));
         }
+        if data["conditional"] == true && !id.is_empty() {
+            return self.write_if_unchanged(&kind, &path, &list, &name, data);
+        }
         if data["remove"] == true {
             self.req("DELETE", &path, &[], None)?;
             return Ok(json!({"ok":true}));
@@ -2120,6 +2165,9 @@ impl Graph {
         let mut body = data["body"].clone();
         if let Some(o) = body.as_object_mut() {
             o.remove("id");
+        }
+        if id.is_empty() {
+            mark_created(&kind, &val(data, "/operation"), &mut body);
         }
         let result = self.req(if id.is_empty() { "POST" } else { "PATCH" }, &path, &[], Some(&body))?;
         if !id.is_empty() && result.as_object().is_none_or(|o| o.is_empty()) {
@@ -2394,7 +2442,7 @@ pub fn sync_pages(io: &mut Io, g: &mut Graph, folders: &[Value], cursors: &Value
                         }
                     }
                 }
-                io.emit(&json!({"message":m,"incoming":folder["role"] == "inbox"}))?;
+                io.emit(&json!({"message":m,"incoming":folder["role"] == "inbox" && g.scope.is_none()}))?;
             }
             match page["@odata.nextLink"].as_str() {
                 Some(next) => {
@@ -2661,6 +2709,13 @@ impl Graph {
         Ok(None)
     }
     pub(super) fn folder_batch(&self, items: &[Value]) -> Result<Vec<Value>> {
+        // Every item of a batch comes from one folder, so from one mailbox.
+        if self.scope.is_none() {
+            let source = items.first().map(|i| val(i, "/action/source")).unwrap_or_default();
+            if crate::store::mailboxes::split(&source).is_some() {
+                return self.for_id(&source)?.folder_batch(items);
+            }
+        }
         let mut results = vec![];
         for group in items.chunks(BATCH_LIMIT) {
             if results.iter().any(|r: &Value| r["status"] == 403)
@@ -2736,13 +2791,7 @@ impl Graph {
                             {
                                 return Err("Review changed purge folder".into());
                             }
-                            let me = self.req("GET", "/me", &[("$select", "id")], None)?;
-                            user = Some(quote(
-                                me["id"]
-                                    .as_str()
-                                    .filter(|s| !s.is_empty())
-                                    .ok_or("Missing signed-in user")?,
-                            ));
+                            user = Some(self.user_segment()?);
                         }
                         req["url"] = json!(format!(
                             "/users/{}/{path}/permanentDelete",
@@ -2773,7 +2822,8 @@ impl Graph {
                 }
                 continue;
             }
-            let answer = Self::read(reply)?;
+            let mut answer = Self::read(reply)?;
+            self.owned_batch(&requests, &mut answer)?;
             listed = None; // Pre-write evidence cannot establish post-write absence.
             for item in pending {
                 let seq = &item["sequence"];

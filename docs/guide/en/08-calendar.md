@@ -102,3 +102,15 @@ Open **Manage calendars**, choose **Import, feeds, holidays, and weather**, then
 ## Show the forecast
 
 **Calendar forecast** starts off. Enter latitude and longitude separated by a comma, for example 30.04, 31.24 for Cairo. Bareed sends those coordinates to Open-Meteo and displays today's predicted high in Celsius in the calendar header. Clear both coordinates and save to stop requests.
+
+## Work offline
+
+With a Microsoft account you can add, change and delete events, contacts and tasks while you are offline. The change is saved on this computer at once, and goes to the server when the connection returns. The title bar shows how many changes are waiting.
+
+If the same item also changed on the server, nothing is overwritten. The title bar shows a **sync conflict**, and the calendar, contacts or tasks button gets a dot. Choose the conflict to open **Offline sync**, compare the two versions, then choose one:
+
+- **Keep my version** replaces the server's version with yours.
+- **Keep server version** gives up your change.
+- **Save my version as a copy** keeps the server's version and adds yours as a new item, without its attendees.
+
+Choose **Resolve** to finish. Repeating events, room bookings, online meetings, cancellations with a note, combining contacts, and accounts that are not Microsoft accounts still need a connection.

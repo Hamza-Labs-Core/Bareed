@@ -666,6 +666,7 @@ pub fn sign_in(config: &Value, env: &Env, grant: Grant) -> Result<Value> {
     o.remove("loginHint");
     o.remove("directoryConsent");
     o.remove("exchangeConsent");
+    o.remove("priorScope");
     if o.remove("notesConsent") == Some(json!(true)) { o.insert("notesEnabled".into(), json!(true)); }
     o.remove("expectedHomeId");
     o.insert("email".into(), json!(email));
@@ -722,15 +723,24 @@ fn access_for(config:&Value,env:&Env,scopes:&str)->Result<Value>{
     let refresh = oauth["refreshToken"].as_str().ok_or(EXPIRED)?;
     let prev_scope = oauth["scope"].as_str();
     let client = client_id(config)?;
-    let token = token_request(
-        env,
-        &[
-            ("client_id", &client),
-            ("grant_type", "refresh_token"),
-            ("refresh_token", refresh),
-            ("scope", scopes),
-        ],
-    )?;
+    let ask = |scopes: &str| {
+        token_request(
+            env,
+            &[
+                ("client_id", &client),
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh),
+                ("scope", scopes),
+            ],
+        )
+    };
+    let wanted = exchange::with_granted(prev_scope.unwrap_or_default(), scopes, None);
+    let token = match ask(&wanted) {
+        // A shared permission an administrator took back must not end the
+        // user's own mail: ask again without the shared ones.
+        Err(e) if wanted != scopes && e.to_string() == EXPIRED => ask(scopes)?,
+        other => other?,
+    };
     credentials_with_scope(&token, Some(refresh), prev_scope)
 }
 

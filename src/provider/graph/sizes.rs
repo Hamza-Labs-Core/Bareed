@@ -69,7 +69,7 @@ mod tests {
     use super::*;
 
     fn graph(url: &str) -> Graph {
-        let env = Env { graph: format!("{url}/v1.0"), authority: url.to_owned(), https_only: false, browser: |_| Ok(()) };
+        let env = Env { graph: format!("{url}/v1.0"), authority: url.to_owned(), https_only: false, browser: |_| Ok(()), mailboxes: Default::default() };
         Graph::new("tok", &env)
     }
 

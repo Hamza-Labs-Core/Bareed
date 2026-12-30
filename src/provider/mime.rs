@@ -683,6 +683,14 @@ pub(super) fn build_for_protection(identity: &Identity, from: &str, draft: &Valu
     if let Some(level @ ("Personal" | "Private" | "Company-Confidential")) = draft["messageSensitivity"].as_str() {
         b = b.header("Sensitivity", Raw::new(level.to_owned()));
     }
+    if let Some(d) = super::delivery::delegated(draft)?.filter(|d| d.on_behalf) {
+        // Who wrote it, beside whom it is from (RFC 5322).
+        let by = crate::store::val(draft, "/delegatedSender/by");
+        if super::delivery::single(&by).as_deref() != Some(by.as_str()) || by.eq_ignore_ascii_case(&d.owner) {
+            return Err(crate::i18n::tr("Choose an authorized From address.").into());
+        }
+        b = b.sender(mail_builder::headers::address::Address::new_address(None::<String>, by));
+    }
     if draft["isReadReceiptRequested"] == true {
         b = b.header("Disposition-Notification-To", Raw::new(from.to_owned()));
     }

@@ -226,6 +226,12 @@ const ACCOUNT_FAMILIES: &[&str] = &[
     "members",
     "msgid",
     "organizer-version",
+    "org-conflict",
+    "org-dirty",
+    "org-queue",
+    "org-remapped",
+    "org-seq",
+    "org-tombstone",
     "override",
     "pending",
     "pending-action",
@@ -252,6 +258,7 @@ const ACCOUNT_FAMILIES: &[&str] = &[
     "search2",
     "searchb",
     "sequence",
+    "shared-mailboxes",
     "signature",
     "sizeless",
     "sizes-queued",
@@ -957,6 +964,8 @@ pub struct Account {
     pub sender_name: String,
     pub receipt_policy: String,
     pub reply_to: String,
+    /// Mailboxes of others mounted beside this one. Not accounts of their own.
+    pub shared: Vec<mailboxes::SharedMailbox>,
     /// The signature new messages, replies and forwards start with.
     pub signature: crate::signature::Signature,
     /// The automatic replies setting last read from or saved to Microsoft
@@ -3466,6 +3475,7 @@ impl Store {
                 }
             }
             let outbox_count = self.outbox_count(&id) as u64;
+            let shared = self.shared_mailboxes(&id)?;
             out.push(Account {
                 mailboxes: Default::default(),
                 gmail: v["google"] == true || matches!(val(&v,"/imapHost").to_ascii_lowercase().as_str(),"imap.gmail.com"|"imap.googlemail.com"),
@@ -3499,6 +3509,7 @@ impl Store {
                 sender_name: crate::provider::mime::clean_name(&val(&v, "/displayName")),
                 receipt_policy: val(&v, "/receiptPolicy"),
                 reply_to: val(&v, "/replyTo"),
+                shared,
             });
         }
         if let Some(raw) = snapshot.get(key(&["mailboxes"]))? {
@@ -4045,6 +4056,12 @@ impl Store {
             next_cfg["id"] = json!(id);
             next_cfg.as_object_mut().unwrap().remove("categoryConsentMissing");
             crate::junk::ensure_folder(&provider, &mut next_cfg["folders"]);
+            if let Some(old) = tx.get(&ak)?.map(|raw| self.unpack(&raw)).transpose()? {
+                mailboxes::keep_mounted(&old["folders"], &mut next_cfg["folders"]);
+            }
+            if let Some(fields) = next_cfg.as_object_mut() {
+                fields.remove("sharedMailboxes");
+            }
             tx.put(&lookup, id.as_bytes())?;
             tx.put(&ak, self.pack(&next_cfg))?;
             if next_cfg["folders"].is_array() {
@@ -4551,6 +4568,7 @@ impl Store {
                 }
                 let mut next = rows.clone();
                 crate::junk::ensure_folder(&provider, &mut next);
+                mailboxes::keep_mounted(&prior_folders, &mut next);
                 if config["folders"] != next {
                     let ids: BTreeSet<_> = next
                         .as_array()
@@ -4752,7 +4770,7 @@ impl Store {
             let actual = tx
                 .get_for_update(key(&["organizer-version", account, kind]), true)?
                 .unwrap_or_default();
-            if actual != version {
+            if actual != version || self.org_protected_tx(&tx, account, kind, id)? {
                 return Ok(());
             }
             let k = Self::record_key(account, kind, id);
@@ -7861,6 +7879,19 @@ impl Store {
                     continue;
                 };
                 locked.push((id.as_str(), self.unpack(&bytes)?));
+            }
+            // Mail of one mailbox never moves into another's folders.
+            let target = val(action, "/value");
+            if action["type"] == "move" && !target.starts_with('@') {
+                // A snoozed message is in no server folder; its remote ID tells.
+                let home = |m: &Value| {
+                    let remote = val(m, "/remote");
+                    let id = if remote.is_empty() { val(m, "/folder") } else { remote };
+                    mailboxes::owner(&id).map(str::to_owned)
+                };
+                if locked.iter().any(|(_, m)| home(m).as_deref() != mailboxes::owner(&target)) {
+                    return Err(crate::i18n::tr("Mail can't move between mailboxes. Choose a folder in the same mailbox.").into());
+                }
             }
             if let Some(rule) = &rule {
                 tx.put(Self::record_key(account, "Rules", &val(rule, "/id")), self.pack(rule))?;
@@ -14058,6 +14089,9 @@ impl Store {
         calendar_id: &str,
         action: &Value,
     ) -> Result<()> {
+        if self.fold_event_categories_tx(tx, account, event_id)? {
+            return Ok(());
+        }
         if !calendar_id.is_empty() && self.calendars(account)?.iter()
             .any(|c| c["id"] == calendar_id && c["canEdit"] == false)
         {

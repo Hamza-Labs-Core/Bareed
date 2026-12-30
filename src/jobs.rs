@@ -26,6 +26,7 @@ pub(crate) mod meetings;
 pub(crate) mod caldav;
 mod organizer;
 mod organizer_queue;
+mod shared_mailboxes;
 
 static ACTIVE: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 /// One lifecycle lock per mailbox. Every job for an account holds it shared;
@@ -328,6 +329,12 @@ impl<'a> Transport<'a> {
             if let Ok(current) = self.store.config(&self.account) {
                 config["oauth"] = current["oauth"].clone();
             }
+            if config["provider"] == "outlook" {
+                let mounted = self.store.mailbox_addresses(&self.account)?;
+                if mounted.as_object().is_some_and(|m| !m.is_empty()) {
+                    config["sharedMailboxes"] = mounted;
+                }
+            }
         }
         self.refresh = config["oauth"]["refreshToken"].as_str().filter(|t| !t.is_empty()).map(str::to_owned);
         request["coordinateRefresh"] = json!(!self.account.is_empty() && self.refresh.is_some());
@@ -612,6 +619,10 @@ pub fn browser_connect(s: &Store, mut config: Value, attempt: &SignIn, mut progr
     let expected_account = take_expected_account(&mut config);
     if config["provider"] == "outlook" {
         config["clientId"] = json!(microsoft_client_id()?);
+        // Shared mailboxes stay open through a reconnect.
+        if let Some(before) = expected_account.as_deref().map(|id| s.try_config(id)).transpose()?.flatten() {
+            config["priorScope"] = before["oauth"]["scope"].clone();
+        }
     }
     #[cfg(test)]
     let env = crate::provider::Env::for_tests(&json!({"config":config}));
@@ -962,6 +973,9 @@ fn folder_change(s: &Store, account: &str, op: &str, b: &Value) -> Result<Value>
     let id = val(b, "/id");
     if op != "folder" {
         required(b, "/id")?;
+    }
+    if [&id, &val(b, "/parent")].into_iter().any(|f| crate::store::mailboxes::owner(f).is_some()) {
+        return Err(crate::i18n::tr(crate::workspace::folders::SHARED_FOLDER).into());
     }
     if matches!(op, "folder" | "folder-rename") && required(b, "/name")?.trim().is_empty() {
         return Err(crate::i18n::tr("Name the folder.").into());
@@ -2603,6 +2617,10 @@ pub(crate) fn drain_calendar_queue(s: &Store, account: &str, config: &Value) -> 
     if config["provider"] != "outlook" {
         return Ok(());
     }
+    // First: a category change alters the version these started from.
+    if organizer_queue::drain(s, account, &crate::store::organizer_queue::OrganizerKind::ALL).is_err() {
+        tracing::debug!(event = "organizer.queue_waits", "Queued changes wait for a connection");
+    }
     let mut after: Option<Vec<u8>> = None;
     let mut failed = HashSet::new();
     let mut first_error = None;
@@ -3178,6 +3196,11 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
         reading = None;
         if event["ok"] == true {
             break;
+        }
+        if event["mailbox"].is_string() {
+            shared_mailboxes::synced(s, account, &event)?;
+            meta = s.sync_meta(account);
+            continue;
         }
         let inbox = event["incoming"] == true;
         if event["folders"].is_array() {
@@ -3786,6 +3809,9 @@ fn refresh_organizer_range(s: &Store, account: &str, kind: &str, range: Option<&
     let cal_queue_result = if kind == "calendar" {
         drain_calendar_queue(s, account, &config)
     } else {
+        if let Some(queued) = crate::store::organizer_queue::OrganizerKind::parse(kind).filter(|_| !dav) {
+            let _ = organizer_queue::drain(s, account, &[queued]);
+        }
         Ok(())
     };
     let version = s.organizer_version(account, kind)?;
@@ -5041,8 +5067,14 @@ pub(crate) fn run_with_clock(
                 let message = s.record(account, "Mail", &required(b, "/id")?)?;
                 body["remote"] = json!(required(&message, "/remote")?);
             }
+            match val(b, "/action").as_str() {
+                "mount" => return shared_mailboxes::open(s, account, &config, b),
+                "unmount" => return shared_mailboxes::close(s, account, b),
+                _ => {}
+            }
             return call(s, &config, json!({"op":"exchange","body":body}));
         }
+        "resolve-conflict" => return organizer_queue::resolve(s, account, b),
         "message-details" => {
             let mut message = s.record(account, "Mail", &id)?;
             let config = s.config(account)?;
@@ -6458,6 +6490,7 @@ pub(crate) fn run_with_clock(
             let change = val(b, "/type");
             let name = crate::categories::clean_name(&val(b, "/value"))?;
             let _ev_lock = s.lock_event(account, &eid);
+            let eid = s.organizer_id(account, "calendar", &eid)?;
             let ev = s.record(account, "calendar", &eid)?;
             let mut cats = crate::categories::names_of(&ev);
             match change.as_str() {
@@ -6486,7 +6519,22 @@ pub(crate) fn run_with_clock(
                     if !cal.is_empty() {
                         request["calendar"] = json!(cal);
                     }
-                    let patched = call(s, &config, request)?;
+                    let queued = s.organizer_pending(account, "calendar", &eid)?;
+                    let sent = !queued && !crate::connectivity::POLICY.paused();
+                    let answer = if queued { None } else {
+                        match call(s, &config, request.clone()) {
+                            Ok(answer) => Some(answer),
+                            Err(e) if organizer_queue::deferrable(b, &ev) && organizer_queue::may_wait(e.as_ref()) => None,
+                            Err(e) => return Err(e),
+                        }
+                    };
+                    let Some(patched) = answer else {
+                        let change = organizer_queue::waiting(account, "calendar", &request, &ev, sent)?;
+                        let mut shown = ev.clone();
+                        shown["categories"] = json!(cats);
+                        s.queue_organizer(change, Some(shown))?;
+                        return Ok(json!({"ok":true,"queued":true,"categories":cats}));
+                    };
                     if patched["categories"].is_array() {
                         reconciled = crate::categories::names_of(&patched);
                     }
@@ -6759,6 +6807,9 @@ pub(crate) fn run_with_clock(
             return Ok(meeting);
         }
         "item" | "remove-item" => {
+            // An open form may still name an item by the ID it had offline.
+            let (followed, id) = organizer_queue::follow(s, account, &kind, b, &id)?;
+            let b = &followed;
             let task_id = if op == "item" { val(b, "/id") } else { id.clone() };
             let source = task_id.strip_prefix(crate::store::tasks::FLAG).filter(|_| kind == "tasks");
             let previous_task = if kind != "tasks" || task_id.is_empty() {
@@ -6776,6 +6827,9 @@ pub(crate) fn run_with_clock(
             };
             let _ev_lock = if !existing_event_id.is_empty() {
                 Some(s.lock_event(account, &existing_event_id))
+            } else if matches!(kind.as_str(), "people" | "tasks") && !task_id.is_empty() {
+                // The queue sends under the same lock.
+                Some(s.lock_event(account, &task_id))
             } else {
                 None
             };
@@ -7044,7 +7098,11 @@ pub(crate) fn run_with_clock(
                     return Err(crate::i18n::tr("Contact changed. Review duplicates again.").into());
                 }
             }
+            // Kept to be sent later, instead of an answer from the server.
+            let mut deferred = None;
             if let Some(c) = provider.as_ref().filter(|_| outlook || carddav_contact) {
+                let target = if op == "item" { val(&v, "/id") } else { id.clone() };
+                let queued = outlook && s.organizer_pending(account, &kind, &target)?;
                 let mut request = json!({"op":"organizer","kind":kind,"id":if op=="item"{val(&v,"/id")}else{id.clone()},"remove":op=="remove-item","body":v});
                 if outlook && kind == "people" && op == "item" {
                     crate::contacts::fold_for_microsoft(&mut request["body"]);
@@ -7056,7 +7114,7 @@ pub(crate) fn run_with_clock(
                     request["roomCheck"] = json!({"address":b["room"]["address"],"start":b["start"],"end":b["end"]});
                 }
                 if kind == "calendar" && !previous_event.is_null() {
-                    if b.get("etag").is_some() && crate::calendar::revision(&previous_event).is_null() {
+                    if !queued && b.get("etag").is_some() && crate::calendar::revision(&previous_event).is_null() {
                         return Err(crate::i18n::tr("This event changed remotely. Refresh and reopen it before editing.").into());
                     }
                     request["etag"] = crate::calendar::revision(&previous_event);
@@ -7103,7 +7161,35 @@ pub(crate) fn run_with_clock(
                         }
                     }
                 }
-                let mut result = call(s, c, request)?;
+                let previous = if target.is_empty() { Value::Null } else { s.record_if_present(account, &kind, &target)?.unwrap_or_default() };
+                let deferrable = outlook && organizer_queue::deferrable(b, &previous);
+                if queued && !deferrable {
+                    return Err(crate::i18n::tr("This item still waits to sync. Try again when it has synced.").into());
+                }
+                if deferrable && val(&request, "/id").is_empty() {
+                    request["operation"] = json!(uuid::Uuid::new_v4().to_string());
+                }
+                // A change to an item that waits joins it, in order.
+                let sent = !queued && !crate::connectivity::POLICY.paused();
+                let answer = if queued { None } else {
+                    match call(s, c, request.clone()) {
+                        Ok(answer) => Some(answer),
+                        Err(e) if deferrable && organizer_queue::may_wait(e.as_ref()) => None,
+                        Err(e) => return Err(e),
+                    }
+                };
+                let mut result = match answer {
+                    Some(answer) => answer,
+                    None => {
+                        deferred = Some(organizer_queue::waiting(account, &kind, &request, &previous, sent)?);
+                        // Shown as it will be once sent.
+                        let mut shown = if previous.is_object() { previous } else { json!({}) };
+                        if let (Some(shown), Some(changes)) = (shown.as_object_mut(), v.as_object()) {
+                            shown.extend(changes.clone());
+                        }
+                        shown
+                    }
+                };
                 if kind == "tasks" && op == "item" {
                     crate::store::tasks::restore_local(&mut result, &v);
                 }
@@ -7154,6 +7240,10 @@ pub(crate) fn run_with_clock(
                 let own = kind == "calendar" && !outlook && !caldav_event;
                 if own {
                     meetings::drop_occurrences(s, account, &id)?;
+                }
+                if let Some(change) = deferred.take() {
+                    s.queue_organizer(change, None)?;
+                    return Ok(json!({"ok":true,"queued":true,"note":crate::i18n::tr("Saved on this computer. It will sync when you're back online.")}));
                 }
                 if !(own && meetings::leave_empty(s, account, &id)?) {
                     s.remove(account, &kind, &id)?;
@@ -7240,6 +7330,9 @@ pub(crate) fn run_with_clock(
                     }
                     s.remove(account, "people", &source_id)?;
                     tracing::info!(event = "contacts.merged", remote = owner.is_some(), dav);
+                } else if let Some(change) = deferred.take() {
+                    s.queue_organizer(change, Some(v))?;
+                    return Ok(json!({"ok":true,"queued":true,"note":crate::i18n::tr("Saved on this computer. It will sync when you're back online.")}));
                 } else {
                     s.save_item(account, &kind, v)?;
                 }

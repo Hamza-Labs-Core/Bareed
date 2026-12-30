@@ -9946,6 +9946,7 @@ fn graph_req_only_retries_replay_safe_ops_and_apply_batch_caps_retry_after_sleep
         authority: url.clone(),
         https_only: false,
         browser: |_| Ok(()),
+        mailboxes: Default::default(),
     };
     let g = crate::provider::graph::Graph::new("tok", &env);
     // Non-idempotent POSTs fail on the first 429 with zero retries.
@@ -9987,6 +9988,7 @@ fn graph_req_only_retries_replay_safe_ops_and_apply_batch_caps_retry_after_sleep
         authority: url_b,
         https_only: false,
         browser: |_| Ok(()),
+        mailboxes: Default::default(),
     };
     let g_b = crate::provider::graph::Graph::new("tok", &env_b);
     let items = vec![
@@ -10383,6 +10385,7 @@ fn single_graph_classify_obeys_sleep_budget() {
     });
     let env = crate::provider::Env {
         graph: format!("{url}/v1.0"), authority: url, https_only: false, browser: |_| Ok(()),
+        mailboxes: Default::default(),
     };
     let g = crate::provider::graph::Graph::new("tok", &env);
     let action = json!({"type":"classify","value":"other"});
@@ -17503,6 +17506,7 @@ fn ribbon_phishing_uses_graph_report_without_moving() {
     });
     let env = crate::provider::Env {
         graph: format!("{url}/v1.0"), authority: url, https_only: false, browser: |_| Ok(()),
+        mailboxes: Default::default(),
     };
     let g = crate::provider::graph::Graph::new("tok", &env);
     g.report_phishing("m1").unwrap();

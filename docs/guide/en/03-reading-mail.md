@@ -94,7 +94,9 @@ In a preview with text, you can select and copy the text, and find in it with <k
 
 Select one Microsoft account and choose **More** then **Microsoft resources**. On a work or school account, use **Enable Microsoft permissions** to request one permission at a time. Sign in with the same account. Some permissions require an administrator.
 
-Choose **Open a shared mailbox** and enter its address. Check the delegated mailbox and signed-in account shown above the list. Choose one of the 50 most recent inbox messages to read it. Closing the window returns you to your own mail. Reading a mailbox does not grant sending rights.
+To keep a shared mailbox beside your own mail, first allow **Sync shared mailboxes** under **Enable Microsoft permissions**. Then choose **Add a shared mailbox to the folder pane** and enter its address, and a name if you want one. Its folders appear under a heading of their own marked **Shared**, and their mail is saved on this computer for reading offline. Archive, Delete and Move stay inside that mailbox. A warning sign beside the name explains when it cannot sync. **Remove a shared mailbox from the folder pane** removes its mail from this computer and changes nothing on the server.
+
+To look at a mailbox once without adding it, choose **Open a shared mailbox** and enter its address. Check the delegated mailbox and signed-in account shown above the list. Choose one of the 50 most recent inbox messages to read it. Closing the window returns you to your own mail. Reading a mailbox does not grant sending rights.
 
 Choose **My Microsoft 365 groups** to see the groups this account belongs to. To set retention, choose **Assign a folder policy in Outlook** or open a message and choose **Assign a message policy in Outlook** under **Microsoft message options**. In Outlook, check the mailbox, select the folder or message, then choose **Assign policy** and a policy your organization makes available there. For shared mail, start in the shared inbox.
 

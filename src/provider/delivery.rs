@@ -26,7 +26,70 @@ fn protection_unavailable(config: &Value, draft: &Value) -> bool {
                 || draft["rawMime"].is_string()))
 }
 
+/// The mailbox a message is sent for, when it is not the user's own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Delegated {
+    pub owner: String,
+    pub name: String,
+    /// The user's own address goes along as the sender.
+    pub on_behalf: bool,
+    /// The mounted mailbox it is, when it is open in Bareed.
+    pub mount: Option<String>,
+}
+fn unauthorized() -> Box<dyn std::error::Error> {
+    i18n::tr("Choose an authorized From address.").into()
+}
+/// The draft's delegated sender. One that can't be read is an error, never
+/// the user's own address: what was meant for a shared mailbox must not go
+/// out in the user's name.
+pub fn delegated(draft: &Value) -> Result<Option<Delegated>> {
+    let chosen = &draft["delegatedSender"];
+    if chosen.is_null() {
+        return Ok(None);
+    }
+    let owner = val(chosen, "/owner");
+    if single(&owner).as_deref() != Some(owner.as_str()) {
+        return Err(unauthorized());
+    }
+    let on_behalf = match chosen["mode"].as_str() {
+        Some("as") => false,
+        Some("onBehalf") => true,
+        _ => return Err(unauthorized()),
+    };
+    let mount = match &chosen["mount"] {
+        Value::Null => None,
+        Value::String(id) if !id.is_empty() => Some(id.clone()),
+        _ => return Err(unauthorized()),
+    };
+    Ok(Some(Delegated { owner, name: val(chosen, "/name"), on_behalf, mount }))
+}
+/// Checked before every attempt, the automatic ones too: a permission taken
+/// back stops the message instead of changing who sends it.
+fn validate_delegated(config: &Value, draft: &Value) -> Result<()> {
+    let Some(d) = delegated(draft)? else { return Ok(()) };
+    let own = std::iter::once(val(config, "/email")).chain(["providerAliases", "aliases"].iter().flat_map(|list| {
+        config[*list].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>()
+    }));
+    if !crate::avatar::is_microsoft_work_account(config)
+        || !val(draft, "/deliveryFrom").is_empty()
+        || draft["receiptOriginal"].is_string()
+        || own.into_iter().any(|a| a.eq_ignore_ascii_case(&d.owner))
+    {
+        tracing::warn!(event = "delegated.rejected", "Rejected a delegated sender");
+        return Err(unauthorized());
+    }
+    if super::protection::requested(draft) {
+        return Err(i18n::tr("Turn off message protection to send for a shared mailbox.").into());
+    }
+    if !super::oauth::has_exchange_scope(config, "Mail.Send.Shared") {
+        tracing::warn!(event = "delegated.no_permission", "Stopped a delegated message without its permission");
+        return Err(i18n::tr("Bareed needs your permission to send for a shared mailbox. Choose Microsoft resources, then Enable Microsoft permissions, then Send delegated mail. Your draft is kept.").into());
+    }
+    Ok(())
+}
+
 pub fn validate(config: &Value, draft: &Value) -> Result<()> {
+    validate_delegated(config, draft)?;
     if let Some(links) = draft["oneDriveLinks"].as_object() {
         let recipients = super::protection::recipients(draft)?;
         for (link, approved) in links {
@@ -69,6 +132,11 @@ pub fn validate(config: &Value, draft: &Value) -> Result<()> {
 
 pub fn identity(config: &Value, draft: &Value) -> mime::Identity {
     let mut identity = mime::Identity::of(config);
+    if let Ok(Some(d)) = delegated(draft) {
+        // Answers go to the shared mailbox, not to the user's own Reply-To.
+        identity.reply_to.clear();
+        identity.name = d.name;
+    }
     let reply = val(draft, "/messageReplyTo");
     if !reply.trim().is_empty() {
         identity.reply_to = reply;
@@ -79,6 +147,17 @@ pub fn identity(config: &Value, draft: &Value) -> mime::Identity {
 pub fn graph(d: &Value, msg: &mut Value) {
     if let Some(address) = d["deliveryFrom"].as_str().filter(|s| !s.is_empty()) {
         msg["from"] = json!({"emailAddress":{"address":address}});
+    }
+    if let Ok(Some(sender)) = delegated(d) {
+        let mut from = json!({"address":sender.owner});
+        if !sender.name.is_empty() {
+            from["name"] = json!(sender.name);
+        }
+        msg["from"] = json!({"emailAddress":from});
+        // `by` is the signed-in address, which only the send job adds.
+        if let Some(by) = d["delegatedSender"]["by"].as_str().filter(|_| sender.on_behalf) {
+            msg["sender"] = json!({"emailAddress":{"address":by}});
+        }
     }
     if let Some(level @ ("high" | "low")) = d["messageImportance"].as_str() {
         msg["importance"] = json!(level);

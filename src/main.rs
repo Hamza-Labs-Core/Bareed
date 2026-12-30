@@ -776,7 +776,7 @@ impl WorkQueues {
             Some("organizer-periodic") => true,
             Some("organizer-tools") => matches!(work.request["body"]["action"].as_str(), Some("import" | "sync-notes" | "transfer")),
             Some(
-                "flush-moves" | "archive-inbox" | "due" | "undo-send-commit" | "schedule-change" | "outbox-retry" | "outbox-edit" | "account" | "autoconfig" | "sync" | "refresh-organizer" | "calendar-source" | "exchange"
+                "flush-moves" | "archive-inbox" | "due" | "undo-send-commit" | "schedule-change" | "outbox-retry" | "outbox-edit" | "account" | "autoconfig" | "sync" | "refresh-organizer" | "calendar-source" | "exchange" | "resolve-conflict"
                 | "server-rules" | "server-rules-batch" | "sweep-server" | "undo-server-rule" | "run-rule-now" | "rule-check" | "check-invitation" | "auto-replies-read" | "auto-replies",
             ) => true,
             // Copying server rules reads them from the server again first.
@@ -1193,6 +1193,7 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
             let bg_server_refresh = work.request["op"] == "server-rules"
                 && work.request["backgroundRefresh"] == true;
             let reconcile_token = work.request["reconcileToken"].as_u64();
+            let resolves = work.request["op"] == "resolve-conflict";
             let server_list = work.request["op"] == "server-rules"
                 && work.request["change"]["kind"] == "list";
             let list_gen = work.request["listGen"].as_u64();
@@ -1258,6 +1259,9 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
                 } else {
                     if server_list {
                         w.server_rule_load_not_dispatched(&account, list_gen, Some(ui));
+                    }
+                    if resolves {
+                        ui.set_sync_resolving("".into());
                     }
                     ui.set_status(i18n::tr("Background workers are busy. Try again shortly.").into());
                 }
@@ -1981,6 +1985,12 @@ fn workers(
                     }
                     if matches!(op.as_str(), "message-source" | "message-details") {
                         finish_inspection(w, &ui, &account, view, form, result, source);
+                        return;
+                    }
+                    // The panel shows every mailbox, and stays while the view changes.
+                    if op == "resolve-conflict" {
+                        w.conflict_resolved(result, &ui);
+                        let _ = w.refresh(&ui);
                         return;
                     }
                     // Removing a mailbox other than the one shown is still this view's action.
@@ -4878,6 +4888,19 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         };
     }
     nav!(on_select_account, switch_account);
+    ui.on_resolve_conflict({
+        let weak = ui.as_weak();
+        let send = send.clone();
+        move |account, operation, choice| {
+            leaving::person_works();
+            if let Some(ui) = weak.upgrade().filter(workspace_available) {
+                with_state(|w| {
+                    let result = w.resolve_conflict(&account, &operation, &choice, &ui);
+                    dispatch(&send, w, &ui, result);
+                });
+            }
+        }
+    });
     ui.on_switcher_opened(|source| with_state(|w| w.switcher_opened(&source)));
     ui.on_add_account_provider({
         let weak = ui.as_weak();

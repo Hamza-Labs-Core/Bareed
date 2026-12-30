@@ -485,7 +485,6 @@ fn missing_category(master: &[Category], id: &str) -> bool {
 }
 
 mod account_switcher;
-mod offline_sync;
 mod contacts;
 mod server;
 pub mod finding;
@@ -498,6 +497,8 @@ mod local_editor;
 mod meetings;
 mod availability;
 mod exchange;
+mod shared_mailboxes;
+mod offline_sync;
 pub(crate) mod long_lists;
 mod calendar_sources;
 mod organizer;
@@ -1204,7 +1205,7 @@ impl Workspace {
             viewport_height: 0.0,
             list_metrics: None,
         };
-        s.folder = s.role("inbox").unwrap_or_default();
+        s.folder = s.home_inbox().unwrap_or_default();
         Ok(s)
     }
     pub fn current(&self) -> &Account {
@@ -1320,7 +1321,6 @@ impl Workspace {
         self.accounts
             .iter()
             .map(|a| crate::compose_pane::ComposeAccountChoice {
-                shared: vec![],
                 id: a.id.clone(),
                 email: a.email.clone(),
                 senders: std::iter::once(a.email.clone()).chain(a.provider_aliases.iter()
@@ -1328,6 +1328,7 @@ impl Workspace {
                 label: a.mailbox_name(),
                 provider: a.provider.clone(),
                 signature: a.signature.clone(),
+                shared: a.shared.clone(),
             })
             .collect()
     }
@@ -3022,6 +3023,7 @@ impl Workspace {
                 ),
         );
         self.show_account_items(ui);
+        self.show_offline_sync(ui);
         if ui.get_work_offline() {
             ui.set_syncing(false);
             ui.set_sync_error("".into());
@@ -3075,13 +3077,6 @@ impl Workspace {
     /// Views that only make sense with a mailbox behind them.
     fn needs_mailbox(&self) -> bool {
         matches!(self.section.as_str(), "Mail" | "Drafts" | "Rules")
-    }
-    fn role(&self, role: &str) -> Option<String> {
-        self.current()
-            .folders
-            .iter()
-            .find(|f| f.2 == role)
-            .map(|f| f.0.clone())
     }
     fn receiving_provider(&self) -> crate::pictures::ReceivingProvider {
         Self::provider_for(self.current())
@@ -3472,7 +3467,7 @@ impl Workspace {
                 .iter()
                 .position(|a| a.id == account)
                 .ok_or(crate::i18n::tr("This event is no longer available."))?;
-            self.folder = self.role("inbox").unwrap_or_default();
+            self.folder = self.home_inbox().unwrap_or_default();
         }
         self.day = day;
         self.anchor = day;
@@ -3695,7 +3690,7 @@ impl Workspace {
         }
         // Local compose drafts are distinct from a provider's mail folder of the same name.
         for f in &mut folders {
-            if f.2 == "drafts" {
+            if f.2 == "drafts" && crate::store::mailboxes::owner(&f.0).is_none() {
                 f.1 = "Server drafts".into();
             }
         }
@@ -3734,6 +3729,7 @@ impl Workspace {
         };
         folders.sort_by_key(rank);
         self.sort_sidebar(&mut folders);
+        shared_mailboxes::group(&mut folders);
         folders
     }
     /// Returns the ordered favorite folder IDs for the active account, falling back to Outlook-style
@@ -3975,6 +3971,7 @@ impl Workspace {
             ui.set_account_unread(model(unread));
         }
         self.show_account_items(ui);
+        self.show_offline_sync(ui);
         let colors: Vec<slint::Color> = self
             .accounts
             .iter()
@@ -4025,7 +4022,15 @@ impl Workspace {
             }
             .min(i32::MAX as u64) as i32,
         };
-        let nav = folders.iter().map(to_nav);
+        // Under its mailbox's heading a folder needs only its own name.
+        let nav = folders.iter().map(|f| {
+            let mut nav = to_nav(f);
+            if crate::store::mailboxes::owner(&f.0).is_some() {
+                nav.name = crate::i18n::format_folder_name("", crate::store::mailboxes::name_in_mailbox(&f.1), &f.2).into();
+            }
+            nav
+        });
+        self.show_folder_groups(&folders, ui);
         if !ui.get_folders().iter().eq(nav.clone()) {
             ui.set_folders(model(nav.collect()));
         }
@@ -4336,7 +4341,7 @@ impl Workspace {
         if had != self.connected() || self.current().id != aid {
             // The shown mailbox was added or removed: redraw chrome for the new one.
             if self.folder.is_empty() || !self.current().folders.iter().any(|f| f.0 == self.folder) {
-                self.folder = self.role("inbox").unwrap_or_default();
+                self.folder = self.home_inbox().unwrap_or_default();
             }
             let acc = self.current();
             ui.set_account_name(acc.mailbox_name().into());
@@ -8909,7 +8914,7 @@ impl Workspace {
         match action {
             "Mail" | "Rules" | "Tasks" | "People" | "Calendar" | "Accounts" | "Settings" => {
                 if action == "Mail" {
-                    self.folder = self.role("inbox").unwrap_or_default();
+                    self.folder = self.home_inbox().unwrap_or_default();
                 }
                 if action == "Calendar" && self.section != "Calendar" {
                     let today = calendar::editor::now().date();
@@ -12457,12 +12462,18 @@ impl Workspace {
         } else {
             String::new()
         };
+        // A message in a shared mailbox is answered as that mailbox.
+        let sender = match action {
+            "Reply" | "Reply all" | "Forward" | "Vote" => self.shared_sender(&v),
+            "Compose" => v["delegatedSender"].clone(),
+            _ => Value::Null,
+        };
         self.draft_base = match action {
             "Vote" => json!({"replySource":id,"replyMethod":"reply","voteResponse":v["voteResponse"]}),
             "Mail link" => json!({"cc":v["cc"],"bcc":v["bcc"]}),
             "Reply" => json!({"replySource":id,"replyMethod":"reply"}),
             "Reply all" => {
-                let (_, cc) = reply_all(&v, &self.current().email);
+                let (_, cc) = reply_all(&v, sender["owner"].as_str().unwrap_or(&self.current().email));
                 json!({"replySource":id,"replyMethod":"replyAll","cc":cc})
             }
             "Edit" => {
@@ -12506,7 +12517,7 @@ impl Workspace {
                 String::new(),
             ),
             "Reply all" => (
-                reply_all(&v, &self.current().email).0,
+                reply_all(&v, sender["owner"].as_str().unwrap_or(&self.current().email)).0,
                 format!("Re: {}", crate::bidi::strip_bidi_controls(&val(&v, "/subject"))),
                 String::new(),
             ),
@@ -12547,7 +12558,12 @@ impl Workspace {
         if let Some((ref step, _)) = pending_step {
             self.draft_base["afterReply"] = step.clone();
         }
-        let account = self.compose_sender(action).clone();
+        let account = if sender.is_object() {
+            self.draft_base[crate::compose_pane::delegated::FIELD] = sender;
+            self.current().clone()
+        } else {
+            self.compose_sender(action).clone()
+        };
         let signed = crate::compose_pane::is_installed()
             .then(|| signatures::sign(action, &body, &account, &mut self.draft_base));
         let (body, signature_files) = match signed {
@@ -14862,7 +14878,7 @@ impl Workspace {
                     self.dialog(ui, command, vec![choose_mapped_value("Folder", &folders, &self.folder)], None, &["Cancel", "Apply"]);
                 } else {
                     let target = if command == "Outbox" { "@outbox".to_owned() } else {
-                        self.role("inbox").ok_or(crate::i18n::tr("Folder is no longer available."))?
+                        self.home_inbox().ok_or(crate::i18n::tr("Folder is no longer available."))?
                     };
                     let i = self.sidebar().iter().position(|f| f.0 == target)
                         .ok_or(crate::i18n::tr("Folder is no longer available."))?;
@@ -17035,7 +17051,8 @@ fn move_action(account: &Account, dest: &str) -> Value {
 }
 
 pub(crate) fn archive_action(account: &Account, source: &str) -> Result<Option<Value>> {
-    let by_role = |role: &str| account.folders.iter().find(|f| f.2 == role).map(|f| &f.0);
+    use crate::store::mailboxes::owner;
+    let by_role = |role: &str| account.folders.iter().find(|f| f.2 == role && owner(&f.0) == owner(source)).map(|f| &f.0);
     if let Some(dest) = by_role("archive") {
         return Ok(Some(json!({"type":"move","value":dest})));
     }
