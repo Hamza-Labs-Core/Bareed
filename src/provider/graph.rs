@@ -9,7 +9,7 @@ pub(crate) mod exchange;
 mod exchange_tests;
 pub(crate) mod mailbox;
 mod offline;
-use offline::mark_created;
+use offline::{mark_created, unmark};
 mod sizes;
 pub(crate) mod votes;
 mod notes;
@@ -2224,6 +2224,8 @@ impl Graph {
         }
         if id.is_empty() {
             mark_created(&kind, &val(data, "/operation"), &mut body);
+        } else {
+            unmark(&mut body);
         }
         let result = self.req(if id.is_empty() { "POST" } else { "PATCH" }, &path, &[], Some(&body))?;
         if !id.is_empty() && result.as_object().is_none_or(|o| o.is_empty()) {
@@ -2235,8 +2237,8 @@ impl Graph {
             return Ok(body);
         }
         let mut result = result;
-        if let Some(fields) = result.as_object_mut().filter(|_| kind == "tasks") {
-            fields.remove("extensions");
+        if matches!(kind.as_str(), "people" | "tasks") {
+            unmark(&mut result);
         }
         if kind == "tasks" && !list.is_empty() {
             result["listId"] = json!(list);

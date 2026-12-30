@@ -17,6 +17,27 @@ impl std::fmt::Display for Refused {
     }
 }
 impl std::error::Error for Refused {}
+/// Any other failure, in the same words. Its cause is kept, so a change made
+/// while the server can't be reached waits instead of being lost.
+#[derive(Debug)]
+struct Failed(Box<dyn std::error::Error>);
+impl std::fmt::Display for Failed {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(failure())
+    }
+}
+impl std::error::Error for Failed {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+/// The error to report for a request of this address book.
+pub(super) fn explained(e: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
+    if e.is::<Refused>() {
+        return e;
+    }
+    Box::new(Failed(e))
+}
 fn resource(book: &url::Url, href: &str) -> Result<url::Url> {
     let url = book.join(href).map_err(|_| failure())?;
     if !same_origin(book, &url)

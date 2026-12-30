@@ -11698,6 +11698,9 @@ msgstr "مزامنة صناديق البريد المشتركة"
 msgid "Add a shared mailbox to the folder pane"
 msgstr "إضافة صندوق بريد مشترك إلى جزء المجلدات"
 
+msgid "Change the folders of a shared mailbox in Outlook."
+msgstr "غيّر مجلدات صندوق البريد المشترك في Outlook."
+
 msgid "Remove a shared mailbox from the folder pane"
 msgstr "إزالة صندوق بريد مشترك من جزء المجلدات"
 

@@ -79,6 +79,14 @@ pub(super) fn mark_created(kind: &str, operation: &str, body: &mut Value) {
         _ => {}
     }
 }
+/// Takes the mark off a contact or a task: it is not the user's to see, and an
+/// edit never sends it.
+pub(super) fn unmark(item: &mut Value) {
+    if let Some(fields) = item.as_object_mut() {
+        fields.remove("extensions");
+        fields.remove("singleValueExtendedProperties");
+    }
+}
 fn made_by(task: &Value, operation: &str) -> bool {
     task["extensions"]
         .as_array()
@@ -95,6 +103,7 @@ fn made_by(task: &Value, operation: &str) -> bool {
         })
 }
 fn in_list(mut task: Value, list: &str, name: &str) -> Value {
+    unmark(&mut task);
     if !list.is_empty() {
         task["listId"] = json!(list);
         task["listName"] = json!(name);
@@ -175,11 +184,8 @@ impl Graph {
             "tasks" => {
                 // Never by title: another task may have the same one, and
                 // this one may have a new one since.
-                self.pages(path, &[("$expand", "extensions")], |mut task| {
+                self.pages(path, &[("$expand", "extensions")], |task| {
                     if made_by(&task, &operation) {
-                        if let Some(fields) = task.as_object_mut() {
-                            fields.remove("extensions");
-                        }
                         found.push(in_list(task, list, name));
                     }
                     Ok(())
@@ -255,6 +261,7 @@ impl Graph {
         if let Some(fields) = body.as_object_mut() {
             fields.remove("id");
         }
+        unmark(&mut body);
         let response = self.conditional_call(
             if remove { "DELETE" } else { "PATCH" },
             path,

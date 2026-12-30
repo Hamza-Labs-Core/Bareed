@@ -1605,7 +1605,7 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
             }
             if data["kind"] == "people" && matches!(op.as_str(), "list-organizer" | "organizer") && crate::contacts::dav(&config) {
                 return address_book::run(io, &config, env, &data)
-                    .map_err(|_| crate::i18n::tr("CardDAV sync failed. Check the address book URL and refresh before editing.").into());
+                    .map_err(address_book::explained);
             }
             if op == "connect" && config["google"] == true {
                 config = google::sign_in_with(env, grant(&config)?, &config)?;
