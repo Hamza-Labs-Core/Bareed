@@ -4874,6 +4874,16 @@ impl Store {
             self.commit(tx)
         })
     }
+    /// Every stored item of one kind, one at a time and from one view of the
+    /// store: later changes don't show. An item that cannot be read is `None`.
+    pub fn each_record(
+        &self,
+        account: &str,
+        kind: &str,
+    ) -> impl Iterator<Item = Result<Option<Value>>> + '_ {
+        self.rows(key(&["record", account, kind]))
+            .map(move |hit| -> Result<Option<Value>> { Ok(self.unpack(&hit?.1).ok()) })
+    }
     pub fn record_if_present(&self, account: &str, kind: &str, id: &str) -> Result<Option<Value>> {
         self.db.get(Self::record_key(account, kind, id))?.map(|raw| self.unpack(&raw)).transpose()
     }
@@ -12517,7 +12527,7 @@ impl Store {
                     } else {
                         val(&v, "/displayName")
                     },
-                    val(&v, "/emailAddresses/0/address"),
+                    crate::contacts::shown_address(&v),
                 ),
                 "tasks" => (val(&v, "/title"), val(&v, "/status")),
                 "calendar" => (val(&v, "/subject"), val(&v, "/start/dateTime")),
@@ -12531,7 +12541,7 @@ impl Store {
                 continue;
             }
             let (address, sender_name) = if kind == "people" {
-                (subtitle.clone(), title.clone())
+                (val(&v, "/emailAddresses/0/address"), title.clone())
             } else {
                 (String::new(), String::new())
             };

@@ -1,9 +1,12 @@
 use super::*;
 use crate::{
-    calendar::{LOCAL, extras},
-    i18n::{tr, tr1},
+    calendar::{extras, LOCAL},
+    i18n::{tr, tr1, tr2},
 };
 use std::io::Read;
+
+#[cfg(test)]
+mod tests;
 
 pub(super) fn periodic(s: &Store, a: &str, now: i64) -> Result<Value> {
     if a == LOCAL {
@@ -34,6 +37,60 @@ fn sync_notes(s: &Store, a: &str) -> Result<usize> {
     })
     .map_err(|_| tr("OneNote is unavailable. Your notes are saved locally.").into())
 }
+/// Writes every event of `a` to `path`. The note names what the file leaves
+/// out, and a file that would hold no event is never published.
+fn export_calendar(s: &Store, a: &str, path: &std::path::Path) -> Result<Value> {
+    let started = std::time::Instant::now();
+    let mut done = None;
+    let saved = crate::message_view::atomic_save(
+        path,
+        &crate::message_view::Cancellation::default(),
+        |file| {
+            use std::io::Write as _;
+            let mut out = std::io::BufWriter::new(file);
+            let counts =
+                crate::invitation::calendar_export(s.each_record(a, "calendar"), &mut out)?;
+            out.flush()?;
+            done = Some(counts);
+            if counts.events == 0 {
+                return Err(tr("Could not export the calendar file.").into());
+            }
+            Ok(())
+        },
+    );
+    let complete = saved.is_ok() && done.is_some_and(|d| d.left_out() == 0);
+    let counts = done.unwrap_or_default();
+    let duration_ms = started.elapsed().as_millis() as u64;
+    tracing::info!(
+        event = "calendar.ics_export",
+        saved = saved.is_ok(),
+        complete,
+        exported = counts.events,
+        unreadable = counts.unreadable,
+        unrendered = counts.unrendered,
+        single = counts.single,
+        bytes = counts.bytes,
+        duration_ms
+    );
+    saved.map_err(|_| tr("Could not export the calendar file."))?;
+    let mut note = if complete {
+        tr("Calendar exported.").to_owned()
+    } else {
+        tr2(
+            "The calendar file is incomplete. Events exported: {}. Events that could not be exported: {}",
+            &counts.events,
+            &counts.left_out(),
+        )
+    };
+    if counts.single > 0 {
+        let repeats = tr1(
+            "Repeating events saved as single events: {}",
+            &counts.single,
+        );
+        note = format!("{note} {repeats}");
+    }
+    Ok(json!({"note":note}))
+}
 pub(super) fn action(s: &Store, a: &str, b: &Value, now: i64) -> Result<Value> {
     match val(b, "/action").as_str() {
         "sources" => {
@@ -62,21 +119,9 @@ pub(super) fn action(s: &Store, a: &str, b: &Value, now: i64) -> Result<Value> {
             return Ok(json!({"note":tr1("Events imported: {}",&count)}));
         }
         "export-ics" => {
-            let mut events = Vec::new();
-            for page in 0.. {
-                let items = s.items(a, "calendar", "", page, &|| false)?;
-                let more = items.len() > crate::store::PAGE;
-                for entry in items.into_iter().take(crate::store::PAGE) {
-                    if let Ok(rec) = s.record(a, "calendar", &entry.id) {
-                        events.push(rec);
-                    }
-                }
-                if !more || events.len() >= 5_000 {
-                    break;
-                }
+            if s.each_record(a, "calendar").next().is_none() {
+                return Err(tr("No events to export.").into());
             }
-            let ics =
-                crate::invitation::calendar_export(&events).ok_or(tr("No events to export."))?;
             let path = if let Some(p) = b["path"].as_str().filter(|p| !p.is_empty()) {
                 std::path::PathBuf::from(p)
             } else {
@@ -89,17 +134,7 @@ pub(super) fn action(s: &Store, a: &str, b: &Value, now: i64) -> Result<Value> {
                 };
                 p
             };
-            crate::message_view::atomic_save(
-                &path,
-                &crate::message_view::Cancellation::default(),
-                |file| {
-                    use std::io::Write as _;
-                    file.write_all(ics.as_bytes())?;
-                    Ok(())
-                },
-            )
-            .map_err(|_| tr("Could not export the calendar file."))?;
-            return Ok(json!({"note": tr("Calendar exported.")}));
+            return export_calendar(s, a, &path);
         }
         "subscribe" => {
             extras::subscribe(s, &val(b, "/url"))?;

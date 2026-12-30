@@ -38,13 +38,15 @@ impl Store {
         };
         let id = own.unwrap_or(&id);
         let name = val(contact, "/displayName").trim().to_lowercase();
-        let emails = Self::contact_emails(contact);
+        // Older versions cached one address of a card that may have more.
+        let emails_of = |v: &Value| Self::contact_emails(&crate::contacts::hydrated(v));
+        let emails = emails_of(contact);
         let mut matches = vec![];
         for hit in self.rows(key(&["record", account, "people"])) {
             let other = self.unpack(&hit?.1)?;
             if other["id"] != id
                 && ((!name.is_empty() && name == val(&other, "/displayName").trim().to_lowercase())
-                    || !emails.is_disjoint(&Self::contact_emails(&other)))
+                    || !emails.is_disjoint(&emails_of(&other)))
             {
                 matches.push(other);
             }

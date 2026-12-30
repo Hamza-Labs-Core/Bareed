@@ -10,6 +10,9 @@ use crate::store::val;
 use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, Utc, Weekday};
 use serde_json::{json, Value};
 
+mod export;
+pub(crate) use export::calendar_export;
+
 /// The largest calendar file read, and the most lines kept of one part.
 pub const MAX_FILE: usize = 1 << 20;
 const MAX_LINES: usize = 20_000;
@@ -930,68 +933,6 @@ pub(crate) fn calendar_file(event: &Value) -> Option<String> {
     Some(render_event(event, None, &[], false, Utc::now())?.replace("METHOD:PUBLISH\r\n", ""))
 }
 
-/// Exports a slice of calendar event records into a single RFC 5545 `.ics`
-/// file, stripping untrusted bidi controls from user-visible text fields.
-pub(crate) fn calendar_export(events: &[Value]) -> Option<String> {
-    if events.is_empty() {
-        return None;
-    }
-    let now = Utc::now();
-    let mut lines = vec![
-        "BEGIN:VCALENDAR".to_owned(),
-        "PRODID:-//Hamza Labs//Bareed//EN".to_owned(),
-        "VERSION:2.0".to_owned(),
-        "CALSCALE:GREGORIAN".to_owned(),
-    ];
-    let mut rendered = 0usize;
-    for event in events.iter().take(5_000) {
-        let mut clean = event.clone();
-        if let Some(subj) = clean["subject"].as_str() {
-            clean["subject"] = json!(crate::bidi::strip_bidi_controls(subj));
-        }
-        if let Some(loc) = clean.pointer("/location/displayName").and_then(Value::as_str) {
-            clean["location"]["displayName"] = json!(crate::bidi::strip_bidi_controls(loc));
-        }
-        let Some(single) = render_event(&clean, None, &[], false, now) else {
-            continue;
-        };
-        let mut inside = false;
-        for line in single.split("\r\n") {
-            if line == "BEGIN:VEVENT" {
-                inside = true;
-            }
-            if inside {
-                lines.push(line.to_owned());
-            }
-            if line == "END:VEVENT" {
-                break;
-            }
-        }
-        if inside {
-            rendered += 1;
-        }
-    }
-    if rendered == 0 {
-        return None;
-    }
-    lines.push("END:VCALENDAR".to_owned());
-    let mut out = String::new();
-    for line in lines {
-        let mut room = 75;
-        for c in line.chars() {
-            if c.len_utf8() > room {
-                out.push_str("\r\n ");
-                room = 74;
-            }
-            room -= c.len_utf8();
-            out.push(c);
-        }
-        out.push_str("\r\n");
-    }
-    tracing::info!(event = "calendar.exported", count = rendered, bytes = out.len());
-    Some(out)
-}
-
 fn render_event(
     event: &Value,
     me: Option<&Person>,
@@ -1277,35 +1218,5 @@ mod tests {
         assert_eq!((r.attendees.len(), r.uid.as_str()), (1, "plan-1@example.test"));
         assert_eq!(mail_address("mailto:a@example.test,b@example.test"), None);
         assert_eq!(mail_address("mailto:a@example.test?subject=x").as_deref(), Some("a@example.test"));
-    }
-
-    #[test]
-    fn calendar_export_produces_valid_multi_event_ics_round_trip() {
-        let events = vec![
-            json!({
-                "iCalUId": "exp-1@example.test",
-                "sequence": 0,
-                "subject": "Sprint\u{202E} Planning",
-                "isAllDay": false,
-                "start": {"dateTime": "2026-12-20T09:00:00", "timeZone": "UTC"},
-                "end": {"dateTime": "2026-12-20T10:00:00", "timeZone": "UTC"},
-                "location": {"displayName": "Room A"}
-            }),
-            json!({
-                "iCalUId": "exp-2@example.test",
-                "sequence": 0,
-                "subject": "مراجعة المشروع",
-                "isAllDay": false,
-                "start": {"dateTime": "2026-12-21T13:00:00", "timeZone": "UTC"},
-                "end": {"dateTime": "2026-12-21T14:00:00", "timeZone": "UTC"}
-            }),
-        ];
-        let ics = calendar_export(&events).unwrap();
-        assert!(!ics.chars().any(crate::bidi::is_bidi_control));
-        let parsed = calendar_items(ics.as_bytes()).unwrap();
-        assert_eq!(parsed.len(), 2);
-        assert_eq!(parsed[0].subject, "Sprint Planning");
-        assert_eq!(parsed[1].subject, "مراجعة المشروع");
-        assert!(calendar_export(&[]).is_none());
     }
 }

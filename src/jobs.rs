@@ -6938,7 +6938,15 @@ pub(crate) fn run_with_clock(
                         b["contact"].clone()
                     }
                     "people" => {
-                        json!({"displayName":required(b,"/name")?,"emailAddresses":[{"address":required(b,"/email")?}],"companyName":b["company"]})
+                        let item = json!({"displayName":required(b,"/name")?,"emailAddresses":[{"address":required(b,"/email")?}],"companyName":b["company"]});
+                        let id = val(b, "/id");
+                        match s
+                            .record_if_present(account, "people", &id)?
+                            .filter(|_| id.starts_with("dav:"))
+                        {
+                            Some(saved) => crate::contacts::short_edit(item, &saved),
+                            None => item,
+                        }
                     }
                     "calendar" => {
                         for path in ["/title", "/start", "/end"] {
@@ -7010,8 +7018,36 @@ pub(crate) fn run_with_clock(
             if kind == "people" && contact_id.starts_with("dav:") && !carddav_contact {
                 return Err(crate::i18n::tr("Configure a CardDAV address book or use a Microsoft account.").into());
             }
+            let merging = kind == "people" && op == "item" && b["mergeSource"].is_object();
+            // What the merged contact must hold, from both contacts in full.
+            let mut expected = crate::contacts::Contact::default();
+            if merging {
+                use crate::contacts::{hydrated, merge_records, Contact};
+                // Refuse a stale merge before anything reaches a server.
+                let (primary, source) = (&b["mergePrimary"], &b["mergeSource"]);
+                let source_id = required(source, "/id")?;
+                let stored = |id: &str| s.record_if_present(account, "people", id);
+                let fresh = primary.is_object()
+                    && source_id != contact_id
+                    && stored(&contact_id)?.as_ref() == Some(primary)
+                    && stored(&source_id)?.as_ref() == Some(source);
+                let whole = merge_records(&hydrated(primary), &hydrated(source));
+                expected = Contact::from_item(&whole);
+                let whole = [primary, source].iter().all(|r| !r["davCard"].is_string())
+                    || expected.kept_in(&Contact::from_item(&v));
+                if !fresh || !whole {
+                    tracing::warn!(
+                        event = "contacts.merge_refused",
+                        reason = if fresh { "unhydrated" } else { "stale" }
+                    );
+                    return Err(crate::i18n::tr("Contact changed. Review duplicates again.").into());
+                }
+            }
             if let Some(c) = provider.as_ref().filter(|_| outlook || carddav_contact) {
                 let mut request = json!({"op":"organizer","kind":kind,"id":if op=="item"{val(&v,"/id")}else{id.clone()},"remove":op=="remove-item","body":v});
+                if outlook && kind == "people" && op == "item" {
+                    crate::contacts::fold_for_microsoft(&mut request["body"]);
+                }
                 if !calendar.is_empty() {
                     request["calendar"] = json!(calendar);
                 }
@@ -7025,9 +7061,23 @@ pub(crate) fn run_with_clock(
                     request["etag"] = crate::calendar::revision(&previous_event);
                 }
                 if carddav_contact && !contact_id.is_empty() {
-                    let saved = s.record(account, "people", &contact_id)?;
+                    // A merge changes the very version it was checked against.
+                    let saved = if merging {
+                        b["mergePrimary"].clone()
+                    } else {
+                        s.record(account, "people", &contact_id)?
+                    };
                     request["davCard"] = saved["davCard"].clone();
                     request["davEtag"] = saved["davEtag"].clone();
+                    request["verify"] = json!(merging);
+                    // Where the record differs from its card, neither is lost.
+                    let mut seen = crate::contacts::hydrated(&saved);
+                    if let Some(fields) = seen.as_object_mut() {
+                        for key in ["davCard", "davEtag", "photoPng", "vcard"] {
+                            fields.remove(key);
+                        }
+                    }
+                    request["davSeen"] = seen;
                 }
                 // Patching the schedule or start unnecessarily can reset exceptions.
                 if kind == "calendar" && b["keepSchedule"] == true {
@@ -7127,8 +7177,10 @@ pub(crate) fn run_with_clock(
                         }
                     }
                 }
-                if kind == "people" && b["mergeSource"].is_object() {
+                if merging {
                     // Never remove a source if the provider dropped any email.
+                    // A CardDAV answer is the card read back from the server:
+                    // it must hold what was previewed and all of both cards.
                     let source = &b["mergeSource"];
                     let source_id = required(source, "/id")?;
                     let saved = v["emailAddresses"].as_array().cloned().unwrap_or_default();
@@ -7136,15 +7188,57 @@ pub(crate) fn run_with_clock(
                         emails.iter().all(|e| saved.iter().any(|a| {
                             val(a, "/address").eq_ignore_ascii_case(&val(e, "/address"))
                         }))
+                    }) && (!carddav_contact || {
+                        let stored = crate::contacts::Contact::from_item(&v);
+                        expected.kept_in(&stored)
+                            && crate::contacts::Contact::from_item(&b["contact"]).kept_in(&stored)
                     });
                     s.save_item(account, &kind, v)?;
-                    if !complete || source_id == val(b, "/id") || s.record(account, "people", &source_id)? != *source {
+                    if !complete || s.record(account, "people", &source_id)? != *source {
+                        tracing::warn!(
+                            event = "contacts.merge_refused",
+                            reason = if complete { "stale" } else { "incomplete" }
+                        );
                         return Err(crate::i18n::tr("Contact changed. Review duplicates again.").into());
                     }
-                    if let Some(c) = provider.as_ref().filter(|_| outlook) {
-                        call(s, c, json!({"op":"organizer","kind":"people","id":source_id,"remove":true}))?;
+                    // Left on the server, the next sync would bring it back.
+                    let dav = source_id.starts_with("dav:");
+                    let owner = provider
+                        .as_ref()
+                        .filter(|c| outlook || dav && crate::contacts::dav(c));
+                    if let Some(c) = owner {
+                        let mut request =
+                            json!({"op":"organizer","kind":"people","id":source_id,"remove":true});
+                        if dav {
+                            request["merged"] = json!(true);
+                            request["davCard"] = source["davCard"].clone();
+                            request["davEtag"] = source["davEtag"].clone();
+                        }
+                        let answer = call(s, c, request);
+                        // The provider process has no log of its own.
+                        let refused = answer.as_ref().ok().and_then(|v| v["refused"].as_str());
+                        if let Some(reason) = refused {
+                            tracing::warn!(
+                                event = "carddav.delete_refused",
+                                reason = match reason {
+                                    "changed" => "changed",
+                                    "weak_etag" => "weak_etag",
+                                    "missing_etag" => "missing_etag",
+                                    _ => "rejected",
+                                },
+                                status = answer.as_ref().ok().and_then(|v| v["status"].as_u64()),
+                                merged = true
+                            );
+                        }
+                        if answer.is_err() || refused.is_some() {
+                            // The survivor is saved. The duplicate stays here
+                            // too, or the next sync would bring it back.
+                            tracing::warn!(event = "contacts.merge_duplicate_retained", dav);
+                            return Err(crate::i18n::tr("The merged contact was saved, but the duplicate could not be removed safely. Refresh and review duplicates again.").into());
+                        }
                     }
                     s.remove(account, "people", &source_id)?;
+                    tracing::info!(event = "contacts.merged", remote = owner.is_some(), dav);
                 } else {
                     s.save_item(account, &kind, v)?;
                 }

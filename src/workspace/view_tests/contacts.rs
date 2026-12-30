@@ -229,3 +229,140 @@ fn card_uses_active_mailbox_and_prefills_contact_and_meeting() {
         w.close_form(&ui);
     }
 }
+
+const LEGACY_CARD: &str = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Nadia\r\nEMAIL:nadia@x.test\r\nTEL;TYPE=CELL:+966500000001\r\nCATEGORIES:Clients\r\nNOTE:From the card\r\nEND:VCARD\r\n";
+
+/// An address book whose contacts an older version cached with three fields.
+fn legacy_book(dir: &std::path::Path) -> Arc<Store> {
+    let s = Arc::new(Store::open(dir).unwrap());
+    s.save_config("dav",&json!({"id":"dav","email":"me@x.test","provider":"imap","carddavUrl":"https://dav.test/book/","folders":[{"id":"Inbox","name":"Inbox","role":"inbox"}]})).unwrap();
+    for (id, name) in [("a", "Nadia"), ("b", "Nadia Hashimi")] {
+        let card = LEGACY_CARD.replace("+966500000001", &format!("+9665{id}"));
+        s.save_item("dav", "people", json!({"id":format!("dav:https://dav.test/book/{id}.vcf"),"displayName":name,
+            "emailAddresses":[{"address":"nadia@x.test"}],"companyName":"","davCard":card,"davEtag":"\"1\""}))
+            .unwrap();
+    }
+    s
+}
+
+#[test]
+fn a_contact_cached_by_an_older_version_shows_and_keeps_its_whole_card() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = legacy_book(dir.path());
+    let (mut w, ui) = workspace(s.clone());
+    let raw = s
+        .record("dav", "people", "dav:https://dav.test/book/a.vcf")
+        .unwrap();
+    w.selected = raw.clone();
+    let request = w.people_command("Toggle favorite", &ui).unwrap().unwrap();
+    let contact = &request["body"]["contact"];
+    assert_eq!(contact["categories"], json!(["Clients", "Bareed Favorite"]));
+    assert_eq!(contact["mobilePhone"], "+9665a");
+    assert_eq!(contact["personalNotes"], "From the card");
+
+    let mut starred = raw.clone();
+    let card = LEGACY_CARD.replace("Clients", "Clients,Bareed Favorite");
+    starred["davCard"] = json!(card);
+    w.selected = starred;
+    let request = w.people_command("Toggle favorite", &ui).unwrap().unwrap();
+    assert_eq!(request["body"]["contact"]["categories"], json!(["Clients"]));
+    w.selected = raw.clone();
+
+    w.people_command("Contact card", &ui).unwrap();
+    assert!(ui.get_form_message().contains("+9665a"));
+    w.submit("Edit", &ui).unwrap();
+    assert_eq!(w.form_value(4), "+9665a");
+    w.close_form(&ui);
+
+    w.selected = raw.clone();
+    w.people_command("Review duplicates", &ui).unwrap();
+    w.submit("Preview merge", &ui).unwrap();
+    let message = ui.get_form_message();
+    assert!(message.contains("+9665a") && message.contains("+9665b"));
+    let merge = w.submit("Merge", &ui).unwrap().unwrap();
+    // The stored records, so the worker can tell whether they changed.
+    assert_eq!(merge["body"]["mergePrimary"], raw);
+    assert_eq!(merge["body"]["mergeSource"]["displayName"], "Nadia Hashimi");
+    assert!(merge["body"]["mergeSource"]["mobilePhone"].is_null());
+    let contact = &merge["body"]["contact"];
+    assert_eq!(contact["mobilePhone"], "+9665a");
+    assert_eq!(
+        contact["morePhones"],
+        json!([{"type":"mobile","number":"+9665b"}])
+    );
+    assert_eq!(contact["personalNotes"], "From the card");
+}
+
+#[test]
+fn contacts_on_this_computer_merge_while_a_mailbox_is_in_view() {
+    for changed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Arc::new(Store::open(dir.path()).unwrap());
+        s.save_config("a",&json!({"id":"a","email":"me@x.test","provider":"imap","folders":[{"id":"Inbox","name":"Inbox","role":"inbox"}]})).unwrap();
+        for (id, address) in [("1", "one@x.test"), ("2", "two@x.test")] {
+            s.save_item(
+                calendar::LOCAL,
+                "people",
+                json!({"id":id,"displayName":"أمل","emailAddresses":[{"address":address}]}),
+            )
+            .unwrap();
+        }
+        let (mut w, ui) = workspace(s.clone());
+        w.selected = s.listed_record("a", "people", "@here/1").unwrap();
+        w.people_command("Review duplicates", &ui).unwrap();
+        w.submit("Preview merge", &ui).unwrap();
+        let merge = w.submit("Merge", &ui).unwrap().unwrap();
+        if changed {
+            let mut other = s.record(calendar::LOCAL, "people", "1").unwrap();
+            other["companyName"] = json!("Changed since the preview");
+            s.save_item(calendar::LOCAL, "people", other).unwrap();
+        }
+        let done = crate::jobs::execute(&s, "a", merge);
+        assert_eq!(done.is_err(), changed, "{done:?}");
+        let left = s
+            .items(calendar::LOCAL, "people", "", 0, &|| false)
+            .unwrap();
+        assert_eq!(left.len(), if changed { 2 } else { 1 });
+        let kept = s.record(calendar::LOCAL, "people", "1").unwrap();
+        let addresses = kept["emailAddresses"].as_array().unwrap().len();
+        assert_eq!(addresses, if changed { 1 } else { 2 });
+    }
+}
+
+#[test]
+fn a_contact_without_email_has_nothing_to_copy_and_a_clear_label() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Arc::new(Store::open(dir.path()).unwrap());
+    for (id, phone) in [("1", "+44 20"), ("2", "+44 21"), ("3", "")] {
+        s.save_item(
+            calendar::LOCAL,
+            "people",
+            json!({"id":id,"displayName":"Reception","emailAddresses":[],"mobilePhone":phone}),
+        )
+        .unwrap();
+    }
+    let (mut w, ui) = workspace(s.clone());
+    let clipboard = std::rc::Rc::new(std::cell::RefCell::new("before".to_owned()));
+    let copied = clipboard.clone();
+    ui.on_write_clipboard(move |text| *copied.borrow_mut() = text.to_string());
+    w.selected = s.record(calendar::LOCAL, "people", "1").unwrap();
+    let failed = w.people_command("Copy address", &ui).unwrap_err();
+    assert_eq!(
+        failed.to_string(),
+        crate::i18n::tr("This contact has no email address.")
+    );
+    assert_eq!(*clipboard.borrow(), "before");
+
+    w.people_command("Review duplicates", &ui).unwrap();
+    let labels = crate::workspace::contacts::duplicate_labels(
+        &s.possible_duplicates(calendar::LOCAL, &w.selected).unwrap(),
+    );
+    assert!(labels[0].1.contains(" · ") && labels[0].1.contains("+44 21"));
+    assert!(!labels[1].1.contains('·'));
+
+    let entries = s
+        .items(calendar::LOCAL, "people", "", 0, &|| false)
+        .unwrap();
+    let (_, address) = w.entry_avatar_target(&entries[0]).unwrap();
+    assert_eq!(address, "", "a phone number never looks up a picture");
+}

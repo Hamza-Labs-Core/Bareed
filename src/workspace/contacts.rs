@@ -1,5 +1,6 @@
 use super::*;
 use crate::bidi::{safe_address, safe_identity, strip_bidi_controls};
+use crate::contacts::{address_text, hydrated, merge_records, shown_address, Contact};
 use crate::i18n::tr;
 
 const STAR: &str = "Bareed Favorite";
@@ -95,7 +96,12 @@ pub(super) fn fields(v: &Value) -> Vec<Field> {
 }
 
 pub(super) fn contact_value(f: &impl Fn(usize) -> String, old: &Value) -> Result<Value> {
-    let emails: Vec<_> = addresses(&f(1))?
+    let typed = if f(1).trim().is_empty() {
+        vec![]
+    } else {
+        addresses(&f(1))?
+    };
+    let emails: Vec<_> = typed
         .into_iter()
         .map(|a| {
             old["emailAddresses"]
@@ -135,6 +141,15 @@ pub(super) fn contact_value(f: &impl Fn(usize) -> String, old: &Value) -> Result
         address["street"] = json!(f(11 + i));
         v[*key] = address;
     }
+    for key in crate::contacts::KEPT {
+        let birthday = matches!(key, "birthdayText" | "birthdayIsText");
+        if !old[key].is_null() && (!birthday || v["birthday"].is_null()) {
+            v[key] = old[key].clone();
+        }
+    }
+    if !Contact::from_item(&v).reachable() {
+        return Err(tr("Enter an email address, phone number, or address.").into());
+    }
     Ok(v)
 }
 
@@ -150,79 +165,42 @@ pub(super) fn summary(v: &Value) -> String {
             ));
         }
     }
+    // Known from files and CardDAV, without fields in the form.
+    let more: Vec<String> = v["morePhones"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|p| val(p, "/number"))
+        .collect();
+    let mut rest = vec![
+        (tr("Department"), val(v, "/department")),
+        (tr("Other phones"), more.join(", ")),
+    ];
+    for address in v["moreAddresses"].as_array().into_iter().flatten() {
+        rest.push((tr("Other address"), address_text(address)));
+    }
+    for (label, value) in rest {
+        if !value.is_empty() {
+            let value = crate::bidi::isolate_auto(&strip_bidi_controls(&value));
+            lines.push(format!("{label} · {value}"));
+        }
+    }
     lines.join("\n")
 }
 
-// Project only editable Graph properties. Local metadata and provider IDs
-// must never become fields in a Microsoft PATCH.
-fn merged(primary: &Value, other: &Value) -> Value {
-    let mut out = json!({});
-    for key in [
-        "displayName",
-        "companyName",
-        "jobTitle",
-        "mobilePhone",
-        "birthday",
-        "businessHomePage",
-        "personalNotes",
-        "homeAddress",
-        "businessAddress",
-        "otherAddress",
-    ] {
-        let mut value = primary[key].clone();
-        if value.is_null() || value == "" {
-            value = other[key].clone();
-        }
-        if !value.is_null() {
-            out[key] = value;
-        }
-    }
-    for key in [
-        "emailAddresses",
-        "businessPhones",
-        "homePhones",
-        "categories",
-    ] {
-        let mut values: Vec<Value> = vec![];
-        for v in [primary, other] {
-            for e in v[key].as_array().into_iter().flatten() {
-                if !values.iter().any(|a| {
-                    if key == "emailAddresses" {
-                        val(a, "/address").eq_ignore_ascii_case(&val(e, "/address"))
-                    } else {
-                        a == e
-                    }
-                }) {
-                    values.push(e.clone());
-                }
+/// The contacts to choose from, by name and address or number.
+pub(super) fn duplicate_labels(others: &[Value]) -> Vec<(String, String)> {
+    others
+        .iter()
+        .map(|o| {
+            let address = shown_address(o);
+            let mut label = safe_identity(&val(o, "/displayName"));
+            if !address.is_empty() {
+                label = format!("{label} · {}", safe_address(&address));
             }
-        }
-        out[key] = json!(values);
-    }
-    // Retain conflicting contact details in notes rather than discarding them.
-    let mut notes = vec![val(&out, "/personalNotes")];
-    for key in [
-        "personalNotes",
-        "companyName",
-        "jobTitle",
-        "mobilePhone",
-        "birthday",
-        "businessHomePage",
-        "homeAddress",
-        "businessAddress",
-        "otherAddress",
-    ] {
-        if !other[key].is_null() && other[key] != "" && other[key] != out[key] {
-            notes.push(
-                other[key]
-                    .as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| other[key].to_string()),
-            );
-        }
-    }
-    out["personalNotes"] = json!(notes.join("\n").trim());
-    out
+            (val(o, "/id"), label)
+        })
+        .collect()
 }
 
 impl Workspace {
@@ -270,7 +248,7 @@ impl Workspace {
             }
         };
         v["chosenAddress"] = json!(address);
-        self.show_card(v, ui)
+        self.show_card(hydrated(&v), ui)
     }
 
     fn show_card(&mut self, v: Value, ui: &Desktop) -> Result<()> {
@@ -348,14 +326,19 @@ impl Workspace {
                     );
                 }
             }
-            "Contact card" => self.show_card(v, ui)?,
+            "Contact card" => self.show_card(hydrated(&v), ui)?,
             "Copy address" => {
-                ui.invoke_write_clipboard(val(&v, "/emailAddresses/0/address").into());
+                let address = val(&v, "/emailAddresses/0/address");
+                if address.is_empty() {
+                    return Err(tr("This contact has no email address.").into());
+                }
+                ui.invoke_write_clipboard(address.into());
                 ui.set_status(tr("Address copied").into());
             }
             "Toggle favorite" => {
-                let mut contact = merged(&v, &Value::Null);
-                contact["categories"] = categories(&v, !favorite(&v));
+                let whole = hydrated(&v);
+                let mut contact = merge_records(&whole, &Value::Null);
+                contact["categories"] = categories(&whole, !favorite(&whole));
                 return Ok(Some(
                     json!({"op":"item","kind":"people","body":{"id":v["id"],"contact":contact}}),
                 ));
@@ -366,19 +349,7 @@ impl Workspace {
                     ui.set_status(tr("No possible duplicates").into());
                     return Ok(None);
                 }
-                let pairs: Vec<_> = others
-                    .iter()
-                    .map(|o| {
-                        (
-                            val(o, "/id"),
-                            format!(
-                                "{} · {}",
-                                safe_identity(&val(o, "/displayName")),
-                                safe_address(&val(o, "/emailAddresses/0/address"))
-                            ),
-                        )
-                    })
-                    .collect();
+                let pairs = duplicate_labels(&others);
                 self.dialog(
                     ui,
                     "Review duplicates",
@@ -466,14 +437,17 @@ impl Workspace {
                     &account
                 };
                 let source = store.record(owner, "people", &first)?;
-                let result = merged(&v, &source);
+                // Show both in full, but keep them as stored: the merge only
+                // runs while neither has changed.
+                let whole = hydrated(&source);
+                let result = merge_records(&hydrated(&v), &whole);
                 self.dialog(ui, "Merge preview", vec![], None, &["Cancel", "Merge"]);
                 ui.set_form_height(630.);
                 ui.set_form_message(
                     format!(
                         "{}\n{}\n\n{}\n{}",
                         tr("Contact to remove"),
-                        summary(&source),
+                        summary(&whole),
                         tr("Merged contact"),
                         summary(&result)
                     )
@@ -483,18 +457,19 @@ impl Workspace {
             }
             "Merge preview" if action == "Merge" => {
                 let id = val(&v, "/primary/id");
-                let owner = if crate::store::local::own_id(&id).is_some() {
-                    crate::calendar::LOCAL
-                } else {
-                    &account
+                // The worker finds contacts of this computer by their own ids.
+                let (owner, own) = match crate::store::local::own_id(&id) {
+                    Some(own) => (crate::calendar::LOCAL, own),
+                    None => (account.as_str(), id.as_str()),
                 };
+                let primary = store.record(owner, "people", own)?;
                 if store.listed_record(&account, "people", &id)? != v["primary"]
                     || store.record(owner, "people", &val(&v, "/source/id"))? != v["source"]
                 {
                     return Err(tr("Contact changed. Review duplicates again.").into());
                 }
                 return Ok(Some(
-                    json!({"op":"item","kind":"people","body":{"id":id,"contact":v["result"],"mergeSource":v["source"]}}),
+                    json!({"op":"item","kind":"people","body":{"id":id,"contact":v["result"],"mergePrimary":primary,"mergeSource":v["source"]}}),
                 ));
             }
             "Contact card" => {
@@ -578,13 +553,74 @@ mod tests {
     fn merge_preserves_addresses_conflicts_and_categories_without_copying_provider_metadata() {
         let a = json!({"id":"a","displayName":"Name","emailAddresses":[{"address":"one@x.test"}],"homeAddress":{"street":"East"},"mobilePhone":"123","categories":[STAR]});
         let b = json!({"id":"b","displayName":"Other","emailAddresses":[{"address":"ONE@x.test"},{"address":"two@x.test"}],"homeAddress":{"street":"West"},"mobilePhone":"456","businessPhones":["234"],"categories":["Blue"],"photoPng":"local"});
-        let result = merged(&a, &b);
+        let result = merge_records(&a, &b);
         assert_eq!(emails(&result), ["one@x.test", "two@x.test"]);
         assert_eq!(result["categories"], json!([STAR, "Blue"]));
         assert_eq!(result["homeAddress"]["street"], "East");
-        assert!(val(&result, "/personalNotes").contains("West"));
-        assert!(val(&result, "/personalNotes").contains("456"));
+        assert_eq!(
+            result["moreAddresses"],
+            json!([{"type":"home","street":"West"}])
+        );
+        assert_eq!(
+            result["morePhones"],
+            json!([{"type":"mobile","number":"456"}])
+        );
+        assert!(result["personalNotes"].is_null(), "{result}");
+        let shown = summary(&json!({
+            "displayName":"Name","morePhones":result["morePhones"],
+            "moreAddresses":[{"type":"home","city":"Giza","street":"West","state":""},{"type":"work","street":"North"}]
+        }));
+        for (label, value) in [
+            ("Other phones", "456"),
+            ("Other address", "West, Giza"),
+            ("Other address", "North"),
+        ] {
+            let line = format!("{} · {}", tr(label), crate::bidi::isolate_auto(value));
+            assert!(shown.lines().any(|l| l == line), "no {line} in {shown}");
+        }
         assert_eq!(phones(&result, "businessPhones"), "234");
         assert!(result.get("photoPng").is_none() && result.get("id").is_none());
+    }
+
+    #[test]
+    fn a_contact_needs_an_email_address_a_phone_number_or_a_place() {
+        let save = |filled: &[(usize, &str)], old: &Value| {
+            let form = |i: usize| {
+                let value = filled.iter().find(|f| f.0 == i).map_or("", |f| f.1);
+                value.to_owned()
+            };
+            contact_value(&form, old).map_err(|e| e.to_string())
+        };
+        let new = Value::Null;
+        let phone = save(&[(0, "Reception"), (5, "+44 20")], &new).unwrap();
+        assert_eq!(phone["emailAddresses"], json!([]));
+        assert_eq!(phone["businessPhones"], json!(["+44 20"]));
+        let place = save(&[(0, "سامي"), (1, "  "), (11, "شارع النيل")], &new).unwrap();
+        assert_eq!(place["homeAddress"]["street"], "شارع النيل");
+        // Known from a card, without a field of its own in the form.
+        for old in [
+            json!({"morePhones":[{"type":"pager","number":"555"}]}),
+            json!({"otherAddress":{"city":"Cairo"}}),
+        ] {
+            assert!(save(&[(0, "Sam")], &old).is_ok(), "{old}");
+        }
+        // A birthday kept as text stays marked until a date replaces it.
+        let old = json!({"birthdayText":"--05-17","birthdayIsText":true});
+        let kept = save(&[(0, "Sam"), (4, "123")], &old).unwrap();
+        assert_eq!(kept["birthdayText"], "--05-17");
+        assert_eq!(kept["birthdayIsText"], true);
+        let dated = save(&[(0, "Sam"), (4, "123"), (7, "1990-05-17")], &old).unwrap();
+        assert_eq!(dated["birthday"], "1990-05-17T00:00:00Z");
+        for key in ["birthdayText", "birthdayIsText"] {
+            assert!(dated.get(key).is_none(), "{key} in {dated}");
+        }
+        assert_eq!(
+            save(&[(0, "Sam"), (2, "Acme")], &new).unwrap_err(),
+            tr("Enter an email address, phone number, or address.")
+        );
+        assert_eq!(
+            save(&[(0, "Sam"), (1, "broken"), (4, "123")], &new).unwrap_err(),
+            tr("Enter valid email addresses separated by commas.")
+        );
     }
 }

@@ -1,9 +1,15 @@
 //! MS-PST 2.2–2.4. ANSI (14/15) and Unicode (23) NDBs, with property
-//! contexts, table contexts and by-value attachment subnodes. Reject encoded
-//! or 4K-page files rather than treating an unreadable object as empty.
+//! contexts, table contexts and by-value attachment subnodes. Data blocks may
+//! be plain or use either keyless encoding. Reject other encodings and 4K-page
+//! files rather than treating an unreadable object as empty.
 use super::*;
+use encoding::Encoding;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 
+#[cfg(test)]
+mod encoded_tests;
+mod encoding;
 mod writer;
 pub(super) use writer::write;
 type Nodes = BTreeMap<u32, Node>;
@@ -37,6 +43,8 @@ fn crc(d: &[u8]) -> u32 {
 struct Db<'a> {
     raw: &'a [u8],
     w: usize,
+    encoding: Encoding,
+    /// The blocks as the file stores them, by ID without the reserved bit.
     blocks: BTreeMap<u64, &'a [u8]>,
     nodes: Nodes,
     visited: HashSet<usize>,
@@ -80,7 +88,7 @@ impl<'a> Db<'a> {
                 {
                     return None;
                 }
-                self.blocks.insert(key, block);
+                self.blocks.insert(key & !1, block);
             } else {
                 self.nodes.insert(
                     key as u32,
@@ -94,12 +102,21 @@ impl<'a> Db<'a> {
         }
         Some(())
     }
-    fn block(&self, id: u64) -> Option<&'a [u8]> {
-        let b = *self.blocks.get(&(id & !1))?;
+    /// A block's data, decoded when it is an external block. The checksum was
+    /// already checked over the stored bytes.
+    fn block(&self, id: u64) -> Option<Cow<'a, [u8]>> {
+        // Readers ignore the reserved bit, also in the key of the encoding.
+        let id = id & !1;
+        let b = *self.blocks.get(&id)?;
         self.budget.set(self.budget.get().checked_sub(b.len() + 1)?);
-        Some(b)
+        if id & 2 != 0 || self.encoding == Encoding::None {
+            return Some(Cow::Borrowed(b));
+        }
+        let mut data = b.to_vec();
+        self.encoding.decode(&mut data, id);
+        Some(Cow::Owned(data))
     }
-    fn stream(&self, id: u64, depth: u8, out: &mut Vec<&'a [u8]>) -> Option<()> {
+    fn stream(&self, id: u64, depth: u8, out: &mut Vec<Cow<'a, [u8]>>) -> Option<()> {
         if depth > 2 {
             return None;
         }
@@ -111,8 +128,8 @@ impl<'a> Db<'a> {
         if *b.first()? != 1 {
             return None;
         }
-        for i in 0..u16at(b, 2)? {
-            self.stream(word(b, 8 + i * self.w, self.w)?, depth + 1, out)?;
+        for i in 0..u16at(&b, 2)? {
+            self.stream(word(&b, 8 + i * self.w, self.w)?, depth + 1, out)?;
         }
         Some(())
     }
@@ -128,19 +145,19 @@ impl<'a> Db<'a> {
             return None;
         }
         let w = self.w;
-        for i in 0..u16at(b, 2)? {
+        for i in 0..u16at(&b, 2)? {
             if b[1] == 0 {
                 let p = w + i * 3 * w;
                 out.insert(
-                    u32at(b, p)?,
+                    u32at(&b, p)?,
                     Node {
-                        data: word(b, p + w, w)?,
-                        sub: word(b, p + 2 * w, w)?,
+                        data: word(&b, p + w, w)?,
+                        sub: word(&b, p + 2 * w, w)?,
                         parent: 0,
                     },
                 );
             } else {
-                self.children(word(b, w + i * 2 * w + w, w)?, depth + 1, out)?;
+                self.children(word(&b, w + i * 2 * w + w, w)?, depth + 1, out)?;
             }
         }
         Some(())
@@ -148,21 +165,23 @@ impl<'a> Db<'a> {
     fn pc(&self, node: Node) -> Option<Props<'a>> {
         let mut pages = vec![];
         self.stream(node.data, 0, &mut pages)?;
-        let head = *pages.first()?;
+        let head = pages.first()?;
         if head.get(2..4)? != [0xec, 0xbc] {
             return None;
         }
+        let root = u32at(head, 4)?;
         let mut p = Props {
             pages,
             sub: Nodes::new(),
             entries: BTreeMap::new(),
         };
         self.children(node.sub, 0, &mut p.sub)?;
-        let bth = p.heap(u32at(head, 4)?)?;
+        let bth = p.heap(root)?;
         if bth.len() < 8 || bth.get(..3)? != [0xb5, 2, 6] {
             return None;
         }
-        p.btree(u32at(bth, 4)?, bth[3], &mut HashSet::new())?;
+        let (top, level) = (u32at(bth, 4)?, bth[3]);
+        p.btree(top, level, &mut HashSet::new())?;
         Some(p)
     }
     // The row matrix may be a heap allocation or a separate stream. Rows
@@ -170,20 +189,21 @@ impl<'a> Db<'a> {
     fn recipients(&self, node: Node) -> Option<Vec<String>> {
         let mut pages = vec![];
         self.stream(node.data, 0, &mut pages)?;
-        let head = *pages.first()?;
+        let head = pages.first()?;
         if head.get(2..4)? != [0xec, 0x7c] {
             return None;
         }
+        let root = u32at(head, 4)?;
         let mut table = Props {
             pages,
             sub: Nodes::new(),
             entries: BTreeMap::new(),
         };
         self.children(node.sub, 0, &mut table.sub)?;
-        let info = table.heap(u32at(head, 4)?)?;
-        let stride = u16at(info, 8)?;
-        let bitmap = u16at(info, 6)?;
-        let rows = u32at(info, 14)?;
+        let info = table.heap(root)?.to_vec();
+        let stride = u16at(&info, 8)?;
+        let bitmap = u16at(&info, 6)?;
+        let rows = u32at(&info, 14)?;
         if rows == 0 {
             return Some(vec![]);
         }
@@ -192,7 +212,7 @@ impl<'a> Db<'a> {
         }
         let mut blocks = vec![];
         if rows & 31 == 0 {
-            blocks.push(table.heap(rows)?);
+            blocks.push(Cow::Owned(table.heap(rows)?.to_vec()));
         } else {
             self.stream(table.sub.get(&rows)?.data, 0, &mut blocks)?;
         }
@@ -323,13 +343,13 @@ impl<'a> Db<'a> {
     }
 }
 struct Props<'a> {
-    pages: Vec<&'a [u8]>,
+    pages: Vec<Cow<'a, [u8]>>,
     sub: Nodes,
     entries: BTreeMap<u16, (usize, u32)>,
 }
-impl<'a> Props<'a> {
-    fn heap(&self, hid: u32) -> Option<&'a [u8]> {
-        let block = *self.pages.get((hid >> 16) as usize)?;
+impl Props<'_> {
+    fn heap(&self, hid: u32) -> Option<&[u8]> {
+        let block: &[u8] = self.pages.get((hid >> 16) as usize)?;
         let map = u16at(block, 0)?;
         let index = ((hid & 0xffff) >> 5) as usize;
         if index == 0 || index > u16at(block, map)? {
@@ -345,7 +365,7 @@ impl<'a> Props<'a> {
         if level > 12 || !seen.insert(hid) {
             return None;
         }
-        let d = self.heap(hid)?;
+        let d = self.heap(hid)?.to_vec();
         for e in d.chunks(if level == 0 { 8 } else { 6 }) {
             if level == 0 {
                 self.entries
@@ -369,7 +389,11 @@ impl<'a> Props<'a> {
         }
         let mut out = vec![];
         db.stream(self.sub.get(&id)?.data, 0, &mut out)?;
-        Some(out.concat())
+        let mut all = Vec::with_capacity(out.iter().map(|b| b.len()).sum());
+        for block in &out {
+            all.extend_from_slice(block);
+        }
+        Some(all)
     }
     fn text(&self, db: &Db, tag: u16) -> Option<String> {
         let Some(&(ty, _)) = self.entries.get(&tag) else {
@@ -389,21 +413,20 @@ impl<'a> Props<'a> {
     }
 }
 pub(super) fn read(raw: &[u8]) -> Result<Vec<Mail>> {
-    fn parse(raw: &[u8]) -> Option<Vec<Mail>> {
-        let (w, root, encoding) = match u16at(raw, 10)? {
+    fn parse(raw: &[u8]) -> Option<(Vec<Mail>, Encoding)> {
+        let (w, root, method) = match u16at(raw, 10)? {
             14 | 15 => (4, 164, 461),
             23 => (8, 180, 513),
             _ => return None,
         };
-        if *raw.get(encoding)? != 0
-            || word(raw, root + 4, w)? != raw.len() as u64
-            || u32at(raw, 4)? != crc(raw.get(8..479)?)
-        {
+        let encoding = Encoding::of(*raw.get(method)?)?;
+        if word(raw, root + 4, w)? != raw.len() as u64 || u32at(raw, 4)? != crc(raw.get(8..479)?) {
             return None;
         }
         let mut db = Db {
             raw,
             w,
+            encoding,
             blocks: BTreeMap::new(),
             nodes: Nodes::new(),
             visited: HashSet::new(),
@@ -411,7 +434,16 @@ pub(super) fn read(raw: &[u8]) -> Result<Vec<Mail>> {
         };
         db.page(word(raw, root + 4 + 7 * w, w)?, 0x80, 0)?;
         db.page(word(raw, root + 4 + 5 * w, w)?, 0x81, 0)?;
-        db.extract()
+        Some((db.extract()?, encoding))
     }
-    parse(raw).ok_or_else(|| tr(BAD).into())
+    let started = std::time::Instant::now();
+    let (mail, encoding) = parse(raw).ok_or(tr(BAD))?;
+    tracing::info!(
+        event = "archive.pst_read",
+        encoding = encoding.name(),
+        messages = mail.len(),
+        bytes = raw.len(),
+        duration_ms = started.elapsed().as_millis() as u64
+    );
+    Ok(mail)
 }

@@ -9748,6 +9748,12 @@ msgstr "عناوين البريد الإلكتروني (مفصولة بفواص�
 msgid "Job title"
 msgstr "المسمى الوظيفي"
 
+msgid "Department"
+msgstr "القسم"
+
+msgid "Other phones"
+msgstr "أرقام هاتف أخرى"
+
 msgid "Mobile phone"
 msgstr "الهاتف المحمول"
 
@@ -9795,6 +9801,15 @@ msgstr "لا توجد رسائل حديثة"
 
 msgid "Address copied"
 msgstr "تم نسخ العنوان"
+
+msgid "This contact has no email address."
+msgstr "لا يوجد عنوان بريد إلكتروني لجهة الاتصال هذه."
+
+msgid "Enter an email address, phone number, or address."
+msgstr "أدخل بريدًا إلكترونيًا أو رقم هاتف أو عنوانًا."
+
+msgid "The merged contact was saved, but the duplicate could not be removed safely. Refresh and review duplicates again."
+msgstr "حُفظت جهة الاتصال المدمجة، لكن تعذّرت إزالة النسخة المكررة بأمان. حدّث جهات الاتصال وراجع التكرارات مجددًا."
 
 msgid "No possible duplicates"
 msgstr "لم يتم العثور على تكرارات محتملة"
@@ -9940,8 +9955,8 @@ msgstr "نتائج الدليل المطابقة (للقراءة فقط): {}"
 msgid "Organization directory (read-only)"
 msgstr "دليل المؤسسة (للقراءة فقط)"
 
-msgid "Check the contact file. Each contact needs a name and an email address."
-msgstr "تحقق من ملف جهات الاتصال. تحتاج كل جهة اتصال إلى اسم وعنوان بريد إلكتروني."
+msgid "Check the contact file. Each contact needs a name and an email address, phone number, or address."
+msgstr "تحقق من ملف جهات الاتصال. تحتاج كل جهة اتصال إلى اسم وإلى بريد إلكتروني أو رقم هاتف أو عنوان."
 
 msgid "Contact transfer cancelled."
 msgstr "أُلغي نقل جهات الاتصال."
@@ -11485,6 +11500,12 @@ msgstr "تم التصدير بصيغة Markdown."
 
 msgid "Calendar exported."
 msgstr "تم تصدير التقويم."
+
+msgid "The calendar file is incomplete. Events exported: {}. Events that could not be exported: {}"
+msgstr "ملف التقويم غير مكتمل. الأحداث المُصدّرة: {}. الأحداث التي تعذّر تصديرها: {}"
+
+msgid "Repeating events saved as single events: {}"
+msgstr "أحداث متكررة حُفظت كأحداث مفردة: {}"
 
 msgid "Could not export the calendar file."
 msgstr "تعذر تصدير ملف التقويم."

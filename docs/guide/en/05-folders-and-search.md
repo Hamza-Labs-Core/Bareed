@@ -135,7 +135,7 @@ In **Accounts**, select the mailbox and choose **Storage and archives**. The tot
 
 Choose **Import PST or mbox** for one file or **Import mail folder** for Thunderbird, Apple Mail or an extracted Google Takeout folder. Without a mailbox, both import actions appear directly in **Accounts**. Imports create a local archive. For export, download attachments first, choose a format and folder, and pick a new file. Review the message and folder counts and choose **Continue**. Bareed verifies the export before publishing it and keeps the originals. The files are unencrypted. Store them somewhere private.
 
-Use batches of up to 256 MB. PST support covers unencoded ANSI and Unicode files with 512-byte pages and ordinary file attachments. Embedded Outlook items and protected files are unsupported. Keep a separate backup and check that your other mail app reads the copy.
+Use batches of up to 256 MB. PST support covers ANSI and Unicode files with 512-byte pages, including the encoding Outlook uses by default, and ordinary file attachments. Embedded Outlook items and protected files are unsupported. Keep a separate backup and check that your other mail app reads the copy.
 
 ## Set daily retention rules
 
