@@ -324,3 +324,47 @@ fn a_narrow_window_shows_the_panel_over_the_panes() {
     key(&v, Key::Escape);
     assert!(found(&v, "Desktop::floating-sync").is_empty());
 }
+
+#[test]
+fn delete_conflict_hides_copy_choice_and_rejects_copy_resolution() {
+    let _l = ScopedLang::new(Lang::En);
+    let (mut v, s) = two();
+    let task = |title: &str, tag: &str| json!({"id":"x","title":title,"@odata.etag":tag});
+    s.save_item("a", "tasks", task("Before", "1")).unwrap();
+    let change = OrganizerMutation::new(
+        "a",
+        "outlook",
+        OrganizerKind::Tasks,
+        MutationKind::Delete,
+        "x",
+        json!({"op":"organizer","kind":"tasks","id":"x","remove":true}),
+    );
+    let operation = change.operation_id.clone();
+    s.queue_organizer(change.based_on(&task("Before", "1")), None)
+        .unwrap();
+    let sequence = s.organizer_queue("a").unwrap()[0].sequence;
+    s.conflict_organizer("a", sequence, Some(&task("Theirs", "2")))
+        .unwrap();
+    v.w.refresh(&v.ui).unwrap();
+    listening(&v, 1500, 900);
+    tap(&v, &one(&v, "Desktop::sync-pill"));
+    assert!(found(&v, "OfflineSyncPanel::save-copy").is_empty());
+    for (at, id) in ["keep-mine", "keep-server"].into_iter().enumerate() {
+        let choice = one(&v, &format!("OfflineSyncPanel::{id}"));
+        assert_eq!(choice.accessible_item_index(), Some(at), "{id}");
+        assert_eq!(choice.accessible_item_count(), Some(2), "{id}");
+    }
+    // Nor does it go by another way: the deletion stays a conflict.
+    assert!(!matches!(
+        v.w.resolve_conflict("a", &operation, "copy", &v.ui),
+        Ok(Some(_))
+    ));
+    assert!(s
+        .resolve_organizer("a", &operation, Resolution::Copy)
+        .is_err());
+    assert_eq!(s.organizer_conflicts("a").unwrap().len(), 1);
+    assert_eq!(s.organizer_queue("a").unwrap().len(), 1);
+    s.resolve_organizer("a", &operation, Resolution::Server)
+        .unwrap();
+    assert_eq!(s.record("a", "tasks", "x").unwrap()["title"], "Theirs");
+}

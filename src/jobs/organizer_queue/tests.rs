@@ -514,7 +514,6 @@ fn an_edit_of_a_waiting_item_joins_it() {
 #[test]
 fn calendar_category_jobs_survive_queue_upgrade() {
     let (dir, s) = offline();
-    // A rename queued the way every version so far has queued it.
     s.create_category("a", "Red", "preset0", Some("1")).unwrap();
     for id in ["plain", "waiting"] {
         let mut event = item("calendar", id, "Before");
@@ -525,30 +524,458 @@ fn calendar_category_jobs_survive_queue_upgrade() {
     s.rename_category("a", "1", "Blue", None, None).unwrap();
     drop(s);
     let s = Store::open(dir.path()).unwrap();
-    let old = s.pending_calendar("a").unwrap();
-    assert_eq!(old.len(), 1);
-    assert_eq!(old[0].1["event"], "plain");
+    let left = queue(&s);
+    assert_eq!(left.len(), 2);
+    let of = |id: &str| left.iter().find(|m| m.local_id == id).unwrap();
+    // One names the version it started from and what it replaces.
+    let plain = of("plain");
+    assert_eq!(plain.request["body"], json!({"categories":["Blue"]}));
+    assert_eq!(plain.base_revision.as_deref(), Some("W/\"1\""));
+    assert_eq!(plain.base.as_ref().unwrap()["categories"], json!(["Red"]));
     // The event that waits takes the new name along instead.
-    assert_eq!(queue(&s)[0].request["body"]["categories"], json!(["Blue"]));
+    let body = &of("waiting").request["body"];
+    assert_eq!(body["categories"], json!(["Blue"]));
+    assert_eq!(body["subject"], "Mine");
 }
 
 #[test]
-fn contact_merge_never_deletes_duplicate_before_verification() {
-    let (_dir, s) = offline();
+fn legacy_cal_pending_migrates_into_org_queue_without_loss() {
+    let (dir, s) = offline();
+    let ids = ["one", "two", "edited"];
+    for id in ids {
+        let mut event = item("calendar", id, "Before");
+        event["categories"] = json!(["Red"]);
+        s.save_item("a", "calendar", event).unwrap();
+    }
+    execute(&s, "a", form("calendar", "edited", "Mine")).unwrap();
+    // As a version before this queue left them: the events renamed, the changes beside them.
+    for (sequence, id) in ids.into_iter().chain(["deleted"]).enumerate() {
+        if let Some(mut event) = s.record_if_present("a", "calendar", id).unwrap() {
+            event["categories"] = json!(["Blue"]);
+            s.save_item("a", "calendar", event).unwrap();
+        }
+        let sequence = sequence as u64 + 1;
+        let action = json!({"type":"rename-category","old":"Red","new":"Blue"});
+        let job = json!({"event":id,"calendar":"cal","action":action,"sequence":sequence});
+        s.queue_legacy_calendar("a", sequence, &job);
+    }
+    drop(s);
+    let s = Store::open(dir.path()).unwrap();
+    for _ in 0..2 {
+        // The second time there is nothing left to move.
+        s.migrate_legacy_calendar_queue("a").unwrap();
+        for family in ["cal-pending", "cal-dirty"] {
+            assert!(!s.has_keys(family, "a"), "{family}");
+        }
+        let left = queue(&s);
+        assert_eq!(left.len(), 3);
+        for id in ids {
+            let m = left.iter().find(|m| m.local_id == id).unwrap();
+            assert_eq!(m.request["body"]["categories"], json!(["Blue"]), "{id}");
+            assert_eq!(m.base_revision.as_deref(), Some("W/\"1\""), "{id}");
+            assert_eq!(m.base.as_ref().unwrap()["categories"], json!(["Red"]));
+        }
+    }
+    // They go as one conditional write each, the edit with its new title.
+    let asked = round(&s, NOW, |r| {
+        let before = item("calendar", &val(r, "/id"), "Before");
+        if r["current"] == true {
+            return json!({"item":before});
+        }
+        let mut saved = versioned(before, "2");
+        for (field, value) in r["body"].as_object().unwrap() {
+            saved[field.as_str()] = value.clone();
+        }
+        saved
+    });
+    let writes: Vec<_> = asked.iter().filter(|r| r["conditional"] == true).collect();
+    assert_eq!(writes.len(), 3);
+    assert!(writes.iter().all(|r| r["etag"] == "W/\"1\""));
+    assert!(queue(&s).is_empty());
+    assert_eq!(title_of(&s, "calendar", "edited").as_deref(), Some("Mine"));
+}
+
+/// Two contacts of one person, and the request that merges the second into
+/// the first, made while the server can't be reached.
+fn merged_offline() -> (tempfile::TempDir, Store, [Value; 2]) {
+    let (dir, s) = offline();
     for id in ["1", "2"] {
         let contact = json!({"id":id,"@odata.etag":"W/\"1\"","displayName":"Ann","emailAddresses":[{"address":format!("ann{id}@example.test")}]});
         s.save_item("a", "people", contact).unwrap();
     }
-    let record = |id: &str| s.record("a", "people", id).unwrap();
-    let (primary, source) = (record("1"), record("2"));
-    let contact = crate::contacts::merge_records(&primary, &source);
-    let body = json!({"id":"1","contact":contact,"mergePrimary":primary,"mergeSource":source});
-    assert!(execute(&s, "a", json!({"op":"item","kind":"people","body":body})).is_err());
-    assert!(
-        queue(&s).is_empty(),
-        "a merge needs the server between its two writes"
+    let both = ["1", "2"].map(|id| s.record("a", "people", id).unwrap());
+    let contact = crate::contacts::merge_records(&both[0], &both[1]);
+    let body = json!({"id":"1","contact":contact,"mergePrimary":both[0],"mergeSource":both[1]});
+    let answer = execute(&s, "a", json!({"op":"item","kind":"people","body":body})).unwrap();
+    assert_eq!(answer["queued"], true, "{answer}");
+    (dir, s, both)
+}
+
+#[test]
+fn offline_contact_merge_uses_depends_on_and_never_deletes_before_verification() {
+    let (dir, s, [primary, source]) = merged_offline();
+    drop(s);
+    let s = Store::open(dir.path()).unwrap();
+    let [keep, delete] = queue(&s).try_into().unwrap();
+    assert_eq!(
+        (keep.operation, keep.local_id.as_str()),
+        (MutationKind::Update, "1")
     );
-    assert_eq!((record("1"), record("2")), (primary, source));
+    assert_eq!(
+        (delete.operation, delete.local_id.as_str()),
+        (MutationKind::Delete, "2")
+    );
+    assert_eq!(delete.depends_on, Some(keep.operation_id.clone()));
+    // Here the two are one already.
+    assert_eq!(
+        s.record("a", "people", "1").unwrap()["emailAddresses"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(title_of(&s, "people", "2"), None);
+    // A server that drops an address has not saved the merge: the duplicate stays there.
+    let dropped = versioned(primary.clone(), "2");
+    let asked = round(&s, NOW, |r| {
+        if r["current"] == true {
+            json!({"item":primary})
+        } else {
+            dropped.clone()
+        }
+    });
+    assert!(asked.iter().all(|r| r["id"] == "1" && r["remove"] != true));
+    let conflict = s.organizer_conflicts("a").unwrap().remove(0);
+    assert_eq!(conflict.operation_id, keep.operation_id);
+    assert!(round(&s, NOW + 86400, |_| json!({"ok":true})).is_empty());
+    // Given up, both contacts are there again.
+    s.resolve_organizer("a", &keep.operation_id, Resolution::Server)
+        .unwrap();
+    assert!(queue(&s).is_empty());
+    assert_eq!(s.record("a", "people", "2").unwrap(), source);
+
+    // A server that saves all of it is asked to delete the duplicate, after that.
+    let (_dir, s, [primary, _]) = merged_offline();
+    let asked = round(&s, NOW, |r| {
+        if r["current"] == true {
+            return json!({"item":primary});
+        }
+        if r["remove"] == true {
+            return json!({"ok":true});
+        }
+        let mut saved = r["body"].clone();
+        saved["id"] = r["id"].clone();
+        versioned(saved, "2")
+    });
+    let writes: Vec<_> = asked
+        .iter()
+        .filter(|r| r["current"] != true)
+        .map(|r| (val(r, "/id"), r["remove"] == true))
+        .collect();
+    assert_eq!(writes, [("1".to_owned(), false), ("2".to_owned(), true)]);
+    assert!(queue(&s).is_empty());
+    assert_eq!(title_of(&s, "people", "2"), None);
+}
+
+#[test]
+fn a_deletion_in_conflict_has_no_copy_to_save() {
+    let (_dir, s) = offline();
+    for kind in KINDS {
+        s.save_item("a", kind, item(kind, "x", "Before")).unwrap();
+        execute(&s, "a", json!({"op":"remove-item","kind":kind,"id":"x"})).unwrap();
+        round(&s, NOW, newer(versioned(item(kind, "x", "Theirs"), "2")));
+        let kept = s.organizer_conflicts("a").unwrap().remove(0);
+        assert!(!kept.can_copy(), "{kind}");
+        assert!(
+            s.resolve_organizer("a", &kept.operation_id, Resolution::Copy)
+                .is_err(),
+            "{kind}"
+        );
+        assert_eq!(queue(&s), [kept.clone()], "{kind}: nothing changed");
+        s.resolve_organizer("a", &kept.operation_id, Resolution::Server)
+            .unwrap();
+        assert_eq!(title_of(&s, kind, "x").as_deref(), Some("Theirs"));
+    }
+}
+
+type Log = std::sync::Arc<std::sync::Mutex<Vec<crate::provider::fixtures::Request>>>;
+/// The same account with a server that answers. The handler gets the method,
+/// the path with its query, and the body; status 0 loses the connection.
+fn online(
+    handler: impl Fn(&str, &str, &Value) -> (u16, Value) + std::marker::Send + Sync + 'static,
+) -> (tempfile::TempDir, Store, Log) {
+    let (url, log) = crate::provider::fixtures::http(move |r| {
+        let path = percent_encoding::percent_decode_str(&r.path).decode_utf8_lossy();
+        let body = serde_json::from_str(&r.body).unwrap_or(Value::Null);
+        let (status, answer) = handler(&r.method, &path, &body);
+        (status, answer.to_string())
+    });
+    let (dir, s) = offline();
+    let mut config = s.config("a").unwrap();
+    config["testEnv"] = json!({"graph":format!("{url}/v1.0"),"authority":url});
+    s.save_config("a", &config).unwrap();
+    (dir, s, log)
+}
+
+#[test]
+fn task_create_edited_title_before_reconciliation_still_matches_by_operation_id() {
+    use std::sync::{Arc, Mutex};
+    const LIST: &str = "/v1.0/me/todo/lists/L/tasks";
+    // Someone else's task has the very title this one gets later.
+    let tasks = Arc::new(Mutex::new(vec![
+        json!({"id":"other","@odata.etag":"W/\"1\"","title":"Final"}),
+    ]));
+    let server = tasks.clone();
+    let (_dir, s, log) = online(move |method, path, body| {
+        let mut tasks = server.lock().unwrap();
+        let (path, query) = path.split_once('?').unwrap_or((path, ""));
+        match (method, path) {
+            ("POST", LIST) => {
+                let mut task = body.clone();
+                task["id"] = json!("made");
+                task["@odata.etag"] = json!("W/\"1\"");
+                tasks.push(task);
+                // Saved, but the answer is lost.
+                (0, Value::Null)
+            }
+            ("GET", LIST) => {
+                assert!(query.contains("$expand=extensions"), "{query}");
+                (200, json!({"value":*tasks}))
+            }
+            ("GET", "/v1.0/me/todo/lists/L/tasks/made") => (200, tasks[1].clone()),
+            ("PATCH", "/v1.0/me/todo/lists/L/tasks/made") => {
+                tasks[1]["title"] = body["title"].clone();
+                tasks[1]["@odata.etag"] = json!("W/\"2\"");
+                (200, tasks[1].clone())
+            }
+            _ => (404, json!({"error":{"code":"ErrorItemNotFound"}})),
+        }
+    });
+    let request = |id: &str, title: &str| json!({"op":"organizer","kind":"tasks","id":id,"listId":"L","remove":false,"body":{"title":title}});
+    let change = |id: &str, title: &str| {
+        let change = waiting("a", "tasks", &request(id, title), &Value::Null, false).unwrap();
+        s.queue_organizer(change, Some(json!({"title":title})))
+            .unwrap()
+    };
+    let id = val(&change("", "Draft"), "/id");
+    let _ = drain(&s, "a", &[OrganizerKind::Tasks]);
+    assert_eq!(queue(&s)[0].state, MutationState::AwaitingReconciliation);
+    change(&id, "Final");
+    drain(&s, "a", &[OrganizerKind::Tasks]).unwrap();
+    assert!(queue(&s).is_empty());
+    let tasks = tasks.lock().unwrap();
+    assert_eq!(tasks.len(), 2, "it is made once");
+    assert_eq!(tasks[1]["title"], "Final");
+    assert_eq!(tasks[0]["@odata.etag"], "W/\"1\"", "the other is untouched");
+    assert_eq!(s.organizer_id("a", "tasks", &id).unwrap(), "made");
+    let kept = s.record("a", "tasks", "made").unwrap();
+    assert_eq!(kept["title"], "Final");
+    assert!(kept["extensions"].is_null());
+    let posts = log.lock().unwrap();
+    assert_eq!(posts.iter().filter(|r| r.method == "POST").count(), 1);
+}
+
+#[test]
+fn contact_list_selects_change_key() {
+    let (_dir, s, log) = online(|method, path, _| {
+        if method == "GET" && path.starts_with("/v1.0/me/contacts") {
+            // No tag, as some mailboxes answer: the key is all there is.
+            return (
+                200,
+                json!({"value":[{"id":"c","changeKey":"k1","displayName":"Before"}]}),
+            );
+        }
+        (404, json!({"error":{"code":"ErrorItemNotFound"}}))
+    });
+    execute(&s, "a", json!({"op":"refresh-organizer","kind":"people"})).unwrap();
+    let asked = log.lock().unwrap()[0].path.clone();
+    assert!(asked.contains("changeKey"), "{asked}");
+    let before = s.record("a", "people", "c").unwrap();
+    assert_eq!(before["changeKey"], "k1");
+    // An edit made offline names that version.
+    let request = json!({"id":"c","body":{"displayName":"Mine"}});
+    let change = waiting("a", "people", &request, &before, false).unwrap();
+    assert_eq!(change.base_revision.as_deref(), Some("W/\"k1\""));
+}
+
+/// A server of calendars and contacts that enforces versions.
+#[derive(Default)]
+struct Dav {
+    files: std::collections::BTreeMap<String, (u32, String)>,
+    down: bool,
+}
+type SharedDav = std::sync::Arc<std::sync::Mutex<Dav>>;
+/// An account with a CalDAV calendar and a CardDAV address book, each with
+/// two items named "Before", and its server's address.
+fn dav() -> (tempfile::TempDir, Store, SharedDav, String) {
+    let state = SharedDav::default();
+    for id in ["edited", "deleted"] {
+        let event = format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Example//EN\r\nBEGIN:VEVENT\r\nUID:{id}\r\nDTSTAMP:20270101T000000Z\r\nDTSTART:20270301T090000Z\r\nDTEND:20270301T100000Z\r\nSUMMARY:Before\r\nX-SERVER:kept\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n");
+        let card = format!("BEGIN:VCARD\r\nVERSION:3.0\r\nUID:{id}\r\nFN:Before\r\nEMAIL:ann@example.test\r\nX-SERVER:kept\r\nEND:VCARD\r\n");
+        let files = &mut state.lock().unwrap().files;
+        files.insert(format!("/home/one/{id}.ics"), (1, event));
+        files.insert(format!("/book/{id}.vcf"), (1, card));
+    }
+    let server = state.clone();
+    let (url, _) = crate::provider::fixtures::http_with_headers(move |r| {
+        let mut dav = server.lock().unwrap();
+        if dav.down {
+            return (0, vec![], String::new());
+        }
+        let tag = |version: u32| format!("\"v{version}\"");
+        let headers = r.headers.to_lowercase();
+        let current = dav.files.get(&r.path).cloned();
+        let matches = current
+            .as_ref()
+            .is_some_and(|(v, _)| headers.contains(&format!("if-match: {}", tag(*v))));
+        let fresh = current.is_none() && headers.contains("if-none-match: *");
+        match r.method.as_str() {
+            "PROPFIND" => (207, vec![], r#"<multistatus xmlns="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><response><href>/home/one/</href><propstat><prop><resourcetype><c:calendar/></resourcetype><displayname>One</displayname><current-user-privilege-set><privilege><write/></privilege></current-user-privilege-set></prop><status>HTTP/1.1 200 OK</status></propstat></response></multistatus>"#.into()),
+            "REPORT" => {
+                let (space, name) = if r.path.starts_with("/book/") {
+                    ("carddav", "address-data")
+                } else {
+                    ("caldav", "calendar-data")
+                };
+                let rows: String = dav
+                    .files
+                    .iter()
+                    .filter(|(path, _)| path.starts_with(r.path.as_str()))
+                    .map(|(path, (version, data))| format!("<response><href>{path}</href><propstat><prop><getetag>{}</getetag><c:{name}><![CDATA[{data}]]></c:{name}></prop><status>HTTP/1.1 200 OK</status></propstat></response>", tag(*version)))
+                    .collect();
+                (207, vec![], format!("<multistatus xmlns=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:{space}\">{rows}</multistatus>"))
+            }
+            "GET" => match current {
+                Some((version, data)) => (200, vec![("ETag".into(), tag(version))], data),
+                None => (404, vec![], String::new()),
+            },
+            "PUT" if matches || fresh => {
+                let version = current.map_or(1, |(v, _)| v + 1);
+                dav.files.insert(r.path.clone(), (version, r.body.clone()));
+                (204, vec![], String::new())
+            }
+            "DELETE" if matches => {
+                dav.files.remove(&r.path);
+                (204, vec![], String::new())
+            }
+            _ => (412, vec![], String::new()),
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path()).unwrap();
+    s.save_config(
+        "a",
+        &json!({"id":"a","provider":"imap","email":"me@example.test","folders":[],
+            "username":"u","password":"p","carddavUrl":format!("{url}/book/")}),
+    )
+    .unwrap();
+    s.save_dav_settings(
+        "a",
+        &json!({"url":format!("{url}/home/"),"user":"u","password":"p"}),
+    )
+    .unwrap();
+    (dir, s, state, url)
+}
+fn dav_round_trip(kind: OrganizerKind, place: &str, ending: &str, provider: &str) {
+    let name = kind.name();
+    let (dir, s, dav, url) = dav();
+    execute(&s, "a", json!({"op":"refresh-organizer","kind":name})).unwrap();
+    let id = |file: &str| format!("dav:{url}{place}{file}{ending}");
+    let path = format!("{place}edited{ending}");
+    assert_eq!(title_of(&s, name, &id("edited")).as_deref(), Some("Before"));
+    let form = |id: &str, title: &str| {
+        let mut form = form(name, id, title);
+        if kind == OrganizerKind::Calendar {
+            form["body"]["calendar"] = json!(format!("dav:{url}/home/one/"));
+        }
+        form
+    };
+    let down = |down: bool| dav.lock().unwrap().down = down;
+    let stored = |path: &str| dav.lock().unwrap().files.get(path).cloned();
+    // Another device's change.
+    let changed_there = |from: &str, to: &str| {
+        let mut dav = dav.lock().unwrap();
+        let (version, data) = dav.files.get_mut(&path).unwrap();
+        *version += 1;
+        *data = data.replace(from, to);
+    };
+
+    down(true);
+    for request in [
+        form("", "New"),
+        form(&id("edited"), "After"),
+        json!({"op":"remove-item","kind":name,"id":id("deleted")}),
+    ] {
+        let answer = execute(&s, "a", request).unwrap();
+        assert_eq!(answer["queued"], true, "{answer}");
+    }
+    drop(s);
+    let s = Store::open(dir.path()).unwrap();
+    let waits = queue(&s);
+    assert_eq!(waits.len(), 3);
+    assert!(waits.iter().all(|m| m.provider == provider));
+    assert_eq!(title_of(&s, name, &id("edited")).as_deref(), Some("After"));
+    assert_eq!(title_of(&s, name, &id("deleted")), None);
+    let new = waits
+        .iter()
+        .find(|m| m.operation == MutationKind::Create)
+        .unwrap();
+    assert_eq!(title_of(&s, name, &new.local_id).as_deref(), Some("New"));
+
+    down(false);
+    drain(&s, "a", &[kind]).unwrap();
+    assert!(queue(&s).is_empty(), "{:?}", queue(&s));
+    let made = format!("{place}{}{ending}", new.operation_id);
+    assert!(stored(&made).unwrap().1.contains("New"));
+    assert_eq!(
+        s.organizer_id("a", name, &new.local_id).unwrap(),
+        format!("dav:{url}{made}")
+    );
+    let edited = stored(&path).unwrap().1;
+    assert!(edited.contains("After") && edited.contains("X-SERVER:kept"));
+    assert!(stored(&format!("{place}deleted{ending}")).is_none());
+
+    // The item changes on both sides.
+    down(true);
+    let answer = execute(&s, "a", form(&id("edited"), "Mine")).unwrap();
+    assert_eq!(answer["queued"], true);
+    changed_there("After", "Theirs");
+    down(false);
+    drain(&s, "a", &[kind]).unwrap();
+    let kept = s.organizer_conflicts("a").unwrap().remove(0);
+    let shown = |v: Option<Value>| val(&v.unwrap(), &format!("/{}", titled(name)));
+    assert_eq!(
+        (shown(kept.local), shown(kept.server)),
+        ("Mine".into(), "Theirs".into())
+    );
+    assert!(stored(&path).unwrap().1.contains("Theirs"));
+    // Kept, but the server's changes once more before it is sent: it refuses the write.
+    let choose = |choice| {
+        s.resolve_organizer("a", &kept.operation_id, choice)
+            .unwrap()
+    };
+    choose(Resolution::Local);
+    changed_there("Theirs", "Later");
+    drain(&s, "a", &[kind]).unwrap();
+    let again = s.organizer_conflicts("a").unwrap().remove(0);
+    assert_eq!(shown(again.server), "Later");
+    assert!(stored(&path).unwrap().1.contains("Later"));
+    choose(Resolution::Local);
+    drain(&s, "a", &[kind]).unwrap();
+    assert!(queue(&s).is_empty(), "{:?}", queue(&s));
+    let edited = stored(&path).unwrap().1;
+    assert!(edited.contains("Mine") && edited.contains("X-SERVER:kept"));
+    assert_eq!(title_of(&s, name, &id("edited")).as_deref(), Some("Mine"));
+}
+
+#[test]
+fn caldav_offline_crud_and_412_conflict_round_trip() {
+    dav_round_trip(OrganizerKind::Calendar, "/home/one/", ".ics", "caldav");
+}
+
+#[test]
+fn carddav_offline_crud_and_412_conflict_round_trip() {
+    dav_round_trip(OrganizerKind::People, "/book/", ".vcf", "carddav");
 }
 
 #[test]

@@ -14169,6 +14169,13 @@ impl Store {
             self.commit(tx)
         })
     }
+    /// Queues a category change the way versions before this queue did.
+    #[cfg(test)]
+    pub fn queue_legacy_calendar(&self, account: &str, sequence: u64, job: &Value) {
+        let event = val(job, "/event");
+        self.db.put(key(&["cal-dirty", account, &event]), 1_u64.to_be_bytes()).unwrap();
+        self.db.put(key(&["cal-pending", account, &format!("{sequence:016x}")]), self.pack(job)).unwrap();
+    }
     fn skip_archive(msg: &Value, action: &Value) -> bool {
         action["archiveAll"] == true && action["inbox"].is_string() && msg["folder"] != action["inbox"]
     }

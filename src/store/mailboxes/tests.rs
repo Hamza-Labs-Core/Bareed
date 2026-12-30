@@ -155,3 +155,123 @@ fn account_deletion_removes_all_shared_mailbox_keys() {
     assert_eq!(s.all_keys_for_account("a"), 0);
     assert!(s.shared_mailboxes("a").unwrap().is_empty());
 }
+
+#[test]
+fn unmount_mailbox_purges_dirty_records_pending_ops_and_snoozed_mail() {
+    let (_dir, s) = database();
+    s.merge_remote(
+        "a",
+        "same",
+        &json!({"folder":"inbox","subject":"Mine"}),
+        &[],
+    )
+    .unwrap();
+    let (sales, help) = (
+        mounted(&s, "sales@example.test", "Sales"),
+        mounted(&s, "help@example.test", "Help"),
+    );
+    let of = |m: &SharedMailbox, raw: &str| qualify(&m.id, raw);
+    let id = |remote: &str| s.remote_id("a", remote).unwrap().unwrap();
+    let mut gone = vec![id(&of(&sales, "same"))];
+    for m in [&sales, &help] {
+        // One message moved here and one snoozed; the server knows neither yet.
+        let late = of(m, "late");
+        s.merge_remote("a", &late, &json!({"folder":of(m, "inbox")}), &[])
+            .unwrap();
+        s.mail_action(
+            "a",
+            &id(&of(m, "same")),
+            json!({"type":"move","value":of(m, "archive")}),
+        )
+        .unwrap();
+        s.mail_action(
+            "a",
+            &id(&late),
+            json!({"type":"snooze","inbox":of(m, "inbox"),"value":"@snoozed","at":4_000_000_000_i64}),
+        )
+        .unwrap();
+        s.enqueue_pending_action(
+            "a",
+            &json!({"op":"copy","id":id(&late),"body":{"value":"archive"}}),
+        )
+        .unwrap();
+        s.enqueue_pending_action(
+            "a",
+            &json!({"op":"mark-folder-read","body":{"folder":of(m, "inbox")}}),
+        )
+        .unwrap();
+        s.add_pending_policy_header("a", &late).unwrap();
+        for family in ["sync-scan", "sync-seen"] {
+            s.db.put(
+                key(&[family, "a", &of(m, "inbox")]),
+                s.pack(&json!({"folder":of(m, "inbox")})),
+            )
+            .unwrap();
+        }
+    }
+    gone.push(id(&of(&sales, "late")));
+    s.mail_action("a", &id("same"), json!({"type":"mark read"}))
+        .unwrap();
+    let both = ["inbox".to_owned(), of(&sales, "inbox"), of(&help, "inbox")];
+    s.save_favorite_folders("a", &both).unwrap();
+    s.save_folder_sort("a", &both).unwrap();
+    s.db.put(
+        key(&["backfill", "a"]),
+        s.pack(&json!({"done":["inbox", both[1], {"folder":of(&sales, "archive")}, {"folder":both[2]}]})),
+    )
+    .unwrap();
+
+    s.unmount_mailbox("a", &sales.id).unwrap();
+
+    for id in &gone {
+        assert!(s.record_if_present("a", "Mail", id).unwrap().is_none());
+        for family in ["pending-message", "dirty", "brief"] {
+            assert!(
+                s.rows(key(&[family, "a", id])).next().is_none(),
+                "{family} of a removed message"
+            );
+        }
+    }
+    // No key names the mailbox any more.
+    for family in ACCOUNT_FAMILIES {
+        for row in s.rows(key(&[family, "a"])) {
+            let k = row.unwrap().0;
+            let named = split_key(&k)
+                .iter()
+                .any(|part| String::from_utf8_lossy(part).contains(&sales.id));
+            assert!(!named, "{family}");
+        }
+    }
+    let kept = [both[0].clone(), both[2].clone()];
+    assert_eq!(s.favorite_folders("a").unwrap().unwrap(), kept);
+    assert_eq!(s.folder_sort("a").unwrap().unwrap(), kept);
+    assert_eq!(
+        s.conversation_backfill("a").unwrap().unwrap(),
+        json!(["inbox", {"folder":both[2]}])
+    );
+    // The user's own mail and the other mailbox keep theirs, changes included.
+    let waiting: BTreeSet<String> = s
+        .pending("a")
+        .unwrap()
+        .iter()
+        .map(|(_, job)| val(job, "/message"))
+        .collect();
+    let left = ["same".to_owned(), of(&help, "same"), of(&help, "late")].map(|r| id(&r));
+    assert_eq!(waiting, left.iter().cloned().collect());
+    let actions = s.list_queued_pending_actions("a").unwrap();
+    assert_eq!(actions.len(), 2);
+    assert!(!json!(actions).to_string().contains(&sales.id));
+    assert_eq!(
+        s.pending_policy_headers("a").unwrap(),
+        std::collections::HashSet::from([of(&help, "late")])
+    );
+    for id in left {
+        assert!(s.record_if_present("a", "Mail", &id).unwrap().is_some());
+    }
+    // Again, as after a crash half way: nothing more goes.
+    s.unmount_mailbox("a", &sales.id).unwrap();
+    assert_eq!(s.pending("a").unwrap().len(), waiting_len(&s));
+}
+fn waiting_len(s: &Store) -> usize {
+    s.rows(key(&["pending-message", "a"])).count()
+}

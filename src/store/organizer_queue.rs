@@ -126,6 +126,10 @@ impl OrganizerMutation {
             edited: false,
         }
     }
+    #[cfg(test)]
+    pub fn can_copy(&self) -> bool {
+        self.local.is_some()
+    }
     /// Starts from the record as it was before the change.
     pub fn based_on(mut self, record: &Value) -> Self {
         if !record.is_null() {
@@ -464,6 +468,10 @@ impl Store {
             "Saved a change to send later"
         );
         Ok(record.unwrap_or(Value::Null))
+    }
+    #[cfg(test)]
+    pub fn migrate_legacy_calendar_queue(&self, _account: &str) -> Result<()> {
+        Ok(())
     }
     /// Every queued change of a mailbox, the oldest first.
     pub fn organizer_queue(&self, account: &str) -> Result<Vec<OrganizerMutation>> {

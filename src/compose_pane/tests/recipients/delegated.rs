@@ -230,3 +230,91 @@ fn delegated_compose_high_contrast_and_rtl_accessibility() {
             .contains("a1@example.test"));
     }
 }
+
+#[test]
+fn a_draft_that_lost_its_shared_sender_is_not_sent_from_the_users_address() {
+    let _l = lock_ui_test();
+    slint::platform::set_platform(Box::new(Headless)).ok();
+    let ui = Desktop::new().unwrap();
+    let (_host, jobs, _) = install_controlled_host(&ui);
+    for lost in [
+        json!({"senderKind":"delegated"}),
+        json!({"senderKind":"delegated","delegatedSender":null}),
+        json!({"delegatedSender":null}),
+    ] {
+        let mut first = init(false);
+        first.draft_base = lost.clone();
+        let id = open_draft(first, None);
+        submit_send_action(id, PendingSend::SendNow, None);
+        assert!(jobs.borrow().iter().all(|j| j.2["op"] != "send"), "{lost}");
+        let (_, index, _) = with_session(id, |s| s.identities()).unwrap();
+        assert_eq!(index, -1, "{lost}: no address is shown as chosen");
+        // The user's own address is theirs to choose, and then it is sent.
+        handle_field_edited(id, "delegate", "");
+        let (job, _) = with_session(id, |s| s.build_job("send", false, None)).unwrap();
+        for field in ["senderKind", "delegatedSender"] {
+            assert!(job["body"].get(field).is_none(), "{lost} {field}");
+        }
+    }
+}
+
+#[test]
+fn identity_popup_scrolls_beyond_six_items_and_reports_accessible_index() {
+    let _l = lock_ui_test();
+    let mut nine = init(false);
+    nine.accounts[0].shared = (1..=8)
+        .map(|n| SharedMailbox {
+            id: format!("m{n}"),
+            address: format!("box{n}@example.test"),
+            name: format!("Box {n}"),
+            ..Default::default()
+        })
+        .collect();
+    let d = window(nine, false, false);
+    part(&d, "from-chip").invoke_accessible_default_action();
+    d.tick();
+    let rows = || -> Vec<ElementHandle> {
+        ElementHandle::find_by_element_id(&d.win, "ComposeIdentityBar::identity-row").collect()
+    };
+    assert_eq!(rows().len(), 9);
+    // Where the first row is while the list is at its top.
+    d.key(Key::Home);
+    d.tick();
+    let top = rows()[0].absolute_position().y;
+    let seen = |at: usize| {
+        let y = rows()[at].absolute_position().y;
+        y >= top - 0.5 && y + 52. <= top + 6. * 52. + 0.5
+    };
+    assert!(seen(5) && !seen(6), "six rows show at once");
+    let named = |at: usize| {
+        let keys = part(&d, "list-keys");
+        assert_eq!(keys.accessible_item_index(), Some(at));
+        assert_eq!(keys.accessible_item_count(), Some(9));
+        assert_eq!(
+            keys.accessible_label(),
+            rows()[at].accessible_label(),
+            "{at}"
+        );
+        assert!(seen(at), "row {at} is in view");
+    };
+    named(0);
+    for at in 1..9 {
+        d.key(Key::DownArrow);
+        d.tick();
+        named(at);
+    }
+    // The list does not wrap, and End and Home go to its ends.
+    d.key(Key::DownArrow);
+    d.tick();
+    named(8);
+    d.key(Key::Home);
+    d.tick();
+    named(0);
+    d.key(Key::End);
+    d.tick();
+    named(8);
+    d.key(Key::UpArrow);
+    d.key(Key::Return);
+    d.tick();
+    assert_eq!(sender(d.id)["mount"], "m8");
+}

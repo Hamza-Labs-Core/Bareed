@@ -1,6 +1,7 @@
 //! Provider behaviour against loopback fixtures: real sockets, real TLS.
 mod delegated;
 mod folders;
+mod offline;
 mod server_rules;
 mod shared_mailboxes;
 mod visual;

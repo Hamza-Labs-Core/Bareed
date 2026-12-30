@@ -1,0 +1,138 @@
+//! What the queue of offline changes asks of Microsoft: finding what a lost
+//! create made, and refusing to write over a version nobody has seen.
+use super::shared_mailboxes::{missing, mounted, server};
+use super::*;
+
+const OPERATION: &str = "0b9f3c52-6c0e-4f0a-9d6e-1d5b7a3c2e10";
+const TASKS: &str = "/me/todo/lists/L/tasks";
+
+fn ask(url: &str, more: Value) -> Value {
+    let mut request = json!({"op":"organizer","config":mounted(url)});
+    for (field, value) in more.as_object().unwrap() {
+        request[field.as_str()] = value.clone();
+    }
+    let (events, result) = run_with(request, &[]);
+    result.unwrap();
+    events.last().unwrap().clone()
+}
+fn probe(url: &str, title: &str) -> Value {
+    ask(
+        url,
+        json!({"kind":"tasks","id":"","listId":"L","operation":OPERATION,"probe":true,"body":{"title":title}}),
+    )
+}
+fn marked(id: &str, title: &str, operation: &str) -> Value {
+    json!({"id":id,"title":title,"extensions":[{"id":"microsoft.graph.openTypeExtension.dev.hamzalabs.bareed.operation",
+        "extensionName":"dev.hamzalabs.bareed.operation","operationId":operation}]})
+}
+
+#[test]
+fn task_create_stamps_open_extension_and_probe_ignores_unrelated_same_title_task() {
+    let tasks = Arc::new(Mutex::new(vec![
+        json!({"id":"plain","title":"Pay rent"}),
+        marked(
+            "another",
+            "Pay rent",
+            "6d4d5a0e-8f5c-4b6e-8a53-3f1f6a0c9b77",
+        ),
+    ]));
+    let there = tasks.clone();
+    let (url, log) = server(move |method, path, _, body, _| match (method, path) {
+        ("POST", TASKS) => {
+            let mut made = body.clone();
+            made["id"] = json!("made");
+            (201, made)
+        }
+        ("GET", TASKS) => (200, json!({"value":*there.lock().unwrap()})),
+        _ => missing(),
+    });
+    let saved = ask(
+        &url,
+        json!({"kind":"tasks","id":"","listId":"L","operation":OPERATION,"body":{"title":"Pay rent"}}),
+    );
+    assert_eq!(saved["id"], "made");
+    assert!(saved["extensions"].is_null(), "it is not the user's to see");
+    let sent: Value = serde_json::from_str(&log.lock().unwrap()[0].body).unwrap();
+    let mark = &sent["extensions"][0];
+    assert_eq!(mark["extensionName"], "dev.hamzalabs.bareed.operation");
+    assert_eq!(mark["operationId"], OPERATION);
+    // The same title is no reason to take another's task for it.
+    let found = probe(&url, "Pay rent");
+    assert!(
+        found["item"].is_null() && found["ambiguous"] != true,
+        "{found}"
+    );
+    // Its own mark is, whatever it is called by now.
+    tasks
+        .lock()
+        .unwrap()
+        .push(marked("made", "Draft", OPERATION));
+    let found = probe(&url, "Final");
+    assert_eq!(found["item"]["id"], "made");
+    assert_eq!(found["item"]["listId"], "L");
+    assert!(found["item"]["extensions"].is_null());
+    // Two with the mark can't be told apart, so none is named.
+    tasks
+        .lock()
+        .unwrap()
+        .push(marked("copy", "Draft", OPERATION));
+    let found = probe(&url, "Final");
+    assert_eq!(found["ambiguous"], true);
+    assert!(found["item"].is_null());
+}
+
+#[test]
+fn missing_revision_detects_null_to_value_remote_edit_and_blocks_blind_delete() {
+    let now = Arc::new(Mutex::new(Value::Null));
+    let there = now.clone();
+    let (url, log) = server(move |method, path, _, _, _| match (method, path) {
+        ("GET", "/me/contacts/c") => (200, there.lock().unwrap().clone()),
+        ("PATCH", "/me/contacts/c") => (
+            200,
+            json!({"id":"c","changeKey":"k9","displayName":"Ann","personalNotes":"Mine"}),
+        ),
+        ("DELETE", "/me/contacts/c") => (204, Value::Null),
+        _ => missing(),
+    });
+    // Neither side names a version.
+    let base = json!({"id":"c","displayName":"Ann","emailAddresses":[]});
+    let write = |base: &Value, remove: bool| {
+        let body = json!({"personalNotes":"Mine"});
+        ask(
+            &url,
+            json!({"kind":"people","id":"c","conditional":true,"etag":null,"base":base,"remove":remove,"body":body}),
+        )
+    };
+    let writes = || {
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.method != "GET")
+            .count()
+    };
+    for (field, theirs) in [
+        ("personalNotes", json!("Theirs")),
+        ("birthday", json!("1990-05-17T00:00:00Z")),
+        ("mobilePhone", json!("555-0100")),
+    ] {
+        let mut changed = base.clone();
+        changed[field] = theirs;
+        *now.lock().unwrap() = changed;
+        assert_eq!(write(&base, true)["conflict"], 412, "{field}");
+        if field == "personalNotes" {
+            assert_eq!(write(&base, false)["conflict"], 412);
+        }
+    }
+    // Nor is anything written when what it started from is not known.
+    *now.lock().unwrap() = base.clone();
+    for remove in [false, true] {
+        assert_eq!(write(&Value::Null, remove)["conflict"], 412);
+    }
+    assert_eq!(writes(), 0, "nothing was written over");
+    // Empty in another way is no change.
+    *now.lock().unwrap() =
+        json!({"id":"c","displayName":"Ann","personalNotes":"","birthday":null,"homeAddress":{}});
+    assert_eq!(write(&base, false)["personalNotes"], "Mine");
+    assert_eq!(write(&base, true)["ok"], true);
+    assert_eq!(writes(), 2);
+}

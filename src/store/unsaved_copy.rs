@@ -410,6 +410,27 @@ mod tests {
     }
 
     #[test]
+    fn a_draft_for_a_shared_mailbox_stays_in_its_account() {
+        let (_dir, store) = own_store();
+        store.save_config("target", &json!({"provider":"sample","email":"other@example.test"})).unwrap();
+        let sender = json!({"owner":"sales@example.test","name":"Sales","mode":"as"});
+        for lost in [
+            json!({"delegatedSender":sender}),
+            json!({"delegatedSender":null}),
+            json!({"senderKind":"delegated"}),
+        ] {
+            let mut draft = lost.clone();
+            draft["subject"] = json!("Example");
+            let saved = store.store_item(B, "drafts", draft, false).unwrap();
+            let id = val(&saved, "/id");
+            let revision = saved["revision"].as_u64().unwrap();
+            assert!(store.move_local_draft(B, "target", &id, revision).is_err(), "{lost}");
+            assert_eq!(store.record(B, "drafts", &id).unwrap(), saved);
+            assert!(store.record("target", "drafts", &id).is_err());
+        }
+    }
+
+    #[test]
     fn a_copy_goes_into_drafts_once() {
         let (_dir, store) = store();
         let old = saved(&store, "Old");

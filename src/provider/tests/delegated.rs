@@ -268,3 +268,97 @@ fn delegated_large_upload_cleanup_uses_original_mailbox() {
         .starts_with("/v1.0/users/help%40example.test/messages/left")));
     assert!(!log.iter().any(|r| r.path.contains("/me/messages/left")));
 }
+
+#[test]
+fn cross_mailbox_reply_preserves_in_reply_to_and_references_via_mime() {
+    use base64::engine::general_purpose::STANDARD as B64;
+    let (url, log) = accepts();
+    // Answered from the shared mailbox, but the message is in another; and
+    // from the user's own address, to a message in the shared one.
+    let mut theirs = draft("as");
+    theirs["replyRemote"] = json!("v1:shared:m2:source");
+    let mut own =
+        json!({"to":"ann@example.test","subject":"Offer","body":"Hello","bcc":"bcc@example.test"});
+    own["replyRemote"] = json!("v1:shared:m1:source");
+    for (mut d, path, from) in [
+        (
+            theirs,
+            "/v1.0/users/sales%40example.test/sendMail",
+            "sales@example.test",
+        ),
+        (own, "/v1.0/me/sendMail", "me@example.test"),
+    ] {
+        d["replyMethod"] = json!("reply");
+        d["inReplyTo"] = json!("<parent@example.test>");
+        d["references"] = json!("<root@example.test> <parent@example.test>");
+        send(&url, d).1.unwrap();
+        let log = log.lock().unwrap();
+        let sent = log.last().unwrap();
+        assert_eq!(sent.path, path);
+        assert!(sent
+            .headers
+            .to_lowercase()
+            .contains("content-type: text/plain"));
+        let raw = String::from_utf8(B64.decode(sent.body.trim()).unwrap()).unwrap();
+        let header = |name: &str| {
+            raw.replace("\r\n ", " ")
+                .replace("\r\n\t", " ")
+                .lines()
+                .find(|l| l.to_lowercase().starts_with(&format!("{name}:")))
+                .unwrap_or_else(|| panic!("no {name} in {raw}"))
+                .to_owned()
+        };
+        assert!(header("in-reply-to").contains("<parent@example.test>"));
+        let references = header("references");
+        assert!(references.contains("<root@example.test>"), "{references}");
+        assert!(references.contains("<parent@example.test>"), "{references}");
+        assert!(header("from").contains(from));
+        assert!(header("to").contains("ann@example.test"));
+        if from.starts_with("me@") {
+            assert!(header("bcc").contains("bcc@example.test"));
+        }
+    }
+    // In the mailbox it is sent from, Microsoft answers the message itself.
+    let mut d = draft("as");
+    d["replyRemote"] = json!("v1:shared:m1:source");
+    d["replyMethod"] = json!("reply");
+    d["inReplyTo"] = json!("<parent@example.test>");
+    send(&url, d).1.unwrap();
+    assert!(log
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .path
+        .ends_with("/messages/source/reply"));
+}
+
+#[test]
+fn null_or_stripped_delegated_sender_never_falls_back_to_personal() {
+    let (url, log) = accepts();
+    let plain = || json!({"to":"ann@example.test","subject":"Offer","body":"Hello"});
+    for lost in [
+        json!({"delegatedSender":null}),
+        json!({"senderKind":"delegated"}),
+        json!({"senderKind":"delegated","delegatedSender":null}),
+        json!({"senderKind":"other"}),
+        json!({"senderKind":null}),
+        json!({"senderKind":1}),
+    ] {
+        let mut d = plain();
+        for (field, value) in lost.as_object().unwrap() {
+            d[field.as_str()] = value.clone();
+        }
+        assert!(delivery::delegated(&d).is_err(), "{lost}");
+        assert!(send(&url, d).1.is_err(), "{lost}");
+    }
+    assert!(
+        log.lock().unwrap().is_empty(),
+        "nothing goes out, from anyone"
+    );
+    // One that is said to be the user's own still goes.
+    let mut d = plain();
+    d["senderKind"] = json!("personal");
+    send(&url, d).1.unwrap();
+    assert_eq!(log.lock().unwrap()[0].path, "/v1.0/me/sendMail");
+}
