@@ -12527,7 +12527,7 @@ impl Store {
                     } else {
                         val(&v, "/displayName")
                     },
-                    val(&v, "/emailAddresses/0/address"),
+                    crate::contacts::shown_address(&v),
                 ),
                 "tasks" => (val(&v, "/title"), val(&v, "/status")),
                 "calendar" => (val(&v, "/subject"), val(&v, "/start/dateTime")),
@@ -12541,7 +12541,7 @@ impl Store {
                 continue;
             }
             let (address, sender_name) = if kind == "people" {
-                (subtitle.clone(), title.clone())
+                (val(&v, "/emailAddresses/0/address"), title.clone())
             } else {
                 (String::new(), String::new())
             };

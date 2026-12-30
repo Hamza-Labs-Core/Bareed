@@ -76,7 +76,7 @@ pub struct Contact {
     pub addresses: Vec<Address>,
     pub department: String,
     pub job_title: String,
-    /// `YYYY-MM-DD`, or the text as written when it is not a whole date.
+    /// `YYYY-MM-DD`, `--MM-DD` without a year, or any other text as written.
     pub birthday: String,
     pub website: String,
     pub categories: Vec<String>,
@@ -95,9 +95,26 @@ fn day(text: &str) -> Option<NaiveDate> {
 pub(super) fn whole_date(text: &str) -> bool {
     day(text).is_some()
 }
-/// Reads the date of a birthday with or without dashes and a time.
+/// The month and day of a birthday without a year, `--05-17` or `--0517`.
+pub(super) fn yearless_date(text: &str) -> Option<(u32, u32)> {
+    let rest = text.strip_prefix("--")?;
+    let digits = match rest.as_bytes() {
+        [_, _, b'-', _, _] => rest.replacen('-', "", 1),
+        _ => rest.to_owned(),
+    };
+    if digits.len() != 4 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (month, day) = (digits[..2].parse().ok()?, digits[2..].parse().ok()?);
+    // Cards use the leap year 1604 for "no year".
+    NaiveDate::from_ymd_opt(1604, month, day).map(|_| (month, day))
+}
+/// Reads the date of a birthday with or without dashes, a year and a time.
 pub(super) fn birthday(text: &str) -> String {
     let text = text.trim();
+    if let Some((month, day)) = yearless_date(text) {
+        return format!("--{month:02}-{day:02}");
+    }
     let head = |n: usize| text.get(..n).unwrap_or_default();
     day(head(10))
         .or_else(|| {
@@ -126,7 +143,7 @@ impl Contact {
             ..Self::default()
         };
         if c.birthday.is_empty() {
-            c.birthday = get("birthdayText");
+            c.birthday = birthday(&get("birthdayText"));
         }
         for entry in list(&v["emailAddresses"]) {
             c.add_email(&string(&entry["address"]));
@@ -265,16 +282,19 @@ impl Contact {
         self.phones.sort_by_key(|p| rank(&PHONES, p.kind));
         self.addresses.sort_by_key(|a| rank(&PLACES, a.kind));
     }
-    pub(super) fn reachable(&self) -> bool {
+    /// Whether there is any way to reach this person.
+    pub fn reachable(&self) -> bool {
         !(self.email.is_empty() && self.phones.is_empty() && self.addresses.is_empty())
     }
 
     /// This card with the user's changes: whatever `want` has that differs
     /// from `seen`, the record they edited. A field the record never showed,
-    /// because an older version cached it, stays as the card has it.
+    /// because an older version cached it, stays as the card has it. One the
+    /// record showed but the card never got is written.
     pub(super) fn with_changes(&self, seen: &Self, want: &Self) -> Self {
-        fn one<T: Clone + PartialEq>(have: &T, seen: &T, want: &T) -> T {
-            let kept = if want == seen { have } else { want };
+        fn one<T: Clone + Default + PartialEq>(have: &T, seen: &T, want: &T) -> T {
+            let keep = want == seen && *have != T::default();
+            let kept = if keep { have } else { want };
             kept.clone()
         }
         fn many<T: Clone + PartialEq>(have: Vec<T>, seen: &[T], want: Vec<T>) -> Vec<T> {
@@ -286,7 +306,7 @@ impl Contact {
                 .filter(|x| want.contains(x) || !seen.contains(x))
                 .collect();
             for x in want {
-                if !seen.contains(&x) && !out.contains(&x) {
+                if !out.contains(&x) {
                     out.push(x);
                 }
             }
@@ -315,18 +335,19 @@ impl Contact {
         out
     }
 
-    /// Whether `stored` still has everything a person would miss from this
-    /// contact. Categories are Bareed's own labels and don't count.
+    /// Whether `stored` still has everything in this contact: each text,
+    /// email address and category, and each phone number and address as the
+    /// same kind. A server may space text, order lists, write the case of
+    /// categories and word the types of a line in its own way.
     pub fn kept_in(&self, stored: &Self) -> bool {
-        let same = |a: &str, b: &str| {
-            let words = |s: &str| {
-                strip_bidi_controls(s)
-                    .split_whitespace()
-                    .map(str::to_owned)
-                    .collect::<Vec<_>>()
-            };
-            words(a) == words(b)
+        let words = |s: &str| {
+            strip_bidi_controls(s)
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
         };
+        let same = |a: &str, b: &str| words(a) == words(b);
+        let label = |s: &str| words(s).join(" ").to_lowercase();
         // A server may space a number its own way.
         let dialled = |p: &Phone| {
             p.number
@@ -347,16 +368,20 @@ impl Contact {
             && self
                 .emails()
                 .all(|a| stored.emails().any(|b| a.eq_ignore_ascii_case(b)))
-            && self
-                .phones
-                .iter()
-                .all(|a| stored.phones.iter().any(|b| dialled(a) == dialled(b)))
-            && self.addresses.iter().all(|a| {
-                stored
-                    .addresses
-                    .iter()
-                    .any(|b| a.parts.iter().zip(&b.parts).all(|(a, b)| same(a, b)))
+            && self.phones.iter().all(|a| {
+                let mut phones = stored.phones.iter();
+                phones.any(|b| a.kind == b.kind && dialled(a) == dialled(b))
             })
+            && self.addresses.iter().all(|a| {
+                stored.addresses.iter().any(|b| {
+                    a.kind == b.kind && a.parts.iter().zip(&b.parts).all(|(a, b)| same(a, b))
+                })
+            })
+            && self
+                .categories
+                .iter()
+                .map(|c| label(c))
+                .all(|a| a.is_empty() || stored.categories.iter().any(|b| label(b) == a))
     }
 
     /// The contact as Microsoft can hold it: three email addresses, one mobile,

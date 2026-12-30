@@ -47,32 +47,55 @@ fn column(name: &str) -> Option<Column> {
         "first name" => Column::NamePart(0),
         "middle name" => Column::NamePart(1),
         "last name" => Column::NamePart(2),
-        "suffix" => Column::NamePart(3),
-        "email" | "e-mail address" | "e-mail - value" | "البريد الإلكتروني" => {
-            Column::Email
+        "suffix" | "name suffix" => Column::NamePart(3),
+        "email"
+        | "email address"
+        | "e-mail address"
+        | "e-mail - value"
+        | "email - value"
+        | "primary email"
+        | "secondary email"
+        | "البريد الإلكتروني" => Column::Email,
+        "company" | "organization" | "organization name" | "organization - name" | "الشركة" => {
+            Column::Company
         }
-        "company" | "organization" | "الشركة" => Column::Company,
-        "department" => Column::Department,
-        "job title" => Column::JobTitle,
+        "department" | "organization department" | "organization - department" => {
+            Column::Department
+        }
+        "job title" | "organization title" | "organization - title" => Column::JobTitle,
         "birthday" => Column::Birthday,
-        "web page" | "website" => Column::Website,
+        "web page" | "website" | "website - value" => Column::Website,
         "categories" => Column::Categories,
         "notes" => Column::Notes,
-        "primary phone" | "assistant's phone" | "callback" | "radio phone" => {
-            Column::Phone("other")
-        }
+        "work phone" => Column::Phone("work"),
+        "mobile number" => Column::Phone("mobile"),
+        "fax number" => Column::Phone("otherFax"),
+        "pager number" => Column::Phone("pager"),
+        "phone" | "phone - value" | "primary phone" | "assistant's phone" | "callback"
+        | "radio phone" => Column::Phone("other"),
         _ => {
             if let Some(kind) = PHONES.iter().find(|k| k.column.to_lowercase() == label) {
                 return Some(Column::Phone(kind.id));
             }
+            let label = match label.strip_prefix("work ") {
+                Some(rest) => format!("business {rest}"),
+                None => label,
+            };
             return PLACES.iter().find_map(|kind| {
                 let rest = label.strip_prefix(&format!("{} ", kind.column.to_lowercase()))?;
-                // "Business Street 2" is the second line of a street, and
-                // "Business Address 2 Street" the street of a second address.
+                // "Business Street 2" and "Home Address 2" are the second line
+                // of a street, and "Business Address 2 Street" the street of a
+                // second address.
                 let (rest, nth) = match rest.strip_prefix("address ") {
                     Some("po box") => ("street", 1),
                     Some(rest) => (rest, number),
+                    None if rest == "address" => ("street", 1),
                     None => (rest, 1),
+                };
+                let rest = match rest {
+                    "zipcode" | "zip" => "postal code",
+                    "country" => "country/region",
+                    _ => rest,
                 };
                 let part = PARTS.iter().position(|p| p.1.to_lowercase() == rest)?;
                 Some(Column::Place(kind.id, nth, part))
@@ -147,11 +170,12 @@ fn date(text: &str, day_first: bool) -> String {
 }
 
 pub fn csv(input: &str) -> Result<Vec<Contact>> {
-    let rows = rows(input)?;
+    let rows = rows(input.trim_start_matches('\u{feff}'))?;
     let columns: Vec<Option<Column>> = rows[0].iter().map(|name| column(name)).collect();
     let has = |test: fn(&Column) -> bool| columns.iter().flatten().any(test);
     let named = has(|c| *c == Column::Name);
-    if !(named || has(|c| matches!(c, Column::NamePart(_)))) || !has(|c| *c == Column::Email) {
+    let reachable = has(|c| matches!(c, Column::Email | Column::Phone(_) | Column::Place(_, _, _)));
+    if !(named || has(|c| matches!(c, Column::NamePart(_)))) || !reachable {
         return Err(invalid().into());
     }
     let day_first = rows.iter().skip(1).any(|row| {
@@ -176,11 +200,12 @@ pub fn csv(input: &str) -> Result<Vec<Contact>> {
             match *column {
                 Column::Name => c.name = text,
                 Column::NamePart(i) => name[i] = text.trim().to_owned(),
-                Column::Email => c.add_email(&text),
+                // Google puts several values of one kind in one column.
+                Column::Email => text.split(":::").for_each(|a| c.add_email(a)),
                 Column::Company => c.company = text,
                 Column::Department => c.department = text,
                 Column::JobTitle => c.job_title = text,
-                Column::Phone(kind) => c.add_phone(kind, &text),
+                Column::Phone(kind) => text.split(":::").for_each(|n| c.add_phone(kind, n)),
                 Column::Place(kind, number, part) => {
                     let at = (kind, number);
                     let i = places.iter().position(|p| p.0 == at).unwrap_or_else(|| {
@@ -194,20 +219,23 @@ pub fn csv(input: &str) -> Result<Vec<Contact>> {
                     slot.push_str(&text);
                 }
                 Column::Birthday => c.birthday = date(&text, day_first),
-                Column::Website => c.website = text.trim().to_owned(),
+                Column::Website if c.website.is_empty() => c.website = text.trim().to_owned(),
                 Column::Categories => {
-                    for name in text.split(';').map(str::trim).filter(|n| !n.is_empty()) {
-                        c.categories.push(name.to_owned());
+                    for name in text.split(';').map(str::trim) {
+                        if !name.is_empty() && !c.categories.iter().any(|n| n == name) {
+                            c.categories.push(name.to_owned());
+                        }
                     }
                 }
-                Column::Notes => c.notes = text,
+                // A second website has no other place.
+                Column::Website | Column::Notes => c.add_notes(vec![text]),
             }
         }
-        if !named {
+        if c.name.is_empty() {
             // Outlook has no single name column. A company needs no person.
             let filled: Vec<String> = name.into_iter().filter(|n| !n.is_empty()).collect();
             c.name = match filled.join(" ") {
-                name if !name.is_empty() => name,
+                name if !name.is_empty() || named => name,
                 _ if !c.company.is_empty() => c.company.clone(),
                 _ => c.email.clone(),
             };

@@ -1,15 +1,94 @@
 //! Writes a whole calendar as one iCalendar file, an event at a time, so its
 //! size never depends on memory. Everything the file leaves out is counted.
 use super::render_event;
-use crate::{store::val, Result};
+use crate::{bidi::strip_bidi_controls, store::val, Result};
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{
-    collections::{hash_map::DefaultHasher, HashSet},
-    hash::{Hash, Hasher},
-    io::Write,
-};
+use std::{collections::HashSet, io::Write};
+
+/// How many identifiers an export keeps in memory, about a megabyte.
+const MAX_MEMORY_UIDS: usize = 16_384;
+
+/// The identifiers already in the file, as digests with a key of this export.
+/// Past `limit` they move to a private temporary folder, so neither memory
+/// use nor the odds of a clash grow with the calendar.
+struct UidSet {
+    salt: [u8; 32],
+    limit: usize,
+    memory: HashSet<[u8; 32]>,
+    disk: Option<Spill>,
+}
+/// The database closes before its folder goes: fields drop in this order.
+struct Spill {
+    db: rocksdb::DB,
+    _folder: tempfile::TempDir,
+}
+impl Spill {
+    fn new() -> Result<Self> {
+        let folder = tempfile::tempdir()?;
+        crate::security::directory(folder.path())?;
+        let mut opts = rocksdb::Options::default();
+        opts.create_if_missing(true);
+        opts.set_write_buffer_size(1 << 20);
+        opts.set_max_open_files(32);
+        let db = rocksdb::DB::open(&opts, folder.path())?;
+        Ok(Self {
+            db,
+            _folder: folder,
+        })
+    }
+    fn put(&self, key: &[u8; 32]) -> Result<()> {
+        // Nothing reads the folder after a crash, so it needs no log.
+        let mut opts = rocksdb::WriteOptions::default();
+        opts.disable_wal(true);
+        Ok(self.db.put_opt(key, b"", &opts)?)
+    }
+}
+impl UidSet {
+    fn with_limit(limit: usize) -> Result<Self> {
+        let mut salt = [0; 32];
+        getrandom::fill(&mut salt).map_err(|_| "Secure randomness unavailable.")?;
+        Ok(Self {
+            salt,
+            limit,
+            memory: HashSet::new(),
+            disk: None,
+        })
+    }
+    fn key(&self, uid: &str) -> [u8; 32] {
+        let digest = Sha256::new().chain_update(self.salt).chain_update(uid);
+        digest.finalize().into()
+    }
+    fn contains(&self, uid: &str) -> Result<bool> {
+        let key = self.key(uid);
+        Ok(match &self.disk {
+            Some(disk) => disk.db.get_pinned(key)?.is_some(),
+            None => self.memory.contains(&key),
+        })
+    }
+    /// False when the identifier was already there.
+    fn insert(&mut self, uid: &str) -> Result<bool> {
+        if self.contains(uid)? {
+            return Ok(false);
+        }
+        let key = self.key(uid);
+        if self.disk.is_none() && self.memory.len() >= self.limit {
+            let disk = Spill::new()?;
+            for key in std::mem::take(&mut self.memory) {
+                disk.put(&key)?;
+            }
+            self.disk = Some(disk);
+        }
+        match &self.disk {
+            Some(disk) => disk.put(&key)?,
+            None => {
+                self.memory.insert(key);
+            }
+        }
+        Ok(true)
+    }
+}
 
 /// What an export wrote and what it had to leave out.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -29,37 +108,36 @@ impl Exported {
     }
 }
 
-/// The event as its `VEVENT` lines. Untrusted bidi controls are stripped from
-/// the text, and `seen` keeps every identifier in the file unique: calendar
-/// programs merge or refuse events that share one.
-fn component(event: &Value, seen: &mut HashSet<u64>, now: DateTime<Utc>) -> Option<String> {
-    let mut clean = event.clone();
-    if let Some(subject) = clean["subject"].as_str() {
-        clean["subject"] = json!(crate::bidi::strip_bidi_controls(subject));
-    }
-    if let Some(place) = clean
-        .pointer("/location/displayName")
-        .and_then(Value::as_str)
-    {
-        clean["location"]["displayName"] = json!(crate::bidi::strip_bidi_controls(place));
-    }
-    let mut fresh = |uid: &str| {
-        let mut hash = DefaultHasher::new();
-        uid.hash(&mut hash);
-        seen.insert(hash.finish())
-    };
-    let mut uid = val(event, "/iCalUId");
+/// The event as its `VEVENT` lines, without untrusted direction controls, or
+/// `None` if it has no usable time. `seen` keeps every identifier in the file
+/// unique: calendar programs merge or refuse events that share one. An event
+/// that is left out does not use up its identifier.
+fn component(event: &Value, seen: &mut UidSet, now: DateTime<Utc>) -> Result<Option<String>> {
+    let mut uid = strip_bidi_controls(&val(event, "/iCalUId"));
     uid.retain(|c| !c.is_control());
-    if uid.trim().is_empty() || !fresh(&uid) {
-        let id = Sha256::digest(val(event, "/id").as_bytes());
-        uid = format!("{id:x}@bareed.localhost");
-        fresh(&uid);
+    uid = uid.trim().to_owned();
+    if uid.is_empty() || seen.contains(&uid)? {
+        let base = format!("{:x}", Sha256::digest(val(event, "/id").as_bytes()));
+        uid = format!("{base}@bareed.localhost");
+        let mut n = 1usize;
+        while seen.contains(&uid)? {
+            uid = format!("{base}-{n}@bareed.localhost");
+            n += 1;
+        }
     }
-    clean["iCalUId"] = json!(uid);
-    let file = render_event(&clean, None, &[], event["isCancelled"] == true, now)?;
-    let start = file.find("BEGIN:VEVENT\r\n")?;
-    let end = file.rfind("END:VCALENDAR")?;
-    file.get(start..end).map(str::to_owned)
+    let mut named = event.clone();
+    named["iCalUId"] = json!(uid);
+    let file = render_event(&named, None, &[], event["isCancelled"] == true, now);
+    let text = file.as_deref().and_then(|file| {
+        let start = file.find("BEGIN:VEVENT\r\n")?;
+        let end = file.rfind("END:VCALENDAR")?;
+        // The finished text, as an HTML agenda can hide controls in entities.
+        file.get(start..end).map(strip_bidi_controls)
+    });
+    if text.is_some() {
+        seen.insert(&uid)?;
+    }
+    Ok(text)
 }
 
 /// Writes `events` to `out`. An event that could not be read comes as `None`
@@ -68,9 +146,15 @@ pub(crate) fn calendar_export(
     events: impl Iterator<Item = Result<Option<Value>>>,
     out: &mut impl Write,
 ) -> Result<Exported> {
+    write_events(events, out, UidSet::with_limit(MAX_MEMORY_UIDS)?)
+}
+fn write_events(
+    events: impl Iterator<Item = Result<Option<Value>>>,
+    out: &mut impl Write,
+    mut seen: UidSet,
+) -> Result<Exported> {
     let now = Utc::now();
     let mut done = Exported::default();
-    let mut seen = HashSet::new();
     let mut put = |text: &str| -> Result<usize> {
         out.write_all(text.as_bytes())?;
         Ok(text.len())
@@ -81,7 +165,7 @@ pub(crate) fn calendar_export(
             done.unreadable += 1;
             continue;
         };
-        let Some(text) = component(&event, &mut seen, now) else {
+        let Some(text) = component(&event, &mut seen, now)? else {
             done.unrendered += 1;
             continue;
         };
@@ -212,7 +296,7 @@ mod tests {
             assert!(seen.contains(&uid).unwrap() && !seen.insert(&uid).unwrap());
         }
         assert!(seen.memory.is_empty());
-        let folder = seen.disk.as_ref().unwrap().folder.path().to_owned();
+        let folder = seen.disk.as_ref().unwrap()._folder.path().to_owned();
         assert!(folder.is_dir());
         drop(seen);
         assert!(!folder.exists());

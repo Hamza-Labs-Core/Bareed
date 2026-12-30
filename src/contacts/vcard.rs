@@ -2,7 +2,7 @@
 //! whose fields changed: everything else a server or another program put in
 //! it, such as types, labels, photos and extensions, stays as written.
 use super::{
-    fields::{birthday, find, whole_date, Contact, PHONES, PLACES},
+    fields::{birthday, find, whole_date, yearless_date, Contact, PHONES, PLACES},
     invalid,
 };
 use crate::{bidi::strip_bidi_controls, Result};
@@ -20,6 +20,12 @@ const FIELDS: [&str; 10] = [
     "CATEGORIES",
     "NOTE",
 ];
+
+/// Holds a birthday that is no date in a version 3 card, which has no place
+/// for one. Written and replaced together with `BDAY`.
+const BIRTHDAY_TEXT: &str = "X-BAREED-BDAY-TEXT";
+/// Apple's parameter, which other programs read too: the year to leave out.
+const OMIT_YEAR: &str = "X-APPLE-OMIT-YEAR";
 
 fn unfold(input: &str) -> String {
     input
@@ -52,6 +58,42 @@ fn property(key: &str) -> String {
         .next()
         .unwrap_or_default()
         .to_ascii_uppercase()
+}
+/// The one of [`FIELDS`] a line belongs to, or the line's own name.
+fn field_of(key: &str) -> String {
+    let name = property(key);
+    if name == BIRTHDAY_TEXT {
+        "BDAY".into()
+    } else {
+        name
+    }
+}
+/// The date on a `BDAY` line, without a year the line says to leave out.
+fn birthday_on(key: &str, value: &str) -> String {
+    let date = birthday(&clean(value));
+    let omitted = pieces(key, ';').into_iter().skip(1).find_map(|parameter| {
+        let (name, year) = parameter.split_once('=')?;
+        name.eq_ignore_ascii_case(OMIT_YEAR)
+            .then(|| year.trim_matches('"'))
+    });
+    match omitted.and_then(|year| date.strip_prefix(year)) {
+        Some(rest) if whole_date(&date) && rest.len() == 6 => format!("-{rest}"),
+        _ => date,
+    }
+}
+/// A `BDAY` line both versions allow for this text. `key` is the name of the
+/// line, with its group and parameters.
+fn birthday_line(key: &str, text: &str, v4: bool) -> String {
+    match (whole_date(text), yearless_date(text), v4) {
+        (true, _, true) => format!("{key}:{}", text.replace('-', "")),
+        (true, _, false) => format!("{key}:{text}"),
+        (_, Some((month, day)), true) => format!("{key}:--{month:02}{day:02}"),
+        (_, Some((month, day)), false) => {
+            format!("{key};{OMIT_YEAR}=1604:1604-{month:02}-{day:02}")
+        }
+        (_, None, true) => format!("{key};VALUE=text:{text}"),
+        (_, None, false) => format!("{BIRTHDAY_TEXT}:{text}"),
+    }
 }
 /// The `TYPE` values, in capitals. Older cards leave out the `TYPE=`.
 fn types(key: &str) -> Vec<String> {
@@ -184,7 +226,8 @@ fn absorb(c: &mut Contact, key: &str, value: &str) {
                 [3, 4, 5, 6].map(|i: usize| std::mem::take(&mut place[i]));
             c.add_address(kind, [street, city, state, code, country]);
         }
-        "BDAY" => first(&mut c.birthday, birthday(&clean(value))),
+        "BDAY" => first(&mut c.birthday, birthday_on(key, value)),
+        BIRTHDAY_TEXT => first(&mut c.birthday, clean(value)),
         "URL" => first(&mut c.website, clean(value.trim())),
         "CATEGORIES" => {
             for name in parts(value, ',') {
@@ -203,21 +246,33 @@ fn absorb(c: &mut Contact, key: &str, value: &str) {
         _ => {}
     }
 }
+/// The contact on the lines of one card.
+fn contact(rows: &[(&str, &str)]) -> Contact {
+    let mut c = Contact::default();
+    // A real date counts before a birthday kept as text, wherever they are.
+    let (text, rest): (Vec<_>, Vec<_>) = rows
+        .iter()
+        .partition(|(key, _)| property(key) == BIRTHDAY_TEXT);
+    for (key, value) in rest.into_iter().chain(text) {
+        absorb(&mut c, key, value);
+    }
+    c.sort();
+    c
+}
 pub fn cards(input: &str) -> Result<Vec<Contact>> {
     let mut all = vec![];
-    let mut current: Option<Contact> = None;
-    for line in unfold(input).lines().filter(|l| !l.is_empty()) {
+    let mut current: Option<Vec<(&str, &str)>> = None;
+    let text = unfold(input);
+    for line in text.lines().filter(|l| !l.is_empty()) {
         let (key, v) = split(line).ok_or_else(invalid)?;
         match property(key).as_str() {
             "BEGIN" if v.eq_ignore_ascii_case("VCARD") && current.is_none() => {
-                current = Some(Contact::default())
+                current = Some(vec![])
             }
             "END" if v.eq_ignore_ascii_case("VCARD") => {
-                let mut card = current.take().ok_or_else(invalid)?;
-                card.sort();
-                all.push(card)
+                all.push(contact(&current.take().ok_or_else(invalid)?))
             }
-            _ => absorb(current.as_mut().ok_or_else(invalid)?, key, v),
+            _ => current.as_mut().ok_or_else(invalid)?.push((key, v)),
         }
     }
     if current.is_some() || all.is_empty() {
@@ -280,7 +335,7 @@ fn new_key(field: &str, kind: &str) -> String {
 fn rewrite(field: &str, c: &Contact, old: &[(&str, &str)], v4: bool) -> Vec<String> {
     let mut spare: Vec<(&str, &str, Option<(&'static str, String)>)> = old
         .iter()
-        .filter(|(key, _)| property(key) == field)
+        .filter(|(key, _)| field_of(key) == field)
         .map(|&(key, value)| {
             let mut alone = Contact::default();
             absorb(&mut alone, key, value);
@@ -302,18 +357,18 @@ fn rewrite(field: &str, c: &Contact, old: &[(&str, &str)], v4: bool) -> Vec<Stri
         }
         // These parameters describe the old value itself.
         let plain = |key: &str| {
-            let key = key.to_ascii_uppercase();
-            !["VALUE=", "LABEL=", "ENCODING="]
-                .iter()
-                .any(|p| key.contains(*p))
+            let upper = key.to_ascii_uppercase();
+            property(key) == field
+                && !["VALUE=", "LABEL=", "ENCODING=", OMIT_YEAR]
+                    .iter()
+                    .any(|p| upper.contains(*p))
         };
         let same = spare
             .iter()
             .position(|(key, _, had)| had.as_ref().is_some_and(|h| h.0 == *kind) && plain(*key));
         let key = same.map_or_else(|| new_key(field, kind), |i| spare.remove(i).0.to_owned());
-        // Version 4 writes dates without dashes.
-        *line = Some(if field == "BDAY" && v4 && whole_date(text) {
-            format!("{key}:{}", text.replace('-', ""))
+        *line = Some(if field == "BDAY" {
+            birthday_line(&key, text, v4)
         } else {
             format!("{key}:{text}")
         });
@@ -331,11 +386,7 @@ pub fn card(c: &Contact, old: &str) -> String {
     let v4 = rows
         .iter()
         .any(|(key, value)| property(key) == "VERSION" && value.trim() == "4.0");
-    let mut had = Contact::default();
-    for (key, value) in &rows {
-        absorb(&mut had, key, value);
-    }
-    had.sort();
+    let had = contact(&rows);
     let mut lines = vec!["BEGIN:VCARD".to_owned()];
     if rows.is_empty() {
         lines.extend([
@@ -346,7 +397,7 @@ pub fn card(c: &Contact, old: &str) -> String {
     }
     let mut done: Vec<&str> = vec![];
     for (key, value) in &rows {
-        let name = property(key);
+        let name = field_of(key);
         let field = FIELDS.into_iter().find(|f| *f == name);
         match field {
             Some(field) if values(&had, field) != values(c, field) => {

@@ -5,9 +5,11 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 
 mod fields;
+mod records;
 mod table;
 mod vcard;
 pub use fields::{Contact, KEPT};
+pub use records::{hydrated, merge_records, shown_address};
 use table::csv;
 pub use vcard::{card, cards};
 
@@ -89,7 +91,7 @@ pub fn show_directory(s: &Store, account: &str, q: &str) -> Result<Value> {
 }
 
 fn invalid() -> &'static str {
-    i18n::tr("Check the contact file. Each contact needs a name and an email address.")
+    i18n::tr("Check the contact file. Each contact needs a name and an email address, phone number, or address.")
 }
 fn usable(address: &str) -> bool {
     crate::compose_recipients::is_valid_recipient_entry(address)

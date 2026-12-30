@@ -9802,6 +9802,15 @@ msgstr "لا توجد رسائل حديثة"
 msgid "Address copied"
 msgstr "تم نسخ العنوان"
 
+msgid "This contact has no email address."
+msgstr "لا يوجد عنوان بريد إلكتروني لجهة الاتصال هذه."
+
+msgid "Enter an email address, phone number, or address."
+msgstr "أدخل بريدًا إلكترونيًا أو رقم هاتف أو عنوانًا."
+
+msgid "The merged contact was saved, but the duplicate could not be removed safely. Refresh and review duplicates again."
+msgstr "حُفظت جهة الاتصال المدمجة، لكن تعذّرت إزالة النسخة المكررة بأمان. حدّث جهات الاتصال وراجع التكرارات مجددًا."
+
 msgid "No possible duplicates"
 msgstr "لم يتم العثور على تكرارات محتملة"
 
@@ -9946,8 +9955,8 @@ msgstr "نتائج الدليل المطابقة (للقراءة فقط): {}"
 msgid "Organization directory (read-only)"
 msgstr "دليل المؤسسة (للقراءة فقط)"
 
-msgid "Check the contact file. Each contact needs a name and an email address."
-msgstr "تحقق من ملف جهات الاتصال. تحتاج كل جهة اتصال إلى اسم وعنوان بريد إلكتروني."
+msgid "Check the contact file. Each contact needs a name and an email address, phone number, or address."
+msgstr "تحقق من ملف جهات الاتصال. تحتاج كل جهة اتصال إلى اسم وإلى بريد إلكتروني أو رقم هاتف أو عنوان."
 
 msgid "Contact transfer cancelled."
 msgstr "أُلغي نقل جهات الاتصال."

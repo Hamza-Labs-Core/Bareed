@@ -31,11 +31,13 @@ fn single(raw: &str) -> Result<Contact> {
 }
 fn tag_of<T>(resp: &ureq::http::Response<T>) -> Option<String> {
     let tag = resp.headers().get("etag")?;
-    tag.to_str().ok().map(str::to_owned)
+    tag.to_str().ok().map(|t| t.trim().to_owned())
 }
-/// `If-Match` needs a strong tag: a weak one never matches.
+/// `If-Match` needs a strong tag: a weak one never matches (RFC 9110 13.1.1).
 fn strong(tag: &str) -> bool {
-    tag.len() > 1 && tag.starts_with('"') && tag.ends_with('"')
+    tag.strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .is_some_and(|inner| !inner.chars().any(|c| c == '"' || c.is_ascii_control()))
 }
 fn parse(book: &url::Url, xml: &str) -> Result<Vec<Value>> {
     let doc = roxmltree::Document::parse(xml).map_err(|_| failure())?;
@@ -156,9 +158,12 @@ pub(super) fn run(io: &mut Io, config: &Value, env: &Env, data: &Value) -> Resul
         Ok(Some((raw, tag)))
     };
     let old = val(data, "/davCard");
-    let mut tag = Some(val(data, "/davEtag")).filter(|t| strong(t));
+    let mut tag = Some(val(data, "/davEtag").trim().to_owned()).filter(|t| strong(t));
     if remove {
         let merged = data["merged"] == true;
+        // This process has no log. The job names the reason in its own.
+        let mut refuse =
+            |reason: &str, status: u16| io.emit(&json!({"refused":reason,"status":status}));
         if tag.is_none() {
             // Some servers don't name the version an edit made. A merged
             // duplicate can still go if it is the card the user saw.
@@ -168,25 +173,29 @@ pub(super) fn run(io: &mut Io, config: &Value, env: &Env, data: &Value) -> Resul
             let Some((now, current)) = read()? else {
                 return io.emit(&json!({"ok":true}));
             };
-            if single(&now)? != single(&old)? {
-                return Err(failure().into());
+            if old.is_empty() || single(&now)? != single(&old)? {
+                return refuse("changed", 200);
             }
+            // Without a version to name, a change made after this read would
+            // be deleted too.
+            let unnamed = if current.is_some() {
+                "weak_etag"
+            } else {
+                "missing_etag"
+            };
             tag = current.filter(|t| strong(t));
+            if tag.is_none() {
+                return refuse(unnamed, 200);
+            }
         }
-        let mut req = request("DELETE", &href);
-        if let Some(tag) = &tag {
-            req = req.header("If-Match", tag);
-        }
-        let resp = agent.run(req.body(())?)?;
-        let status = resp.status();
-        tracing::debug!(
-            event = "carddav.deleted",
-            status = status.as_u16(),
-            conditional = tag.is_some(),
-            merged
-        );
+        let tag = tag.ok_or_else(failure)?;
+        let req = request("DELETE", &href).header("If-Match", tag);
+        let status = agent.run(req.body(())?)?.status();
         let gone = merged && matches!(status.as_u16(), 404 | 410);
         if !status.is_success() && !gone {
+            if merged {
+                return refuse("rejected", status.as_u16());
+            }
             return Err(failure().into());
         }
         return io.emit(&json!({"ok":true}));

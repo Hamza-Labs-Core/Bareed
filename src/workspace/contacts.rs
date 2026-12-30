@@ -1,5 +1,6 @@
 use super::*;
 use crate::bidi::{safe_address, safe_identity, strip_bidi_controls};
+use crate::contacts::{hydrated, merge_records, shown_address, Contact};
 use crate::i18n::tr;
 
 const STAR: &str = "Bareed Favorite";
@@ -95,7 +96,12 @@ pub(super) fn fields(v: &Value) -> Vec<Field> {
 }
 
 pub(super) fn contact_value(f: &impl Fn(usize) -> String, old: &Value) -> Result<Value> {
-    let emails: Vec<_> = addresses(&f(1))?
+    let typed = if f(1).trim().is_empty() {
+        vec![]
+    } else {
+        addresses(&f(1))?
+    };
+    let emails: Vec<_> = typed
         .into_iter()
         .map(|a| {
             old["emailAddresses"]
@@ -140,6 +146,9 @@ pub(super) fn contact_value(f: &impl Fn(usize) -> String, old: &Value) -> Result
             v[key] = old[key].clone();
         }
     }
+    if !Contact::from_item(&v).reachable() {
+        return Err(tr("Enter an email address, phone number, or address.").into());
+    }
     Ok(v)
 }
 
@@ -174,92 +183,19 @@ pub(super) fn summary(v: &Value) -> String {
     lines.join("\n")
 }
 
-// Project only editable Graph properties. Local metadata and provider IDs
-// must never become fields in a Microsoft PATCH.
-fn merged(primary: &Value, other: &Value) -> Value {
-    let mut out = json!({});
-    for key in [
-        "displayName",
-        "companyName",
-        "department",
-        "jobTitle",
-        "mobilePhone",
-        "birthday",
-        "birthdayText",
-        "businessHomePage",
-        "personalNotes",
-        "homeAddress",
-        "businessAddress",
-        "otherAddress",
-    ] {
-        let mut value = primary[key].clone();
-        if value.is_null() || value == "" {
-            value = other[key].clone();
-        }
-        if !value.is_null() {
-            out[key] = value;
-        }
-    }
-    for key in [
-        "emailAddresses",
-        "businessPhones",
-        "homePhones",
-        "categories",
-        "morePhones",
-        "moreAddresses",
-    ] {
-        let mut values: Vec<Value> = vec![];
-        for v in [primary, other] {
-            for e in v[key].as_array().into_iter().flatten() {
-                if !values.iter().any(|a| {
-                    if key == "emailAddresses" {
-                        val(a, "/address").eq_ignore_ascii_case(&val(e, "/address"))
-                    } else {
-                        a == e
-                    }
-                }) {
-                    values.push(e.clone());
-                }
+/// The contacts to choose from, by name and address or number.
+pub(super) fn duplicate_labels(others: &[Value]) -> Vec<(String, String)> {
+    others
+        .iter()
+        .map(|o| {
+            let address = shown_address(o);
+            let mut label = safe_identity(&val(o, "/displayName"));
+            if !address.is_empty() {
+                label = format!("{label} · {}", safe_address(&address));
             }
-        }
-        // Microsoft has no such fields. Only cards that use them name them.
-        if !values.is_empty() || !crate::contacts::KEPT.contains(&key) {
-            out[key] = json!(values);
-        }
-    }
-    // Retain conflicting contact details in notes rather than discarding them.
-    let mut notes = vec![val(&out, "/personalNotes")];
-    // A contact has one birthday: a whole date wins over a partial one.
-    if !out["birthday"].is_null() {
-        if let Some(fields) = out.as_object_mut() {
-            fields.remove("birthdayText");
-        }
-        notes.extend(primary["birthdayText"].as_str().map(str::to_owned));
-    }
-    for key in [
-        "personalNotes",
-        "companyName",
-        "department",
-        "jobTitle",
-        "mobilePhone",
-        "birthday",
-        "birthdayText",
-        "businessHomePage",
-        "homeAddress",
-        "businessAddress",
-        "otherAddress",
-    ] {
-        if !other[key].is_null() && other[key] != "" && other[key] != out[key] {
-            notes.push(
-                other[key]
-                    .as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| other[key].to_string()),
-            );
-        }
-    }
-    out["personalNotes"] = json!(notes.join("\n").trim());
-    out
+            (val(o, "/id"), label)
+        })
+        .collect()
 }
 
 impl Workspace {
@@ -307,7 +243,7 @@ impl Workspace {
             }
         };
         v["chosenAddress"] = json!(address);
-        self.show_card(v, ui)
+        self.show_card(hydrated(&v), ui)
     }
 
     fn show_card(&mut self, v: Value, ui: &Desktop) -> Result<()> {
@@ -385,14 +321,19 @@ impl Workspace {
                     );
                 }
             }
-            "Contact card" => self.show_card(v, ui)?,
+            "Contact card" => self.show_card(hydrated(&v), ui)?,
             "Copy address" => {
-                ui.invoke_write_clipboard(val(&v, "/emailAddresses/0/address").into());
+                let address = val(&v, "/emailAddresses/0/address");
+                if address.is_empty() {
+                    return Err(tr("This contact has no email address.").into());
+                }
+                ui.invoke_write_clipboard(address.into());
                 ui.set_status(tr("Address copied").into());
             }
             "Toggle favorite" => {
-                let mut contact = merged(&v, &Value::Null);
-                contact["categories"] = categories(&v, !favorite(&v));
+                let whole = hydrated(&v);
+                let mut contact = merge_records(&whole, &Value::Null);
+                contact["categories"] = categories(&whole, !favorite(&whole));
                 return Ok(Some(
                     json!({"op":"item","kind":"people","body":{"id":v["id"],"contact":contact}}),
                 ));
@@ -403,19 +344,7 @@ impl Workspace {
                     ui.set_status(tr("No possible duplicates").into());
                     return Ok(None);
                 }
-                let pairs: Vec<_> = others
-                    .iter()
-                    .map(|o| {
-                        (
-                            val(o, "/id"),
-                            format!(
-                                "{} · {}",
-                                safe_identity(&val(o, "/displayName")),
-                                safe_address(&val(o, "/emailAddresses/0/address"))
-                            ),
-                        )
-                    })
-                    .collect();
+                let pairs = duplicate_labels(&others);
                 self.dialog(
                     ui,
                     "Review duplicates",
@@ -503,14 +432,17 @@ impl Workspace {
                     &account
                 };
                 let source = store.record(owner, "people", &first)?;
-                let result = merged(&v, &source);
+                // Show both in full, but keep them as stored: the merge only
+                // runs while neither has changed.
+                let whole = hydrated(&source);
+                let result = merge_records(&hydrated(&v), &whole);
                 self.dialog(ui, "Merge preview", vec![], None, &["Cancel", "Merge"]);
                 ui.set_form_height(630.);
                 ui.set_form_message(
                     format!(
                         "{}\n{}\n\n{}\n{}",
                         tr("Contact to remove"),
-                        summary(&source),
+                        summary(&whole),
                         tr("Merged contact"),
                         summary(&result)
                     )
@@ -520,18 +452,19 @@ impl Workspace {
             }
             "Merge preview" if action == "Merge" => {
                 let id = val(&v, "/primary/id");
-                let owner = if crate::store::local::own_id(&id).is_some() {
-                    crate::calendar::LOCAL
-                } else {
-                    &account
+                // The worker finds contacts of this computer by their own ids.
+                let (owner, own) = match crate::store::local::own_id(&id) {
+                    Some(own) => (crate::calendar::LOCAL, own),
+                    None => (account.as_str(), id.as_str()),
                 };
+                let primary = store.record(owner, "people", own)?;
                 if store.listed_record(&account, "people", &id)? != v["primary"]
                     || store.record(owner, "people", &val(&v, "/source/id"))? != v["source"]
                 {
                     return Err(tr("Contact changed. Review duplicates again.").into());
                 }
                 return Ok(Some(
-                    json!({"op":"item","kind":"people","body":{"id":id,"contact":v["result"],"mergeSource":v["source"]}}),
+                    json!({"op":"item","kind":"people","body":{"id":id,"contact":v["result"],"mergePrimary":primary,"mergeSource":v["source"]}}),
                 ));
             }
             "Contact card" => {

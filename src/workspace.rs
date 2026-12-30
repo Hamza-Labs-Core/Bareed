@@ -1603,11 +1603,8 @@ impl Workspace {
             }
             "People" => Some((
                 e.title.clone(),
-                if !e.address.is_empty() {
-                    e.address.clone()
-                } else {
-                    e.subtitle.clone()
-                },
+                // The subtitle may be a phone number.
+                e.address.clone(),
             )),
             _ => None,
         }
@@ -7218,7 +7215,7 @@ impl Workspace {
                     "people" => {
                         title = crate::bidi::safe_identity(&title);
                         sender = crate::bidi::safe_address(&sender);
-                        body = contacts::summary(&v);
+                        body = contacts::summary(&crate::contacts::hydrated(&v));
                     }
                     "tasks" => {
                         title = crate::bidi::strip_bidi_controls(&title);
@@ -9744,6 +9741,7 @@ impl Workspace {
             "New" | "Edit" => {
                 self.editing = if action == "Edit" { id } else { String::new() };
                 let v = if action == "Edit" { v } else { Value::Null };
+                let v = if self.kind() == "people" { crate::contacts::hydrated(&v) } else { v };
                 if self.kind() == "calendar" {
                     if v["seriesMasterId"].is_string() {
                         self.draft_base = v;

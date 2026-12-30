@@ -659,8 +659,8 @@ fn a_contact_without_email_is_saved_listed_and_never_suggested() {
         assert!(suggested.is_empty(), "{account}");
     }
     let fax = json!({"morePhones":[{"type":"workFax","number":"12"}],"mobilePhone":""});
-    assert_eq!(primary_phone(&fax), "12");
-    assert_eq!(primary_phone(&json!({})), "");
+    assert_eq!(shown_address(&fax), "12");
+    assert_eq!(shown_address(&json!({})), "");
 }
 
 #[test]
