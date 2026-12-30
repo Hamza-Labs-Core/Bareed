@@ -136,3 +136,57 @@ fn missing_revision_detects_null_to_value_remote_edit_and_blocks_blind_delete() 
     assert_eq!(write(&base, true)["ok"], true);
     assert_eq!(writes(), 2);
 }
+
+#[test]
+fn an_edit_never_sends_or_keeps_the_mark_of_a_create() {
+    let (url, log) = server(|method, path, _, _, _| {
+        let mut task = marked("t", "Before", OPERATION);
+        task["@odata.etag"] = json!("W/\"1\"");
+        match (method, path) {
+            ("GET" | "PATCH", "/me/todo/lists/L/tasks/t") => (200, task),
+            _ => missing(),
+        }
+    });
+    let mark = marked("t", "After", OPERATION)["extensions"].clone();
+    for conditional in [false, true] {
+        let saved = ask(
+            &url,
+            json!({"kind":"tasks","id":"t","listId":"L","operation":OPERATION,"conditional":conditional,
+                "etag":"W/\"1\"","body":{"id":"t","title":"After","extensions":mark}}),
+        );
+        assert_eq!(saved["id"], "t", "{saved}");
+        assert!(saved["extensions"].is_null(), "{saved}");
+    }
+    let log = log.lock().unwrap();
+    let edits: Vec<Value> = log
+        .iter()
+        .filter(|r| r.method == "PATCH")
+        .map(|r| serde_json::from_str(&r.body).unwrap())
+        .collect();
+    assert_eq!(edits, [json!({"title":"After"}), json!({"title":"After"})]);
+}
+
+#[test]
+fn carddav_failures_keep_their_cause_under_the_same_words() {
+    let failure = |status: u16| {
+        let (url, _) = http(move |_| (status, String::new()));
+        let (_, result) = run_with(
+            json!({"op":"organizer","kind":"people","id":"","operation":OPERATION,"body":{"displayName":"Ann"},
+                "config":{"provider":"imap","username":"u","password":"p","carddavUrl":format!("{url}/book/")}}),
+            &[],
+        );
+        let told = provider_error(result.unwrap_err().as_ref());
+        assert_eq!(
+            told["error"],
+            "CardDAV sync failed. Check the address book URL and refresh before editing."
+        );
+        told
+    };
+    // The connection drops: the change can wait for it.
+    let down = failure(0);
+    assert_eq!(down["unreachable"], true, "{down}");
+    // The server answers and refuses: waiting for a connection is no help.
+    let refused = failure(403);
+    assert_eq!(refused["unreachable"], false, "{refused}");
+    assert_eq!(refused["status"], 403);
+}

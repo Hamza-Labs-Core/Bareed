@@ -106,8 +106,10 @@ fn fkeys_skip_group_headers_and_restore_selection() {
     v.ui.on_select_folder(move |i| log.borrow_mut().push(i as usize));
     in_folders(&v);
     let folders = v.w.sidebar();
+    // The saved searches stand below the folders, and End goes to the last of them.
+    let searches = slint::Model::row_count(&v.ui.get_saved_searches());
     key(&v, Key::End);
-    for _ in 1..folders.len() {
+    for _ in 1..folders.len() + searches {
         key(&v, Key::UpArrow);
     }
     // Every folder once, from the last to the first: no key stops on a heading.

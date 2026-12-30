@@ -773,8 +773,22 @@ fn task_create_edited_title_before_reconciliation_still_matches_by_operation_id(
     let kept = s.record("a", "tasks", "made").unwrap();
     assert_eq!(kept["title"], "Final");
     assert!(kept["extensions"].is_null());
-    let posts = log.lock().unwrap();
-    assert_eq!(posts.iter().filter(|r| r.method == "POST").count(), 1);
+    let log = log.lock().unwrap();
+    let sent = |method: &str| -> Vec<Value> {
+        log.iter()
+            .filter(|r| r.method == method)
+            .map(|r| serde_json::from_str(&r.body).unwrap())
+            .collect()
+    };
+    let (posts, patches) = (sent("POST"), sent("PATCH"));
+    assert_eq!(posts.len(), 1);
+    assert!(!patches.is_empty());
+    // The create alone is marked: an edit never sends the mark again.
+    assert!(posts[0]["extensions"][0]["operationId"].is_string());
+    assert!(
+        patches.iter().all(|p| p.get("extensions").is_none()),
+        "{patches:?}"
+    );
 }
 
 #[test]

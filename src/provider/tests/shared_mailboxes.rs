@@ -288,12 +288,16 @@ fn shared_archive_delete_move_use_owner_roles() {
         ],
     );
     result.unwrap();
+    // It says it is ready, answers each job in turn, and says it is done.
+    assert_eq!(events.len(), 7, "{events:?}");
+    assert_eq!(events[0]["ready"], true);
+    assert_eq!(events[6]["ok"], true);
     assert!(
-        events[..3].iter().all(|e| e["error"].is_null()),
+        events[1..4].iter().all(|e| e["error"].is_null()),
         "{events:?}"
     );
     assert!(
-        events[3..5].iter().all(|e| e["error"].is_string()),
+        events[4..6].iter().all(|e| e["error"].is_string()),
         "{events:?}"
     );
     let log = log.lock().unwrap();

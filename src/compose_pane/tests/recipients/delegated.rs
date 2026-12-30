@@ -273,29 +273,31 @@ fn identity_popup_scrolls_beyond_six_items_and_reports_accessible_index() {
     let d = window(nine, false, false);
     part(&d, "from-chip").invoke_accessible_default_action();
     d.tick();
-    let rows = || -> Vec<ElementHandle> {
-        ElementHandle::find_by_element_id(&d.win, "ComposeIdentityBar::identity-row").collect()
+    // Rows scrolled out of the list are not found, so each is known by its number.
+    let row = |at: usize| {
+        ElementHandle::find_by_element_id(&d.win, "ComposeIdentityBar::identity-row")
+            .find(|r| r.accessible_item_index() == Some(at))
     };
-    assert_eq!(rows().len(), 9);
     // Where the first row is while the list is at its top.
     d.key(Key::Home);
     d.tick();
-    let top = rows()[0].absolute_position().y;
+    let top = row(0).unwrap().absolute_position().y;
     let seen = |at: usize| {
-        let y = rows()[at].absolute_position().y;
-        y >= top - 0.5 && y + 52. <= top + 6. * 52. + 0.5
+        row(at).is_some_and(|r| {
+            let y = r.absolute_position().y;
+            y >= top - 0.5 && y + 52. <= top + 6. * 52. + 0.5
+        })
     };
-    assert!(seen(5) && !seen(6), "six rows show at once");
+    assert!((0..6).all(seen), "six rows show at once");
+    assert!(!(6..9).any(seen), "the others are scrolled to");
     let named = |at: usize| {
         let keys = part(&d, "list-keys");
         assert_eq!(keys.accessible_item_index(), Some(at));
         assert_eq!(keys.accessible_item_count(), Some(9));
-        assert_eq!(
-            keys.accessible_label(),
-            rows()[at].accessible_label(),
-            "{at}"
-        );
         assert!(seen(at), "row {at} is in view");
+        let row = row(at).unwrap();
+        assert_eq!(row.accessible_item_count(), Some(9));
+        assert_eq!(keys.accessible_label(), row.accessible_label(), "{at}");
     };
     named(0);
     for at in 1..9 {
@@ -329,16 +331,15 @@ fn an_empty_identity_list_neither_opens_nor_breaks_the_popup() {
     d.key(Key::Escape);
     d.tick();
     // The last mailbox closes, with the keys on the last row.
-    let shown = d.win.get_view();
-    let mut empty = shown.clone();
-    empty.identities = slint::ModelRc::default();
-    empty.identity_index = -1;
-    d.win.set_view(empty);
+    let open = with_session(d.id, |s| s.accounts.clone()).unwrap();
+    let mut closed = open.clone();
+    closed[0].shared.clear();
+    crate::compose_pane::update_mailboxes(&closed);
     d.tick();
     let bar = ElementHandle::find_by_element_id(&d.win, "ComposeIdentityBar::from-chip").count();
     assert_eq!(bar, 0, "there is nothing to choose from");
     // Back again, the list opens at the sender that is chosen.
-    d.win.set_view(shown);
+    crate::compose_pane::update_mailboxes(&open);
     d.tick();
     part(&d, "from-chip").invoke_accessible_default_action();
     d.tick();

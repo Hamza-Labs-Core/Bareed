@@ -827,6 +827,41 @@ fn call_of(r: &crate::provider::fixtures::Request) -> Call {
 fn writes(log: &Log) -> Vec<(String, String, Value)> {
     log.lock().unwrap().iter().map(call_of).filter(|c| c.0 != "GET").map(|c| (c.0, c.1, c.3)).collect()
 }
+/// The creates sent to Microsoft, each without the hidden mark that names the
+/// change it was made by. The mark must be there, once, and hold a real ID.
+fn marked_creates(log: &Log, kind: &str) -> Vec<(String, String, Value)> {
+    let mut sent = writes(log);
+    for (method, _, body) in &mut sent {
+        assert_eq!(method, "POST", "only a create is marked");
+        let fields = body.as_object_mut().unwrap();
+        let operation = match kind {
+            "calendar" => fields.remove("transactionId").unwrap(),
+            "people" => {
+                let mut mark = fields.remove("singleValueExtendedProperties").unwrap();
+                let operation = mark[0]["value"].take();
+                assert_eq!(
+                    mark,
+                    json!([{"id":"String {4f2e8c1a-7b3d-4e92-9a15-6c8d3f2e1b04} Name BareedOperation","value":null}])
+                );
+                operation
+            }
+            _ => {
+                let mut mark = fields.remove("extensions").unwrap();
+                let operation = mark[0]["operationId"].take();
+                assert_eq!(
+                    mark,
+                    json!([{"@odata.type":"#microsoft.graph.openTypeExtension",
+                        "extensionName":"dev.hamzalabs.bareed.operation","operationId":null}])
+                );
+                operation
+            }
+        };
+        let id = uuid::Uuid::parse_str(operation.as_str().unwrap()).unwrap();
+        assert!(!id.is_nil());
+        assert_eq!(operation, id.to_string());
+    }
+    sent
+}
 fn outlook_account(s: &Store, url: &str) -> String {
     s.connect_account(json!({"provider":"outlook","clientId":"5182090e-0573-4349-9975-bb5106527f51","email":"me@outlook.com",
         "homeId":"u.t","folders":[],"oauth":{"accessToken":"live","refreshToken":"r1","expiresAt":chrono::Utc::now().timestamp() + 3600},
@@ -1235,7 +1270,7 @@ fn outlook_calendar_round_trips_local_times_all_day_and_recurring_occurrences() 
         "end":"2026-12-14T10:30:00+03:00","location":"Room 5"}}))
     .unwrap();
     assert_eq!(
-        writes(&log),
+        marked_creates(&log, "calendar"),
         [(
             "POST".to_owned(),
             "/v1.0/me/calendars/cal-1/events".to_owned(),
@@ -1383,7 +1418,8 @@ fn outlook_contacts_sync_pages_and_create_and_edit() {
 
     jobs::execute(&s, &id, json!({"op":"item","kind":"people","body":{"name":"Bob","email":"bob@example.test","company":"Fabrikam"}})).unwrap();
     let body = json!({"displayName":"Bob","emailAddresses":[{"address":"bob@example.test"}],"companyName":"Fabrikam"});
-    assert_eq!(writes(&log), [("POST".to_owned(), "/v1.0/me/contacts".to_owned(), body.clone())]);
+    assert_eq!(marked_creates(&log, "people"), [("POST".to_owned(), "/v1.0/me/contacts".to_owned(), body.clone())]);
+    // The mark comes back in the answer, and is not kept with the contact.
     let mut expected = body;
     expected["id"] = json!("c-new");
     assert_eq!(s.record(&id, "people", "c-new").unwrap(), expected);
@@ -1492,7 +1528,7 @@ fn outlook_tasks_sync_create_complete_and_edit_keep_the_due_date_right() {
     jobs::execute(&s, &id, json!({"op":"item","kind":"tasks","body":{"title":"File taxes","due":"2027-01-15"}})).unwrap();
     let due = json!({"dateTime":"2027-01-15T00:00:00","timeZone":"UTC"});
     assert_eq!(
-        writes(&log),
+        marked_creates(&log, "tasks"),
         [("POST".to_owned(), list.to_owned(), json!({"title":"File taxes","status":"notStarted","dueDateTime":due}))]
     );
     let task = s.record(&id, "tasks", "t-new").unwrap();
