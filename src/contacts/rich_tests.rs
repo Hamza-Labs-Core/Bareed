@@ -797,3 +797,228 @@ fn birthdays_of_other_programs_are_read() {
         assert_eq!(read(both), "1990-05-17");
     }
 }
+
+#[test]
+fn clearing_details_only_the_card_showed_removes_them_from_the_server() {
+    let card = RICH_A
+        .replace("EMAIL:nadia@", "EMAIL:Nadia@")
+        .replace("EMAIL:second@example.test", "EMAIL:Second@Example.test");
+    let f = Fixture::with(&card, RICH_B);
+    f.make_legacy(FIRST);
+    // Cached in another case than the card has.
+    let cached = json!([{"address":"nadia@example.test"},{"address":"second@example.test"}]);
+    f.change(FIRST, "emailAddresses", cached);
+
+    // As the form does: complete the record, then clear what the user cleared.
+    let mut contact = hydrated(&f.record(FIRST).unwrap());
+    assert_eq!(contact["emailAddresses"].as_array().unwrap().len(), 2);
+    assert_eq!(contact["jobTitle"], "Lead");
+    contact["emailAddresses"] = json!([contact["emailAddresses"][0]]);
+    for key in ["jobTitle", "mobilePhone", "personalNotes"] {
+        contact[key] = json!("");
+    }
+    f.send(json!({"id":f.id(FIRST),"contact":contact})).unwrap();
+    let book = f.book.lock().unwrap();
+    let stored = &book.cards[FIRST].1;
+    for gone in ["TITLE", "TEL", "NOTE"] {
+        assert!(!stored.contains(gone), "{gone} in {stored}");
+    }
+    assert!(!stored.to_lowercase().contains("second@"), "{stored}");
+    assert!(stored.to_lowercase().contains("email:nadia@example.test"));
+    assert!(stored.contains("CATEGORIES:Clients"), "{stored}");
+}
+
+#[test]
+fn a_favorite_only_the_card_knew_can_be_unmarked() {
+    let starred = "CATEGORIES:Clients,Bareed Favorite";
+    let f = Fixture::with(&RICH_A.replace("CATEGORIES:Clients", starred), RICH_B);
+    f.make_legacy(FIRST);
+    let mut contact = hydrated(&f.record(FIRST).unwrap());
+    assert_eq!(contact["categories"], json!(["Clients", "Bareed Favorite"]));
+    contact["categories"] = json!(["Clients"]);
+    f.send(json!({"id":f.id(FIRST),"contact":contact})).unwrap();
+    let book = f.book.lock().unwrap();
+    let stored = &book.cards[FIRST].1;
+    assert!(stored.contains("CATEGORIES:Clients\r\n"), "{stored}");
+    assert!(stored.contains("TITLE:Lead") && stored.contains("NOTE:First"));
+}
+
+#[test]
+fn details_saved_here_win_over_the_card_and_neither_is_lost() {
+    let f = Fixture::with(RICH_A, RICH_B);
+    f.make_legacy(FIRST);
+    f.change(FIRST, "jobTitle", json!("Director"));
+    f.change(FIRST, "personalNotes", json!("Local note"));
+    f.change(FIRST, "mobilePhone", json!("+966500000008"));
+    let whole = hydrated(&f.record(FIRST).unwrap());
+    assert_eq!(whole["jobTitle"], "Director");
+    assert_eq!(whole["mobilePhone"], "+966500000008");
+    assert_eq!(
+        whole["personalNotes"],
+        "Local note\nLead\n+966500000001\nFirst"
+    );
+
+    f.merge().unwrap();
+    f.refresh();
+    let saved = f.record(FIRST).unwrap();
+    assert_eq!(saved["jobTitle"], "Director");
+    assert_eq!(saved["mobilePhone"], "+966500000008");
+    let notes = saved["personalNotes"].as_str().unwrap();
+    for kept in ["Local note", "Lead", "First", "ملاحظة"] {
+        assert!(notes.contains(kept), "no {kept} in {notes}");
+    }
+}
+
+#[test]
+fn completing_a_contact_from_its_own_card_invents_nothing() {
+    let f = Fixture::with(&RICH_A.replace("NOTE:First\r\n", ""), RICH_B);
+    for path in [FIRST, SECOND] {
+        let synced = f.record(path).unwrap();
+        let whole = hydrated(&synced);
+        assert_eq!(Contact::from_item(&whole), Contact::from_item(&synced));
+        assert_eq!(whole["personalNotes"], synced["personalNotes"], "{path}");
+
+        // Older versions read every unit of `ORG` as the company, and their
+        // form stored an empty street for each address it did not know.
+        f.make_legacy(path);
+        for key in ["homeAddress", "businessAddress", "otherAddress"] {
+            f.change(path, key, json!({"street":""}));
+        }
+        if path == SECOND {
+            f.change(path, "companyName", json!("Oasis;Engineering"));
+        }
+        let whole = hydrated(&f.record(path).unwrap());
+        assert_eq!(Contact::from_item(&whole), Contact::from_item(&synced));
+    }
+    // A short edit that repeats such a company does not change the card's.
+    let body = json!({"id":f.id(SECOND),"name":"نادية","email":"nadia@example.test","company":"Oasis;Engineering"});
+    f.send(body).unwrap();
+    let book = f.book.lock().unwrap();
+    assert!(book.cards[SECOND].1.contains("ORG:Oasis;Engineering\r\n"));
+}
+
+#[test]
+fn a_duplicate_with_any_other_change_on_its_card_is_not_deleted() {
+    for (from, to) in [
+        ("UID:b", "UID:c"),
+        ("UID:b", "UID:b\r\nPHOTO;ENCODING=b;TYPE=PNG:iVBORw0KGgo="),
+        ("UID:b", "UID:b\r\nX-SERVER:new"),
+        ("TEL;TYPE=WORK,VOICE:", "TEL;TYPE=WORK;PREF=1:"),
+    ] {
+        let f = Fixture::new();
+        f.change(SECOND, "davEtag", Value::Null);
+        f.book.lock().unwrap().cards.get_mut(SECOND).unwrap().1 = CARD_B.replace(from, to);
+        let sub = crate::diagnostics::RedactedFileSubscriber::for_profile(f.tmp.path()).unwrap();
+        let failed = tracing::subscriber::with_default(sub, || f.merge()).unwrap_err();
+        assert_eq!(failed.to_string(), i18n::tr(RETAINED));
+        assert_eq!(f.methods(), ["PUT", "GET", "GET"], "{to}");
+        f.assert_kept(to);
+        let log = std::fs::read_to_string(f.tmp.path().join("logs").join("bareed.log")).unwrap();
+        assert!(log.contains("reason=\"changed\""), "{log}");
+    }
+}
+
+#[test]
+fn a_duplicate_its_server_only_wrote_out_differently_is_deleted() {
+    let folded = CARD_B.replace("ملاحظة سرية", "ملاحظة\r\n  سرية");
+    let moved = CARD_B
+        .replace("TITLE:Lead\r\n", "")
+        .replace("UID:b\r\n", "TITLE:Lead\r\nUID:b\r\n");
+    let stamped = CARD_B.replace("UID:b", "UID:b\r\nREV:20261230T120000Z");
+    for now in [CARD_B.replace("\r\n", "\n"), folded, moved, stamped] {
+        assert!(same_card(&now, CARD_B) && now != CARD_B);
+        let f = Fixture::new();
+        f.change(SECOND, "davEtag", Value::Null);
+        f.book.lock().unwrap().cards.get_mut(SECOND).unwrap().1 = now;
+        f.merge().unwrap();
+        assert_eq!(f.methods(), ["PUT", "GET", "GET", "DELETE"]);
+        let log = f.log.lock().unwrap();
+        let headers = log.last().unwrap().headers.to_lowercase();
+        assert!(headers.contains("if-match: \"b-1\""));
+    }
+}
+
+#[test]
+fn exports_hold_everything_on_the_cards_of_older_contacts() {
+    let f = Fixture::with(RICH_A, RICH_B);
+    let whole = saved(&f.store, "dav").unwrap();
+    assert_eq!(whole.len(), 2);
+    f.make_legacy(FIRST);
+    f.make_legacy(SECOND);
+    let rows = saved(&f.store, "dav").unwrap();
+    assert_eq!(rows, whole);
+    for vcf in [true, false] {
+        assert_eq!(parse(&export(&rows, vcf), vcf), whole, "vcf: {vcf}");
+    }
+}
+
+#[test]
+fn an_address_only_on_a_card_still_finds_the_duplicate() {
+    let first = RICH_A.replace("FN:نادية", "FN:Nadia");
+    let second = RICH_B
+        .replace("EMAIL:nadia@example.test\r\n", "")
+        .replace("EMAIL:work@", "EMAIL:second@");
+    let f = Fixture::with(&first, &second);
+    f.make_legacy(FIRST);
+    f.make_legacy(SECOND);
+    for (one, other) in [(FIRST, SECOND), (SECOND, FIRST)] {
+        let found = f
+            .store
+            .possible_duplicates("dav", &f.record(one).unwrap())
+            .unwrap();
+        // As stored, for the check that nothing changed since the preview.
+        assert_eq!(found, [f.record(other).unwrap()]);
+    }
+}
+
+#[test]
+fn a_birthday_with_more_than_a_date_stays_as_written() {
+    for (line, text) in [
+        (
+            "BDAY;VALUE=text:1990-05-17 approximately",
+            "1990-05-17 approximately",
+        ),
+        (
+            "BDAY;value=\"TEXT\";X-APPLE-OMIT-YEAR=1990:1990-05-17 or so",
+            "1990-05-17 or so",
+        ),
+        ("BDAY:1990-05-17 approximately", "1990-05-17 approximately"),
+        ("BDAY:19900517 or 19900518", "19900517 or 19900518"),
+        ("BDAY:1990-05-17?", "1990-05-17?"),
+        ("BDAY:1990-05-17Tapprox", "1990-05-17Tapprox"),
+        ("BDAY:1990-05-17T", "1990-05-17T"),
+        ("BDAY:1990-05-17T25:00", "1990-05-17T25:00"),
+        ("BDAY:1990-05-17T08:30Z then", "1990-05-17T08:30Z then"),
+        ("BDAY:١٩٩٠-٠٥-١٧", "١٩٩٠-٠٥-١٧"),
+        ("BDAY;VALUE=text:--0517", "--0517"),
+    ] {
+        for version in ["3.0", "4.0"] {
+            let empty = format!("BEGIN:VCARD\r\nVERSION:{version}\r\nFN:Nadia\r\nEND:VCARD\r\n");
+            let given = empty.replace("END:", &format!("{line}\r\nEND:"));
+            let contact = cards(&given).unwrap().remove(0);
+            assert_eq!(contact.birthday, text, "{line}");
+            assert_eq!(Contact::from_item(&contact.item()), contact);
+            let written = cards(&card(&contact, &empty)).unwrap().remove(0);
+            assert_eq!(written.birthday, text, "{line} in {version}");
+        }
+    }
+}
+
+#[test]
+fn a_birthday_with_a_time_is_its_date() {
+    for value in [
+        "1990-05-17",
+        "19900517",
+        " 1990-05-17 ",
+        "1990-05-17T00:00:00Z",
+        "1990-05-17t08",
+        "1990-05-17T08:30:00.000+03:00",
+        "1990-05-17T08:30:00,5-03",
+        "19900517T102000Z",
+        "19900517T1020-0500",
+    ] {
+        let text =
+            format!("BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Nadia\r\nBDAY:{value}\r\nEND:VCARD\r\n");
+        assert_eq!(cards(&text).unwrap()[0].birthday, "1990-05-17", "{value}");
+    }
+}

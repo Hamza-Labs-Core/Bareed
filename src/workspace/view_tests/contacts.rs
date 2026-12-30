@@ -260,6 +260,14 @@ fn a_contact_cached_by_an_older_version_shows_and_keeps_its_whole_card() {
     assert_eq!(contact["mobilePhone"], "+9665a");
     assert_eq!(contact["personalNotes"], "From the card");
 
+    let mut starred = raw.clone();
+    let card = LEGACY_CARD.replace("Clients", "Clients,Bareed Favorite");
+    starred["davCard"] = json!(card);
+    w.selected = starred;
+    let request = w.people_command("Toggle favorite", &ui).unwrap().unwrap();
+    assert_eq!(request["body"]["contact"]["categories"], json!(["Clients"]));
+    w.selected = raw.clone();
+
     w.people_command("Contact card", &ui).unwrap();
     assert!(ui.get_form_message().contains("+9665a"));
     w.submit("Edit", &ui).unwrap();

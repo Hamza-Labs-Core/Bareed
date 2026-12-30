@@ -252,7 +252,7 @@ mod tests {
 
     #[test]
     fn only_a_whole_strong_tag_can_guard_a_change() {
-        for tag in ["\"\"", "\"b-2\"", "\"W/x\"", "\"é 1\""] {
+        for tag in ["\"\"", "\"b-2\"", "\"W/x\"", "\"é1\"", "\"C=123@U=abc\""] {
             assert!(strong(tag), "{tag:?}");
         }
         for tag in [
@@ -264,6 +264,7 @@ mod tests {
             "\"b-2",
             "\"a\", \"b\"",
             "\"a\tb\"",
+            "\"é 1\"",
             "\"a\u{7f}\"",
             "*",
         ] {
