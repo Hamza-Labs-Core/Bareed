@@ -2,6 +2,7 @@ import { PickerAnchor, SearchableCombo, HeaderPicker, PickerOverlay } from "pick
 import { LineEdit, TextEdit, ListView, Palette, AboutSlint } from "std-widgets.slint";
 import { MeetingInfo, MeetingCard } from "meeting_card.slint";
 import { Colors, Modal, Dir, Label, Toolbar, Tips, Action, IconAction, ToolbarToggle, InfoLink, InfoBar, StatusChip, KeyChangeRow, RecipientChip, AutocompleteItem, Avatar, ChipRemoveButton, RecipientChipBar } from "widgets.slint";
+import { AccountItem, AccountBadge, AccountSwitcher } from "account_switcher.slint";
 import { FilterChip, SearchHint, FilterChipButton, FilterField, SearchHints, SavedSearchRow, MarkedLine } from "search_parts.slint";
 import { ScrollBar, ScrollMetrics, ScrollView } from "scroller.slint";
 import { PickBox } from "list_parts.slint";
@@ -15,6 +16,7 @@ import { ComposeTab, ComposeRun, ComposeDecor, ComposeRect, ComposePicture, Comp
 import { BareedCashmere } from "@maktab_kit/cashmere/bareed.slint";
 import { BareedTheme, BarGraphic, Icons, PlainTitleBar, MenuRow, DropMenu as RibbonMenu, StatusIcon, StatusButton, TipBubble } from "@maktab_kit/kit.slint";
 export { Colors, Dir, Tool, Toolbar, Tips, KeyChangeRow, RecipientChip, AutocompleteItem } from "widgets.slint";
+export { AccountItem } from "account_switcher.slint";
 export { FilterChip, SearchHint } from "search_parts.slint";
 export { Keys } from "keys.slint";
 export { DropDownLook, DropDownKeys } from "dropdown.slint";
@@ -1338,7 +1340,7 @@ export component Desktop inherits Window {
     property <bool> ribbon-menu-visible: flyout.length > 0 && form == ""
         && (mode == "Mail" || (mode == "Calendar" && menu-name == "Event actions") || (mode == "Rules" && (menu-name == "Rules filter" || menu-name == "Rules sort")));
     property <bool> category-menu-visible: cat-menu-open && form == "" && !cat-manage-open;
-    out property <bool> maximize-covered: restarting || key-tips || ribbon-menu-visible || category-menu-visible || mail-menu-open || file-menu-open || folder-menu-open;
+    out property <bool> maximize-covered: restarting || key-tips || ribbon-menu-visible || category-menu-visible || mail-menu-open || file-menu-open || folder-menu-open || switcher-open;
     no-frame: true; title: @tr("Bareed"); preferred-width: 1180px; preferred-height: 740px;
     min-width: 870px; min-height: 510px; icon: @image-url("../../website/logo.png"); background: Colors.paper;
     default-font-family: BareedTheme.font;
@@ -1360,6 +1362,43 @@ export component Desktop inherits Window {
     in property <int> combined-unread;
     in property <int> active-account;
     in property <int> default-sender: -1;
+    // The account switcher, under the account at the top of the folder pane.
+    in property <[AccountItem]> accounts-meta;
+    in-out property <bool> switcher-open;
+    in-out property <bool> switcher-add-view;
+    callback add-account-provider(string);
+    // How it was opened: "pointer", "folders" (Enter in the folder pane) or "shortcut".
+    callback switcher-opened(string);
+    property <string> switcher-source;
+    // The account's box in the window. Without the folder pane the list stands where it would be.
+    property <length> acct-start: 12px;
+    property <length> acct-end: root.width - 12px;
+    property <length> acct-bottom: root.home-bottom + 4px;
+    function open-switcher(source: string) {
+        if (!root.profile-loaded || root.other-modal || root.form != "" || root.switcher-open) { return; }
+        Tips.dismiss();
+        root.close-picker();
+        root.key-tips = false;
+        root.cancel-drag();
+        if (root.flyout.length > 0) { root.flyout = []; }
+        if (root.mail-menu.length > 0) { root.mail-menu = []; }
+        root.file-menu-index = -1;
+        if (root.folder-menu.length > 0) { root.folder-menu = []; }
+        root.switcher-source = source;
+        root.switcher-add-view = false;
+        root.switcher-open = true;
+        root.switcher-opened(source);
+    }
+    function toggle-switcher(source: string) {
+        if (root.switcher-open) { root.switcher-open = false; } else { root.open-switcher(source); }
+    }
+    // The keys go back to the folder pane when it opened the list, and else to the draft or
+    // the list of mail. A form or a menu opened from here has them already.
+    changed switcher-open => {
+        Tips.dismiss();
+        if (root.switcher-open || root.modal-open) { return; }
+        if (root.switcher-source == "folders" && root.folders-visible) { root.folder-keys-focus(); } else { root.keys-back(); }
+    }
     in-out property <bool> manage-mailboxes;
     pure function account-accent(i: int) -> color {
         if (i < 0 || i >= account-colors.length) { return Colors.accent; }
@@ -1410,6 +1449,7 @@ export component Desktop inherits Window {
     function show-folder-menu(target: string, x: length, y: length) {
         if (root.form != "" || root.help-open || root.cat-manage-open) { return; }
         Tips.dismiss();
+        root.switcher-open = false;
         root.flyout = [];
         root.mail-menu = [];
         root.cat-menu-open = false;
@@ -1429,7 +1469,12 @@ export component Desktop inherits Window {
     property <string> folder-pick;
     // The pane's keys are given back to it after its menu.
     property <int> folder-focus-tick;
-    function folder-keys-focus() { root.folder-focus-tick += 1; }
+    // The switcher opens such a menu without the pane too.
+    function folder-keys-focus() {
+        if (root.folders-visible) { root.folder-focus-tick += 1; }
+        else if (root.draft-shown && root.draft-last) { root.compose-focus-tick += 1; }
+        else { shortcuts.focus(); }
+    }
     pure function folder-icon(id: string) -> image {
         if (id == "Create new subfolder" || id == "Create new folder") { return Icons.new-folder; }
         if (id == "Rename") { return Icons.edit; }
@@ -1967,7 +2012,7 @@ export component Desktop inherits Window {
         if (mail-menu.length == 0) { root.row-menu-index = -1; }
         let was-open = root.mail-menu-was-open;
         root.mail-menu-was-open = mail-menu.length > 0;
-        if ((was-open || !root.draft-shown) && mail-menu.length == 0 && form == "" && flyout.length == 0 && folder-menu.length == 0 && !cat-menu-open && !cat-manage-open && !help-open && Modal.opener == "" && Modal.pending-restore == "") { root.keys-back(); }
+        if ((was-open || !root.draft-shown) && mail-menu.length == 0 && form == "" && flyout.length == 0 && folder-menu.length == 0 && !cat-menu-open && !cat-manage-open && !help-open && !switcher-open && Modal.opener == "" && Modal.pending-restore == "") { root.keys-back(); }
     }
     function mail-menu-take(at: int) {
         if (at < 0 || at >= root.mail-menu.length) { return; }
@@ -2344,7 +2389,7 @@ export component Desktop inherits Window {
                 return;
             }
         }
-        if ((was-open || !root.draft-shown) && flyout.length == 0 && form == "" && !cat-menu-open && !cat-manage-open && mail-menu.length == 0 && folder-menu.length == 0 && Modal.opener == "" && Modal.pending-restore == "") { root.keys-back(); }
+        if ((was-open || !root.draft-shown) && flyout.length == 0 && form == "" && !cat-menu-open && !cat-manage-open && mail-menu.length == 0 && folder-menu.length == 0 && !switcher-open && Modal.opener == "" && Modal.pending-restore == "") { root.keys-back(); }
     }
     property <length> anchor;
     property <length> menu-width: 216px;
@@ -3096,24 +3141,24 @@ export component Desktop inherits Window {
     forward-focus: shortcuts;
     property <bool> kb-nav;
     property <bool> other-modal: root.reader-open || root.help-open || root.notices-open || root.cal-held-open || root.save-all-open || root.cat-manage-open || root.cat-menu-open || root.leave-open || root.restarting;
-    changed other-modal => { if (root.other-modal) { root.close-picker(); } }
-    property <bool> modal-open: root.other-modal || root.form != "" || root.flyout.length > 0 || root.mail-menu-open || root.file-menu-open || root.folder-menu-open;
+    changed other-modal => { if (root.other-modal) { root.close-picker(); root.switcher-open = false; } }
+    property <bool> modal-open: root.other-modal || root.form != "" || root.flyout.length > 0 || root.mail-menu-open || root.file-menu-open || root.folder-menu-open || root.switcher-open;
     // Single source of truth for list row heights (used by both row layout and Rust reveal()).
     out property <length> row-height-mail: (Dir.rtl ? 96px : 76px) + root.row-extra;
     out property <length> row-height-child: max(36px, (Dir.rtl ? 70px : 58px) + root.row-extra);
     out property <length> row-height-chips: Dir.rtl ? 26px : 22px;
     out property <length> row-height-other: Dir.rtl ? 68px : 60px;
     in-out property <bool> show-undo;
-    changed account-name => { show-undo = false; flyout = []; if (root.folder-menu.length > 0) { root.folder-menu = []; } root.cancel-drag(); root.kb-nav = false; }
+    changed account-name => { show-undo = false; root.switcher-open = false; flyout = []; if (root.folder-menu.length > 0) { root.folder-menu = []; } root.cancel-drag(); root.kb-nav = false; }
     changed rows => { if (root.drag-kind == "row" || root.drag-armed) { root.cancel-drag(); } root.kb-nav = false; Tips.dismiss-badge(1); }
     changed folders => { if (root.drag-kind != "" || root.drag-armed) { root.cancel-drag(); } }
     changed favorites => { if (root.drag-kind != "" || root.drag-armed) { root.cancel-drag(); } }
     changed sender => { if (root.sender == "") { Tips.dismiss-badge(2); } }
     changed tools => { Tips.dismiss-except-badge(1); if (tools.length == 0) { flyout = []; } }
     Timer { interval: 8000ms; running: root.show-undo; triggered => { root.show-undo = false; } }
-    changed mode => { root.ribbon-tab = 0; root.reviewing-diagnostics = false; if (root.reader-open && root.mode != "Mail") { root.reader-action("close", 0, 0); } flyout = []; if (root.mail-menu.length > 0) { root.mail-menu = []; } if (root.folder-menu.length > 0) { root.folder-menu = []; } root.cancel-drag(); root.kb-nav = false; Tips.dismiss(); if (root.mode != "Calendar") { root.mini-picker-open = false; root.mini-year-focused = false; } }
+    changed mode => { root.switcher-open = false; root.ribbon-tab = 0; root.reviewing-diagnostics = false; if (root.reader-open && root.mode != "Mail") { root.reader-action("close", 0, 0); } flyout = []; if (root.mail-menu.length > 0) { root.mail-menu = []; } if (root.folder-menu.length > 0) { root.folder-menu = []; } root.cancel-drag(); root.kb-nav = false; Tips.dismiss(); if (root.mode != "Calendar") { root.mini-picker-open = false; root.mini-year-focused = false; } }
     changed cat-manage-open => { root.kb-nav = false; Tips.dismiss(); if (!root.cat-manage-open && root.form == "") { root.keys-back(); } }
-    changed cat-menu-open => { root.kb-nav = false; Tips.dismiss(); if (!root.cat-menu-open) { root.cat-from-reader = false; } if (!root.cat-menu-open && !root.cat-manage-open && root.form == "" && root.mail-menu.length == 0) { root.keys-back(); } }
+    changed cat-menu-open => { root.kb-nav = false; Tips.dismiss(); if (!root.cat-menu-open) { root.cat-from-reader = false; } if (!root.cat-menu-open && !root.cat-manage-open && root.form == "" && root.mail-menu.length == 0 && !root.switcher-open) { root.keys-back(); } }
     changed help-open => {
         root.kb-nav = false;
         Tips.dismiss();
@@ -3128,6 +3173,7 @@ export component Desktop inherits Window {
     in-out property <bool> back-to-draft;
     property <int> compose-focus-tick: 0;
     changed form => {
+        if (root.form != "") { root.switcher-open = false; }
         if (root.reader-open && root.form != "") { root.reader-action("close", 0, 0); }
         if (flyout.length > 0) { flyout = []; }
         if (root.mail-menu.length > 0) { root.mail-menu = []; }
@@ -3672,6 +3718,7 @@ export component Desktop inherits Window {
         if (root.key-result == "Next pane") { root.cycle-pane(1); }
         if (root.key-result == "Previous pane") { root.cycle-pane(-1); }
         if (root.key-result == "Clear search") { self.focus(); }
+        if (root.key-result == "Switch account") { root.toggle-switcher("shortcut"); }
         return accept;
     }
     // Keep logical control sizes and pointer targets together when enlarging text.
@@ -4006,22 +4053,54 @@ export component Desktop inherits Window {
                 VerticalLayout { padding: 12px; spacing: root.app-gap - 3px;
                     // The account: its menu is Outlook's account menu, and a
                     // folder dropped on it goes to the top of the mailbox.
-                    acct := Rectangle { height: 52px; border-radius: 6px;
+                    // A click opens the account switcher.
+                    acct := Rectangle { height: 52px; border-radius: 8px;
                         property <bool> drop-hit: root.drag-kind == "folder" && root.drop-hit(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
                         changed drop-hit => { if (self.drop-hit) { root.drop-on = "account"; } else if (root.drop-on == "account") { root.drop-on = ""; } }
                         property <bool> is-cursor: fkeys.has-focus && root.folder-at == 0;
                         changed is-cursor => { if (self.is-cursor) { root.folder-at-x = self.absolute-position.x + 24px; root.folder-at-y = self.absolute-position.y + self.height; } }
-                        background: acct.drop-hit ? Colors.hover : transparent;
-                        border-width: acct.drop-hit || acct.is-cursor ? 2px : 0px; border-color: Colors.accent;
-                        FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; spacing:8px;
-                            Rectangle { width:32px;height:32px;border-radius:16px;background:root.account-accent(root.active-account);
-                                Text { text: "@";color:Colors.dark ? #1d1633 : white;horizontal-alignment:center;vertical-alignment:center;font-weight:700; } }
-                            VerticalLayout { spacing:0px; horizontal-stretch: 1;
-                                Label { text:root.account-name; font-weight:600; }
-                                Label { text:root.account-provider;font-size:11px;color:Colors.muted; }
-                            }
+                        property <bool> opened: root.switcher-open;
+                        changed opened => { if (self.opened) { self.stand(); } }
+                        function stand() {
+                            root.acct-start = self.absolute-position.x;
+                            root.acct-end = self.absolute-position.x + self.width;
+                            root.acct-bottom = self.absolute-position.y + self.height;
                         }
-                        TouchArea {
+                        property <bool> known: root.active-account >= 0 && root.active-account < root.accounts-meta.length;
+                        property <AccountItem> shown: root.accounts-meta[root.active-account];
+                        property <string> name: root.combined-inbox ? @tr("All inboxes") : self.known ? self.shown.display-name : root.account-name;
+                        property <string> detail: root.combined-inbox ? @tr("{} connected accounts", root.account-names.length)
+                            : !self.known ? root.account-provider : self.shown.display-name == self.shown.email ? self.shown.provider-tag
+                                : self.shown.email + " \u{00b7} " + self.shown.provider-tag;
+                        accessible-role: button; accessible-label: @tr("Switch account");
+                        accessible-description: self.name + ", " + self.detail;
+                        accessible-expandable: true; accessible-expanded: root.switcher-open;
+                        accessible-action-default => { self.stand(); root.toggle-switcher("pointer"); }
+                        background: Colors.high-contrast ? Colors.window
+                            : acct.drop-hit || acct-hit.has-hover || root.switcher-open ? Colors.hover : Colors.dark ? Colors.list : Colors.paper;
+                        border-width: acct.drop-hit || acct.is-cursor ? 2px : 1px;
+                        border-color: acct.drop-hit || acct.is-cursor || root.switcher-open ? Colors.accent : Colors.edge;
+                        AccountBadge {
+                            x: Dir.rtl ? parent.width - self.width - 8px : 8px; size: 32px;
+                            combined: root.combined-inbox;
+                            initials: acct.known ? acct.shown.initials : "@";
+                            accent: root.account-accent(root.active-account);
+                        }
+                        Label {
+                            x: Dir.rtl ? 25px : 47px; y: 8px; width: parent.width - 72px; height: 18px;
+                            text: acct.name; font-size: 13px; font-weight: 600; accessible-role: none;
+                        }
+                        Label {
+                            x: Dir.rtl ? 25px : 47px; y: 27px; width: parent.width - 72px; height: 16px;
+                            text: acct.detail; font-size: 11px; color: Colors.muted; accessible-role: none;
+                        }
+                        Image {
+                            x: Dir.rtl ? 7px : parent.width - self.width - 7px; width: 14px; height: 14px;
+                            source: root.switcher-open ? Icons.chevron-up : Icons.chevron-down; colorize: Colors.muted; accessible-role: none;
+                        }
+                        acct-hit := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { acct.stand(); root.toggle-switcher("pointer"); }
                             pointer-event(e) => {
                                 if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
                                     root.folder-at = 0; fkeys.focus();
@@ -4071,6 +4150,7 @@ export component Desktop inherits Window {
                             }
                             if (e.text == Key.Return || e.text == " ") {
                                 if (root.folder-at > 0) { root.folder-open(root.folder-at); }
+                                else if (!e.repeat) { acct.stand(); root.open-switcher("folders"); }
                                 return accept;
                             }
                             return reject;
@@ -7545,6 +7625,24 @@ export component Desktop inherits Window {
                 : item == "Copy" ? Icons.copy : Icons.move-down;
             trigger => { root.file-menu-take(at); }
         }
+    }
+    // The account switcher. A pick goes out before it closes, so that the log can tell
+    // where the pick came from.
+    if root.switcher-open: AccountSwitcher {
+        accounts: root.accounts-meta; active: root.active-account;
+        combined: root.combined-inbox; combined-unread: root.combined-unread;
+        show-all: root.mode == "Mail" && root.accounts-meta.length > 1;
+        anchor-start: root.acct-start; anchor-end: root.acct-end; anchor-bottom: root.acct-bottom;
+        from-keys: root.switcher-source != "pointer";
+        add-view <=> root.switcher-add-view;
+        pick(i) => { root.kb-nav = false; root.select-account(i); root.switcher-open = false; }
+        // The command turns All inboxes off again when it is on.
+        pick-all => { root.kb-nav = false; if (!root.combined-inbox) { root.cmd("All inboxes"); } root.switcher-open = false; }
+        add(id) => { root.add-account-provider(id); root.switcher-open = false; }
+        manage => { root.cmd("Accounts"); root.switcher-open = false; }
+        // The menu ends where its button does.
+        menu(i, start, end, y) => { root.show-folder-menu("mailbox:" + i, root.rtl ? start + 250px : end - 250px, y); }
+        close => { root.switcher-open = false; }
     }
     // The folder pane's menu: Outlook's commands for a folder or the
     // account, dimmed ones with their reason beside them.

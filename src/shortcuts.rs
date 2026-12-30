@@ -286,6 +286,7 @@ pub fn command(p: Press, c: &Context) -> Option<&'static str> {
         ("a", true) => Some("New event"),
         ("c", true) => Some("New contact"),
         ("k", true) => Some("New task"),
+        ("b", true) => Some("Switch account"),
         ("6", false) => Some("Folders"),
         ("y", false) => Some("Go to folder"),
         ("y", true) => only_mail("Copy to"),
@@ -431,6 +432,8 @@ pub fn help(mac: bool) -> Vec<(String, &'static str)> {
         (k("Ctrl+Shift+A"), tr("New event")),
         (k("Ctrl+Shift+C"), tr("New contact")),
         (k("Ctrl+Shift+K"), tr("New task")),
+        // The Mac's own order of these signs, as the switcher shows them.
+        (if mac { "⇧⌘B".into() } else { "Ctrl+Shift+B".into() }, tr("Switch account")),
         (k("Ctrl+."), tr("Next item")),
         (k("Ctrl+,"), tr("Previous item")),
         ((if crate::i18n::is_rtl() { "←" } else { "→" }).into(), tr("Expand conversation")),

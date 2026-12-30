@@ -1,0 +1,427 @@
+// The account switcher: a list over the window, under the account at the top of the
+// folder pane. It names every mailbox with its unread mail, adds one, and leads to
+// Accounts. It has the keyboard while it is open; the window decides when that is.
+import { Colors, Dir, Label, Toolbar, Tips, Action, IconAction } from "widgets.slint";
+import { ScrollView } from "scroller.slint";
+import { Keys } from "keys.slint";
+import { Icons, StatusIcon } from "@maktab_kit/kit.slint";
+
+/// What the switcher shows of one mailbox. `sync-kind`: 0 nothing to say, 1 syncing,
+/// 2 offline, 3 failed; the reason of a failure stays out of here.
+export struct AccountItem {
+    display-name: string, email: string, initials: string, provider-tag: string,
+    unread: int, accent: color, sync-kind: int,
+}
+
+/// The round badge of a mailbox: its initials on its colour, or the inbox for all of them.
+export component AccountBadge inherits Rectangle {
+    in property <string> initials;
+    in property <color> accent;
+    in property <bool> combined;
+    in property <length> size: 36px;
+    /// On the selected row, which has the badge's own colour in the light theme.
+    in property <bool> on-chip;
+    width: root.size; height: root.size; border-radius: root.size / 2;
+    background: Colors.high-contrast ? Colors.highlight : !root.combined ? root.accent : root.on-chip && !Colors.dark ? Colors.paper : Colors.chip;
+    if !root.combined: Text {
+        width: 100%; height: 100%;
+        text: root.initials; font-size: root.size >= 36px ? 13px : 12px; font-weight: 700;
+        color: Colors.high-contrast ? Colors.highlighted-text : Colors.dark ? #1d1633 : white;
+        horizontal-alignment: center; vertical-alignment: center; accessible-role: none;
+    }
+    if root.combined: Image {
+        width: root.size / 2; height: self.width;
+        source: Icons.inbox; colorize: Colors.chip-ink; accessible-role: none;
+    }
+}
+
+// A number of unread messages, or a quiet 0.
+component UnreadPill inherits Rectangle {
+    in property <int> unread;
+    in property <bool> on-highlight;
+    // On the row of the shown mailbox, which has the pill's own colour in the light theme.
+    in property <bool> on-chip;
+    width: max(24px, total.preferred-width + 14px); height: 20px; border-radius: 10px;
+    background: root.unread <= 0 ? transparent : root.on-chip && !Colors.dark && !Colors.high-contrast ? Colors.paper : Colors.chip;
+    border-width: root.on-highlight && root.unread > 0 ? 1px : 0px; border-color: Colors.highlighted-text;
+    total := Text {
+        width: 100%; height: 100%;
+        text: root.unread; font-size: 12px; font-weight: 600;
+        color: root.unread > 0 ? Colors.chip-ink : root.on-highlight ? Colors.highlighted-text : Colors.muted;
+        horizontal-alignment: center; vertical-alignment: center; accessible-role: none;
+    }
+}
+
+export component AccountSwitcher inherits FocusScope {
+    in property <[AccountItem]> accounts;
+    in property <int> active;
+    in property <bool> combined;
+    in property <int> combined-unread;
+    /// All inboxes has a row: in Mail, with more than one mailbox.
+    in property <bool> show-all;
+    /// The account in the folder pane, in the window: its box starts here and ends there.
+    in property <length> anchor-start;
+    in property <length> anchor-end;
+    in property <length> anchor-bottom;
+    in-out property <bool> add-view;
+
+    callback pick(int);
+    callback pick-all();
+    callback add(string);
+    callback manage();
+    /// The menu of a mailbox, for the button whose box starts and ends here.
+    callback menu(int, length, length, length);
+    callback close();
+
+    property <int> count: root.accounts.length;
+    property <int> first: root.show-all ? 1 : 0;
+    property <int> add-stop: root.first + root.count;
+    // Where the keys are. In the list: All inboxes, the mailboxes, Add account, Manage. In
+    // the other view: the providers, Back to accounts.
+    property <int> at: root.combined && root.show-all ? 0 : root.active >= 0 && root.active < root.count ? root.first + root.active : 0;
+    /// A key opened it. A click shows no ring until the first key.
+    in property <bool> from-keys;
+    property <bool> ring;
+    property <[string]> providers: ["gmail", "outlook", "proton", "fastmail", "icloud", "imap"];
+    pure function provider-name(id: string) -> string {
+        if (id == "gmail") { return @tr("Gmail"); }
+        if (id == "outlook") { return @tr("Outlook"); }
+        if (id == "proton") { return @tr("Proton"); }
+        if (id == "fastmail") { return @tr("Fastmail"); }
+        if (id == "icloud") { return @tr("iCloud"); }
+        return @tr("IMAP / SMTP");
+    }
+    pure function provider-mark(id: string) -> string {
+        return id == "gmail" ? "G" : id == "outlook" ? "O" : id == "proton" ? "P" : id == "fastmail" ? "F" : id == "icloud" ? "iC" : "@";
+    }
+    pure function provider-fill(id: string) -> color {
+        return Colors.high-contrast ? Colors.highlight
+            : id == "gmail" ? #3b82f6 : id == "outlook" ? #0f6cbd : id == "proton" ? #6d4aff
+            : id == "fastmail" ? #d97732 : id == "icloud" ? #0f766e : #7c3aed;
+    }
+    pure function sync-note(kind: int) -> string {
+        return kind == 1 ? @tr("Syncing...") : kind == 2 ? @tr("Offline") : kind == 3 ? @tr("Sync failed") : "";
+    }
+    pure function told(item: AccountItem) -> string {
+        return (item.unread > 0 ? @tr("{}, {} unread", item.email, item.unread) : item.email)
+            + " \u{00b7} " + item.provider-tag + (item.sync-kind > 0 ? " \u{00b7} " + root.sync-note(item.sync-kind) : "");
+    }
+    // What a screen reader says of the place the keys are on, as the folder pane does.
+    pure function place(at: int) -> string {
+        if (root.add-view) { return at < root.providers.length ? root.provider-name(root.providers[at]) : @tr("Back to accounts"); }
+        if (root.show-all && at == 0) { return @tr("{}, {} unread", @tr("All inboxes"), root.combined-unread); }
+        if (at < root.add-stop) { return root.accounts[at - root.first].display-name == root.accounts[at - root.first].email ? root.told(root.accounts[at - root.first])
+            : root.accounts[at - root.first].display-name + ", " + root.told(root.accounts[at - root.first]); }
+        return at == root.add-stop ? @tr("Add account") : @tr("Manage");
+    }
+    function show-providers(on: bool) {
+        Tips.dismiss();
+        root.add-view = on;
+        root.at = on ? 0 : root.add-stop;
+        root.focus();
+    }
+    function take(at: int) {
+        if (root.add-view) {
+            if (at < root.providers.length) { root.add(root.providers[at]); } else { root.show-providers(false); }
+        } else if (root.show-all && at == 0) { root.pick-all(); }
+        else if (at < root.add-stop) { root.pick(at - root.first); }
+        else if (at == root.add-stop) { root.show-providers(true); }
+        else { root.manage(); }
+    }
+    // Tab goes through everything and around.
+    function step(by: int) {
+        let stops = root.add-view ? root.providers.length + 1 : root.add-stop + 2;
+        root.go(root.at + by < 0 ? stops - 1 : root.at + by >= stops ? 0 : root.at + by);
+    }
+    // The arrows go around the mailboxes; from the buttons under them, back up.
+    function step-list(down: bool) {
+        if (root.add-stop == 0) { root.step(down ? 1 : -1); return; }
+        if (root.at >= root.add-stop) { root.go(down ? 0 : root.add-stop - 1); return; }
+        root.go(down ? (root.at + 1 >= root.add-stop ? 0 : root.at + 1) : (root.at <= 0 ? root.add-stop - 1 : root.at - 1));
+    }
+    // Two providers side by side, and the way back under them.
+    function step-grid(by: int) {
+        let last = root.providers.length;
+        if (root.at == last) { root.go(by < 0 ? last - 1 : 0); return; }
+        root.go(root.at + by < 0 ? last : root.at + by > last ? last : root.at + by);
+    }
+    function go(to: int) {
+        root.at = to;
+        root.ring = true;
+        Tips.dismiss();
+        let row = to - root.first;
+        if (!root.add-view && row >= 0 && row < root.count) {
+            root.list-y = clamp(root.list-y, -row * 63px, max(0px, root.list-height - 61px) - row * 63px);
+        }
+    }
+
+    init => { self.focus(); root.go(root.at); root.ring = root.from-keys; }
+    accessible-role: list-item;
+    accessible-label: root.place(root.at);
+
+    // Nothing behind the list may see a key while it is open.
+    key-pressed(e) => {
+        if (e.text == Key.Escape) {
+            if (root.add-view) { root.show-providers(false); root.ring = true; } else { root.close(); }
+            return accept;
+        }
+        if (e.modifiers.control || e.modifiers.alt || e.modifiers.meta) {
+            if (e.modifiers.control && e.modifiers.shift && !e.modifiers.alt && Keys.latin(e.text) == "b" && !e.repeat) { root.close(); }
+            return accept;
+        }
+        if (e.text == Key.Tab || e.text == Key.Backtab) {
+            root.step(e.text == Key.Backtab || e.modifiers.shift ? -1 : 1);
+            return accept;
+        }
+        if (e.text == Key.Menu || (e.modifiers.shift && e.text == Key.F10)) {
+            if (!root.add-view && root.at >= root.first && root.at < root.add-stop) {
+                root.menu(root.at - root.first, root.card-x + root.list-x, root.card-x + root.list-x + root.list-width,
+                    root.card-y + root.list-top + root.list-y + (root.at - root.first) * 63px + 48px);
+            }
+            return accept;
+        }
+        if (e.text == Key.Home) { root.go(0); return accept; }
+        if (e.text == Key.End) {
+            root.go(root.add-view ? root.providers.length - 1 : max(0, root.add-stop - 1));
+            return accept;
+        }
+        if (e.text == Key.UpArrow || e.text == Key.DownArrow) {
+            if (root.add-view) { root.step-grid(e.text == Key.DownArrow ? 2 : -2); }
+            else { root.step-list(e.text == Key.DownArrow); }
+            return accept;
+        }
+        if (e.text == Key.LeftArrow || e.text == Key.RightArrow) {
+            let on = (e.text == Key.RightArrow) != Dir.rtl;
+            if (root.add-view) { root.step-grid(on ? 1 : -1); }
+            else if (root.at >= root.add-stop) { root.go(root.add-stop + (on ? 1 : 0)); }
+            return accept;
+        }
+        if (e.text == Key.Return || e.text == " ") {
+            // The key that opened the list may still be down.
+            if (!e.repeat) { root.take(root.at); }
+            return accept;
+        }
+        if (!root.add-view && !e.repeat && Keys.latin(e.text).is-float()) {
+            let number = Keys.latin(e.text).to-float();
+            if (number == 0 && root.show-all) { root.pick-all(); }
+            else if (number >= 1 && number <= min(9, root.count)) { root.pick(number - 1); }
+        }
+        return accept;
+    }
+
+    // A click beside the list closes it, and the wheel moves nothing behind it.
+    TouchArea {
+        clicked => { root.close(); }
+        pointer-event(e) => { if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) { root.close(); } }
+        scroll-event(e) => { accept }
+    }
+
+    property <length> card-width: min(392px, root.width - 24px);
+    property <length> card-height: root.add-view ? 280px : root.list-top + root.list-height + 10px + 45px + 14px;
+    property <length> card-x: clamp(Dir.rtl ? root.anchor-end - root.card-width : root.anchor-start, 8px, max(8px, root.width - root.card-width - 8px));
+    property <length> card-y: clamp(root.anchor-bottom + 6px, 8px, max(8px, root.height - root.card-height - 8px));
+    // The list: under the title, and under All inboxes with its line.
+    property <length> list-x: 8px;
+    property <length> list-width: root.card-width - 16px;
+    property <length> list-top: 46px + (root.show-all ? 65px : 0px);
+    property <length> list-height: root.count == 0 ? 0px
+        : max(61px, min(min(315px, root.count * 63px - 2px), root.height - 16px - root.list-top - 69px));
+    property <length> list-y;
+    card := Rectangle {
+        x: root.card-x; y: root.card-y; width: root.card-width; height: root.card-height;
+        background: Colors.high-contrast ? Colors.window : Colors.dark ? Colors.sidebar : Colors.paper;
+        border-radius: 12px; border-width: 1px; border-color: Colors.edge;
+        drop-shadow-color: Colors.dark ? #000000a6 : #00000028; drop-shadow-blur: 24px; drop-shadow-offset-y: 8px;
+        TouchArea { scroll-event(e) => { accept } }
+
+        // The title, and the keys that open the list.
+        Label {
+            x: Dir.rtl ? parent.width - self.width - 16px : 16px; y: 12px;
+            width: parent.width - 32px - (keys.visible ? keys.width + 8px : 0px); height: 24px;
+            text: root.add-view ? @tr("Add email account") : @tr("Switch account");
+            font-size: 12px; font-weight: 600; color: Colors.muted; accessible-role: none;
+        }
+        keys := Rectangle {
+            visible: !root.add-view;
+            x: Dir.rtl ? 16px : parent.width - self.width - 16px; y: 15px;
+            width: chord.preferred-width + 12px; height: 18px;
+            border-radius: 4px; border-width: 1px; border-color: Colors.edge;
+            chord := Text {
+                width: 100%; height: 100%;
+                text: Toolbar.mac ? "⇧⌘B" : "Ctrl+Shift+B"; font-size: 11px; color: Colors.muted;
+                horizontal-alignment: center; vertical-alignment: center; accessible-role: none;
+            }
+        }
+
+        if !root.add-view && root.show-all: all-inboxes := Rectangle {
+            x: root.list-x; y: 46px; width: root.list-width; height: 56px; border-radius: 8px;
+            property <bool> here: root.combined;
+            property <bool> lit: Colors.high-contrast && self.here;
+            background: self.lit ? Colors.highlight : self.here ? (Colors.dark ? Colors.hover : Colors.chip) : all-hit.has-hover ? Colors.hover : transparent;
+            border-width: root.ring && root.at == 0 ? 2px : 0px;
+            border-color: self.lit ? Colors.highlighted-text : Colors.accent;
+            accessible-role: list-item; accessible-label: @tr("All inboxes");
+            accessible-description: @tr("{}, {} unread", @tr("All inboxes"), root.combined-unread);
+            accessible-item-selectable: true; accessible-item-selected: self.here;
+            accessible-action-default => { root.pick-all(); }
+            if all-inboxes.here: Rectangle {
+                x: Dir.rtl ? parent.width - 3px : 0px; y: 6px; width: 3px; height: parent.height - 12px;
+                border-radius: 1.5px; background: all-inboxes.lit ? Colors.highlighted-text : Colors.accent;
+            }
+            AccountBadge { x: Dir.rtl ? parent.width - self.width - 12px : 12px; y: 10px; combined: true; on-chip: all-inboxes.here; }
+            Label {
+                x: Dir.rtl ? parent.width - self.width - 60px : 60px; y: 0px;
+                width: parent.width - 60px - 42px - all-unread.width - 8px; height: parent.height;
+                text: @tr("All inboxes"); font-size: 14px; font-weight: 500; accessible-role: none;
+                color: all-inboxes.lit ? Colors.highlighted-text : Colors.ink;
+            }
+            all-unread := UnreadPill {
+                x: Dir.rtl ? 42px : parent.width - self.width - 42px;
+                unread: root.combined-unread; on-highlight: all-inboxes.lit; on-chip: all-inboxes.here;
+            }
+            all-hit := TouchArea { mouse-cursor: pointer; clicked => { root.pick-all(); } }
+        }
+        if !root.add-view && root.show-all: Rectangle {
+            x: 14px; y: 106px; width: parent.width - 28px; height: 1px; background: Colors.edge;
+        }
+
+        if !root.add-view && root.count > 0: ScrollView {
+            x: root.list-x; y: root.list-top; width: root.list-width; height: root.list-height; outside: 8px;
+            content-width: self.visible-width; content-height: root.count * 63px - 2px;
+            content-y <=> root.list-y;
+            for item[i] in root.accounts: row := Rectangle {
+                y: i * 63px; width: root.list-width; height: 61px; border-radius: 8px;
+                property <bool> here: !root.combined && i == root.active;
+                property <bool> lit: Colors.high-contrast && self.here;
+                property <color> soft: self.lit ? Colors.highlighted-text : Colors.muted;
+                background: self.lit ? Colors.highlight : self.here ? (Colors.dark ? Colors.hover : Colors.chip) : hit.has-hover ? Colors.hover : transparent;
+                border-width: root.ring && root.at == root.first + i ? 2px : 0px;
+                border-color: self.lit ? Colors.highlighted-text : Colors.accent;
+                accessible-role: list-item; accessible-label: item.display-name;
+                accessible-description: root.told(item);
+                accessible-item-selectable: true; accessible-item-selected: self.here;
+                accessible-item-index: i; accessible-item-count: root.count;
+                accessible-action-default => { root.pick(i); }
+                if row.here: Rectangle {
+                    x: Dir.rtl ? parent.width - 3px : 0px; y: 6px; width: 3px; height: parent.height - 12px;
+                    border-radius: 1.5px; background: row.lit ? Colors.highlighted-text : Colors.accent;
+                }
+                badge := AccountBadge {
+                    x: Dir.rtl ? parent.width - self.width - 12px : 12px; y: 12.5px;
+                    initials: item.initials; accent: Colors.dark ? item.accent.brighter(0.38) : item.accent;
+                }
+                name := Label {
+                    x: Dir.rtl ? parent.width - self.width - 60px : 60px; y: 11px;
+                    width: parent.width - 60px - 42px - unread.width - 8px; height: 20px;
+                    text: item.display-name; font-size: 14px; font-weight: 500; accessible-role: none;
+                    color: row.lit ? Colors.highlighted-text : Colors.ink;
+                }
+                email := Label {
+                    x: Dir.rtl ? parent.width - self.width - 60px : 60px; y: 32px;
+                    width: min(self.preferred-width, name.width - tag.width - 6px); height: 18px;
+                    text: item.email; font-size: 12px; color: row.soft; accessible-role: none;
+                }
+                tag := Rectangle {
+                    x: Dir.rtl ? email.x - self.width - 6px : email.x + email.width + 6px; y: 33px;
+                    width: tag-text.preferred-width + 12px; height: 17px;
+                    border-radius: 4px; border-width: 1px; border-color: row.lit ? Colors.highlighted-text : Colors.edge;
+                    tag-text := Text {
+                        width: 100%; height: 100%;
+                        text: item.provider-tag; font-size: 11px; color: row.soft;
+                        horizontal-alignment: center; vertical-alignment: center; accessible-role: none;
+                    }
+                }
+                unread := UnreadPill {
+                    x: Dir.rtl ? 42px : parent.width - self.width - 42px;
+                    unread: item.unread; on-highlight: row.lit; on-chip: row.here;
+                }
+                hit := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.pick(i); }
+                    pointer-event(e) => {
+                        if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
+                            let at-x = self.absolute-position.x + self.mouse-x - (Dir.rtl ? 250px : 0px);
+                            root.menu(i, at-x, at-x + 250px, self.absolute-position.y + self.mouse-y);
+                        }
+                    }
+                }
+                // How the last sync went, on the edge of the badge, and in words under the pointer.
+                if item.sync-kind > 0: sync := Rectangle {
+                    x: Dir.rtl ? badge.x - 5px : badge.x + badge.width - 13px; y: badge.y + 21px;
+                    width: 18px; height: 18px; border-radius: 9px; background: card.background;
+                    StatusIcon {
+                        size: 14px; tip: root.sync-note(item.sync-kind);
+                        kind: item.sync-kind == 1 ? "loading" : item.sync-kind == 2 ? "reconnect" : "error";
+                        clicked => { root.pick(i); }
+                    }
+                }
+                more := IconAction {
+                    x: Dir.rtl ? 8px : parent.width - self.width - 8px; y: 16.5px; width: 28px; height: 28px;
+                    command: "More"; focus-id: ""; preserve-focus: true;
+                    tint: row.lit ? Colors.highlighted-text : Colors.ink;
+                    hint: @tr("Account actions for {}", item.display-name);
+                    trigger => { root.menu(i, self.absolute-position.x, self.absolute-position.x + self.width, self.absolute-position.y + self.height); }
+                }
+            }
+        }
+
+        if !root.add-view: Rectangle {
+            x: 14px; y: parent.height - 59px; width: parent.width - 28px; height: 45px;
+            Rectangle { y: 0px; height: 1px; background: Colors.edge; }
+            add-button := Action {
+                x: Dir.rtl ? parent.width - self.width : 0px; y: 11px; width: parent.width - manage-button.width - 8px; height: 34px;
+                ribbon: true; primary: true; icon: Icons.new; text: @tr("Add account"); preserve-focus: true; show-tip: false;
+                trigger => { root.show-providers(true); root.ring = false; }
+            }
+            manage-button := Action {
+                x: Dir.rtl ? 0px : parent.width - self.width; y: 11px; width: max(84px, self.preferred-width + 12px); height: 34px;
+                text: @tr("Manage"); hint: @tr("Manage accounts"); preserve-focus: true;
+                trigger => { root.manage(); }
+            }
+            if root.ring && root.at >= root.add-stop: Rectangle {
+                property <bool> on-add: root.at == root.add-stop;
+                x: (self.on-add ? add-button.x : manage-button.x) - 3px; y: 8px;
+                width: (self.on-add ? add-button.width : manage-button.width) + 6px; height: 40px;
+                border-radius: 9px; border-width: 2px; border-color: Colors.accent;
+            }
+        }
+
+        if root.add-view: Rectangle {
+            x: 14px; y: 46px; width: parent.width - 28px; height: 234px;
+            for id[i] in root.providers: provider := Rectangle {
+                property <length> half: (parent.width - 8px) / 2;
+                x: Math.mod(i, 2) == (Dir.rtl ? 1 : 0) ? 0px : self.half + 8px; y: Math.floor(i / 2) * 60px;
+                width: self.half; height: 52px; border-radius: 8px;
+                background: choose.has-hover ? Colors.hover : transparent;
+                border-width: root.ring && root.at == i ? 2px : 1px;
+                border-color: (root.ring && root.at == i) || choose.has-hover ? Colors.accent : Colors.edge;
+                accessible-role: button; accessible-label: root.provider-name(id);
+                accessible-action-default => { root.add(id); }
+                Rectangle {
+                    x: Dir.rtl ? parent.width - self.width - 12px : 12px; y: 10px;
+                    width: 32px; height: 32px; border-radius: 16px; background: root.provider-fill(id);
+                    Text {
+                        width: 100%; height: 100%;
+                        text: root.provider-mark(id); font-size: 13px; font-weight: 700;
+                        color: Colors.high-contrast ? Colors.highlighted-text : white;
+                        horizontal-alignment: center; vertical-alignment: center; accessible-role: none;
+                    }
+                }
+                Label {
+                    x: Dir.rtl ? 10px : 54px; y: 0px; width: parent.width - 64px; height: parent.height;
+                    text: root.provider-name(id); font-size: 13px; font-weight: 500; accessible-role: none;
+                }
+                choose := TouchArea { mouse-cursor: pointer; clicked => { root.add(id); } }
+            }
+            back := Action {
+                x: 0px; y: 184px; width: parent.width; height: 34px;
+                text: @tr("Back to accounts"); preserve-focus: true;
+                trigger => { root.show-providers(false); root.ring = false; }
+            }
+            if root.ring && root.at == root.providers.length: Rectangle {
+                x: -3px; y: 181px; width: parent.width + 6px; height: 40px;
+                border-radius: 9px; border-width: 2px; border-color: Colors.accent;
+            }
+        }
+    }
+}

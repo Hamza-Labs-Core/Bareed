@@ -2453,8 +2453,8 @@ pub(crate) fn handle_shortcut(
             pictures::mail::set_zoom(ui, 100);
             ui.invoke_set_mail_zoom(100);
         }
-        // The window moves the focus to the search box.
-        "Search" => {}
+        // The window moves the focus to the search box, and opens its own account list.
+        "Search" | "Switch account" => {}
         "Next pane" | "Previous pane" => {
             tracing::debug!(event = "a11y.pane_focus", reverse = command == "Previous pane");
         }
@@ -4878,6 +4878,20 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         };
     }
     nav!(on_select_account, switch_account);
+    ui.on_switcher_opened(|source| with_state(|w| w.switcher_opened(&source)));
+    ui.on_add_account_provider({
+        let weak = ui.as_weak();
+        let send = send.clone();
+        move |provider| {
+            leaving::person_works();
+            if let Some(ui) = weak.upgrade().filter(workspace_available) {
+                with_state(|w| {
+                    let result = w.add_account_provider(&provider, &ui);
+                    dispatch(&send, w, &ui, result);
+                });
+            }
+        }
+    });
     ui.on_pick_row({
         let weak = ui.as_weak();
         move |i, ctrl, shift| {

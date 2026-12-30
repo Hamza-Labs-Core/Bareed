@@ -24,6 +24,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/ui/desktop.slint");
     println!("cargo:rerun-if-changed=src/ui/compose.slint");
     println!("cargo:rerun-if-changed=src/ui/widgets.slint");
+    println!("cargo:rerun-if-changed=src/ui/account_switcher.slint");
     println!("cargo:rerun-if-changed=assets/translations/ar/LC_MESSAGES/bareed-desktop.po");
     println!("cargo:rerun-if-changed=assets/fonts/NotoSansArabic-Variable.ttf");
 

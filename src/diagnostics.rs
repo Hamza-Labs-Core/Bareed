@@ -1,8 +1,9 @@
 //! Privacy-redacted rolling diagnostic file logger (`<profile_root>/logs/bareed.log`).
 //!
-//! Captures structured `tracing` events (`INFO`, `WARN`, `ERROR`, or `DEBUG` when
-//! `BAREED_LOG=debug`) into a bounded private two-file ring (`bareed.log` and
-//! `bareed.log.1`, 512 KiB each) inside the unlocked profile directory.
+//! Captures structured `tracing` events (`INFO`, `WARN`, `ERROR`, also `DEBUG` when
+//! `BAREED_LOG=debug`, and Bareed's own `TRACE` when `BAREED_LOG=trace`) into a bounded
+//! private two-file ring (`bareed.log` and `bareed.log.1`, 512 KiB each) inside the
+//! unlocked profile directory.
 //! Sensitive field names and token/address/URL/path patterns are scrubbed before
 //! anything touches disk.
 use std::{
@@ -50,6 +51,12 @@ const OMITTED_FIELDS: &[&str] = &[
     "header",
     "headers",
     "cookie",
+    "account_id",
+    "mailbox",
+    "mailbox_name",
+    "display_name",
+    "sender_name",
+    "initials",
 ];
 
 fn is_sensitive_field(name: &str) -> bool {
@@ -149,20 +156,41 @@ pub(crate) fn redact_value(raw: &str) -> String {
 
 struct SinkState {
     log_dir: PathBuf,
-    debug_enabled: bool,
+    max_level: tracing::Level,
+}
+
+/// The most verbose level that `BAREED_LOG` asks for.
+fn level_from(value: Option<&str>) -> tracing::Level {
+    match value
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "trace" => tracing::Level::TRACE,
+        "debug" | "1" => tracing::Level::DEBUG,
+        _ => tracing::Level::INFO,
+    }
 }
 
 impl SinkState {
     fn open_dir(profile_root: &Path) -> crate::Result<Self> {
+        let asked = std::env::var("BAREED_LOG").ok();
+        Self::open_dir_at(profile_root, level_from(asked.as_deref()))
+    }
+
+    fn open_dir_at(profile_root: &Path, max_level: tracing::Level) -> crate::Result<Self> {
         let log_dir = profile_root.join("logs");
         crate::security::directory(&log_dir)?;
-        let debug_enabled = std::env::var("BAREED_LOG")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "debug" | "trace" | "1"));
-        Ok(Self {
-            log_dir,
-            debug_enabled,
-        })
+        Ok(Self { log_dir, max_level })
+    }
+
+    /// `TRACE` is for Bareed's own events. The libraries put protocol data in
+    /// theirs, which no field name here would redact.
+    fn takes(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        let level = *metadata.level();
+        level <= self.max_level
+            && (level <= tracing::Level::DEBUG || metadata.target().starts_with("bareed"))
     }
 
     fn write_line(&self, line: &str) {
@@ -211,6 +239,15 @@ impl RedactedFileSubscriber {
 
     #[cfg(test)]
     pub(crate) fn for_profile(profile_root: &Path) -> crate::Result<Self> {
+        Self::for_profile_at(profile_root, tracing::Level::INFO)
+    }
+
+    /// Like [`Self::for_profile`], as if `BAREED_LOG` had asked for `max_level`.
+    #[cfg(test)]
+    pub(crate) fn for_profile_at(
+        profile_root: &Path,
+        max_level: tracing::Level,
+    ) -> crate::Result<Self> {
         // Keep two live test Dispatches so tracing-core's callsite registry
         // always leaves `has_just_one = false` and never caches
         // `Interest::never()` from a concurrent test thread using `NoSubscriber`.
@@ -221,7 +258,7 @@ impl RedactedFileSubscriber {
                 tracing::Dispatch::new(Self::new(Arc::new(Mutex::new(None)))),
             ]
         });
-        let state = SinkState::open_dir(profile_root)?;
+        let state = SinkState::open_dir_at(profile_root, max_level)?;
         Ok(Self::new(Arc::new(Mutex::new(Some(state)))))
     }
 }
@@ -309,11 +346,7 @@ impl tracing::Subscriber for RedactedFileSubscriber {
         let Some(state) = guard.as_ref() else {
             return false;
         };
-        if state.debug_enabled {
-            *metadata.level() <= tracing::Level::DEBUG
-        } else {
-            *metadata.level() <= tracing::Level::INFO
-        }
+        state.takes(metadata)
     }
 
     fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {

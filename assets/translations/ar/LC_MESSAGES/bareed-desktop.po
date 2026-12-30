@@ -11497,3 +11497,24 @@ msgstr "المحادثة أكبر من أن يتم تصديرها."
 
 msgid "The contact file is too large."
 msgstr "ملف جهات الاتصال كبير جدًا."
+
+msgid "Switch account"
+msgstr "تبديل الحساب"
+
+msgid "Manage"
+msgstr "إدارة"
+
+msgid "Back to accounts"
+msgstr "العودة إلى الحسابات"
+
+msgid "Add email account"
+msgstr "إضافة حساب بريد"
+
+msgid "{} connected accounts"
+msgstr "الحسابات المتصلة: {}"
+
+msgid "Fastmail"
+msgstr "Fastmail"
+
+msgid "iCloud"
+msgstr "iCloud"

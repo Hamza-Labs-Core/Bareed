@@ -20,6 +20,7 @@ In **Settings → Keyboard shortcuts**, choose Outlook, Outlook on the web, Gmai
 | <kbd>Ctrl+Shift+M</kbd> | New message from any section (Windows and Linux) |
 | <kbd>Ctrl+Shift+A</kbd>, <kbd>Ctrl+Shift+C</kbd>, <kbd>Ctrl+Shift+K</kbd> | New event, contact or task |
 | <kbd>Ctrl+Y</kbd> | Choose a folder to open |
+| <kbd>Ctrl+Shift+B</kbd> | Switch account: arrow keys and <kbd>Enter</kbd>, or <kbd>1</kbd> to <kbd>9</kbd> for a mailbox and <kbd>0</kbd> for all inboxes |
 | <kbd>Ctrl+Shift+I</kbd>, <kbd>Ctrl+Shift+O</kbd> | Inbox or Outbox |
 | <kbd>Ctrl+6</kbd> | Focus the folders pane |
 | <kbd>Ctrl+N</kbd> | New message. In the other views: a new event, contact, task or rule |
