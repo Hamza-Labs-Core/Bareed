@@ -190,3 +190,109 @@ fn carddav_failures_keep_their_cause_under_the_same_words() {
     assert_eq!(refused["unreachable"], false, "{refused}");
     assert_eq!(refused["status"], 403);
 }
+
+/// A mark another program left is not Bareed's to hide, send again or lose.
+#[test]
+fn contact_and_task_normalization_strips_only_bareed_marker_and_preserves_foreign_extensions() {
+    const EARLIER: &str = "6d4d5a0e-8f5c-4b6e-8a53-3f1f6a0c9b77";
+    let people = |guid: &str, operation: &str| json!({"id":format!("String {{{guid}}} Name BareedOperation"),"value":operation});
+    let tasks = |operation: &str| {
+        json!({"@odata.type":"#microsoft.graph.openTypeExtension",
+            "extensionName":"dev.hamzalabs.bareed.operation","operationId":operation})
+    };
+    const GUID: &str = "4f2e8c1a-7b3d-4e92-9a15-6c8d3f2e1b04";
+    // (kind, collection, title, field, the mark as sent, as answered, another's)
+    let kinds = [
+        (
+            "people",
+            "/me/contacts",
+            "displayName",
+            "singleValueExtendedProperties",
+            people(GUID, OPERATION),
+            people(&GUID.to_uppercase(), OPERATION),
+            json!({"id":"String {00020329-0000-0000-c000-000000000046} Name Other","value":"theirs"}),
+        ),
+        (
+            "tasks",
+            TASKS,
+            "title",
+            "extensions",
+            tasks(OPERATION),
+            marked("", "", OPERATION)["extensions"][0].clone(),
+            json!({"@odata.type":"#microsoft.graph.openTypeExtension","id":"microsoft.graph.openTypeExtension.com.example.other",
+                "extensionName":"com.example.other","note":"theirs"}),
+        ),
+    ];
+    for (kind, collection, title, field, sent, answered, foreign) in kinds {
+        for others in [vec![foreign], vec![]] {
+            let told = format!("{kind}, {} of another", others.len());
+            let with = |mark: &Value| {
+                let mut all = others.clone();
+                all.push(mark.clone());
+                json!(all)
+            };
+            let mut item = json!({"id":"x","@odata.etag":"W/\"1\""});
+            item[title] = json!("Before");
+            item[field] = with(&answered);
+            let single = format!("{collection}/x");
+            let there = item;
+            let (url, log) = server(move |method, path, _, body, _| match method {
+                "POST" if path == collection => {
+                    let mut made = body.clone();
+                    made["id"] = json!("x");
+                    (201, made)
+                }
+                "GET" if path == collection => (200, json!({"value":[there]})),
+                "GET" | "PATCH" if path == single => (200, there.clone()),
+                _ => missing(),
+            });
+            let request = |more: Value| {
+                let mut request = json!({"kind":kind,"id":"x","listId":"L","operation":OPERATION});
+                for (name, value) in more.as_object().unwrap() {
+                    request[name.as_str()] = value.clone();
+                }
+                ask(&url, request)
+            };
+            // Copied from an item another change made, and with another's mark.
+            let mut body = json!({});
+            body[title] = json!("New");
+            body[field] = with(&match kind {
+                "people" => people(GUID, EARLIER),
+                _ => tasks(EARLIER),
+            });
+            let answers = [
+                ("create", request(json!({"id":"","body":body}))),
+                (
+                    "probe",
+                    request(json!({"id":"","probe":true,"body":{}}))["item"].clone(),
+                ),
+                ("current", request(json!({"current":true}))["item"].clone()),
+                (
+                    "edit",
+                    request(json!({"conditional":true,"etag":"W/\"1\"","body":body})),
+                ),
+            ];
+            let kept = if others.is_empty() {
+                Value::Null
+            } else {
+                json!(others)
+            };
+            for (way, answer) in answers {
+                assert_eq!(answer["id"], "x", "{told}, {way}: {answer}");
+                assert_eq!(answer[field], kept, "{told}, {way}");
+                assert_eq!(
+                    answer.get(field).is_some(),
+                    !others.is_empty(),
+                    "{told}, {way}: nothing left, nothing named"
+                );
+            }
+            let log = log.lock().unwrap();
+            let written = |method: &str| -> Value {
+                let request = log.iter().find(|r| r.method == method).unwrap();
+                serde_json::from_str::<Value>(&request.body).unwrap()[field].clone()
+            };
+            assert_eq!(written("POST"), with(&sent), "{told}");
+            assert_eq!(written("PATCH"), kept, "{told}");
+        }
+    }
+}

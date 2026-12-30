@@ -819,6 +819,8 @@ fn contact_list_selects_change_key() {
 struct Dav {
     files: std::collections::BTreeMap<String, (u32, String)>,
     down: bool,
+    /// The status every write is answered with, unless it is 0.
+    refuse: u16,
 }
 type SharedDav = std::sync::Arc<std::sync::Mutex<Dav>>;
 /// An account with a CalDAV calendar and a CardDAV address book, each with
@@ -845,6 +847,12 @@ fn dav() -> (tempfile::TempDir, Store, SharedDav, String) {
             .as_ref()
             .is_some_and(|(v, _)| headers.contains(&format!("if-match: {}", tag(*v))));
         let fresh = current.is_none() && headers.contains("if-none-match: *");
+        if dav.refuse != 0 && matches!(r.method.as_str(), "PUT" | "DELETE") {
+            if fresh && reached(dav.refuse) {
+                dav.files.insert(r.path.clone(), (1, r.body.clone()));
+            }
+            return (dav.refuse, vec![], String::new());
+        }
         match r.method.as_str() {
             "PROPFIND" => (207, vec![], r#"<multistatus xmlns="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><response><href>/home/one/</href><propstat><prop><resourcetype><c:calendar/></resourcetype><displayname>One</displayname><current-user-privilege-set><privilege><write/></privilege></current-user-privilege-set></prop><status>HTTP/1.1 200 OK</status></propstat></response></multistatus>"#.into()),
             "REPORT" => {
@@ -1192,4 +1200,280 @@ fn begin_organizer_rejects_newly_dependent_or_deferred_mutation() {
     assert!(begin(&later, NOW).is_none());
     assert_eq!(of("3"), deferred, "it is as it was");
     assert!(begin(&later, NOW + 60).is_some());
+}
+
+const TRANSIENT: [u16; 6] = [408, 429, 500, 502, 503, 504];
+const REFUSALS: [u16; 3] = [400, 403, 404];
+/// Whether a write refused with this status may have been carried out. The
+/// servers here do carry out a create then, and only lose the answer.
+fn reached(status: u16) -> bool {
+    status == 408 || status >= 500
+}
+/// Adds, edits and deletes an item while the server answers every write with
+/// `status`, and checks what is kept here.
+fn write_against(s: &Store, kind: &str, status: u16, requests: [Value; 3], ids: [&str; 2]) {
+    let [edited, deleted] = ids;
+    let told = format!("{kind} {status}");
+    let stored = || {
+        (
+            ids.map(|id| s.record_if_present("a", kind, id).unwrap()),
+            s.items("a", kind, "", 0, &|| false).unwrap().len(),
+        )
+    };
+    let before = stored();
+    let answers = requests.map(|request| execute(s, "a", request));
+    let left: Vec<_> = queue(s)
+        .into_iter()
+        .filter(|m| m.collection.name() == kind)
+        .collect();
+    if REFUSALS.contains(&status) {
+        assert!(answers.iter().all(Result::is_err), "{told}: {answers:?}");
+        assert!(left.is_empty(), "{told}");
+        assert_eq!(stored(), before, "{told}");
+        return;
+    }
+    for answer in answers {
+        assert_eq!(answer.unwrap()["queued"], true, "{told}");
+    }
+    let operations: Vec<_> = left.iter().map(|m| m.operation).collect();
+    assert_eq!(
+        operations,
+        [
+            MutationKind::Create,
+            MutationKind::Update,
+            MutationKind::Delete
+        ],
+        "{told}"
+    );
+    let state = if reached(status) {
+        MutationState::AwaitingReconciliation
+    } else {
+        MutationState::Pending
+    };
+    assert!(left.iter().all(|m| m.state == state), "{told}: {left:?}");
+    assert_eq!(
+        title_of(s, kind, &left[0].local_id).as_deref(),
+        Some("New"),
+        "{told}"
+    );
+    assert_eq!(title_of(s, kind, edited).as_deref(), Some("After"));
+    assert_eq!(title_of(s, kind, deleted), None, "{told}");
+}
+
+#[test]
+fn transient_http_errors_queue_initial_organizer_writes_while_4xx_refusals_fail() {
+    for status in TRANSIENT.into_iter().chain(REFUSALS) {
+        dav_writes_against(status);
+        graph_writes_against(status);
+    }
+}
+fn dav_writes_against(status: u16) {
+    let (_dir, s, dav, url) = dav();
+    let kinds = [
+        (OrganizerKind::Calendar, "/home/one/", ".ics"),
+        (OrganizerKind::People, "/book/", ".vcf"),
+    ];
+    for (kind, place, ending) in kinds {
+        let name = kind.name();
+        dav.lock().unwrap().refuse = 0;
+        execute(&s, "a", json!({"op":"refresh-organizer","kind":name})).unwrap();
+        let [edited, deleted] =
+            ["edited", "deleted"].map(|file| format!("dav:{url}{place}{file}{ending}"));
+        let form = |id: &str, title: &str| {
+            let mut form = form(name, id, title);
+            if kind == OrganizerKind::Calendar {
+                form["body"]["calendar"] = json!(format!("dav:{url}/home/one/"));
+            }
+            form
+        };
+        dav.lock().unwrap().refuse = status;
+        write_against(
+            &s,
+            name,
+            status,
+            [
+                form("", "New"),
+                form(&edited, "After"),
+                json!({"op":"remove-item","kind":name,"id":deleted}),
+            ],
+            [&edited, &deleted],
+        );
+        dav.lock().unwrap().refuse = 0;
+        drain(&s, "a", &[kind]).unwrap();
+        assert!(queue(&s).is_empty(), "{name} {status}: {:?}", queue(&s));
+        let dav = dav.lock().unwrap();
+        let there = |text: &str| {
+            dav.files
+                .iter()
+                .filter(|(path, (_, data))| path.starts_with(place) && data.contains(text))
+                .count()
+        };
+        let sent = usize::from(TRANSIENT.contains(&status));
+        assert_eq!(there("New"), sent, "{name} {status}: made once, or never");
+        assert_eq!(there("After"), sent, "{name} {status}");
+        assert_eq!(there("Before"), 2 - 2 * sent, "{name} {status}");
+    }
+}
+/// What Microsoft has, by path, and the status it answers every write with,
+/// unless that is 0.
+#[derive(Default)]
+struct There {
+    items: std::collections::BTreeMap<String, Value>,
+    refuse: u16,
+}
+fn graph_writes_against(status: u16) {
+    const CONTACTS: &str = "/v1.0/me/contacts";
+    const LIST: &str = "/v1.0/me/todo/lists/L/tasks";
+    let kinds = [
+        (OrganizerKind::People, CONTACTS),
+        (OrganizerKind::Tasks, LIST),
+    ];
+    let there = std::sync::Arc::new(std::sync::Mutex::new(There::default()));
+    for (kind, place) in kinds {
+        for id in ["edited", "deleted"] {
+            let path = format!("{place}/{id}");
+            let before = item(kind.name(), id, "Before");
+            there.lock().unwrap().items.insert(path, before);
+        }
+    }
+    let server = there.clone();
+    let (_dir, s, _log) = online(move |method, path, body| {
+        let mut there = server.lock().unwrap();
+        let (path, query) = path.split_once('?').unwrap_or((path, ""));
+        let refuse = there.refuse;
+        if method != "GET" && refuse != 0 && !(method == "POST" && reached(refuse)) {
+            return (refuse, json!({"error":{"code":"Refused"}}));
+        }
+        match method {
+            "GET" if path == "/v1.0/me/todo/lists" => (
+                200,
+                json!({"value":[{"id":"L","displayName":"Tasks","wellknownListName":"defaultList"}]}),
+            ),
+            "GET" if path == CONTACTS || path == LIST => {
+                let found: Vec<_> = there
+                    .items
+                    .iter()
+                    .filter(|(at, _)| at.starts_with(path))
+                    .map(|(_, item)| item)
+                    // Contacts are asked for by the change that made them.
+                    .filter(|item| {
+                        path == LIST
+                            || item["singleValueExtendedProperties"][0]["value"]
+                                .as_str()
+                                .is_some_and(|made_by| query.contains(made_by))
+                    })
+                    .collect();
+                (200, json!({"value":found}))
+            }
+            "POST" => {
+                let id = format!("made-{}", there.items.len());
+                let mut made = body.clone();
+                made["id"] = json!(id);
+                made["@odata.etag"] = json!("W/\"1\"");
+                there.items.insert(format!("{path}/{id}"), made.clone());
+                if refuse != 0 {
+                    return (refuse, json!({"error":{"code":"Refused"}}));
+                }
+                (201, made)
+            }
+            "GET" => match there.items.get(path) {
+                Some(item) => (200, item.clone()),
+                None => (404, json!({"error":{"code":"ErrorItemNotFound"}})),
+            },
+            "PATCH" => {
+                let item = there.items.get_mut(path).unwrap();
+                for (field, value) in body.as_object().unwrap() {
+                    item[field.as_str()] = value.clone();
+                }
+                item["@odata.etag"] = json!("W/\"2\"");
+                (200, item.clone())
+            }
+            _ => {
+                there.items.remove(path);
+                (200, json!({}))
+            }
+        }
+    });
+    for (kind, place) in kinds {
+        let name = kind.name();
+        for id in ["edited", "deleted"] {
+            s.save_item("a", name, item(name, id, "Before")).unwrap();
+        }
+        there.lock().unwrap().refuse = status;
+        write_against(
+            &s,
+            name,
+            status,
+            [
+                form(name, "", "New"),
+                form(name, "edited", "After"),
+                json!({"op":"remove-item","kind":name,"id":"deleted"}),
+            ],
+            ["edited", "deleted"],
+        );
+        there.lock().unwrap().refuse = 0;
+        drain(&s, "a", &[kind]).unwrap();
+        assert!(queue(&s).is_empty(), "{name} {status}: {:?}", queue(&s));
+        let there = there.lock().unwrap();
+        let mut titles: Vec<_> = there
+            .items
+            .iter()
+            .filter(|(path, _)| path.starts_with(place))
+            .map(|(_, item)| val(item, &format!("/{}", titled(name))))
+            .collect();
+        titles.sort();
+        let expected = if TRANSIENT.contains(&status) {
+            ["After", "New"]
+        } else {
+            ["Before", "Before"]
+        };
+        assert_eq!(titles, expected, "{name} {status}");
+    }
+}
+
+#[test]
+fn categories_of_an_event_wait_for_a_busy_server_but_not_after_a_refusal() {
+    use std::sync::{Arc, Mutex};
+    for (status, queued) in [(503, true), (429, true), (403, false)] {
+        let refuse = Arc::new(Mutex::new(status));
+        let event = Arc::new(Mutex::new(item("calendar", "e", "Lunch")));
+        let (asked, server) = (refuse.clone(), event.clone());
+        let (_dir, s, _log) = online(move |method, _, body| {
+            let mut event = server.lock().unwrap();
+            let refuse = *asked.lock().unwrap();
+            if method == "PATCH" && refuse != 0 {
+                return (refuse, json!({"error":{"code":"Refused"}}));
+            }
+            if method == "PATCH" {
+                event["categories"] = body["categories"].clone();
+                event["@odata.etag"] = json!("W/\"2\"");
+            }
+            (200, event.clone())
+        });
+        let before = item("calendar", "e", "Lunch");
+        s.save_item("a", "calendar", before).unwrap();
+        let before = s.record("a", "calendar", "e").unwrap();
+        let change =
+            json!({"op":"event-categories","body":{"id":"e","type":"categorize","value":"Red"}});
+        let answer = execute(&s, "a", change);
+        let left = queue(&s);
+        if !queued {
+            assert!(answer.is_err(), "{status}");
+            assert!(left.is_empty(), "{status}");
+            assert_eq!(s.record("a", "calendar", "e").unwrap(), before);
+            continue;
+        }
+        assert_eq!(answer.unwrap()["queued"], true, "{status}");
+        let state = if reached(status) {
+            MutationState::AwaitingReconciliation
+        } else {
+            MutationState::Pending
+        };
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].state, state, "{status}");
+        *refuse.lock().unwrap() = 0;
+        drain(&s, "a", &[OrganizerKind::Calendar]).unwrap();
+        assert!(queue(&s).is_empty(), "{status}");
+        assert_eq!(event.lock().unwrap()["categories"], json!(["Red"]));
+    }
 }

@@ -5235,7 +5235,16 @@ fn only_failures_that_may_clear_up_wait_in_the_outbox() {
     // A 4xx answer from the mail server, or Microsoft throttling.
     assert!(boxed(Box::new(smtp::Deferred("451 try later".into()))));
     assert!(boxed(Box::new(graph::Status(429, String::new()))));
+    assert!(boxed(Box::new(graph::Status(408, String::new()))));
     assert!(boxed(Box::new(graph::Status(403, "ErrorExceededMessageLimit".into()))));
+    // An address book that is busy or down, but not one that refuses. It did answer.
+    for status in [408, 429, 500, 503, 599] {
+        assert!(boxed(Box::new(address_book::Refused(status))), "{status}");
+        assert!(!unreachable(&address_book::Refused(status)), "{status}");
+    }
+    for status in [400, 403, 404, 412, 428] {
+        assert!(!boxed(Box::new(address_book::Refused(status))), "{status}");
+    }
     // Any timeout, or a server error, before the message itself was handed over.
     assert!(boxed(Box::new(ureq::Error::Timeout(ureq::Timeout::Global))));
     assert!(boxed(Box::new(graph::Status(503, String::new()))));
