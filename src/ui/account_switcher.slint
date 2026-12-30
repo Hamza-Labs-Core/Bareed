@@ -376,6 +376,9 @@ export component AccountSwitcher inherits FocusScope {
                     x: Dir.rtl ? 8px : parent.width - self.width - 8px; y: 16.5px; width: 28px; height: 28px;
                     command: "More"; focus-id: ""; preserve-focus: true;
                     bar-ink: Colors.high-contrast ? (row.lit ? Colors.highlighted-text : Colors.ink) : transparent;
+                    // The kit's ground for a pointer is not one of the system's colours.
+                    background: Colors.high-contrast ? transparent
+                        : self.down ? Dir.hover.darker(0.1) : self.hovered ? Dir.hover : transparent;
                     hint: @tr("Account actions for {}", item.display-name);
                     trigger => { root.menu(i, self.absolute-position.x, self.absolute-position.x + self.width, self.absolute-position.y + self.height); }
                 }
@@ -393,7 +396,9 @@ export component AccountSwitcher inherits FocusScope {
             manage-button := Action {
                 x: Dir.rtl ? 0px : parent.width - self.width; y: 11px; width: max(84px, self.preferred-width + 12px); height: 34px;
                 text: @tr("Manage"); hint: @tr("Manage accounts"); preserve-focus: true;
-                bar-ink: Colors.high-contrast ? Colors.ink : transparent;
+                bar-ink: Colors.high-contrast ? (self.hovered || self.down ? Colors.highlighted-text : Colors.ink) : transparent;
+                background: Colors.high-contrast ? (self.hovered || self.down ? Colors.highlight : transparent)
+                    : self.down ? Dir.hover.darker(0.1) : self.hovered ? Dir.hover : transparent;
                 trigger => { root.manage(); }
             }
             if root.ring && root.at >= root.add-stop: Rectangle {
@@ -434,7 +439,9 @@ export component AccountSwitcher inherits FocusScope {
             back := Action {
                 x: 0px; y: 184px; width: parent.width; height: 34px;
                 text: @tr("Back to accounts"); preserve-focus: true;
-                bar-ink: Colors.high-contrast ? Colors.ink : transparent;
+                bar-ink: Colors.high-contrast ? (self.hovered || self.down ? Colors.highlighted-text : Colors.ink) : transparent;
+                background: Colors.high-contrast ? (self.hovered || self.down ? Colors.highlight : transparent)
+                    : self.down ? Dir.hover.darker(0.1) : self.hovered ? Dir.hover : transparent;
                 trigger => { root.show-providers(false); root.ring = false; }
             }
             if root.ring && root.at == root.providers.length: Rectangle {
