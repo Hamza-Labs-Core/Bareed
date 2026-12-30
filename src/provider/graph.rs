@@ -9,7 +9,7 @@ pub(crate) mod exchange;
 mod exchange_tests;
 pub(crate) mod mailbox;
 mod offline;
-use offline::{mark_created, unmark};
+use offline::{mark_created, normalize, unmark};
 mod sizes;
 pub(crate) mod votes;
 mod notes;
@@ -2236,14 +2236,7 @@ impl Graph {
             }
             return Ok(body);
         }
-        let mut result = result;
-        if matches!(kind.as_str(), "people" | "tasks") {
-            unmark(&mut result);
-        }
-        if kind == "tasks" && !list.is_empty() {
-            result["listId"] = json!(list);
-            result["listName"] = json!(name);
-        }
+        let mut result = normalize(&kind, result, &list, &name);
         if kind == "calendar" && id.is_empty() && !calendar.is_empty() {
             if let Some(o) = result.as_object_mut() {
                 o.insert("calendarId".into(), json!(calendar));

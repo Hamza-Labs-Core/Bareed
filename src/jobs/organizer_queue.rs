@@ -14,9 +14,44 @@ mod tests;
 const REFUSED_PAUSE: i64 = 6 * 3600;
 type Send<'a> = &'a mut dyn FnMut(Value) -> Result<Value>;
 
+/// The server answered, but is too busy or broken to take the change now.
+#[derive(Debug)]
+struct Retryable {
+    text: String,
+    /// Whether the change may have been made all the same.
+    unsettled: bool,
+}
+impl std::fmt::Display for Retryable {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+impl std::error::Error for Retryable {}
+/// The answer to a change the user waits for. A refusal that may pass is
+/// told apart from one that is final.
+fn answered(answer: Value) -> Result<Value> {
+    let status = answer["status"]
+        .as_u64()
+        .filter(|_| answer["unreachable"] != true)
+        .filter(|status| matches!(status, 408 | 429 | 500..=599));
+    checked(answer).map_err(|e| -> Box<dyn std::error::Error> {
+        match status {
+            Some(status) => Box::new(Retryable {
+                text: e.to_string(),
+                unsettled: status != 429,
+            }),
+            None => e,
+        }
+    })
+}
 /// Whether the change may still go through later, so it is kept.
 pub(super) fn may_wait(e: &(dyn std::error::Error + 'static)) -> bool {
-    e.is::<Offline>() || e.is::<WorkerLost>()
+    e.is::<Offline>() || e.is::<WorkerLost>() || e.is::<Retryable>()
+}
+/// Whether a change that failed so may have reached the server. One turned
+/// away by a rate limit has not.
+pub(super) fn unsettles(e: &(dyn std::error::Error + 'static)) -> bool {
+    e.downcast_ref::<Retryable>().is_none_or(|r| r.unsettled)
 }
 /// Whether a change can wait at all. A series' occurrences exist only on the
 /// server, and a cancellation, a room or an online meeting needs its answer
@@ -51,7 +86,7 @@ pub(super) fn follow(
 /// Asks a calendar or address book for what the user waits for.
 pub(super) fn ask_now(s: &Store, account: &str, config: &Value, request: Value) -> Result<Value> {
     if request["provider"] != "caldav" {
-        return call(s, config, request);
+        return answered(call_value(s, config, request)?);
     }
     let answer = caldav::dispatch(s, account, &request)?;
     if answer["conflict"].is_number() {
@@ -60,7 +95,7 @@ pub(super) fn ask_now(s: &Store, account: &str, config: &Value, request: Value) 
         )
         .into());
     }
-    checked(answer)
+    answered(answer)
 }
 /// The queue entry for a change that could not be sent. The request names its
 /// `provider`, `caldav` or `carddav`, unless it is Microsoft; `sent` when it
@@ -121,7 +156,7 @@ pub(super) fn drain(s: &Store, account: &str, kinds: &[OrganizerKind]) -> Result
         if request["provider"] == "caldav" {
             caldav::dispatch(s, account, &request)
         } else {
-            Transport::open(s, &s.config(account)?, request)?.read()
+            call_value(s, &s.config(account)?, request)
         }
     })
 }

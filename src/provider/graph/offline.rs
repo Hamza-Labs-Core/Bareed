@@ -67,24 +67,62 @@ pub(super) fn mark_created(kind: &str, operation: &str, body: &mut Value) {
     if operation.is_empty() || !body.is_object() {
         return;
     }
+    unmark(body);
     match kind {
         "calendar" => body["transactionId"] = json!(operation),
-        "people" => {
-            body["singleValueExtendedProperties"] = json!([{"id":CREATED_BY,"value":operation}])
-        }
-        "tasks" => {
-            body["extensions"] = json!([{"@odata.type":"#microsoft.graph.openTypeExtension",
-                "extensionName":TASK_CREATED_BY,"operationId":operation}])
-        }
+        "people" => add(
+            body,
+            "singleValueExtendedProperties",
+            json!({"id":CREATED_BY,"value":operation}),
+        ),
+        "tasks" => add(
+            body,
+            "extensions",
+            json!({"@odata.type":"#microsoft.graph.openTypeExtension",
+                "extensionName":TASK_CREATED_BY,"operationId":operation}),
+        ),
         _ => {}
     }
 }
+/// Adds an entry to a list that may hold those of other programs.
+fn add(body: &mut Value, field: &str, entry: Value) {
+    match body.get_mut(field).and_then(Value::as_array_mut) {
+        Some(entries) => entries.push(entry),
+        None => body[field] = json!([entry]),
+    }
+}
+/// Whether an extension or extended property is Bareed's own mark.
+fn is_mark(entry: &Value) -> bool {
+    let id = entry["id"].as_str().unwrap_or_default();
+    entry["extensionName"] == TASK_CREATED_BY
+        || id == TASK_CREATED_BY
+        || id.ends_with(&format!(".{TASK_CREATED_BY}"))
+        || id.eq_ignore_ascii_case(CREATED_BY)
+}
 /// Takes the mark off a contact or a task: it is not the user's to see, and an
-/// edit never sends it.
+/// edit never sends it. What other programs added stays.
 pub(super) fn unmark(item: &mut Value) {
-    if let Some(fields) = item.as_object_mut() {
-        fields.remove("extensions");
-        fields.remove("singleValueExtendedProperties");
+    for field in ["extensions", "singleValueExtendedProperties"] {
+        let Some(entries) = item.get_mut(field).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        entries.retain(|entry| !is_mark(entry));
+        if entries.is_empty() {
+            if let Some(fields) = item.as_object_mut() {
+                fields.remove(field);
+            }
+        }
+    }
+}
+/// An item as Microsoft answered it, as Bareed keeps it.
+pub(super) fn normalize(kind: &str, mut item: Value, list: &str, name: &str) -> Value {
+    match kind {
+        "tasks" => in_list(item, list, name),
+        "people" => {
+            unmark(&mut item);
+            item
+        }
+        _ => item,
     }
 }
 fn made_by(task: &Value, operation: &str) -> bool {
@@ -93,10 +131,7 @@ fn made_by(task: &Value, operation: &str) -> bool {
         .into_iter()
         .flatten()
         .any(|e| {
-            (e["extensionName"] == TASK_CREATED_BY
-                || e["id"].as_str().is_some_and(|id| {
-                    id == TASK_CREATED_BY || id.ends_with(&format!(".{TASK_CREATED_BY}"))
-                }))
+            is_mark(e)
                 && e["operationId"]
                     .as_str()
                     .is_some_and(|id| id.eq_ignore_ascii_case(operation))
@@ -176,7 +211,7 @@ impl Graph {
                     path,
                     &[("$select", CONTACT_FIELDS), ("$filter", &filter)],
                     |contact| {
-                        found.push(contact);
+                        found.push(normalize(kind, contact, list, name));
                         Ok(())
                     },
                 )?;
@@ -186,7 +221,7 @@ impl Graph {
                 // this one may have a new one since.
                 self.pages(path, &[("$expand", "extensions")], |task| {
                     if made_by(&task, &operation) {
-                        found.push(in_list(task, list, name));
+                        found.push(normalize(kind, task, list, name));
                     }
                     Ok(())
                 })?;
@@ -215,8 +250,7 @@ impl Graph {
             _ => &[],
         };
         match self.req("GET", path, query, None) {
-            Ok(item) if kind == "tasks" => Ok(json!({"item":in_list(item, list, name)})),
-            Ok(item) => Ok(json!({"item":item})),
+            Ok(item) => Ok(json!({"item":normalize(kind, item, list, name)})),
             Err(e) if matches!(status_of(e.as_ref()), Some(404 | 410)) => {
                 Ok(json!({"missing":true}))
             }
@@ -278,11 +312,7 @@ impl Graph {
             return Ok(json!({"ok":true}));
         }
         if saved["id"].is_string() && !crate::calendar::revision(&saved).is_null() {
-            return Ok(if kind == "tasks" {
-                in_list(saved, list, name)
-            } else {
-                saved
-            });
+            return Ok(normalize(kind, saved, list, name));
         }
         Ok(self.current_item(kind, path, list, name)?["item"].clone())
     }

@@ -1441,8 +1441,11 @@ fn mark_folders_read(s: &Store, account: &str, b: &Value, now: DateTime<Utc>) ->
     Ok(result)
 }
 pub(crate) fn call(s: &Store, c: &Value, req: Value) -> Result<Value> {
-    let mut t = Transport::open(s, c, req)?;
-    checked(t.read()?)
+    checked(call_value(s, c, req)?)
+}
+/// The mail process's answer as it is, with the status of a refusal.
+fn call_value(s: &Store, c: &Value, req: Value) -> Result<Value> {
+    Transport::open(s, c, req)?.read()
 }
 /// The account's server rules as the server lists them now, for a copy to
 /// Bareed rules.
@@ -6462,11 +6465,14 @@ pub(crate) fn run_with_clock(
                         request["calendar"] = json!(cal);
                     }
                     let queued = s.organizer_pending(account, "calendar", &eid)?;
-                    let sent = !queued && !crate::connectivity::POLICY.paused();
+                    let mut sent = !queued && !crate::connectivity::POLICY.paused();
                     let answer = if queued { None } else {
-                        match call(s, &config, request.clone()) {
+                        match organizer_queue::ask_now(s, account, &config, request.clone()) {
                             Ok(answer) => Some(answer),
-                            Err(e) if organizer_queue::deferrable(b, &ev) && organizer_queue::may_wait(e.as_ref()) => None,
+                            Err(e) if organizer_queue::deferrable(b, &ev) && organizer_queue::may_wait(e.as_ref()) => {
+                                sent = sent && organizer_queue::unsettles(e.as_ref());
+                                None
+                            }
                             Err(e) => return Err(e),
                         }
                     };
@@ -7134,11 +7140,14 @@ pub(crate) fn run_with_clock(
                     request["operation"] = json!(uuid::Uuid::new_v4().to_string());
                 }
                 // A change to an item that waits joins it, in order.
-                let sent = !queued && !crate::connectivity::POLICY.paused();
+                let mut sent = !queued && !crate::connectivity::POLICY.paused();
                 let answer = if queued { None } else {
                     match organizer_queue::ask_now(s, account, c, request.clone()) {
                         Ok(answer) => Some(answer),
-                        Err(e) if deferrable && organizer_queue::may_wait(e.as_ref()) => None,
+                        Err(e) if deferrable && organizer_queue::may_wait(e.as_ref()) => {
+                            sent = sent && organizer_queue::unsettles(e.as_ref());
+                            None
+                        }
                         Err(e) => return Err(e),
                     }
                 };

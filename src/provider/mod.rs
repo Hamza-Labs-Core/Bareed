@@ -454,7 +454,11 @@ fn failure_passes(e: &(dyn std::error::Error + 'static), only_unreachable: bool)
         }
         if let Some(status) = err.downcast_ref::<graph::Status>() {
             // A server error for the message itself is Uncertain; this one came before it.
-            return !only_unreachable && (status.0 == 429 || status.0 >= 500 || (matches!(status.0, 400 | 403) && throttled(&status.1)));
+            return !only_unreachable
+                && (matches!(status.0, 408 | 429) || status.0 >= 500 || (matches!(status.0, 400 | 403) && throttled(&status.1)));
+        }
+        if let Some(refused) = err.downcast_ref::<address_book::Refused>() {
+            return !only_unreachable && matches!(refused.0, 408 | 429 | 500..=599);
         }
         if let Some(status) = proton::status_of(err) {
             return !only_unreachable && (status == 429 || status >= 500);
