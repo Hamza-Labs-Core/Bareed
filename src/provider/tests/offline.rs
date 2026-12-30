@@ -348,3 +348,58 @@ fn a_task_mark_is_known_by_its_whole_name_alone() {
         assert_eq!(current["extensions"], json!([extension]), "{id}");
     }
 }
+
+#[test]
+fn a_saved_card_whose_version_is_not_named_is_read_for_it() {
+    const CARD: &str =
+        "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:a\r\nFN:Nadia\r\nEMAIL:nadia@example.test\r\nEND:VCARD\r\n";
+    // Edits the card, and gives what is reported and the requests it took.
+    let edit = |named: Option<&'static str>, read: u16, stored: &'static str| {
+        let (url, log) = http_with_headers(move |r| match r.method.as_str() {
+            "PUT" => {
+                let tag = named.map(|tag| ("ETag".to_owned(), tag.to_owned()));
+                (204, tag.into_iter().collect(), String::new())
+            }
+            "GET" => {
+                let tag = ("ETag".to_owned(), "\"v2\"".to_owned());
+                (read, vec![tag], stored.to_owned())
+            }
+            _ => (405, vec![], String::new()),
+        });
+        let (events, result) = run_with(
+            json!({"op":"organizer","kind":"people","id":format!("dav:{url}/book/a.vcf"),
+                "davCard":CARD,"davEtag":"\"v1\"","verify":false,
+                "body":{"displayName":"Nada","emailAddresses":[{"address":"nadia@example.test"}]},
+                "config":{"provider":"imap","username":"u","password":"p","carddavUrl":format!("{url}/book/")}}),
+            &[],
+        );
+        result.unwrap();
+        let log = log.lock().unwrap();
+        let put = log[0].headers.to_lowercase();
+        assert!(put.contains("if-match: \"v1\""), "{put}");
+        let asked: Vec<String> = log.iter().map(|r| r.method.clone()).collect();
+        (events.last().unwrap().clone(), asked)
+    };
+    // What the server stored, which is not quite what it was sent.
+    const STORED: &str =
+        "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:a\r\nFN:Nada H\r\nEMAIL:nadia@example.test\r\nEND:VCARD\r\n";
+    for named in [None, Some("W/\"v2\"")] {
+        let (saved, asked) = edit(named, 200, STORED);
+        assert_eq!(asked, ["PUT", "GET"], "{named:?}");
+        assert_eq!(saved["davEtag"], "\"v2\"", "{named:?}");
+        assert_eq!(saved["davCard"], STORED, "{named:?}");
+        assert_eq!(saved["displayName"], "Nada H", "{named:?}");
+    }
+    // The next change can name this one already.
+    let (saved, asked) = edit(Some("\"v2\""), 200, STORED);
+    assert_eq!(asked, ["PUT"]);
+    assert_eq!(saved["davEtag"], "\"v2\"");
+    assert_eq!(saved["displayName"], "Nada");
+    // The change is saved, whatever comes of the read.
+    for (read, stored) in [(404, ""), (500, ""), (200, "not a card")] {
+        let (saved, asked) = edit(None, read, stored);
+        assert_eq!(asked, ["PUT", "GET"], "{read}");
+        assert_eq!(saved["displayName"], "Nada", "{read}");
+        assert!(saved["davEtag"].is_null(), "{read}: {saved}");
+    }
+}

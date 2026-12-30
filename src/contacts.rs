@@ -373,8 +373,11 @@ END:VCARD</c:address-data></prop></propstat></response></multistatus>"#.to_owned
         );
         jobs::execute(&s,"dav",json!({"op":"item","kind":"people","body":{"id":id,"name":"ندى","email":"a@example.test","company":"A"}})).unwrap();
         let requests = log.lock().unwrap();
-        assert_eq!(requests.len(), 2);
+        // The answer names no version, so the card is read again. It can't be,
+        // and the edit is saved all the same.
+        assert_eq!(requests.len(), 3);
         assert_eq!(requests[1].method, "PUT");
+        assert_eq!(requests[2].method, "GET");
         assert!(requests[1]
             .headers
             .to_lowercase()

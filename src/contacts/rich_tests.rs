@@ -399,11 +399,14 @@ fn a_duplicate_without_a_known_version_is_read_again_before_deletion() {
     let mut contact = f.record(SECOND).unwrap();
     contact["jobTitle"] = json!("Lead");
     let request = json!({"op":"item","kind":"people","body":{"id":f.id(SECOND),"contact":contact}});
-    // The server answers this edit without naming the new version.
+    // Neither the answer to this edit nor a read of the card names its version.
+    f.book.lock().unwrap().tags = Tags::Missing;
     jobs::execute(&f.store, "dav", request).unwrap();
     assert!(f.record(SECOND).unwrap()["davEtag"].is_null());
+    f.book.lock().unwrap().tags = Tags::Strong;
     f.merge().unwrap();
-    assert_eq!(f.methods(), ["PUT", "PUT", "GET", "GET", "DELETE"]);
+    let asked = ["PUT", "GET", "PUT", "GET", "GET", "DELETE"];
+    assert_eq!(f.methods(), asked);
     let log = f.log.lock().unwrap();
     let delete = log.last().unwrap();
     assert!(delete.headers.to_lowercase().contains("if-match: \"b-2\""));
