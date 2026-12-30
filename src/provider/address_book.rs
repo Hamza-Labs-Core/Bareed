@@ -240,4 +240,30 @@ mod tests {
         assert!(parse(&book,r#"<multistatus xmlns="DAV:"><response><href>/dav/item.vcf</href><status>HTTP/1.1 403 Forbidden</status></response></multistatus>"#).is_err());
         assert!(parse(&book, "<html/>").is_err());
     }
+
+    #[test]
+    fn only_a_whole_strong_tag_can_guard_a_change() {
+        for tag in ["\"\"", "\"b-2\"", "\"W/x\"", "\"é 1\""] {
+            assert!(strong(tag), "{tag:?}");
+        }
+        for tag in [
+            "",
+            "\"",
+            "b-2",
+            "W/\"b-2\"",
+            "w/\"b-2\"",
+            "\"b-2",
+            "\"a\", \"b\"",
+            "\"a\tb\"",
+            "\"a\u{7f}\"",
+            "*",
+        ] {
+            assert!(!strong(tag), "{tag:?}");
+        }
+        let resp = ureq::http::Response::builder()
+            .header("ETag", "  \"b-2\" ")
+            .body(())
+            .unwrap();
+        assert_eq!(tag_of(&resp).as_deref(), Some("\"b-2\""));
+    }
 }

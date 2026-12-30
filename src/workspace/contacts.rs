@@ -615,7 +615,7 @@ mod tests {
     fn merge_preserves_addresses_conflicts_and_categories_without_copying_provider_metadata() {
         let a = json!({"id":"a","displayName":"Name","emailAddresses":[{"address":"one@x.test"}],"homeAddress":{"street":"East"},"mobilePhone":"123","categories":[STAR]});
         let b = json!({"id":"b","displayName":"Other","emailAddresses":[{"address":"ONE@x.test"},{"address":"two@x.test"}],"homeAddress":{"street":"West"},"mobilePhone":"456","businessPhones":["234"],"categories":["Blue"],"photoPng":"local"});
-        let result = merged(&a, &b);
+        let result = merge_records(&a, &b);
         assert_eq!(emails(&result), ["one@x.test", "two@x.test"]);
         assert_eq!(result["categories"], json!([STAR, "Blue"]));
         assert_eq!(result["homeAddress"]["street"], "East");
@@ -623,5 +623,37 @@ mod tests {
         assert!(val(&result, "/personalNotes").contains("456"));
         assert_eq!(phones(&result, "businessPhones"), "234");
         assert!(result.get("photoPng").is_none() && result.get("id").is_none());
+    }
+
+    #[test]
+    fn a_contact_needs_an_email_address_a_phone_number_or_a_place() {
+        let save = |filled: &[(usize, &str)], old: &Value| {
+            let form = |i: usize| {
+                let value = filled.iter().find(|f| f.0 == i).map_or("", |f| f.1);
+                value.to_owned()
+            };
+            contact_value(&form, old).map_err(|e| e.to_string())
+        };
+        let new = Value::Null;
+        let phone = save(&[(0, "Reception"), (5, "+44 20")], &new).unwrap();
+        assert_eq!(phone["emailAddresses"], json!([]));
+        assert_eq!(phone["businessPhones"], json!(["+44 20"]));
+        let place = save(&[(0, "سامي"), (1, "  "), (11, "شارع النيل")], &new).unwrap();
+        assert_eq!(place["homeAddress"]["street"], "شارع النيل");
+        // Known from a card, without a field of its own in the form.
+        for old in [
+            json!({"morePhones":[{"type":"pager","number":"555"}]}),
+            json!({"otherAddress":{"city":"Cairo"}}),
+        ] {
+            assert!(save(&[(0, "Sam")], &old).is_ok(), "{old}");
+        }
+        assert_eq!(
+            save(&[(0, "Sam"), (2, "Acme")], &new).unwrap_err(),
+            tr("Enter an email address, phone number, or address.")
+        );
+        assert_eq!(
+            save(&[(0, "Sam"), (1, "broken"), (4, "123")], &new).unwrap_err(),
+            tr("Enter valid email addresses separated by commas.")
+        );
     }
 }

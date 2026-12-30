@@ -137,6 +137,19 @@ struct Book {
     drops: Option<&'static str>,
     /// Another device changes this card right after the next write.
     touched: Option<&'static str>,
+    /// How reads name a card's version.
+    tags: Tags,
+    /// The answer to a deletion. After 404 and 410 the card is gone.
+    deletion: Option<u16>,
+    /// What the server writes differently in the cards it stores.
+    rewrites: Vec<(&'static str, &'static str)>,
+}
+#[derive(Default, Clone, Copy)]
+enum Tags {
+    #[default]
+    Strong,
+    Weak,
+    Missing,
 }
 const FIRST: &str = "/book/a.vcf";
 const SECOND: &str = "/book/b.vcf";
@@ -145,11 +158,11 @@ const CARD_B: &str = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:b\r\nFN:Nadia Hashimi\r\
 
 type Shared = Arc<Mutex<Book>>;
 type Log = Arc<Mutex<Vec<Request>>>;
-fn book_server() -> (String, Log, Shared) {
+fn book_server(first: &str, second: &str) -> (String, Log, Shared) {
     let book: Shared = Arc::default();
     book.lock().unwrap().cards = BTreeMap::from([
-        (FIRST.to_owned(), (1, CARD_A.to_owned())),
-        (SECOND.to_owned(), (1, CARD_B.to_owned())),
+        (FIRST.to_owned(), (1, first.to_owned())),
+        (SECOND.to_owned(), (1, second.to_owned())),
     ]);
     let state = book.clone();
     let (url, log) = http_with_headers(move |r| {
@@ -160,6 +173,7 @@ fn book_server() -> (String, Log, Shared) {
         let matches = named
             .as_ref()
             .is_some_and(|t| r.headers.to_lowercase().contains(&format!("if-match: {t}")));
+        let new = current.is_none() && r.headers.to_lowercase().contains("if-none-match: *");
         match r.method.as_str() {
             "REPORT" => {
                 let mut xml = String::from(
@@ -171,14 +185,25 @@ fn book_server() -> (String, Log, Shared) {
                 (207, vec![], xml + "</multistatus>")
             }
             "GET" => match current {
-                Some((_, card)) => (200, vec![("ETag".into(), named.unwrap())], card),
-                None => (404, vec![], String::new()),
+                Some((_, card)) => {
+                    let named = named.unwrap();
+                    let headers = match book.tags {
+                        Tags::Strong => vec![("ETag".into(), named)],
+                        Tags::Weak => vec![("ETag".into(), format!("W/{named}"))],
+                        Tags::Missing => vec![],
+                    };
+                    (200, headers, card)
+                }
+                None => (book.deletion.unwrap_or(404), vec![], String::new()),
             },
-            "PUT" if matches => {
-                let version = current.unwrap().0 + 1;
+            "PUT" if matches || new => {
+                let version = current.map_or(1, |(v, _)| v + 1);
                 let drops = book.drops;
-                let card = r
-                    .body
+                let mut body = r.body.replace("\r\n ", "");
+                for (from, to) in &book.rewrites {
+                    body = body.replace(from, to);
+                }
+                let card = body
                     .split_inclusive("\r\n")
                     .filter(|line| drops.is_none_or(|d| !line.starts_with(d)))
                     .collect();
@@ -188,6 +213,13 @@ fn book_server() -> (String, Log, Shared) {
                 }
                 // Like many servers, this one does not name the new version.
                 (204, vec![], String::new())
+            }
+            "DELETE" if book.deletion.is_some() => {
+                let status = book.deletion.unwrap();
+                if status != 412 {
+                    book.cards.remove(&r.path);
+                }
+                (status, vec![], String::new())
             }
             "DELETE" if matches => {
                 book.cards.remove(&r.path);
@@ -207,7 +239,10 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
-        let (url, log, book) = book_server();
+        Self::with(CARD_A, CARD_B)
+    }
+    fn with(first: &str, second: &str) -> Self {
+        let (url, log, book) = book_server(first, second);
         let tmp = tempfile::tempdir().unwrap();
         let store = Store::open(tmp.path()).unwrap();
         store
@@ -242,17 +277,40 @@ impl Fixture {
             .len()
     }
     /// The request the merge preview sends once the user confirms it.
-    fn merge(&self) -> Result<Value> {
-        let source = self.record(SECOND).unwrap();
-        let contact = json!({
-            "displayName":"نادية","companyName":"Oasis","department":"Engineering","jobTitle":"Lead",
-            "emailAddresses":[{"address":"nadia@example.test"},{"address":"work@example.test"}],
-            "mobilePhone":"+966500000001","businessPhones":["+966110000002"],"homePhones":[],
-            "homeAddress":source["homeAddress"],"birthday":"1990-05-17T00:00:00Z",
-            "categories":[],"personalNotes":"ملاحظة سرية"
-        });
-        let request = json!({"op":"item","kind":"people","body":{"id":self.id(FIRST),"contact":contact,"mergeSource":source}});
+    fn preview(&self) -> Value {
+        let (primary, source) = (self.record(FIRST).unwrap(), self.record(SECOND).unwrap());
+        let contact = merge_records(&hydrated(&primary), &hydrated(&source));
+        json!({"id":self.id(FIRST),"contact":contact,"mergePrimary":primary,"mergeSource":source})
+    }
+    fn send(&self, body: Value) -> Result<Value> {
+        let request = json!({"op":"item","kind":"people","body":body});
         jobs::execute(&self.store, "dav", request)
+    }
+    fn merge(&self) -> Result<Value> {
+        self.send(self.preview())
+    }
+    /// Stores a record as an older version did: three fields and the card.
+    fn make_legacy(&self, path: &str) {
+        let mut old = self.record(path).unwrap();
+        old["emailAddresses"] = json!([old["emailAddresses"][0]]);
+        old.as_object_mut().unwrap().retain(|key, _| {
+            let kept = ["id", "displayName", "companyName", "emailAddresses"];
+            kept.contains(&key.as_str()) || key.starts_with("dav")
+        });
+        self.store.save_item("dav", "people", old).unwrap();
+    }
+    fn change(&self, path: &str, key: &str, value: Value) {
+        let mut record = self.record(path).unwrap();
+        record[key] = value;
+        self.store.save_item("dav", "people", record).unwrap();
+    }
+    /// The duplicate is still on the server and on this computer.
+    fn assert_kept(&self, case: &str) {
+        assert!(
+            self.book.lock().unwrap().cards.contains_key(SECOND),
+            "{case}"
+        );
+        assert!(self.record(SECOND).is_some(), "{case}");
     }
     fn methods(&self) -> Vec<String> {
         let log = self.log.lock().unwrap();
@@ -356,10 +414,9 @@ fn a_merge_of_a_changed_contact_writes_nothing() {
     let f = Fixture::new();
     let mut source = f.record(SECOND).unwrap();
     source["companyName"] = json!("Changed since the preview");
-    let body =
-        json!({"id":f.id(FIRST),"contact":f.record(FIRST).unwrap(),"mergeSource":source.clone()});
-    let request = json!({"op":"item","kind":"people","body":body});
-    assert!(jobs::execute(&f.store, "dav", request).is_err());
+    let mut body = f.preview();
+    body["mergeSource"] = source;
+    assert!(f.send(body).is_err());
     assert!(f.methods().is_empty(), "{:?}", f.methods());
 }
 
@@ -389,5 +446,354 @@ fn a_short_edit_keeps_what_it_does_not_name() {
         "NOTE:ملاحظة سرية",
     ] {
         assert!(card.contains(kept), "no {kept} in {card}");
+    }
+}
+
+const RETAINED: &str = "The merged contact was saved, but the duplicate could not be removed safely. Refresh and review duplicates again.";
+
+#[test]
+fn a_duplicate_is_never_deleted_without_a_strong_version() {
+    let weak = json!("W/\"b-1\"");
+    for (tags, cached, reason) in [
+        (Tags::Missing, Value::Null, "missing_etag"),
+        (Tags::Missing, weak.clone(), "missing_etag"),
+        (Tags::Weak, Value::Null, "weak_etag"),
+        (Tags::Weak, weak, "weak_etag"),
+    ] {
+        let f = Fixture::new();
+        f.change(SECOND, "davEtag", cached);
+        f.book.lock().unwrap().tags = tags;
+        let sub = crate::diagnostics::RedactedFileSubscriber::for_profile(f.tmp.path()).unwrap();
+        let failed = tracing::subscriber::with_default(sub, || f.merge()).unwrap_err();
+        assert_eq!(failed.to_string(), i18n::tr(RETAINED));
+        assert_eq!(f.methods(), ["PUT", "GET", "GET"], "{reason}");
+        f.assert_kept(reason);
+        let survivor = f.record(FIRST).unwrap();
+        assert_eq!(survivor["businessPhones"], json!(["+966110000002"]));
+
+        let log = std::fs::read_to_string(f.tmp.path().join("logs").join("bareed.log")).unwrap();
+        for expected in [
+            "event=carddav.delete_refused",
+            &format!("reason=\"{reason}\""),
+            "event=contacts.merge_duplicate_retained",
+        ] {
+            assert!(log.contains(expected), "no {expected}: {log}");
+        }
+        for leaked in ["nadia", "نادية", "+966", "example.test", "/book/", "b-1"] {
+            assert!(!log.contains(leaked), "log leaked {leaked:?}: {log}");
+        }
+    }
+}
+
+#[test]
+fn a_refused_deletion_keeps_the_duplicate_and_a_finished_one_does_not() {
+    let f = Fixture::new();
+    f.book.lock().unwrap().deletion = Some(412);
+    assert_eq!(f.merge().unwrap_err().to_string(), i18n::tr(RETAINED));
+    assert_eq!(f.methods(), ["PUT", "GET", "DELETE"]);
+    f.assert_kept("412");
+
+    for status in [404, 410] {
+        let f = Fixture::new();
+        f.book.lock().unwrap().deletion = Some(status);
+        f.merge().unwrap();
+        assert_eq!(f.methods(), ["PUT", "GET", "DELETE"]);
+        assert!(f.record(SECOND).is_none(), "{status}");
+
+        // Gone before Bareed could read which version it was.
+        let f = Fixture::new();
+        f.change(SECOND, "davEtag", Value::Null);
+        {
+            let mut book = f.book.lock().unwrap();
+            book.cards.remove(SECOND);
+            book.deletion = Some(status);
+        }
+        f.merge().unwrap();
+        assert_eq!(f.methods(), ["PUT", "GET", "GET"]);
+        assert!(f.record(SECOND).is_none(), "{status}");
+    }
+}
+
+/// Two cards of one person, with a field of every kind between them.
+const RICH_A: &str = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:a\r\nFN:نادية\r\nEMAIL:nadia@example.test\r\nEMAIL:second@example.test\r\nTEL;TYPE=CELL:+966500000001\r\nTITLE:Lead\r\nCATEGORIES:Clients\r\nNOTE:First\r\nEND:VCARD\r\n";
+const RICH_B: &str = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:b\r\nFN:نادية\r\nEMAIL:nadia@example.test\r\nEMAIL:work@example.test\r\nTEL;TYPE=WORK,VOICE:+966110000002\r\nTEL;TYPE=WORK,FAX:+966110000007\r\nADR;TYPE=HOME:;;١٢ شارع العليا;الرياض;;12211;السعودية\r\nORG:Oasis;Engineering\r\nBDAY:1990-05-17\r\nURL:https://example.test/n\r\nCATEGORIES:عملاء\r\nNOTE:ملاحظة\r\nEND:VCARD\r\n";
+
+#[test]
+fn contacts_cached_by_an_older_version_merge_with_everything_on_their_cards() {
+    let f = Fixture::with(RICH_A, RICH_B);
+    f.make_legacy(FIRST);
+    f.make_legacy(SECOND);
+    let body = f.preview();
+    let contact = &body["contact"];
+    assert_eq!(contact["emailAddresses"].as_array().unwrap().len(), 3);
+    assert_eq!(contact["mobilePhone"], "+966500000001");
+    assert_eq!(contact["businessPhones"], json!(["+966110000002"]));
+    assert_eq!(contact["morePhones"][0]["type"], "workFax");
+    assert_eq!(contact["homeAddress"]["city"], "الرياض");
+    assert_eq!(contact["companyName"], "Oasis");
+    assert_eq!(contact["department"], "Engineering");
+    assert_eq!(contact["jobTitle"], "Lead");
+    assert_eq!(contact["birthday"], "1990-05-17T00:00:00Z");
+    assert_eq!(contact["businessHomePage"], "https://example.test/n");
+    assert_eq!(contact["categories"], json!(["Clients", "عملاء"]));
+    assert_eq!(contact["personalNotes"], "First\nملاحظة");
+
+    let previewed = Contact::from_item(contact);
+    f.send(body).unwrap();
+    assert_eq!(f.methods(), ["PUT", "GET", "DELETE"]);
+    f.refresh();
+    assert_eq!(f.count(), 1);
+    assert_eq!(Contact::from_item(&f.record(FIRST).unwrap()), previewed);
+}
+
+#[test]
+fn a_merge_that_never_saw_the_whole_cards_sends_nothing() {
+    let f = Fixture::with(RICH_A, RICH_B);
+    f.make_legacy(FIRST);
+    f.make_legacy(SECOND);
+    let mut body = f.preview();
+    body["contact"] = merge_records(&body["mergePrimary"], &body["mergeSource"]);
+    let failed = f.send(body).unwrap_err().to_string();
+    assert_eq!(
+        failed,
+        i18n::tr("Contact changed. Review duplicates again.")
+    );
+    assert!(f.methods().is_empty());
+    assert_eq!(f.count(), 2);
+}
+
+#[test]
+fn details_an_older_version_kept_only_on_this_computer_reach_the_server() {
+    // It showed what the user typed as saved, but the card never held it.
+    let f = Fixture::new();
+    f.change(FIRST, "jobTitle", json!("Director"));
+    f.change(FIRST, "homePhones", json!(["+966110000009"]));
+    f.merge().unwrap();
+    f.refresh();
+    let saved = f.record(FIRST).unwrap();
+    assert_eq!(saved["jobTitle"], "Director");
+    assert_eq!(saved["homePhones"], json!(["+966110000009"]));
+}
+
+#[test]
+fn a_merge_needs_the_surviving_contact_as_it_was_previewed() {
+    for (key, value) in [
+        ("davEtag", json!("\"a-2\"")),
+        ("companyName", json!("Changed since the preview")),
+    ] {
+        let f = Fixture::new();
+        let body = f.preview();
+        f.change(FIRST, key, value);
+        let before = (f.record(FIRST), f.record(SECOND));
+        let failed = f.send(body).unwrap_err().to_string();
+        assert_eq!(
+            failed,
+            i18n::tr("Contact changed. Review duplicates again.")
+        );
+        assert!(f.methods().is_empty(), "{key}");
+        assert_eq!((f.record(FIRST), f.record(SECOND)), before);
+    }
+    let f = Fixture::new();
+    let mut body = f.preview();
+    body.as_object_mut().unwrap().remove("mergePrimary");
+    assert!(f.send(body).is_err());
+    assert!(f.methods().is_empty());
+    f.assert_kept("no primary");
+}
+
+#[test]
+fn a_server_that_changes_what_a_merged_detail_is_never_loses_the_duplicate() {
+    for (from, to) in [
+        ("CATEGORIES:Clients,عملاء\r\n", ""),
+        ("CATEGORIES:Clients,عملاء", "CATEGORIES:Clients"),
+        ("TEL;TYPE=WORK,FAX:", "TEL;TYPE=WORK:"),
+        ("TEL;TYPE=WORK,FAX:", "TEL:"),
+        ("TEL;TYPE=CELL:", "TEL:"),
+        ("ADR;TYPE=HOME:", "ADR;TYPE=WORK:"),
+        ("ADR;TYPE=HOME:", "ADR:"),
+    ] {
+        let f = Fixture::with(RICH_A, RICH_B);
+        f.book.lock().unwrap().rewrites = vec![(from, to)];
+        assert!(f.merge().is_err(), "{from} -> {to}");
+        assert_eq!(f.methods(), ["PUT", "GET"], "{from} -> {to}");
+        f.assert_kept(from);
+    }
+}
+
+#[test]
+fn a_server_that_only_words_a_card_its_own_way_can_merge() {
+    let f = Fixture::with(RICH_A, RICH_B);
+    f.book.lock().unwrap().rewrites = vec![
+        ("TEL;TYPE=WORK,VOICE:", "TEL;TYPE=work:"),
+        ("TEL;TYPE=CELL:", "TEL;TYPE=\"voice,cell\";PREF=1:"),
+        ("ADR;TYPE=HOME:", "ADR;TYPE=home,postal,intl:"),
+        ("CATEGORIES:Clients,عملاء", "CATEGORIES:عملاء,clients"),
+    ];
+    f.merge().unwrap();
+    assert_eq!(f.methods(), ["PUT", "GET", "DELETE"]);
+    let book = f.book.lock().unwrap();
+    let stored = &book.cards[FIRST].1;
+    assert!(stored.contains("home,postal,intl") && stored.contains("PREF=1"));
+}
+
+#[test]
+fn a_contact_without_email_is_saved_listed_and_never_suggested() {
+    let f = Fixture::new();
+    let contact = json!({"displayName":"Reception","emailAddresses":[],"companyName":"","businessPhones":["+44 20 7946 0000"]});
+    for account in [crate::calendar::LOCAL, "dav"] {
+        let request = json!({"op":"item","kind":"people","body":{"name":"Reception","email":"","contact":contact}});
+        jobs::execute(&f.store, account, request).unwrap();
+        let rows = f
+            .store
+            .items(account, "people", "7946", 0, &|| false)
+            .unwrap();
+        assert_eq!(rows.len(), 1, "{account}");
+        assert_eq!(rows[0].subtitle, "+44 20 7946 0000");
+        assert_eq!(rows[0].address, "", "a number is not an email address");
+        let saved = f.store.record(account, "people", &rows[0].id).unwrap();
+        assert_eq!(saved["businessPhones"], contact["businessPhones"]);
+        let suggested = f
+            .store
+            .autocomplete_people_with_eligibility(account, "recep", 10)
+            .unwrap();
+        assert!(suggested.is_empty(), "{account}");
+    }
+    let fax = json!({"morePhones":[{"type":"workFax","number":"12"}],"mobilePhone":""});
+    assert_eq!(primary_phone(&fax), "12");
+    assert_eq!(primary_phone(&json!({})), "");
+}
+
+#[test]
+fn csv_files_of_other_programs_are_read() {
+    let owa = "\u{feff}First Name,Last Name,Email Address,Email 2 Address,Email 3 Address,Mobile Phone\r\n\
+        ندى,علي,one@example.test,two@example.test,three@example.test,333\r\n";
+    assert_eq!(
+        items(&csv(owa).unwrap()),
+        [json!({
+            "displayName":"ندى علي","companyName":"","mobilePhone":"333",
+            "emailAddresses":[{"address":"one@example.test"},{"address":"two@example.test"},{"address":"three@example.test"}]
+        })]
+    );
+    let google = "First Name,Last Name,Name Suffix,Organization 1 - Name,Organization 1 - Title,Organization 1 - Department,E-mail 1 - Label,E-mail 1 - Value,E-mail 2 - Value,Phone 1 - Label,Phone 1 - Value,Website 1 - Value\r\n\
+        Sam,Lee,Jr.,Contoso,Manager,Sales,* Work,sam@example.test ::: sam.lee@example.test,other@example.test,Work,111 ::: 222,https://example.test\r\n";
+    assert_eq!(
+        items(&csv(google).unwrap()),
+        [json!({
+            "displayName":"Sam Lee Jr.","companyName":"Contoso","jobTitle":"Manager","department":"Sales",
+            "emailAddresses":[{"address":"sam@example.test"},{"address":"sam.lee@example.test"},{"address":"other@example.test"}],
+            "morePhones":[{"type":"other","number":"111"},{"type":"other","number":"222"}],
+            "businessHomePage":"https://example.test"
+        })]
+    );
+    let thunderbird = "First Name,Last Name,Display Name,Primary Email,Secondary Email,Work Phone,Home Phone,Fax Number,Pager Number,Mobile Number,Home Address,Home Address 2,Home City,Home State,Home ZipCode,Home Country,Work Address,Work City,Organization\r\n\
+        Mona,Said,,mona@example.test,m@example.test,111,222,333,444,555,1 High St,Flat 2,Leeds,,LS1,UK,9 Low St,York,Acme\r\n\
+        Omar,Ali,عمر,omar@example.test,,,,,,,,,,,,,,,\r\n";
+    let rows = items(&csv(thunderbird).unwrap());
+    assert_eq!(
+        rows[0],
+        json!({
+            "displayName":"Mona Said","companyName":"Acme",
+            "emailAddresses":[{"address":"mona@example.test"},{"address":"m@example.test"}],
+            "mobilePhone":"555","businessPhones":["111"],"homePhones":["222"],
+            "morePhones":[{"type":"otherFax","number":"333"},{"type":"pager","number":"444"}],
+            "homeAddress":{"street":"1 High St\nFlat 2","city":"Leeds","postalCode":"LS1","countryOrRegion":"UK"},
+            "businessAddress":{"street":"9 Low St","city":"York"}
+        })
+    );
+    assert_eq!(rows[1]["displayName"], "عمر");
+}
+
+#[test]
+fn csv_files_need_a_name_and_one_way_to_reach_people() {
+    let phones = csv("Name,Phone,Categories\r\nReception,+44 20,Red;Blue;Red\r\n").unwrap();
+    assert_eq!(phones[0].phones[0].number, "+44 20");
+    assert_eq!(phones[0].categories, ["Red", "Blue"]);
+    let places = csv("Name,Home City\r\nسامي,القاهرة\r\n").unwrap();
+    assert_eq!(places[0].item()["homeAddress"]["city"], "القاهرة");
+    for rows in [phones, places] {
+        assert_eq!(preview(rows, &[]).unwrap().0.len(), 1);
+    }
+    assert!(csv("Name,Company\r\nSam,Acme\r\n").is_err());
+    assert!(csv("Company,Email\r\nAcme,a@example.test\r\n").is_err());
+}
+
+/// The lines of a card that hold a birthday.
+fn birthday_lines(card: &str) -> Vec<String> {
+    card.replace("\r\n ", "")
+        .lines()
+        .filter(|l| l.contains("BDAY"))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn birthdays_without_a_year_or_a_date_are_valid_in_both_versions() {
+    let cases = [
+        ("1990-05-17", "BDAY:1990-05-17", "BDAY:19900517"),
+        (
+            "--05-17",
+            "BDAY;X-APPLE-OMIT-YEAR=1604:1604-05-17",
+            "BDAY:--0517",
+        ),
+        (
+            "--02-29",
+            "BDAY;X-APPLE-OMIT-YEAR=1604:1604-02-29",
+            "BDAY:--0229",
+        ),
+        (
+            "circa 1960, في الربيع",
+            "X-BAREED-BDAY-TEXT:circa 1960\\, في الربيع",
+            "BDAY;VALUE=text:circa 1960\\, في الربيع",
+        ),
+        (
+            "--13-40",
+            "X-BAREED-BDAY-TEXT:--13-40",
+            "BDAY;VALUE=text:--13-40",
+        ),
+    ];
+    for version in ["3.0", "4.0"] {
+        let line = |case: &(&str, &'static str, &'static str)| {
+            if version == "3.0" {
+                case.1
+            } else {
+                case.2
+            }
+        };
+        let empty = format!("BEGIN:VCARD\r\nVERSION:{version}\r\nFN:Nadia\r\nEND:VCARD\r\n");
+        for case in &cases {
+            let mut contact = cards(&empty).unwrap().remove(0);
+            contact.birthday = case.0.to_owned();
+            let text = card(&contact, &empty);
+            assert_eq!(birthday_lines(&text), [line(case)], "{version}");
+            assert_eq!(cards(&text).unwrap()[0].birthday, case.0, "{version}");
+            assert_eq!(Contact::from_item(&contact.item()), contact);
+            for next in &cases {
+                contact.birthday = next.0.to_owned();
+                let text = card(&contact, &text);
+                assert_eq!(birthday_lines(&text), [line(next)], "from {}", case.0);
+            }
+            contact.birthday.clear();
+            assert!(birthday_lines(&card(&contact, &text)).is_empty());
+        }
+    }
+}
+
+#[test]
+fn birthdays_of_other_programs_are_read() {
+    let read = |lines: &str| {
+        let text = format!("BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Nadia\r\n{lines}\r\nEND:VCARD\r\n");
+        cards(&text).unwrap().remove(0).birthday
+    };
+    assert_eq!(read("BDAY:--0517"), "--05-17");
+    assert_eq!(read("BDAY;VALUE=date:--05-17"), "--05-17");
+    let apple = "BDAY;VALUE=date;X-APPLE-OMIT-YEAR=1604:1604-05-17";
+    assert_eq!(read(apple), "--05-17");
+    // Only the year the parameter names is left out.
+    assert_eq!(read("BDAY;X-APPLE-OMIT-YEAR=1604:1990-05-17"), "1990-05-17");
+    for both in [
+        "BDAY:1990-05-17\r\nX-BAREED-BDAY-TEXT:spring",
+        "X-BAREED-BDAY-TEXT:spring\r\nBDAY:1990-05-17",
+    ] {
+        assert_eq!(read(both), "1990-05-17");
     }
 }

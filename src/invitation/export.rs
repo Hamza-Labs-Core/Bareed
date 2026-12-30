@@ -132,6 +132,105 @@ mod tests {
         assert_eq!(parsed[1].subject, "مراجعة المشروع");
     }
 
+    fn event(id: &str, uid: Option<&str>) -> Value {
+        let mut v = json!({
+            "id": id,
+            "subject": "Review",
+            "start": {"dateTime": "2026-12-20T09:00:00", "timeZone": "UTC"},
+            "end": {"dateTime": "2026-12-20T10:00:00", "timeZone": "UTC"}
+        });
+        if let Some(uid) = uid {
+            v["iCalUId"] = json!(uid);
+        }
+        v
+    }
+    /// The identifiers in the file of `events`, and its text.
+    fn exported(events: Vec<Value>, limit: usize) -> (Vec<String>, String) {
+        let mut file: Vec<u8> = vec![];
+        let events = events.into_iter().map(|e| Ok(Some(e)));
+        write_events(events, &mut file, UidSet::with_limit(limit).unwrap()).unwrap();
+        let text = String::from_utf8(file).unwrap();
+        let uids = text
+            .replace("\r\n ", "")
+            .lines()
+            .filter_map(|l| l.strip_prefix("UID:").map(str::to_owned))
+            .collect();
+        (uids, text)
+    }
+    fn assert_distinct(uids: &[String], count: usize) {
+        assert_eq!(uids.len(), count);
+        assert_eq!(uids.iter().collect::<HashSet<_>>().len(), count, "{uids:?}");
+    }
+
+    #[test]
+    fn events_without_identifiers_of_their_own_never_share_one() {
+        let taken = format!("{:x}@bareed.localhost", Sha256::digest(b"same"));
+        let (uids, _) = exported(
+            vec![
+                event("other", Some(&taken)),
+                event("same", None),
+                event("same", None),
+                event("", None),
+                event("", Some(" \u{202E}\r\n")),
+                event("late", Some(&taken)),
+            ],
+            16,
+        );
+        assert_distinct(&uids, 6);
+        assert_eq!(uids[0], taken);
+    }
+
+    #[test]
+    fn an_event_left_out_does_not_use_up_its_identifier() {
+        let mut undated = event("a", Some("keep@example.test"));
+        undated["start"] = Value::Null;
+        let (uids, _) = exported(vec![undated, event("b", Some("keep@example.test"))], 16);
+        assert_eq!(uids, ["keep@example.test"]);
+    }
+
+    #[test]
+    fn identifiers_past_the_memory_limit_are_still_unique() {
+        // Every fourth event repeats an identifier of before or after the spill.
+        let events = (0..20)
+            .map(|i| {
+                let uid = if i % 4 == 3 { i - 3 } else { i };
+                event(&format!("e{i}"), Some(&format!("u{uid}@example.test")))
+            })
+            .collect();
+        let (uids, _) = exported(events, 4);
+        assert_distinct(&uids, 20);
+        let own = uids.iter().filter(|u| u.ends_with("@example.test"));
+        assert_eq!(own.count(), 15);
+
+        let mut seen = UidSet::with_limit(4).unwrap();
+        for i in 0..20 {
+            let uid = i.to_string();
+            assert!(!seen.contains(&uid).unwrap() && seen.insert(&uid).unwrap());
+        }
+        for i in 0..20 {
+            let uid = i.to_string();
+            assert!(seen.contains(&uid).unwrap() && !seen.insert(&uid).unwrap());
+        }
+        assert!(seen.memory.is_empty());
+        let folder = seen.disk.as_ref().unwrap().folder.path().to_owned();
+        assert!(folder.is_dir());
+        drop(seen);
+        assert!(!folder.exists());
+    }
+
+    #[test]
+    fn no_text_of_an_event_carries_direction_controls_into_the_file() {
+        let mut v = event("a", Some("u\u{202E}1@example.test"));
+        v["body"] = json!({"contentType": "text", "content": "Agenda \u{202E}txt"});
+        let mut html = event("b", Some("u1@example.test"));
+        html["body"] = json!({"contentType": "html", "content": "<p>Agenda &#x202E;txt</p>"});
+        let (uids, text) = exported(vec![v, html], 16);
+        assert!(!text.chars().any(crate::bidi::is_bidi_control));
+        assert_eq!(text.matches("DESCRIPTION:Agenda txt").count(), 2);
+        assert_eq!(uids[0], "u1@example.test");
+        assert_distinct(&uids, 2);
+    }
+
     #[test]
     fn a_storage_error_stops_the_export() {
         let events = [Ok(None), Err("storage".into())];
