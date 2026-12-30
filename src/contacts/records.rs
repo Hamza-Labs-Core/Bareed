@@ -1,7 +1,7 @@
 //! People records as the store keeps them: completing one from its CardDAV
 //! card, and merging two. The preview of a merge and the check before anything
 //! is deleted both use these, so they always agree.
-use super::{cards, vcard::whole_org, KEPT};
+use super::{cards, fields::PARTS, vcard::whole_org, KEPT};
 use crate::store::val;
 use serde_json::{json, Value};
 
@@ -88,10 +88,54 @@ fn united(primary: &Value, other: &Value) -> Value {
     out
 }
 
+/// The fields that hold one address each, and the kind of it.
+const PLACES: [(&str, &str); 3] = [
+    ("homeAddress", "home"),
+    ("businessAddress", "work"),
+    ("otherAddress", "other"),
+];
+/// An address as `moreAddresses` lists it, without its empty parts.
+fn listed_address(address: &Value, kind: &str) -> Value {
+    let mut out = json!({"type":kind});
+    for (part, _) in PARTS {
+        if !blank(&address[part]) {
+            out[part] = address[part].clone();
+        }
+    }
+    out
+}
+/// Lists `extra` under `key` unless it is there, and leaves out what the
+/// contact already has as `main`.
+fn list_once(out: &mut Value, key: &str, main: &Value, extra: Option<Value>) {
+    let mut rows = out[key].as_array().cloned().unwrap_or_default();
+    rows.retain(|row| !same(row, main));
+    if let Some(extra) = extra.filter(|e| !rows.iter().any(|row| same(row, e))) {
+        rows.push(extra);
+    }
+    if let Some(fields) = out.as_object_mut() {
+        if rows.is_empty() {
+            fields.remove(key);
+        } else {
+            fields.insert(key.into(), json!(rows));
+        }
+    }
+}
+
 /// The contact that remains when `other` is merged into `primary`.
 pub fn merge_records(primary: &Value, other: &Value) -> Value {
     let mut out = united(primary, other);
-    // Retain conflicting contact details in notes rather than discarding them.
+    // A second mobile number or address of a kind has a list of its own.
+    let differs = |out: &Value, key: &str| !blank(&other[key]) && !same(&other[key], &out[key]);
+    let mobile = |number: &Value| json!({"type":"mobile","number":number});
+    let extra = differs(&out, "mobilePhone").then(|| mobile(&other["mobilePhone"]));
+    let main = mobile(&out["mobilePhone"]);
+    list_once(&mut out, "morePhones", &main, extra);
+    for (key, kind) in PLACES {
+        let extra = differs(&out, key).then(|| listed_address(&other[key], kind));
+        let main = listed_address(&out[key], kind);
+        list_once(&mut out, "moreAddresses", &main, extra);
+    }
+    // Retain other conflicting details in notes rather than discarding them.
     let mut notes = vec![val(&out, "/personalNotes")];
     // A contact has one birthday: a whole date wins over a partial one.
     if !out["birthday"].is_null() {
@@ -100,14 +144,10 @@ pub fn merge_records(primary: &Value, other: &Value) -> Value {
         }
         notes.extend(primary["birthdayText"].as_str().map(str::to_owned));
     }
-    for key in SINGLES.into_iter().filter(|key| *key != "displayName") {
-        if !blank(&other[key]) && !same(&other[key], &out[key]) {
-            notes.push(
-                other[key]
-                    .as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| other[key].to_string()),
-            );
+    let listed = |key: &str| key == "mobilePhone" || PLACES.iter().any(|p| p.0 == key);
+    for key in SINGLES {
+        if key != "displayName" && !listed(key) && differs(&out, key) {
+            notes.push(val(other, &format!("/{key}")));
         }
     }
     let notes = match &notes[..] {
@@ -123,8 +163,8 @@ pub fn merge_records(primary: &Value, other: &Value) -> Value {
 
 /// A CardDAV contact with everything on its card. Older versions cached only
 /// the name, one address and the company, or details the card never got. Those
-/// details win, as the user last saw them, and the notes keep what the card
-/// says instead.
+/// details win, as the user last saw them. What the card says instead stays as
+/// a further number or address, or in the notes.
 pub fn hydrated(record: &Value) -> Value {
     let raw = record["davCard"].as_str().unwrap_or_default();
     let parsed = cards(raw).ok();

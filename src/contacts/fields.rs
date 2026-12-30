@@ -78,6 +78,8 @@ pub struct Contact {
     pub job_title: String,
     /// `YYYY-MM-DD`, `--MM-DD` without a year, or any other text as written.
     pub birthday: String,
+    /// The birthday is text, even if it reads like a date.
+    pub birthday_text: bool,
     pub website: String,
     pub categories: Vec<String>,
     pub notes: String,
@@ -166,6 +168,66 @@ pub(super) fn birthday(text: &str) -> String {
     day(date).map_or_else(|| text.to_owned(), |d| d.format("%Y-%m-%d").to_string())
 }
 
+/// Whether a birthday read by [`birthday`] is no date.
+pub(super) fn no_date(birthday: &str) -> bool {
+    !birthday.is_empty() && !whole_date(birthday) && yearless_date(birthday).is_none()
+}
+/// Whether a birthday kept as text is more than a date without a year. Records
+/// keep `--05-17` as text too, so that one is always a date.
+pub(super) fn stays_text(birthday: &str) -> bool {
+    let yearless = yearless_date(birthday)
+        .is_some_and(|(month, day)| birthday == format!("--{month:02}-{day:02}"));
+    !birthday.trim().is_empty() && !yearless
+}
+
+/// How notes name a number that has no field.
+fn phone_line(kind: &str, number: &str) -> String {
+    format!("{}: {number}", find(&PHONES, kind).column)
+}
+fn address_line(parts: &[String; 5]) -> String {
+    let filled: Vec<&str> = parts
+        .iter()
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty())
+        .collect();
+    filled.join(", ")
+}
+fn address_parts(v: &Value) -> [String; 5] {
+    PARTS.map(|(key, _)| string(&v[key]))
+}
+/// An address of a record on one line.
+pub fn address_text(address: &Value) -> String {
+    address_line(&address_parts(address))
+}
+/// Moves what Microsoft has no field for into the notes of a request, as
+/// text people can read. Everything else stays as it is, cleared fields too.
+pub fn fold_for_microsoft(body: &mut Value) {
+    let Some(fields) = body.as_object_mut() else {
+        return;
+    };
+    let mut take = |key: &str| fields.remove(key).unwrap_or_default();
+    let (phones, addresses) = (take("morePhones"), take("moreAddresses"));
+    let birthday = string(&take("birthdayText"));
+    let mut lines = vec![];
+    for phone in list(&phones) {
+        let number = string(&phone["number"]);
+        if !number.trim().is_empty() {
+            lines.push(phone_line(&string(&phone["type"]), number.trim()));
+        }
+    }
+    lines.extend(list(&addresses).iter().map(address_text));
+    lines.push(birthday);
+    lines.retain(|line| !line.trim().is_empty());
+    if lines.is_empty() {
+        return;
+    }
+    let notes = fields.get("personalNotes").map(string).unwrap_or_default();
+    if !notes.is_empty() {
+        lines.insert(0, notes);
+    }
+    fields.insert("personalNotes".into(), json!(lines.join("\n")));
+}
+
 impl Contact {
     pub fn from_item(v: &Value) -> Self {
         let get = |key: &str| string(&v[key]);
@@ -174,14 +236,16 @@ impl Contact {
             company: get("companyName"),
             department: get("department"),
             job_title: get("jobTitle"),
-            birthday: birthday(&get("birthday")),
             website: get("businessHomePage"),
             categories: list(&v["categories"]).iter().map(string).collect(),
             notes: get("personalNotes"),
             ..Self::default()
         };
+        c.birthday = birthday(&get("birthday"));
+        c.birthday_text = no_date(&c.birthday);
         if c.birthday.is_empty() {
             c.birthday = get("birthdayText");
+            c.birthday_text = stays_text(&c.birthday);
         }
         for entry in list(&v["emailAddresses"]) {
             c.add_email(&string(&entry["address"]));
@@ -195,16 +259,15 @@ impl Contact {
         for phone in list(&v["morePhones"]) {
             c.add_phone(&string(&phone["type"]), &string(&phone["number"]));
         }
-        let parts = |v: &Value| PARTS.map(|(key, _)| string(&v[key]));
         for (key, kind) in [
             ("homeAddress", "home"),
             ("businessAddress", "work"),
             ("otherAddress", "other"),
         ] {
-            c.add_address(kind, parts(&v[key]));
+            c.add_address(kind, address_parts(&v[key]));
         }
         for address in list(&v["moreAddresses"]) {
-            c.add_address(&string(&address["type"]), parts(address));
+            c.add_address(&string(&address["type"]), address_parts(address));
         }
         c.sort();
         c
@@ -223,7 +286,7 @@ impl Contact {
                 v[key] = json!(text);
             }
         }
-        if whole_date(&self.birthday) {
+        if !self.birthday_text && whole_date(&self.birthday) {
             v["birthday"] = json!(format!("{}T00:00:00Z", self.birthday));
         } else if !self.birthday.is_empty() {
             v["birthdayText"] = json!(self.birthday);
@@ -348,22 +411,22 @@ impl Contact {
             want.iter().chain(hidden).cloned().collect()
         }
         let emails = |c: &Self| c.emails().cloned().collect::<Vec<_>>();
+        let date = |c: &Self| (c.birthday.clone(), c.birthday_text);
+        let (birthday, birthday_text) = one(&date(self), &date(seen), &date(want));
         let mut out = Self {
             name: one(&self.name, &seen.name, &want.name),
             company: one(&self.company, &seen.company, &want.company),
             department: one(&self.department, &seen.department, &want.department),
             job_title: one(&self.job_title, &seen.job_title, &want.job_title),
-            birthday: one(&self.birthday, &seen.birthday, &want.birthday),
+            birthday,
+            birthday_text,
             website: one(&self.website, &seen.website, &want.website),
             categories: one(&self.categories, &seen.categories, &want.categories),
             notes: one(&self.notes, &seen.notes, &want.notes),
             phones: many(&self.phones, &seen.phones, &want.phones, |a, b| a == b),
-            addresses: many(
-                &self.addresses,
-                &seen.addresses,
-                &want.addresses,
-                |a, b| a == b,
-            ),
+            addresses: many(&self.addresses, &seen.addresses, &want.addresses, |a, b| {
+                a == b
+            }),
             ..Self::default()
         };
         out.set_emails(many(&emails(self), &emails(seen), &emails(want), |a, b| {
@@ -439,7 +502,7 @@ impl Contact {
             let count = used.entry(p.kind).or_default();
             *count += 1;
             if *count > room {
-                rest.push(format!("{}: {}", find(&PHONES, p.kind).column, p.number));
+                rest.push(phone_line(p.kind, &p.number));
             }
             *count <= room
         });
@@ -449,18 +512,13 @@ impl Contact {
             if first {
                 places.push(a.kind);
             } else {
-                let parts: Vec<&str> = a
-                    .parts
-                    .iter()
-                    .filter(|p| !p.is_empty())
-                    .map(String::as_str)
-                    .collect();
-                rest.push(parts.join(", "));
+                rest.push(address_line(&a.parts));
             }
             first
         });
-        if !whole_date(&out.birthday) && !out.birthday.is_empty() {
+        if (out.birthday_text || !whole_date(&out.birthday)) && !out.birthday.is_empty() {
             rest.push(std::mem::take(&mut out.birthday));
+            out.birthday_text = false;
         }
         out.add_notes(rest);
         out

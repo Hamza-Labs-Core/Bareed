@@ -6944,7 +6944,7 @@ pub(crate) fn run_with_clock(
                             .record_if_present(account, "people", &id)?
                             .filter(|_| id.starts_with("dav:"))
                         {
-                            Some(saved) => crate::contacts::with_other_addresses(item, &saved),
+                            Some(saved) => crate::contacts::short_edit(item, &saved),
                             None => item,
                         }
                     }
@@ -7045,6 +7045,9 @@ pub(crate) fn run_with_clock(
             }
             if let Some(c) = provider.as_ref().filter(|_| outlook || carddav_contact) {
                 let mut request = json!({"op":"organizer","kind":kind,"id":if op=="item"{val(&v,"/id")}else{id.clone()},"remove":op=="remove-item","body":v});
+                if outlook && kind == "people" && op == "item" {
+                    crate::contacts::fold_for_microsoft(&mut request["body"]);
+                }
                 if !calendar.is_empty() {
                     request["calendar"] = json!(calendar);
                 }
@@ -7067,13 +7070,8 @@ pub(crate) fn run_with_clock(
                     request["davCard"] = saved["davCard"].clone();
                     request["davEtag"] = saved["davEtag"].clone();
                     request["verify"] = json!(merging);
-                    // The form, too, shows everything on the card. A short edit
-                    // names only fields of the record as it is stored.
-                    let mut seen = if merging || b["contact"].is_object() {
-                        crate::contacts::hydrated(&saved)
-                    } else {
-                        saved
-                    };
+                    // Where the record differs from its card, neither is lost.
+                    let mut seen = crate::contacts::hydrated(&saved);
                     if let Some(fields) = seen.as_object_mut() {
                         for key in ["davCard", "davEtag", "photoPng", "vcard"] {
                             fields.remove(key);

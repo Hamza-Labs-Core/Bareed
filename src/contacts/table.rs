@@ -1,7 +1,7 @@
 //! Contacts as an Outlook CSV file, in UTF-8. Numbers past the columns Outlook
 //! has get numbered columns of their own, so every value is written.
 use super::{
-    fields::{birthday, whole_date, Contact, PARTS, PHONES, PLACES},
+    fields::{birthday, no_date, whole_date, Contact, PARTS, PHONES, PLACES},
     invalid,
 };
 use crate::{bidi::strip_bidi_controls, Result};
@@ -218,7 +218,10 @@ pub fn csv(input: &str) -> Result<Vec<Contact>> {
                     }
                     slot.push_str(&text);
                 }
-                Column::Birthday => c.birthday = date(&text, day_first),
+                Column::Birthday => {
+                    c.birthday = date(&text, day_first);
+                    c.birthday_text = no_date(&c.birthday);
+                }
                 Column::Website if c.website.is_empty() => c.website = text.trim().to_owned(),
                 Column::Categories => {
                     for name in text.split(';').map(str::trim) {

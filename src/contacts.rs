@@ -8,7 +8,7 @@ mod fields;
 mod records;
 mod table;
 mod vcard;
-pub use fields::{Contact, KEPT};
+pub use fields::{address_text, fold_for_microsoft, Contact, KEPT};
 pub use records::{hydrated, merge_records, shown_address};
 use table::csv;
 pub use vcard::{card, cards, same_card};
@@ -137,12 +137,22 @@ fn preview(mut rows: Vec<Contact>, saved: &[Contact]) -> Result<(Vec<Contact>, V
     rows.iter_mut().for_each(Contact::set_aside_bad_emails);
     Ok(rows.into_iter().partition(|c| seen.insert(c.identity())))
 }
-/// The secondary addresses of a stored contact, for an edit that names only
-/// its first one.
-pub fn with_other_addresses(mut item: Value, saved: &Value) -> Value {
+/// An edit that names only the name, first address and company of the stored
+/// CardDAV contact `saved`, with the other addresses it has.
+pub fn short_edit(mut item: Value, saved: &Value) -> Value {
+    let whole = hydrated(saved);
     if let Some(list) = item["emailAddresses"].as_array_mut() {
-        let others = saved["emailAddresses"].as_array().into_iter().flatten();
+        let others = whole["emailAddresses"].as_array().into_iter().flatten();
         list.extend(others.skip(1).cloned());
+    }
+    let raw = saved["davCard"].as_str().unwrap_or_default();
+    if item["companyName"].is_null() {
+        item["companyName"] = whole["companyName"].clone();
+    } else if vcard::whole_org(raw, item["companyName"].as_str().unwrap_or_default()) {
+        // Older versions showed the department as part of the company.
+        if let Some(card) = cards(raw).ok().and_then(|mut all| all.pop()) {
+            item["companyName"] = json!(card.company);
+        }
     }
     item
 }
@@ -154,16 +164,12 @@ pub fn updated_card(card: &str, seen: &Value, want: &Value) -> Result<String> {
         now.extend(want.clone());
         if want.get("birthday").is_some_and(|d| !d.is_null()) {
             now.remove("birthdayText");
+        } else if want.get("birthdayText").is_some_and(|d| !d.is_null()) {
+            now.remove("birthday");
         }
     }
     let have = cards(card)?.pop().ok_or_else(invalid)?;
-    let (mut seen, mut want) = (Contact::from_item(seen), Contact::from_item(&now));
-    if want.company == seen.company && vcard::whole_org(card, &seen.company) {
-        // Cached by an older version, and not what the user changed.
-        seen.company.clone_from(&have.company);
-        want.company.clone_from(&have.company);
-    }
-    let changed = have.with_changes(&seen, &want);
+    let changed = have.with_changes(&Contact::from_item(seen), &Contact::from_item(&now));
     Ok(vcard::card(&changed, card))
 }
 fn saved(s: &Store, account: &str) -> Result<Vec<Contact>> {

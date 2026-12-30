@@ -1,6 +1,6 @@
 use super::*;
 use crate::bidi::{safe_address, safe_identity, strip_bidi_controls};
-use crate::contacts::{hydrated, merge_records, shown_address, Contact};
+use crate::contacts::{address_text, hydrated, merge_records, shown_address, Contact};
 use crate::i18n::tr;
 
 const STAR: &str = "Bareed Favorite";
@@ -171,10 +171,14 @@ pub(super) fn summary(v: &Value) -> String {
         .flatten()
         .map(|p| val(p, "/number"))
         .collect();
-    for (label, value) in [
+    let mut rest = vec![
         (tr("Department"), val(v, "/department")),
         (tr("Other phones"), more.join(", ")),
-    ] {
+    ];
+    for address in v["moreAddresses"].as_array().into_iter().flatten() {
+        rest.push((tr("Other address"), address_text(address)));
+    }
+    for (label, value) in rest {
         if !value.is_empty() {
             let value = crate::bidi::isolate_auto(&strip_bidi_controls(&value));
             lines.push(format!("{label} · {value}"));

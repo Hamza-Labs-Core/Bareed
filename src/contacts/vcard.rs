@@ -2,7 +2,9 @@
 //! whose fields changed: everything else a server or another program put in
 //! it, such as types, labels, photos and extensions, stays as written.
 use super::{
-    fields::{birthday, find, whole_date, yearless_date, Contact, PHONES, PLACES},
+    fields::{
+        birthday, find, no_date, stays_text, whole_date, yearless_date, Contact, PHONES, PLACES,
+    },
     invalid,
 };
 use crate::{bidi::strip_bidi_controls, Result};
@@ -77,26 +79,36 @@ fn parameter<'a>(key: &'a str, name: &str) -> Option<&'a str> {
             .then(|| value.trim_matches('"'))
     })
 }
-/// The date on a `BDAY` line, without a year the line says to leave out. What
-/// the line calls text is not read as a date.
-fn birthday_on(key: &str, value: &str) -> String {
-    let value = clean(value);
-    if parameter(key, "VALUE").is_some_and(|v| v.eq_ignore_ascii_case("text")) {
-        return value.trim().to_owned();
+/// A birthday kept as text, and whether it has to stay text.
+fn text_birthday(value: &str) -> (String, bool) {
+    let mut text = clean(value);
+    if text.trim().is_empty() {
+        text.clear();
     }
+    let stays = stays_text(&text);
+    (text, stays)
+}
+/// The date on a `BDAY` line, without a year the line says to leave out, and
+/// whether it is text instead. What the line calls text is not read as a date.
+fn birthday_on(key: &str, value: &str) -> (String, bool) {
+    if parameter(key, "VALUE").is_some_and(|v| v.eq_ignore_ascii_case("text")) {
+        return text_birthday(value);
+    }
+    let value = clean(value);
     let date = birthday(&value);
-    match parameter(key, OMIT_YEAR).and_then(|year| date.strip_prefix(year)) {
+    let date = match parameter(key, OMIT_YEAR).and_then(|year| date.strip_prefix(year)) {
         Some(rest) if whole_date(&date) && rest.len() == 6 => format!("-{rest}"),
         _ => date,
-    }
+    };
+    let text = no_date(&date);
+    (date, text)
 }
 /// A `BDAY` line both versions allow for this text. `key` is the name of the
 /// line, with its group and parameters.
-fn birthday_line(key: &str, text: &str, v4: bool) -> String {
-    // Any other spelling was given as text, and reads back only as text.
-    let yearless =
-        yearless_date(text).filter(|(month, day)| text == format!("--{month:02}-{day:02}"));
-    match (whole_date(text), yearless, v4) {
+fn birthday_line(key: &str, text: &str, is_text: bool, v4: bool) -> String {
+    let whole = !is_text && whole_date(text);
+    let yearless = yearless_date(text).filter(|_| !is_text);
+    match (whole, yearless, v4) {
         (true, _, true) => format!("{key}:{}", text.replace('-', "")),
         (true, _, false) => format!("{key}:{text}"),
         (_, Some((month, day)), true) => format!("{key}:--{month:02}{day:02}"),
@@ -238,8 +250,12 @@ fn absorb(c: &mut Contact, key: &str, value: &str) {
                 [3, 4, 5, 6].map(|i: usize| std::mem::take(&mut place[i]));
             c.add_address(kind, [street, city, state, code, country]);
         }
-        "BDAY" => first(&mut c.birthday, birthday_on(key, value)),
-        BIRTHDAY_TEXT => first(&mut c.birthday, clean(value)),
+        "BDAY" if c.birthday.is_empty() => {
+            (c.birthday, c.birthday_text) = birthday_on(key, value);
+        }
+        BIRTHDAY_TEXT if c.birthday.is_empty() => {
+            (c.birthday, c.birthday_text) = text_birthday(value);
+        }
         "URL" => first(&mut c.website, clean(value.trim())),
         "CATEGORIES" => {
             for name in parts(value, ',') {
@@ -347,7 +363,12 @@ fn values(c: &Contact, field: &str) -> Vec<(&'static str, String)> {
                 (a.kind, format!(";;{}", parts.join(";")))
             })
             .collect(),
-        "BDAY" => one(escape(&c.birthday)),
+        // The same words can be a date or text, on different lines.
+        "BDAY" if c.birthday.is_empty() => vec![],
+        "BDAY" => {
+            let kind = if c.birthday_text { "text" } else { "" };
+            vec![(kind, escape(&c.birthday))]
+        }
         "URL" => one(c.website.replace(['\r', '\n'], "")),
         "CATEGORIES" => {
             let names: Vec<String> = c.categories.iter().map(|n| escape(n)).collect();
@@ -401,12 +422,14 @@ fn rewrite(field: &str, c: &Contact, old: &[(&str, &str)], v4: bool) -> Vec<Stri
                     .iter()
                     .any(|p| upper.contains(*p))
         };
-        let same = spare
-            .iter()
-            .position(|(key, _, had)| had.as_ref().is_some_and(|h| h.0 == *kind) && plain(*key));
+        let same = spare.iter().position(|(key, _, had)| {
+            had.as_ref()
+                .is_some_and(|h| h.0 == *kind || field == "BDAY")
+                && plain(*key)
+        });
         let key = same.map_or_else(|| new_key(field, kind), |i| spare.remove(i).0.to_owned());
         *line = Some(if field == "BDAY" {
-            birthday_line(&key, text, v4)
+            birthday_line(&key, text, *kind == "text", v4)
         } else {
             format!("{key}:{text}")
         });
