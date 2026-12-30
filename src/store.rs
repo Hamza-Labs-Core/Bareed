@@ -5252,9 +5252,9 @@ impl Store {
         }
         Ok((total, unread))
     }
-    /// Whether a listed message is unread: by its summary, or by its record
-    /// where the summary cannot tell. Neither is locked, as a writer that has
-    /// a counter must not wait for a message.
+    /// Whether a listed message is unread: by its summary if that is whole, or
+    /// by its record, or by what is left of its own summary. Neither is locked,
+    /// as a writer that has a counter must not wait for a message.
     fn is_listed_unread(
         &self,
         tx: &Tx,
@@ -5266,16 +5266,24 @@ impl Store {
             raw.and_then(|v| self.unpack(&v).ok())
                 .filter(Value::is_object)
         };
+        let id = id.and_then(|id| std::str::from_utf8(id).ok());
         let brief = object(tx.get(brief_key)?);
-        if let Some(read) = brief.as_ref().and_then(|b| b["read"].as_bool()) {
+        if let Some(read) = id.and_then(|id| {
+            brief
+                .as_ref()
+                .filter(|b| is_valid_brief(b, id))
+                .and_then(|b| b["read"].as_bool())
+        }) {
             return Ok(!read);
         }
-        if let Some(id) = id.and_then(|id| std::str::from_utf8(id).ok()) {
+        if let Some(id) = id {
             if let Some(msg) = object(tx.get(Self::record_key(account, "Mail", id))?) {
                 return Ok(msg["isRead"] != true);
             }
         }
-        Ok(brief.is_some_and(|b| b.get("read").is_some_and(|read| *read != true)))
+        Ok(id.is_some_and(|id| {
+            brief.is_some_and(|b| b["id"] == id && b.get("read").is_some_and(|read| *read != true))
+        }))
     }
     /// A message's entry under its conversation in its folder. While it is
     /// there, the message is counted in that conversation's counters.
