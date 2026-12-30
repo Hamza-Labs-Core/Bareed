@@ -169,6 +169,48 @@ pub fn register_arabic() -> bool {
     true
 }
 
+/// The fonts the windows draw with, for the threads that have none.
+static FONTS: std::sync::Mutex<Option<slint::fontique_012::fontique::Collection>> =
+    std::sync::Mutex::new(None);
+
+/// Shares the fonts of the windows with every other thread. Called on the
+/// thread of the windows, once its fonts are registered: Slint gives them to
+/// that thread alone, and panics when any other asks.
+pub fn share_fonts() {
+    let fonts = slint::fontique_012::shared_collection();
+    *FONTS.lock().unwrap_or_else(|e| e.into_inner()) = Some(fonts);
+}
+
+/// The fonts text is measured with on any thread: those of the windows, or
+/// those of the system where no window has shared its own.
+pub(crate) fn fonts() -> slint::fontique_012::fontique::Collection {
+    use slint::fontique_012::fontique::{Collection, CollectionOptions};
+    FONTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(|| {
+            Collection::new(CollectionOptions {
+                shared: true,
+                system_fonts: true,
+            })
+        })
+        .clone()
+}
+
+#[cfg(test)]
+#[test]
+fn a_worker_measures_text_with_the_fonts_of_the_windows() {
+    const TEST: &str = "window_theme::a_worker_measures_text_with_the_fonts_of_the_windows";
+    let _ = crate::diagnostics::logged_in_child(TEST, || {
+        i_slint_backend_testing::init_integration_test_with_mock_time();
+        crate::i18n::register_bundled_fonts();
+        share_fonts();
+        std::thread::spawn(|| assert!(fonts().family_id("Alexandria").is_some()))
+            .join()
+            .expect("the worker has the fonts");
+    });
+}
+
 #[cfg(test)]
 #[test]
 fn contrast_palette_preserves_windows_channel_order_and_polarity() {

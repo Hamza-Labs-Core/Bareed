@@ -2905,6 +2905,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     let initial = hint.as_deref().unwrap_or("System");
     window_theme::select(is_dark(initial)).map_err(|_| "Cannot initialize display")?;
     i18n::register_bundled_fonts();
+    window_theme::share_fonts();
     let guard = match install_paths::installed_lock() {
         // Setup may have given up on an unresponsive lock holder. Give the
         // holder a moment to release the lock as the progress window closes.

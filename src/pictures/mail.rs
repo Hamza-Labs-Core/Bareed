@@ -403,7 +403,7 @@ thread_local! {
 fn with_trial_shaper<T>(work: impl FnOnce(&mut text::Shaper) -> T) -> T {
     let mut shaper = TRIAL
         .take()
-        .unwrap_or_else(|| text::Shaper::new(slint::fontique_012::shared_collection(), &[], 1.));
+        .unwrap_or_else(|| text::Shaper::new(crate::window_theme::fonts(), &[], 1.));
     let done = work(&mut shaper);
     TRIAL.set(Some(shaper));
     done
