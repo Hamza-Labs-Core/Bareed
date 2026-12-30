@@ -4,6 +4,8 @@
 use super::*;
 use std::collections::{BTreeMap, HashSet};
 
+#[cfg(test)]
+mod encoded_tests;
 mod writer;
 pub(super) use writer::write;
 type Nodes = BTreeMap<u32, Node>;

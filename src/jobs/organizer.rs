@@ -1,9 +1,12 @@
 use super::*;
 use crate::{
-    calendar::{LOCAL, extras},
+    calendar::{extras, LOCAL},
     i18n::{tr, tr1},
 };
 use std::io::Read;
+
+#[cfg(test)]
+mod tests;
 
 pub(super) fn periodic(s: &Store, a: &str, now: i64) -> Result<Value> {
     if a == LOCAL {

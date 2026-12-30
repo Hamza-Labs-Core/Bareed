@@ -437,6 +437,8 @@ pub fn transfer(s: &Store, account: &str, action: &str) -> Result<Value> {
     Ok(json!({"ok":true,"note":i18n::tr_fmt("Contacts imported: {}", &[&new.len()])}))
 }
 #[cfg(test)]
+mod rich_tests;
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{jobs, provider::fixtures::http};
