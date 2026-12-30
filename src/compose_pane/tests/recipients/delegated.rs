@@ -318,3 +318,31 @@ fn identity_popup_scrolls_beyond_six_items_and_reports_accessible_index() {
     d.tick();
     assert_eq!(sender(d.id)["mount"], "m8");
 }
+
+#[test]
+fn an_empty_identity_list_neither_opens_nor_breaks_the_popup() {
+    let _l = lock_ui_test();
+    let d = window(init(false), false, false);
+    part(&d, "from-chip").invoke_accessible_default_action();
+    d.tick();
+    d.key(Key::End);
+    d.key(Key::Escape);
+    d.tick();
+    // The last mailbox closes, with the keys on the last row.
+    let shown = d.win.get_view();
+    let mut empty = shown.clone();
+    empty.identities = slint::ModelRc::default();
+    empty.identity_index = -1;
+    d.win.set_view(empty);
+    d.tick();
+    let bar = ElementHandle::find_by_element_id(&d.win, "ComposeIdentityBar::from-chip").count();
+    assert_eq!(bar, 0, "there is nothing to choose from");
+    // Back again, the list opens at the sender that is chosen.
+    d.win.set_view(shown);
+    d.tick();
+    part(&d, "from-chip").invoke_accessible_default_action();
+    d.tick();
+    let keys = part(&d, "list-keys");
+    assert_eq!(keys.accessible_item_index(), Some(1));
+    assert_eq!(keys.accessible_item_count(), Some(2));
+}

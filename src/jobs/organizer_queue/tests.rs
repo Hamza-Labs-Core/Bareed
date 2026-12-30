@@ -318,7 +318,9 @@ fn lost_create_response_does_not_duplicate_item() {
 fn a_crash_in_the_middle_of_a_create_looks_before_it_sends_again() {
     let (dir, s) = offline();
     let entry = created(&s, "people", "Ann", false);
-    s.begin_organizer("a", entry.sequence).unwrap().unwrap();
+    s.begin_organizer("a", entry.sequence, NOW)
+        .unwrap()
+        .unwrap();
     drop(s);
     let s = Store::open(dir.path()).unwrap();
     assert_eq!(queue(&s)[0].state, MutationState::InFlight);
@@ -1055,4 +1057,125 @@ fn account_deletion_removes_all_organizer_queue_keys() {
     s.remove_account("a").unwrap();
     assert_eq!(s.all_keys_for_account("a"), 0);
     assert!(queue(&s).is_empty());
+}
+
+#[test]
+fn deleting_primary_before_merge_syncs_restores_duplicate_and_never_deletes_it() {
+    let remove = |s: &Store, id: &str| {
+        execute(s, "a", json!({"op":"remove-item","kind":"people","id":id})).unwrap()
+    };
+    // Made here and never sent: nothing of either contact goes out.
+    let (_dir, s) = offline();
+    let made = created(&s, "people", "Ann", false);
+    let contact = json!({"id":"2","@odata.etag":"W/\"1\"","displayName":"Ann","emailAddresses":[{"address":"ann@example.test"}]});
+    s.save_item("a", "people", contact).unwrap();
+    let primary = s.record("a", "people", &made.local_id).unwrap();
+    let source = s.record("a", "people", "2").unwrap();
+    let contact = crate::contacts::merge_records(&primary, &source);
+    let body =
+        json!({"id":made.local_id,"contact":contact,"mergePrimary":primary,"mergeSource":source});
+    execute(&s, "a", json!({"op":"item","kind":"people","body":body})).unwrap();
+    let [keep, delete] = queue(&s).try_into().unwrap();
+    assert_eq!(delete.depends_on, Some(keep.operation_id));
+    assert_eq!(title_of(&s, "people", "2"), None);
+    remove(&s, &made.local_id);
+    assert!(queue(&s).is_empty());
+    assert_eq!(title_of(&s, "people", &made.local_id), None);
+    assert_eq!(s.record("a", "people", "2").unwrap(), source);
+    assert!(round(&s, NOW, |_| json!({"ok":true})).is_empty());
+    assert_eq!(s.record("a", "people", "2").unwrap(), source);
+
+    // On the server: only the contact the user deleted is deleted there.
+    let (_dir, s, [primary, source]) = merged_offline();
+    remove(&s, "1");
+    let left: Vec<_> = queue(&s)
+        .into_iter()
+        .map(|m| (m.operation, m.local_id))
+        .collect();
+    assert_eq!(left, [(MutationKind::Delete, "1".to_owned())]);
+    assert_eq!(s.record("a", "people", "2").unwrap(), source);
+    let asked = round(&s, NOW, |r| {
+        if r["current"] == true {
+            json!({"item":primary})
+        } else {
+            json!({"ok":true})
+        }
+    });
+    assert!(asked.iter().any(|r| r["remove"] == true && r["id"] == "1"));
+    assert!(asked.iter().all(|r| r["id"] == "1"), "{asked:?}");
+    assert!(queue(&s).is_empty());
+    assert_eq!(title_of(&s, "people", "1"), None);
+    assert_eq!(s.record("a", "people", "2").unwrap(), source);
+}
+
+#[test]
+fn missing_prerequisite_never_unblocks_explicit_dependency() {
+    let (_dir, s) = offline();
+    let before = item("people", "2", "Ann");
+    s.save_item("a", "people", before.clone()).unwrap();
+    let request = json!({"id":"2","remove":true});
+    let mut change = waiting("a", "people", &request, &before, false).unwrap();
+    change.depends_on = Some("missing-op".into());
+    s.queue_organizer(change, None).unwrap();
+    let kept = queue(&s);
+    assert_eq!(kept.len(), 1);
+    let due = s.organizer_due("a", OrganizerKind::People, NOW).unwrap();
+    assert!(due.is_empty(), "{due:?}");
+    let begun = s.begin_organizer("a", kept[0].sequence, NOW).unwrap();
+    assert!(begun.is_none(), "{begun:?}");
+    assert!(round(&s, NOW, |_| json!({"ok":true})).is_empty());
+    assert_eq!(queue(&s), kept);
+}
+
+#[test]
+fn begin_organizer_rejects_newly_dependent_or_deferred_mutation() {
+    let (_dir, s) = offline();
+    let due = |id: &str| {
+        s.organizer_due("a", OrganizerKind::People, NOW)
+            .unwrap()
+            .iter()
+            .any(|m| m.local_id == id)
+    };
+    // Found due, then merged into another contact before it was sent.
+    let first = item("people", "1", "Ann");
+    s.save_item("a", "people", first.clone()).unwrap();
+    let source = edited(&s, "people", "2", "Ann B");
+    assert!(due("2"));
+    let duplicate = s.record("a", "people", "2").unwrap();
+    let merged = json!({"id":"1","body":{"displayName":"Ann B"}});
+    let keep = waiting("a", "people", &merged, &first, false).unwrap();
+    let delete = json!({"id":"2","remove":true,"merged":true});
+    let delete = waiting("a", "people", &delete, &duplicate, false).unwrap();
+    s.queue_contact_merge(keep, item("people", "1", "Ann B"), delete, &duplicate)
+        .unwrap();
+    let of = |id: &str| queue(&s).into_iter().find(|m| m.local_id == id).unwrap();
+    let (primary, dependent) = (of("1"), of("2"));
+    assert_eq!(dependent.sequence, source.sequence);
+    assert_eq!(dependent.depends_on, Some(primary.operation_id.clone()));
+    let begin = |m: &OrganizerMutation, now: i64| s.begin_organizer("a", m.sequence, now).unwrap();
+    assert!(begin(&dependent, NOW).is_none());
+    assert_eq!(of("2"), dependent, "it is as it was");
+    // The server has the merge: now the duplicate may go.
+    begin(&primary, NOW).unwrap();
+    let saved = versioned(item("people", "1", "Ann B"), "2");
+    s.acknowledge_organizer("a", primary.sequence, Some(&saved))
+        .unwrap();
+    assert!(due("2"));
+    let begun = begin(&dependent, NOW).unwrap();
+    assert_eq!(
+        (begun.operation, begun.depends_on),
+        (MutationKind::Delete, None)
+    );
+    assert_eq!(of("2").state, MutationState::InFlight);
+    assert_eq!(of("2").attempts, dependent.attempts + 1);
+
+    // Found due, then told to wait.
+    let later = edited(&s, "people", "3", "Bea");
+    assert!(due("3"));
+    s.defer_organizer("a", later.sequence, MutationState::Pending, Some(NOW + 60))
+        .unwrap();
+    let deferred = of("3");
+    assert!(begin(&later, NOW).is_none());
+    assert_eq!(of("3"), deferred, "it is as it was");
+    assert!(begin(&later, NOW + 60).is_some());
 }

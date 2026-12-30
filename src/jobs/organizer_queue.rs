@@ -147,7 +147,7 @@ fn drain_with(
             }
             for m in due {
                 let _item = s.lock_event(account, &m.local_id);
-                let Some(m) = s.begin_organizer(account, m.sequence)? else {
+                let Some(m) = s.begin_organizer(account, m.sequence, now)? else {
                     continue;
                 };
                 if let Err(e) = send_one(s, account, &m, send) {

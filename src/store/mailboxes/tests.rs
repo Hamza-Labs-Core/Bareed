@@ -275,3 +275,102 @@ fn unmount_mailbox_purges_dirty_records_pending_ops_and_snoozed_mail() {
 fn waiting_len(s: &Store) -> usize {
     s.rows(key(&["pending-message", "a"])).count()
 }
+
+#[test]
+fn interrupted_unmount_resumes_on_reopen_and_cleans_pending_actions() {
+    let (dir, s) = database();
+    s.merge_remote(
+        "a",
+        "same",
+        &json!({"folder":"inbox","subject":"Mine"}),
+        &[],
+    )
+    .unwrap();
+    let (sales, help) = (
+        mounted(&s, "sales@example.test", "Sales"),
+        mounted(&s, "help@example.test", "Help"),
+    );
+    let of = |m: &SharedMailbox, raw: &str| qualify(&m.id, raw);
+    let remote = of(&sales, "r1");
+    s.merge_remote("a", &remote, &json!({"folder":of(&sales, "inbox")}), &[])
+        .unwrap();
+    let id = |s: &Store, remote: &str| s.remote_id("a", remote).unwrap().unwrap();
+    let gone = [id(&s, &remote), id(&s, &of(&sales, "same"))];
+    let kept = [id(&s, "same"), id(&s, &of(&help, "same"))];
+    // Each names its message by the ID it has here alone.
+    for id in [&gone[0], &kept[0], &kept[1]] {
+        s.enqueue_pending_action(
+            "a",
+            &json!({"op":"copy","id":id,"body":{"value":"archive"}}),
+        )
+        .unwrap();
+    }
+    for id in &kept {
+        s.mail_action("a", id, json!({"type":"mark read"})).unwrap();
+    }
+    let favorites = ["inbox".to_owned(), of(&sales, "inbox"), of(&help, "inbox")];
+    s.save_favorite_folders("a", &favorites).unwrap();
+
+    // Bareed stops just after the first message went.
+    let journal = key(&["mailbox-unmount", "a", &sales.id]);
+    let left = json!({"folders":[of(&sales, "inbox"), of(&sales, "archive")],"messages":gone});
+    s.db.put(&journal, s.pack(&left)).unwrap();
+    s.db.delete(key(&["shared-mailboxes", "a", &sales.id]))
+        .unwrap();
+    let message = s.record("a", "Mail", &gone[0]).unwrap();
+    let tx = s.tx();
+    s.forget(&tx, "a", &gone[0], &message).unwrap();
+    s.commit(tx).unwrap();
+    assert_eq!(s.remote_id("a", &remote).unwrap(), None);
+    assert_eq!(s.list_queued_pending_actions("a").unwrap().len(), 3);
+    drop(s);
+
+    let s = Store::open(dir.path()).unwrap();
+    let actions = json!(s.list_queued_pending_actions("a").unwrap()).to_string();
+    assert!(!actions.contains(&gone[0]), "{actions}");
+    assert!(kept.iter().all(|id| actions.contains(id)), "{actions}");
+    assert!(s.db.get(&journal).unwrap().is_none());
+    // No key names the mailbox any more.
+    for family in ACCOUNT_FAMILIES {
+        for row in s.rows(key(&[family, "a"])) {
+            let k = row.unwrap().0;
+            let named = split_key(&k)
+                .iter()
+                .any(|part| String::from_utf8_lossy(part).contains(&sales.id));
+            assert!(!named, "{family}");
+        }
+    }
+    for id in &gone {
+        assert!(s.record_if_present("a", "Mail", id).unwrap().is_none());
+    }
+    assert!(folder_ids(&s)
+        .iter()
+        .all(|f| owner(f) != Some(sales.id.as_str())));
+    assert_eq!(
+        s.favorite_folders("a").unwrap().unwrap(),
+        [favorites[0].clone(), favorites[2].clone()]
+    );
+    // The user's own mail and the other mailbox keep theirs, changes included.
+    assert_eq!(s.shared_mailboxes("a").unwrap().len(), 1);
+    assert!(folder_ids(&s).contains(&of(&help, "inbox")));
+    assert!(s
+        .rows(key(&["cursor", "a", &of(&help, "inbox")]))
+        .next()
+        .is_some());
+    let waiting: BTreeSet<String> = s
+        .pending("a")
+        .unwrap()
+        .iter()
+        .map(|(_, job)| val(job, "/message"))
+        .collect();
+    assert_eq!(waiting, kept.iter().cloned().collect());
+    for id in &kept {
+        assert!(s.record_if_present("a", "Mail", id).unwrap().is_some());
+    }
+
+    // One still to finish goes with the account.
+    s.db.put(&journal, s.pack(&left)).unwrap();
+    s.remove_account("a").unwrap();
+    assert!(s.db.get(&journal).unwrap().is_none());
+    assert_eq!(s.all_keys_for_account("a"), 0);
+}

@@ -362,3 +362,108 @@ fn null_or_stripped_delegated_sender_never_falls_back_to_personal() {
     send(&url, d).1.unwrap();
     assert_eq!(log.lock().unwrap()[0].path, "/v1.0/me/sendMail");
 }
+
+#[test]
+fn oversized_and_scheduled_cross_mailbox_replies_stamp_mapi_threading_properties() {
+    use base64::engine::general_purpose::STANDARD as B64;
+    const PARENT: &str = "String 0x1042";
+    const THREAD: &str = "String 0x1039";
+    let (url, log) = server(|method, path, _, _, _| match (method, path) {
+        ("POST", p) if p.ends_with("/createUploadSession") => {
+            (500, json!({"error":{"code":"ServerBusy"}}))
+        }
+        ("POST", p) if p.ends_with("/send") || p.ends_with("/reply") => (202, Value::Null),
+        ("POST", p) if p.ends_with("/messages") || p.ends_with("/createReply") => {
+            (201, json!({"id":"d1"}))
+        }
+        ("PATCH", _) => (200, json!({"id":"d1"})),
+        ("DELETE", _) => (204, Value::Null),
+        _ => missing(),
+    });
+    let reply = |source: &str| {
+        let mut d = draft("as");
+        d["replyRemote"] = json!(source);
+        d["replyMethod"] = json!("reply");
+        d["inReplyTo"] = json!("<parent@example.test>");
+        d["references"] = json!("<root@example.test> <parent@example.test>");
+        d
+    };
+    let large = |mut d: Value| {
+        d["attachments"] = json!([{"name":"video.mp4","contentType":"video/mp4","contentBytes":B64.encode(vec![7_u8; 4 << 20])}]);
+        d
+    };
+    let scheduled = |mut d: Value| {
+        d["sendAt"] = json!(4_000_000_000_i64);
+        d["messageSensitivity"] = json!("Private");
+        run_with(
+            json!({"op":"send","config":mounted(&url),"body":d,"checkpoint":true,"due":true}),
+            &[json!({"continue":true})],
+        )
+        .1
+        .unwrap();
+    };
+    // The draft made first, and its properties by ID.
+    let made = || {
+        let log = log.lock().unwrap();
+        let first = &log[0];
+        assert_eq!(
+            (first.method.as_str(), first.path.as_str()),
+            ("POST", "/v1.0/users/sales%40example.test/messages")
+        );
+        let body = body_of(first);
+        let headers = body["internetMessageHeaders"].to_string().to_lowercase();
+        assert!(
+            !headers.contains("in-reply-to") && !headers.contains("references"),
+            "{headers}"
+        );
+        body["singleValueExtendedProperties"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| (val(p, "/id"), val(p, "/value")))
+            .collect::<Vec<_>>()
+    };
+    let has = |props: &[(String, String)], id: &str, value: &str| {
+        let of: Vec<_> = props.iter().filter(|p| p.0 == id).collect();
+        assert_eq!(of.len(), 1, "{id}: {props:?}");
+        assert_eq!(of[0].1, value, "{id}");
+    };
+    let threaded = |props: &[(String, String)]| {
+        has(props, PARENT, "<parent@example.test>");
+        has(props, THREAD, "<root@example.test> <parent@example.test>");
+        assert!(
+            props.iter().any(|p| p.0.ends_with("Name BareedDraftTag")),
+            "{props:?}"
+        );
+    };
+
+    // Too large to be sent whole. The upload is refused; the draft was made.
+    assert!(send(&url, large(reply("v1:shared:m2:source"))).1.is_err());
+    threaded(&made());
+
+    log.lock().unwrap().clear();
+    scheduled(reply("v1:shared:m2:source"));
+    let props = made();
+    threaded(&props);
+    has(&props, "SystemTime 0x3FEF", "2096-10-02T07:06:40Z");
+    has(&props, "Integer 0x0036", "2");
+
+    // In the mailbox it is sent from, Microsoft makes the reply and names it.
+    log.lock().unwrap().clear();
+    let same = || reply("v1:shared:m1:source");
+    send(&url, same()).1.unwrap();
+    assert!(send(&url, large(same())).1.is_err());
+    scheduled(same());
+    let log = log.lock().unwrap();
+    for ending in ["/reply", "/createReply"] {
+        assert!(log.iter().any(|r| r.path.ends_with(ending)), "{ending}");
+    }
+    assert!(log.iter().any(|r| r.method == "PATCH"));
+    for r in log.iter() {
+        assert!(
+            !r.body.contains(PARENT) && !r.body.contains(THREAD),
+            "{}",
+            r.path
+        );
+    }
+}
