@@ -456,7 +456,7 @@ pub(super) fn drop_occurrences(s: &Store, account: &str, series: &str) -> Result
 fn keep(s: &Store, account: &str, m: &Meeting, old: Option<Value>, message: &str, status: &str) -> Result<()> {
     let mut event = m.to_json();
     for field in ["method", "repeats", "originalStart"] {
-        event.as_object_mut().unwrap().remove(field);
+        crate::store::remove_field(&mut event, field);
     }
     event["isOrganizer"] = json!(false);
     event["responseRequested"] = json!(true);

@@ -411,7 +411,8 @@ impl Store {
     /// going through long files again for every flag would be slow. None
     /// when it has no file text, or anything in it changed.
     pub(super) fn reusable_bloom(&self, tx: &Tx, account: &str, id: &str, old: &Value, msg: &Value) -> Result<Option<Vec<u8>>> {
-        if old["pendingPurge"].is_string()
+        if !old.is_object()
+            || old["pendingPurge"].is_string()
             || msg["pendingPurge"].is_string()
             || !old["attachments"].is_array()
             || [

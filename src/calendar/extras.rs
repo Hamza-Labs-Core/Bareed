@@ -59,7 +59,7 @@ fn parse(bytes: &[u8]) -> Result<Vec<Value>> {
         }
         // A data import never invites or sends replies to people in the file.
         for name in ["method", "attendees", "organizer"] {
-            v.as_object_mut().unwrap().remove(name);
+            crate::store::remove_field(&mut v, name);
         }
         events.insert(key, v);
     }
@@ -99,20 +99,22 @@ pub(crate) fn import(s: &Store, a: &str, target: &str, bytes: &[u8]) -> Result<u
             }
             let config = s.config(a)?;
             if config["provider"] == "outlook" {
-                event.as_object_mut().unwrap().retain(|k, _| {
-                    matches!(
-                        k.as_str(),
-                        "subject"
-                            | "body"
-                            | "location"
-                            | "start"
-                            | "end"
-                            | "isAllDay"
-                            | "recurrence"
-                            | "sensitivity"
-                            | "showAs"
-                    )
-                });
+                if let Some(fields) = event.as_object_mut() {
+                    fields.retain(|k, _| {
+                        matches!(
+                            k.as_str(),
+                            "subject"
+                                | "body"
+                                | "location"
+                                | "start"
+                                | "end"
+                                | "isAllDay"
+                                | "recurrence"
+                                | "sensitivity"
+                                | "showAs"
+                        )
+                    });
+                }
                 event["transactionId"] = json!(key);
                 event = crate::jobs::call(
                     s,

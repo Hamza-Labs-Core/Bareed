@@ -1233,6 +1233,9 @@ fn val_str<'v>(v: &'v Value, pointer: &str) -> &'v str {
 /// stays as they left it. Editing the rule starts it over.
 pub fn mark_ran(rule: &Value, msg: &mut Value) {
     let Some(id) = rule["id"].as_str().filter(|id| !id.is_empty()) else { return };
+    if !msg.is_object() {
+        return;
+    }
     if !msg["ruleRuns"].is_object() {
         msg["ruleRuns"] = json!({});
     }
@@ -2450,6 +2453,19 @@ pub fn paused_explanation(rule: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mark_ran_tolerates_non_object_message() {
+        let rule = json!({"id":"r1","activeSince":5});
+        for bad in [json!("text"), json!(7), json!([1]), Value::Null] {
+            let mut msg = bad.clone();
+            mark_ran(&rule, &mut msg);
+            assert_eq!(msg, bad);
+        }
+        let mut msg = json!({"id":"m1"});
+        mark_ran(&rule, &mut msg);
+        assert!(already_ran(&rule, &msg));
+    }
 
     fn account_cfg(provider: &str) -> Value {
         json!({

@@ -1179,7 +1179,7 @@ impl Editor {
                     let old = &self.draft[g][k];
                     if remove {
                         if self.before[g][k].is_null() {
-                            self.draft[g].as_object_mut().unwrap().remove(k);
+                            crate::store::remove_field(&mut self.draft[g], k);
                         } else {
                             self.draft[g][k] = if graph_boolean(k) {
                                 json!(false)
@@ -2676,12 +2676,14 @@ impl Workspace {
                 ));
             }
             if create && a.provider == "outlook" {
-                draft.as_object_mut().unwrap().retain(|k, _| {
-                    matches!(
-                        k.as_str(),
-                        "displayName" | "actions" | "conditions" | "exceptions"
-                    )
-                });
+                if let Some(fields) = draft.as_object_mut() {
+                    fields.retain(|k, _| {
+                        matches!(
+                            k.as_str(),
+                            "displayName" | "actions" | "conditions" | "exceptions"
+                        )
+                    });
+                }
                 draft["sequence"] = json!(
                     rules
                         .iter()

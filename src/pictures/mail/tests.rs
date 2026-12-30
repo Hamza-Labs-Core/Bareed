@@ -977,6 +977,54 @@ fn seventh_10_a_right_to_left_list_number_carries_its_direction() {
     assert_eq!(markers, ["\u{200f}1.", "\u{200f}2.", "1."]);
 }
 
+fn markers(page: &Page) -> Vec<&str> {
+    page.items
+        .iter()
+        .filter(|i| i.kind == Kind::Marker)
+        .map(|i| i.marker.as_str())
+        .collect()
+}
+
+/// A stored copy says no number a list cannot count on from: the sanitizer
+/// leaves one out that is too far from nothing, and the list starts at one.
+#[test]
+fn a_list_starts_at_the_number_the_sanitizer_lets_through() {
+    let two = |start: &str| {
+        lay(&format!(
+            r#"<ol start="{start}"><li>One</li><li>Two</li></ol>"#
+        ))
+    };
+    for (start, shown) in [
+        ("1000000000", ["1000000000.", "1000000001."]),
+        ("-1000000000", ["-1000000000.", "-999999999."]),
+        ("1000000001", ["1.", "2."]),
+        ("9223372036854775807", ["1.", "2."]),
+    ] {
+        assert_eq!(markers(&two(start).page), shown, "{start}");
+    }
+}
+
+/// The parser counts on by itself, should such a number reach it: without
+/// the check the second starts over at the lowest one, and a build that
+/// checks its sums stops.
+#[test]
+fn ol_start_i64_max_does_not_overflow_in_tree_parse() {
+    let (tree, leaves) =
+        tree::parse(r#"<ol start="9223372036854775807"><li>One</li><li>Two</li></ol>"#)
+            .expect("the page is read");
+    let page = engine::layout(
+        &tree,
+        &leaves,
+        &mut gate::shaper(&root()),
+        &sized,
+        gate::WIDTH,
+    );
+    assert_eq!(
+        markers(&page),
+        ["9223372036854775807.", "9223372036854775807."]
+    );
+}
+
 // Eighth review.
 
 #[test]

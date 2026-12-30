@@ -388,6 +388,18 @@ fn counts(bytes: Option<Vec<u8>>) -> (u64, u64) {
         _ => (0, 0),
     }
 }
+/// Whether a summary is whole, and of message `id`: only then does what it
+/// says tell how the message was listed and counted.
+fn is_valid_brief(brief: &Value, id: &str) -> bool {
+    brief["id"] == id
+        && brief["read"].is_boolean()
+        && ["title", "sender", "address"]
+            .iter()
+            .all(|field| brief[*field].is_string())
+        && brief["categories"]
+            .as_array()
+            .is_some_and(|names| names.iter().all(Value::is_string))
+}
 /// Messages of one conversation the reading pane lists.
 pub const THREAD_SHOWN: usize = 50;
 /// The components of a store key.
@@ -1076,6 +1088,12 @@ pub fn val(v: &Value, path: &str) -> String {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned()
+}
+/// Removes a field. A cached value that is not a set of fields has none.
+pub(crate) fn remove_field(v: &mut Value, field: &str) {
+    if let Some(fields) = v.as_object_mut() {
+        fields.remove(field);
+    }
 }
 /// The non-secret connection settings of an account config, as text: never
 /// a password, token or certificate.
@@ -1781,10 +1799,15 @@ impl<'a> KnownDomainMatcher<'a> {
     }
 }
 
+/// The key of an index entry, and the names in it.
+type IndexRow = (Box<[u8]>, Vec<String>);
+
 #[derive(Default)]
 struct WriteBatchCtx {
     accounts: std::collections::HashMap<String, AccountMeta>,
     tab_deltas: std::collections::BTreeMap<(String, String, &'static str), (i64, i64)>,
+    /// The tabs whose messages are counted again, whatever `tab_deltas` says.
+    tab_recounts: BTreeSet<(String, String, &'static str)>,
     correspondents: BTreeSet<Vec<u8>>,
     correspondent_domains: std::collections::BTreeMap<Vec<u8>, String>,
     queued: Vec<(String, String, Value)>,
@@ -2712,7 +2735,7 @@ impl Store {
         let k = key(&["backfill", account]);
         let Some(v) = self.db.get(&k)? else { return Ok(()) };
         let mut plan = self.unpack(&v)?;
-        if let Some(done) = plan["done"].as_array_mut() {
+        if let Some(done) = plan.get_mut("done").and_then(Value::as_array_mut) {
             done.retain(|v| v["folder"] != folder);
             if let Some(page) = page {
                 done.push(page.clone());
@@ -4041,7 +4064,7 @@ impl Store {
                 }
             }
             next_cfg["id"] = json!(id);
-            next_cfg.as_object_mut().unwrap().remove("categoryConsentMissing");
+            remove_field(&mut next_cfg, "categoryConsentMissing");
             crate::junk::ensure_folder(&provider, &mut next_cfg["folders"]);
             tx.put(&lookup, id.as_bytes())?;
             tx.put(&ak, self.pack(&next_cfg))?;
@@ -4663,7 +4686,7 @@ impl Store {
                     return Ok(());
                 };
                 let old = self.unpack(&bytes)?;
-                if val(&old, "/folder").eq_ignore_ascii_case("junkemail") {
+                if old.is_object() && val(&old, "/folder").eq_ignore_ascii_case("junkemail") {
                     let mut msg = old.clone();
                     msg["folder"] = json!(real_junk);
                     self.write_mail(&tx, account, &id, Some(&old), &msg)?;
@@ -4687,9 +4710,11 @@ impl Store {
                 if job["action"]["type"] == "move"
                     && val(&job, "/action/value").eq_ignore_ascii_case("junkemail")
                 {
-                    job["action"]["value"] = json!(real_junk);
-                    tx.put(&k, self.pack(&job))?;
-                    self.commit(tx)?;
+                    if let Some(action) = job.get_mut("action").and_then(Value::as_object_mut) {
+                        action.insert("value".into(), json!(real_junk));
+                        tx.put(&k, self.pack(&job))?;
+                        self.commit(tx)?;
+                    }
                 }
                 Ok(())
             })?;
@@ -4707,11 +4732,13 @@ impl Store {
                 };
                 let mut rule = self.unpack(&bytes)?;
                 let mut changed = false;
-                if let Some(actions) = rule["actions"].as_array_mut() {
+                if let Some(actions) = rule.get_mut("actions").and_then(Value::as_array_mut) {
                     for a in actions {
                         if a["type"] == "move" && val(a, "/value").eq_ignore_ascii_case("junkemail") {
-                            a["value"] = json!(real_junk);
-                            changed = true;
+                            if let Some(action) = a.as_object_mut() {
+                                action.insert("value".into(), json!(real_junk));
+                                changed = true;
+                            }
                         }
                     }
                 }
@@ -5193,17 +5220,80 @@ impl Store {
             }
             let k = key(&["tabstat", account, folder, tab]);
             let (total, unread) = counts(tx.get_for_update(&k, true)?);
-            let total = total.saturating_add_signed(dt);
-            let unread = unread.saturating_add_signed(du).min(total);
-            if total == 0 {
-                tx.delete(k)?;
-            } else {
-                let mut bytes = total.to_be_bytes().to_vec();
-                bytes.extend(unread.to_be_bytes());
-                tx.put(k, bytes)?;
-            }
+            Self::put_counts(
+                tx,
+                k,
+                total.saturating_add_signed(dt),
+                unread.saturating_add_signed(du),
+            )?;
         }
         Ok(())
+    }
+    /// Stores a counter, with no more unread than there are; none for nothing.
+    fn put_counts(tx: &Tx, k: Vec<u8>, total: u64, unread: u64) -> Result<()> {
+        if total == 0 {
+            tx.delete(k)?;
+        } else {
+            let mut bytes = total.to_be_bytes().to_vec();
+            bytes.extend(unread.min(total).to_be_bytes());
+            tx.put(k, bytes)?;
+        }
+        Ok(())
+    }
+    /// Counts the entries under `prefix`, and those of unread messages, as the
+    /// transaction sees them. `id_at` is the place of the message in their key.
+    fn recount_index_counts(
+        &self,
+        tx: &Tx,
+        account: &str,
+        prefix: Vec<u8>,
+        id_at: usize,
+    ) -> Result<(u64, u64)> {
+        let mut bounds = ReadOptions::default();
+        bounds.set_iterate_range(rocksdb::PrefixRange(prefix.as_slice()));
+        let (mut total, mut unread) = (0, 0);
+        for row in tx.iterator_opt(IteratorMode::Start, bounds) {
+            let (k, brief_key) = row?;
+            let id = split_key(&k).get(id_at).copied();
+            total += 1;
+            if self.is_listed_unread(tx, account, id, &brief_key)? {
+                unread += 1;
+            }
+        }
+        Ok((total, unread))
+    }
+    /// Whether a listed message is unread: by its summary if that is whole, or
+    /// by its record, or by what is left of its own summary. Neither is locked,
+    /// as a writer that has a counter must not wait for a message.
+    fn is_listed_unread(
+        &self,
+        tx: &Tx,
+        account: &str,
+        id: Option<&[u8]>,
+        brief_key: &[u8],
+    ) -> Result<bool> {
+        let object = |raw: Option<Vec<u8>>| {
+            raw.and_then(|v| self.unpack(&v).ok())
+                .filter(Value::is_object)
+        };
+        let id = id.and_then(|id| std::str::from_utf8(id).ok());
+        let brief = object(tx.get(brief_key)?);
+        if let Some(read) = id.and_then(|id| {
+            brief
+                .as_ref()
+                .filter(|b| is_valid_brief(b, id))
+                .and_then(|b| b["read"].as_bool())
+        }) {
+            return Ok(!read);
+        }
+        if let Some(id) = id {
+            if let Some(msg) = object(tx.get(Self::record_key(account, "Mail", id))?) {
+                return Ok(msg["isRead"] != true);
+            }
+        }
+        Ok(id.is_some_and(|id| {
+            brief.is_some_and(|b| b["id"] == id && b.get("read").is_some_and(|read| *read != true))
+        }))
     }
     /// A message's entry under its conversation in its folder. While it is
     /// there, the message is counted in that conversation's counters.
@@ -5217,15 +5307,12 @@ impl Store {
         let k = key(&["convstat", account, &val(msg, "/folder"), group]);
         let (total, unread) = counts(tx.get_for_update(&k, true)?);
         let total = total.saturating_add_signed(by);
-        let unread = if msg["isRead"] == true { unread } else { unread.saturating_add_signed(by) }.min(total);
-        if total == 0 {
-            tx.delete(k)?;
+        let unread = if msg["isRead"] == true {
+            unread
         } else {
-            let mut bytes = total.to_be_bytes().to_vec();
-            bytes.extend(unread.to_be_bytes());
-            tx.put(k, bytes)?;
-        }
-        Ok(())
+            unread.saturating_add_signed(by)
+        };
+        Self::put_counts(tx, k, total, unread)
     }
     /// Whether any key of `family` remains for `account`.
     #[cfg(test)]
@@ -5335,6 +5422,162 @@ impl Store {
             tag = self.tag(&next);
         }
         Ok(tag)
+    }
+    /// The entries of a family that name message `id` at place `at` of their
+    /// key, each with the names in it. The whole family of the account is read.
+    fn message_keys(
+        tx: &Tx,
+        family: &str,
+        account: &str,
+        at: usize,
+        id: &str,
+    ) -> Result<Vec<IndexRow>> {
+        let prefix = key(&[family, account]);
+        let mut bounds = ReadOptions::default();
+        bounds.set_iterate_range(rocksdb::PrefixRange(prefix.as_slice()));
+        let mut out = vec![];
+        for row in tx.iterator_opt(IteratorMode::Start, bounds) {
+            let (k, _) = row?;
+            let names: Vec<String> = {
+                let parts = split_key(&k);
+                if parts.get(at) != Some(&id.as_bytes()) {
+                    continue;
+                }
+                parts
+                    .iter()
+                    .map(|p| String::from_utf8_lossy(p).into_owned())
+                    .collect()
+            };
+            out.push((k, names));
+        }
+        Ok(out)
+    }
+    /// Takes a message whose record is spoiled out of the index and the counts,
+    /// as `unlist_inner` does for one that can be read. What it was listed under
+    /// is found by its ID, which reads the index of the account: rare, and once
+    /// for a message. Returns the folders it was in.
+    fn purge_corrupt_mail_indexes(
+        &self,
+        tx: &Tx,
+        account: &str,
+        id: &str,
+        msg: &Value,
+        ctx: &mut WriteBatchCtx,
+    ) -> Result<BTreeSet<String>> {
+        let brief = tx
+            .get(key(&["brief", account, id]))?
+            .and_then(|v| self.unpack(&v).ok())
+            .filter(|b| is_valid_brief(b, id));
+        // Without its summary nobody knows: those it leaves are counted again.
+        let known_unread = brief
+            .as_ref()
+            .and_then(|b| b["read"].as_bool())
+            .map(|read| !read);
+        let mut folders = BTreeSet::new();
+        let mut listed = BTreeSet::new();
+        for (k, names) in Self::message_keys(tx, "list", account, 4, id)? {
+            tx.delete(k)?;
+            listed.insert((names[2].clone(), names[3].clone()));
+        }
+        // In the order `unlist_inner` takes them: conversation, tab, counters.
+        let mut counted = BTreeSet::new();
+        for (k, names) in Self::message_keys(tx, "conv", account, 5, id)? {
+            // Another write took it out, and counted it, since it was read.
+            if tx.get_for_update(&k, true)?.is_none() {
+                return Err(Box::new(RemoteChanged));
+            }
+            tx.delete(k)?;
+            folders.insert(names[2].clone());
+            counted.insert((names[2].clone(), names[3].clone()));
+        }
+        for (k, names) in Self::message_keys(tx, "tablist", account, 5, id)? {
+            if tx.get_for_update(&k, true)?.is_none() {
+                return Err(Box::new(RemoteChanged));
+            }
+            tx.delete(k)?;
+            folders.insert(names[2].clone());
+            if let Some(tab) = crate::focused::normalize(&names[3]) {
+                let stat = (account.to_owned(), names[2].clone(), tab);
+                if let Some(unread) = known_unread {
+                    let entry = ctx.tab_deltas.entry(stat).or_insert((0, 0));
+                    entry.0 -= 1;
+                    entry.1 -= i64::from(unread);
+                } else {
+                    ctx.tab_recounts.insert(stat);
+                }
+            }
+        }
+        for (family, at) in [
+            ("tabthread", 6),
+            ("thread", 5),
+            ("members", 4),
+            ("woke", 3),
+            ("searchb", 4),
+            ("label", 4),
+            ("from", 4),
+        ] {
+            for (k, _) in Self::message_keys(tx, family, account, at, id)? {
+                tx.delete(k)?;
+            }
+        }
+        // Those of the new headers are written already, with its conversation.
+        let named = self.refby_keys(account, id, msg);
+        for (k, _) in Self::message_keys(tx, "refby", account, 3, id)? {
+            if !named.iter().any(|new| new[..] == k[..]) {
+                tx.delete(k)?;
+            }
+        }
+        for (folder, group) in counted {
+            if let Some(unread) = known_unread {
+                self.count(
+                    tx,
+                    account,
+                    &json!({"folder":folder,"isRead":!unread}),
+                    &group,
+                    -1,
+                )?;
+            } else {
+                let k = key(&["convstat", account, &folder, &group]);
+                // Locked first, so that no other writer changes it meanwhile.
+                tx.get_for_update(&k, true)?;
+                let members = key(&["conv", account, &folder, &group]);
+                let (total, unread) = self.recount_index_counts(tx, account, members, 5)?;
+                Self::put_counts(tx, k, total, unread)?;
+            }
+        }
+        let legacy = !self.search_v2_ready.load(Ordering::Acquire);
+        if let Some(brief) = brief.filter(|_| !listed.is_empty()) {
+            // By its words: reading every search entry would be slow.
+            let words = format!(
+                "{} {} {}",
+                val(&brief, "/title"),
+                val(&brief, "/sender"),
+                val(&brief, "/address")
+            );
+            let mut tokens = vec![("search2", self.tokens(&words))];
+            if legacy {
+                tokens.push(("search", self.legacy_tokens(&words)));
+            }
+            for (family, tokens) in &tokens {
+                for token in tokens {
+                    for (folder, sort) in &listed {
+                        tx.delete(key(&[family, account, folder, token, sort, id]))?;
+                    }
+                }
+            }
+        } else {
+            let families: &[&str] = if legacy {
+                &["search2", "search"]
+            } else {
+                &["search2"]
+            };
+            for family in families {
+                for (k, _) in Self::message_keys(tx, family, account, 5, id)? {
+                    tx.delete(k)?;
+                }
+            }
+        }
+        Ok(folders)
     }
     /// The entries naming a message under each Message-ID its headers name,
     /// so a parent that arrives late finds its replies.
@@ -7803,7 +8046,10 @@ impl Store {
         let mut references = BTreeSet::new();
         for row in self.rows(key(&["conv", account, folder, &tag])) {
             let (k, _) = row?;
-            let member = std::str::from_utf8(split_key(&k)[5])?.to_owned();
+            let Some(member) = split_key(&k).get(5).copied() else {
+                continue;
+            };
+            let member = std::str::from_utf8(member)?.to_owned();
             let mail = self.record(account, "Mail", &member)?;
             for path in ["/internetMessageId", "/references", "/inReplyTo"] {
                 references.extend(message_ids(&val(&mail, path)));
@@ -8098,20 +8344,28 @@ impl Store {
             }
         }
         ctx.correspondent_domains.clear();
-        if !ctx.tab_deltas.is_empty() {
-            let mut by_account: std::collections::BTreeMap<&str, Vec<(String, &'static str, i64, i64)>> =
-                Default::default();
-            for ((account, folder, tab), (dt, du)) in &ctx.tab_deltas {
-                by_account
-                    .entry(account.as_str())
-                    .or_default()
-                    .push((folder.clone(), *tab, *dt, *du));
+        // Both in one order, so that two writers do not wait for each other.
+        let stats: BTreeSet<_> = ctx
+            .tab_deltas
+            .keys()
+            .chain(&ctx.tab_recounts)
+            .cloned()
+            .collect();
+        for stat in &stats {
+            let (account, folder, tab) = stat;
+            if ctx.tab_recounts.contains(stat) {
+                // Every entry of the batch is written, so its changes are counted too.
+                let k = key(&["tabstat", account, folder, tab]);
+                tx.get_for_update(&k, true)?;
+                let listed = key(&["tablist", account, folder, tab]);
+                let (total, unread) = self.recount_index_counts(tx, account, listed, 5)?;
+                Self::put_counts(tx, k, total, unread)?;
+            } else if let Some((dt, du)) = ctx.tab_deltas.get(stat) {
+                self.adjust_tabstat(tx, account, &[(folder.clone(), *tab, *dt, *du)])?;
             }
-            for (account, deltas) in by_account {
-                self.adjust_tabstat(tx, account, &deltas)?;
-            }
-            ctx.tab_deltas.clear();
         }
+        ctx.tab_deltas.clear();
+        ctx.tab_recounts.clear();
         if !ctx.queued.is_empty() {
             let mut by_account: std::collections::BTreeMap<&str, Vec<(&str, &Value)>> = Default::default();
             for (account, id, action) in &ctx.queued {
@@ -8180,7 +8434,7 @@ impl Store {
         let mut cleaned;
         let to_store = if strip_override {
             cleaned = msg.clone();
-            cleaned.as_object_mut().unwrap().remove("notJunkOverride");
+            remove_field(&mut cleaned, "notJunkOverride");
             &cleaned
         } else {
             msg
@@ -8236,19 +8490,21 @@ impl Store {
         }
         let assigned;
         let msg = match self.assign_conversation(tx, account, id, msg)? {
-            Some(conversation) => {
+            Some(conversation) if msg.is_object() => {
                 let mut m = msg.clone();
                 m["conversation"] = json!(conversation);
                 assigned = m;
                 &assigned
             }
-            None => msg,
+            _ => msg,
         };
         // Read before the message leaves the index below.
         let kept_bloom = match old {
             Some(old) => self.reusable_bloom(tx, account, id, old, msg)?,
             None => None,
         };
+        // The folders a message was listed in, when its record cannot tell.
+        let mut left = BTreeSet::new();
         if let Some(old) = old {
             let meta_changed = [
                 "folder",
@@ -8295,7 +8551,9 @@ impl Store {
             if meta_changed || junk_flag_changed || html_link_changed {
                 tx.queue_bimi_stamp(account, id);
             }
-            if let Some((folder, tab, unread)) = self.unlist_inner(tx, account, id, old)? {
+            if !old.is_object() {
+                left = self.purge_corrupt_mail_indexes(tx, account, id, msg, ctx)?;
+            } else if let Some((folder, tab, unread)) = self.unlist_inner(tx, account, id, old)? {
                 let entry = ctx.tab_deltas.entry((account.to_owned(), folder, tab)).or_insert((0, 0));
                 entry.0 -= 1;
                 if unread {
@@ -8405,15 +8663,18 @@ impl Store {
         let mut fresh;
         let msg = if strip_cache {
             fresh = msg.clone();
-            fresh.as_object_mut().unwrap().remove("readerCache");
+            remove_field(&mut fresh, "readerCache");
             &fresh
         } else {
             msg
         };
         if !ctx.skip_rule_touch {
-            if let Some(old) = old.filter(|o| o["folder"] != msg["folder"]) {
+            if let Some(old) = old.filter(|o| o.is_object() && o["folder"] != msg["folder"]) {
                 // The folder it left changed too, for a rule that keeps the latest.
                 self.touch_for_rules(tx, account, id, &val(old, "/folder"))?;
+            }
+            for was_in in left.iter().filter(|f| !f.is_empty() && **f != folder) {
+                self.touch_for_rules(tx, account, id, was_in)?;
             }
         }
         self.put_mail_record(tx, account, id, msg, ctx)?;
@@ -14290,8 +14551,8 @@ impl Store {
             _ => return Err(crate::i18n::tr("Unknown mail action").into()),
         };
         if field == "folder" && msg[field] != value {
-            msg.as_object_mut().unwrap().remove("wokeAt");
-            msg.as_object_mut().unwrap().remove("wakeAt");
+            remove_field(msg, "wokeAt");
+            remove_field(msg, "wakeAt");
             tx.delete(Self::record_key(account, "wake", id))?;
         }
         let follow_up = (field == "flagged").then(|| {
@@ -14487,7 +14748,7 @@ impl Store {
                 .and_then(Value::as_str)
                 .is_none_or(str::is_empty)
             {
-                msg.as_object_mut().unwrap().remove("protonRefused");
+                remove_field(&mut msg, "protonRefused");
             }
             for field in [
                 "body",
@@ -16102,7 +16363,13 @@ impl Store {
             if let Some(gen) = item["gen"].as_u64() {
                 scan_gens.insert(folder.clone(), gen);
             }
-            if !item["value"].is_null() {
+            // Outlook has no scans, and its cursor is a delta link: text,
+            // which no field can be put in.
+            let takes_scan = !is_outlook
+                && cursors
+                    .get(&folder)
+                    .is_none_or(|cursor| cursor.is_null() || cursor.is_object());
+            if takes_scan && !item["value"].is_null() {
                 cursors[&folder]["scan"] = item["value"].clone();
             }
         }
@@ -16617,8 +16884,8 @@ impl Store {
                     if let Some(from_source) = last_move {
                         let (owner, timer) = if from_source { (&msg, source_wake) } else { (&existing, dest_wake) };
                         if merged["folder"] == owner["folder"] {
-                            merged.as_object_mut().unwrap().remove("wokeAt");
-                            merged.as_object_mut().unwrap().remove("wakeAt");
+                            remove_field(&mut merged, "wokeAt");
+                            remove_field(&mut merged, "wakeAt");
                             tx.delete(Self::record_key(account, "wake", dest))?;
                             if owner["wokeAt"].is_number() {
                                 merged["wokeAt"] = owner["wokeAt"].clone();
@@ -17821,7 +18088,10 @@ impl Store {
         if let Some(previous) = old.as_ref().filter(|_| dirty) {
             // Its conversation never changes, so it is taken even now.
             let conversation = &patch["conversationId"];
-            if conversation.as_str().is_some_and(|c| !c.is_empty()) && previous["conversationId"] != *conversation {
+            if previous.is_object()
+                && conversation.as_str().is_some_and(|c| !c.is_empty())
+                && previous["conversationId"] != *conversation
+            {
                 let mut msg = previous.clone();
                 msg["conversationId"] = conversation.clone();
                 self.write_mail(&tx, account, &id, Some(previous), &msg)?;
@@ -17899,6 +18169,10 @@ impl Store {
             }
         }
         let mut msg = old.clone().unwrap_or_else(|| json!({}));
+        // A cached message that is not a set of fields is stored anew.
+        if !msg.is_object() {
+            msg = json!({});
+        }
         let patch_obj = patch.as_object().ok_or("Malformed provider message")?;
         for (k, v) in patch_obj {
             if matches!(
@@ -17925,7 +18199,7 @@ impl Store {
         if invalidate_proton_draft {
             for field in PROTON_DRAFT_CACHED_FIELDS {
                 if !patch_obj.contains_key(*field) {
-                    msg.as_object_mut().unwrap().remove(*field);
+                    remove_field(&mut msg, field);
                 }
             }
         }
@@ -17951,8 +18225,8 @@ impl Store {
         msg["remote"] = json!(remote);
         if old.as_ref().is_some_and(|v| v["folder"] != msg["folder"]) {
             tx.delete(Self::record_key(account, "wake", &id))?;
-            msg.as_object_mut().unwrap().remove("wakeAt");
-            msg.as_object_mut().unwrap().remove("wokeAt");
+            remove_field(&mut msg, "wakeAt");
+            remove_field(&mut msg, "wokeAt");
         }
         if is_junk_folder_in_config(&config, &val(&msg, "/folder")) {
             if let Some(fields) = msg.as_object_mut() {
@@ -18805,11 +19079,11 @@ impl Store {
         if draft["delivery"] != "sending" {
             return Ok(());
         }
-        draft.as_object_mut().unwrap().remove("handover");
+        remove_field(&mut draft, "handover");
         tx.delete(Self::record_key(account, "submitting", id))?;
         let recover = result == "recover" || (result == "uncertain" && draft["serverSchedule"].is_string());
         if result == "retry" || recover {
-            draft.as_object_mut().unwrap().remove("delivery");
+            remove_field(&mut draft, "delivery");
             if recover {
                 draft["recovering"] = json!(true);
             } else {
@@ -18829,17 +19103,17 @@ impl Store {
             return self.commit(tx);
         }
         if result == "scheduled" {
-            draft.as_object_mut().unwrap().remove("delivery");
+            remove_field(&mut draft, "delivery");
             draft["serverSchedule"] = sent["remote"].clone();
             self.index_send(&tx, account, id, &draft, false)?;
             tx.put(k, self.pack(&draft))?;
             return self.commit(tx);
         }
         for field in ["sendAt", "serverSchedule", "retryAt", "attempt", "delivery"] {
-            draft.as_object_mut().unwrap().remove(field);
+            remove_field(&mut draft, field);
         }
         tx.delete(Self::record_key(account, "outbox", id))?;
-        draft.as_object_mut().unwrap().remove("outboxReason");
+        remove_field(&mut draft, "outboxReason");
         if sent["outbox"] == true && matches!(result, "permanent" | "uncertain") {
             draft["outbox"] = json!(true);
         }
@@ -18859,18 +19133,18 @@ impl Store {
                 if sent["neverSent"] == true {
                     draft["deliveryNeverSent"] = json!(true);
                 } else {
-                    draft.as_object_mut().unwrap().remove("deliveryNeverSent");
+                    remove_field(&mut draft, "deliveryNeverSent");
                 }
                 if sent["protonKeyChanges"].is_array() {
                     draft["protonKeyChanges"] = sent["protonKeyChanges"].clone();
                 } else {
-                    draft.as_object_mut().unwrap().remove("protonKeyChanges");
+                    remove_field(&mut draft, "protonKeyChanges");
                 }
                 tx.put(k, self.pack(&draft))?;
             }
             "uncertain" => {
                 draft["deliveryNote"] = json!("May have been sent. Check Sent before resending.");
-                draft.as_object_mut().unwrap().remove("deliveryNeverSent");
+                remove_field(&mut draft, "deliveryNeverSent");
                 // Sync looks for it in Sent from now on (`settle_uncertain`).
                 // Keep `uncertainAt = now` so post-recovery Retry gating
                 // (`now - uncertainAt >= 86400`) never enables unconfirmed
@@ -18888,14 +19162,14 @@ impl Store {
                                 json!(s.saturating_add(RECOVERY_UNCERTAIN_BOUND_SECS).min(now));
                         }
                         None => {
-                            draft.as_object_mut().unwrap().remove("matchUntil");
+                            remove_field(&mut draft, "matchUntil");
                         }
                     }
                 } else {
                     if draft["sendStartedAt"].is_null() && now > 0 {
                         draft["sendStartedAt"] = json!(now);
                     }
-                    draft.as_object_mut().unwrap().remove("matchUntil");
+                    remove_field(&mut draft, "matchUntil");
                 }
                 draft["uncertainAt"] = json!(now);
                 let keeps = sent["serverSent"]
@@ -18904,7 +19178,7 @@ impl Store {
                 if keeps {
                     draft["serverSent"] = json!(true);
                 } else {
-                    draft.as_object_mut().unwrap().remove("serverSent");
+                    remove_field(&mut draft, "serverSent");
                 }
                 tx.put(Self::record_key(account, "uncertain", id), b"1")?;
                 tx.put(k, self.pack(&draft))?;
@@ -20653,7 +20927,7 @@ impl Store {
         let k = key(&["folder-coverage", a, id]);
         if coverage.is_null() {
             self.db.delete(k)?
-        } else {
+        } else if coverage.is_object() {
             let mut v = coverage.clone();
             v["version"] = json!(1);
             v["checkedAt"] = json!(Utc::now().timestamp());
@@ -21346,7 +21620,7 @@ impl Store {
             );
             for slot in queued.into_iter().rev() {
                 chunk.items[slot].sequence = Some(seq);
-                seq -= 1;
+                seq = seq.saturating_sub(1);
             }
         }
         if tx.get_for_update(&tk, true)?.as_ref() != Some(&raw) {
@@ -21717,7 +21991,7 @@ impl Store {
                 j.reason = val(r, "/error")
             } else if absent {
                 j.skipped += 1;
-                j.committed -= 1;
+                j.committed = j.committed.saturating_sub(1);
             } else {
                 j.acknowledged += 1;
             }
@@ -23020,6 +23294,552 @@ mod folder_checks {
         // Exact same ASCII domain does not self-match.
         assert!(!matcher.matches("aco.com", "aco.com"));
         assert!(matcher.contact_domains.borrow().is_some());
+    }
+}
+
+#[cfg(test)]
+mod sync_panic_tests {
+    use super::*;
+
+    const DELTA: &str =
+        "https://graph.microsoft.com/v1.0/me/mailFolders/inbox-id/messages/delta?$deltatoken=x";
+
+    fn store(provider: &str) -> (tempfile::TempDir, Store) {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = Store::open(tmp.path()).unwrap();
+        s.save_config(
+            "a",
+            &json!({"id":"a","email":"me@x.test","provider":provider,"folders":[
+                {"id":"inbox-id","name":"Inbox","role":"inbox"},
+                {"id":"archive-id","name":"Archive","role":"archive"},
+                {"id":"real-junk","name":"Junk Email","role":"junk"}]}),
+        )
+        .unwrap();
+        (tmp, s)
+    }
+    /// Every entry that lists message `id`, as the names in its key.
+    fn entries(s: &Store, id: &str) -> Vec<Vec<String>> {
+        [
+            "list",
+            "tablist",
+            "tabthread",
+            "thread",
+            "conv",
+            "members",
+            "woke",
+            "searchb",
+            "search2",
+            "search",
+            "from",
+            "label",
+            "refby",
+        ]
+        .into_iter()
+        .flat_map(|family| s.row_keys(key(&[family, "a"])).unwrap())
+        .map(|k| {
+            split_key(&k)
+                .iter()
+                .map(|p| String::from_utf8_lossy(p).into_owned())
+                .collect::<Vec<_>>()
+        })
+        .filter(|names| names[2..].iter().any(|name| name == id))
+        .collect()
+    }
+    fn stored(s: &Store, parts: &[&str]) -> Value {
+        s.unpack(&s.db.get(key(parts)).unwrap().unwrap()).unwrap()
+    }
+
+    /// Outlook keeps a folder's delta link as text, which no scan can be put in.
+    #[test]
+    fn cursors_with_scan_gens_ignores_scan_on_outlook_string_cursor() {
+        let scan = json!({"next":7,"count":3});
+        let (_tmp, s) = store("outlook");
+        s.set_cursor("a", "inbox-id", &json!(DELTA)).unwrap();
+        for folder in ["inbox-id", "never-synced"] {
+            assert!(s.set_scan_if_gen("a", folder, &scan, 0).unwrap());
+        }
+        let (cursors, gens) = s.cursors_with_scan_gens("a").unwrap();
+        assert_eq!(cursors, json!({ "inbox-id": DELTA }));
+        assert_eq!(gens.get("inbox-id"), Some(&0));
+
+        // Any other provider's cursor that is not a set of fields is left as it is too.
+        let (_tmp, s) = store("imap");
+        s.set_cursor("a", "text", &json!("text cursor")).unwrap();
+        s.set_cursor("a", "fields", &json!({"validity":4})).unwrap();
+        for folder in ["text", "fields", "new"] {
+            assert!(s.set_scan_if_gen("a", folder, &scan, 0).unwrap());
+        }
+        assert_eq!(
+            s.cursors("a").unwrap(),
+            json!({"text":"text cursor","fields":{"validity":4,"scan":scan},"new":{"scan":scan}})
+        );
+    }
+
+    #[test]
+    fn migrate_junkemail_alias_tolerates_non_object_rule_and_job() {
+        let (_tmp, s) = store("outlook");
+        let bad = [
+            json!("text"),
+            json!(7),
+            json!([1]),
+            json!({"actions":["text", 7]}),
+        ];
+        for (i, value) in bad.iter().enumerate() {
+            let id = format!("0-bad-{i}");
+            s.put_raw(&["record", "a", "Rules", &id], &s.pack(value))
+                .unwrap();
+            s.put_raw(&["pending", "a", &id], &s.pack(value)).unwrap();
+        }
+        let action = json!({"type":"move","value":"junkemail"});
+        s.put_raw(
+            &["record", "a", "Rules", "good"],
+            &s.pack(&json!({"id":"good","actions":[action]})),
+        )
+        .unwrap();
+        s.put_raw(
+            &["pending", "a", "good"],
+            &s.pack(&json!({"id":"m","action":action})),
+        )
+        .unwrap();
+
+        s.migrate_junkemail_alias("a", "real-junk").unwrap();
+
+        for (i, value) in bad.iter().enumerate() {
+            let id = format!("0-bad-{i}");
+            assert_eq!(stored(&s, &["record", "a", "Rules", &id]), *value);
+            assert_eq!(stored(&s, &["pending", "a", &id]), *value);
+        }
+        assert_eq!(
+            stored(&s, &["record", "a", "Rules", "good"])["actions"][0]["value"],
+            "real-junk"
+        );
+        assert_eq!(
+            stored(&s, &["pending", "a", "good"])["action"]["value"],
+            "real-junk"
+        );
+    }
+
+    #[test]
+    fn merge_remote_once_tolerates_non_object_cached_mail() {
+        let (_tmp, s) = store("outlook");
+        let mail = |subject: &str| {
+            json!({"folder":"inbox-id","subject":subject,"isRead":false,"conversationId":"c1",
+                "receivedDateTime":"2026-11-01T00:00:00Z",
+                "from":{"emailAddress":{"name":"P","address":"p@shop.test"}}})
+        };
+        for (i, bad) in [json!("text"), json!(7), json!([1]), Value::Null]
+            .iter()
+            .enumerate()
+        {
+            let remote = format!("r{i}");
+            s.merge_remote("a", &remote, &mail("First"), &[]).unwrap();
+            let id = s.remote_id("a", &remote).unwrap().unwrap();
+            s.put_raw(&["record", "a", "Mail", &id], &s.pack(bad))
+                .unwrap();
+
+            s.merge_remote("a", &remote, &mail("Second"), &[]).unwrap();
+
+            let msg = s.record("a", "Mail", &id).unwrap();
+            assert_eq!(msg["subject"], "Second", "{bad}");
+            assert_eq!(msg["remote"], remote.as_str(), "{bad}");
+        }
+    }
+
+    fn full_mail(folder: &str, conversation: &str, subject: &str, new: bool) -> Value {
+        json!({"folder":folder,"subject":subject,"isRead":!new,"flagged":new,
+            "categories":if new { json!(["Work"]) } else { json!([]) },"conversationId":conversation,
+            "receivedDateTime":"2026-11-01T00:00:00Z","body":{"contentType":"text","content":"Some words"},
+            "from":{"emailAddress":{"name":"P","address":"p@shop.test"}}})
+    }
+
+    /// The record no longer says where the message was listed. Its old entries
+    /// are found by its ID, and leave with it.
+    #[test]
+    fn a_rebuilt_message_leaves_no_entry_or_count_where_it_was() {
+        // Its summary may be whole, spoiled as well, or gone.
+        for summary in ["whole", "spoiled", "gone"] {
+            let (_tmp, s) = store("outlook");
+            s.merge_remote("a", "r1", &full_mail("inbox-id", "c1", "First", true), &[])
+                .unwrap();
+            s.merge_remote(
+                "a",
+                "r2",
+                &full_mail("inbox-id", "c1", "Beside it", true),
+                &[],
+            )
+            .unwrap();
+            let id = s.remote_id("a", "r1").unwrap().unwrap();
+            let beside = s.remote_id("a", "r2").unwrap().unwrap();
+            let beside_entries = entries(&s, &beside);
+            assert_eq!(s.tab_counts("a", "inbox-id", "focused").unwrap(), (2, 2));
+            s.put_raw(&["record", "a", "Mail", &id], &s.pack(&json!("text")))
+                .unwrap();
+            match summary {
+                "spoiled" => s
+                    .put_raw(&["brief", "a", &id], &s.pack(&json!("text")))
+                    .unwrap(),
+                "gone" => s.db.delete(key(&["brief", "a", &id])).unwrap(),
+                _ => {}
+            }
+            s.db.delete(key(&["rule-touch", "a", &id])).unwrap();
+
+            s.merge_remote(
+                "a",
+                "r1",
+                &full_mail("archive-id", "c2", "Second", false),
+                &[],
+            )
+            .unwrap();
+
+            let now = entries(&s, &id);
+            for old in ["inbox-id", "@star", "Work"] {
+                assert!(
+                    !now.iter().flatten().any(|name| name == old),
+                    "{summary}, {old}: {now:?}"
+                );
+            }
+            for family in [
+                "list",
+                "tablist",
+                "tabthread",
+                "thread",
+                "conv",
+                "members",
+                "searchb",
+            ] {
+                assert_eq!(
+                    now.iter().filter(|e| e[0] == family).count(),
+                    1,
+                    "{summary}, {family}: {now:?}"
+                );
+            }
+            let words = s.tokens("Second P p@shop.test").len();
+            assert_eq!(
+                now.iter().filter(|e| e[0] == "search2").count(),
+                words,
+                "{summary}"
+            );
+            assert_eq!(
+                entries(&s, &beside),
+                beside_entries,
+                "{summary}: another message lost entries"
+            );
+
+            let (c1, c2) = (s.tag("g:c1"), s.tag("g:c2"));
+            assert_eq!(
+                s.tab_counts("a", "inbox-id", "focused").unwrap(),
+                (1, 1),
+                "{summary}"
+            );
+            assert_eq!(
+                s.conversation_counts("a", "inbox-id", &c1).unwrap(),
+                (1, 1),
+                "{summary}"
+            );
+            assert_eq!(
+                s.tab_counts("a", "archive-id", "focused").unwrap(),
+                (1, 0),
+                "{summary}"
+            );
+            assert_eq!(
+                s.conversation_counts("a", "archive-id", &c2).unwrap(),
+                (1, 0),
+                "{summary}"
+            );
+
+            // The rules that go over a folder hear of both folders, and of no nameless one.
+            let touched = s.db.get(key(&["rule-touch", "a", &id])).unwrap().unwrap();
+            let touched = String::from_utf8(touched).unwrap();
+            assert_eq!(
+                touched.split('\n').skip(1).collect::<Vec<_>>(),
+                ["inbox-id", "archive-id"],
+                "{summary}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_message_rebuilt_in_its_folder_is_counted_once_and_as_read() {
+        let (_tmp, s) = store("outlook");
+        s.merge_remote("a", "r1", &full_mail("inbox-id", "c1", "First", true), &[])
+            .unwrap();
+        let id = s.remote_id("a", "r1").unwrap().unwrap();
+        let c1 = s.tag("g:c1");
+        assert_eq!(s.tab_counts("a", "inbox-id", "focused").unwrap(), (1, 1));
+        assert_eq!(s.conversation_counts("a", "inbox-id", &c1).unwrap(), (1, 1));
+        s.put_raw(&["record", "a", "Mail", &id], &s.pack(&json!(7)))
+            .unwrap();
+
+        s.merge_remote(
+            "a",
+            "r1",
+            &full_mail("inbox-id", "c1", "Second", false),
+            &[],
+        )
+        .unwrap();
+
+        assert_eq!(s.tab_counts("a", "inbox-id", "focused").unwrap(), (1, 0));
+        assert_eq!(s.conversation_counts("a", "inbox-id", &c1).unwrap(), (1, 0));
+    }
+
+    /// Stores `value` as the summary of a message, or leaves it none.
+    fn spoil_summary(s: &Store, id: &str, value: Option<&Value>) {
+        match value {
+            Some(value) => s.put_raw(&["brief", "a", id], &s.pack(value)).unwrap(),
+            None => s.db.delete(key(&["brief", "a", id])).unwrap(),
+        }
+    }
+
+    /// The folders and words message `id` is found under by a search.
+    fn searched(s: &Store, id: &str) -> BTreeSet<(String, String)> {
+        entries(s, id)
+            .into_iter()
+            .filter(|e| e[0] == "search2")
+            .map(|e| (e[2].clone(), e[3].clone()))
+            .collect()
+    }
+
+    /// `r1` and `r2` in one conversation of the inbox, each unread or not, and
+    /// the record of `r1` spoiled.
+    fn spoiled_beside(
+        first_unread: bool,
+        second_unread: bool,
+    ) -> (tempfile::TempDir, Store, String, String) {
+        let (tmp, s) = store("outlook");
+        for (remote, subject, unread) in [
+            ("r1", "First", first_unread),
+            ("r2", "Beside it", second_unread),
+        ] {
+            s.merge_remote(
+                "a",
+                remote,
+                &full_mail("inbox-id", "c1", subject, unread),
+                &[],
+            )
+            .unwrap();
+        }
+        let id = s.remote_id("a", "r1").unwrap().unwrap();
+        let beside = s.remote_id("a", "r2").unwrap().unwrap();
+        let before = (2, u64::from(first_unread) + u64::from(second_unread));
+        assert_eq!(s.tab_counts("a", "inbox-id", "focused").unwrap(), before);
+        assert_eq!(
+            s.conversation_counts("a", "inbox-id", &s.tag("g:c1"))
+                .unwrap(),
+            before
+        );
+        s.put_raw(&["record", "a", "Mail", &id], &s.pack(&json!("text")))
+            .unwrap();
+        (tmp, s, id, beside)
+    }
+
+    /// Summaries that cannot tell whether their message was read.
+    fn useless_summaries() -> [Option<Value>; 5] {
+        [
+            None,
+            Some(json!("text")),
+            Some(json!({})),
+            Some(json!({"read":true,"title":"Fir"})),
+            Some(
+                json!({"id":"another","read":true,"title":"","sender":"","address":"","categories":[]}),
+            ),
+        ]
+    }
+
+    /// Whether the message that left was unread is in no place that can be
+    /// trusted. The ones that stay are counted again.
+    #[test]
+    fn those_a_rebuilt_message_leaves_behind_are_counted_as_they_are() {
+        for summary in useless_summaries() {
+            for (first_unread, second_unread, left) in
+                [(true, false, (1, 0)), (false, true, (1, 1))]
+            {
+                let (_tmp, s, id, _) = spoiled_beside(first_unread, second_unread);
+                spoil_summary(&s, &id, summary.as_ref());
+
+                s.merge_remote(
+                    "a",
+                    "r1",
+                    &full_mail("archive-id", "c2", "Second", false),
+                    &[],
+                )
+                .unwrap();
+
+                let (c1, c2) = (s.tag("g:c1"), s.tag("g:c2"));
+                let told = format!("{summary:?}, {first_unread}, {second_unread}");
+                assert_eq!(
+                    s.tab_counts("a", "inbox-id", "focused").unwrap(),
+                    left,
+                    "{told}"
+                );
+                assert_eq!(
+                    s.conversation_counts("a", "inbox-id", &c1).unwrap(),
+                    left,
+                    "{told}"
+                );
+                assert_eq!(
+                    s.tab_counts("a", "archive-id", "focused").unwrap(),
+                    (1, 0),
+                    "{told}"
+                );
+                assert_eq!(
+                    s.conversation_counts("a", "archive-id", &c2).unwrap(),
+                    (1, 0),
+                    "{told}"
+                );
+                let words = s
+                    .tokens("Second P p@shop.test")
+                    .into_iter()
+                    .map(|w| ("archive-id".to_owned(), w));
+                assert_eq!(searched(&s, &id), words.collect::<BTreeSet<_>>(), "{told}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_message_rebuilt_beside_another_in_its_folder_is_not_counted_twice() {
+        for summary in useless_summaries() {
+            let (_tmp, s, id, _) = spoiled_beside(true, false);
+            spoil_summary(&s, &id, summary.as_ref());
+
+            s.merge_remote(
+                "a",
+                "r1",
+                &full_mail("inbox-id", "c1", "Second", false),
+                &[],
+            )
+            .unwrap();
+
+            let c1 = s.tag("g:c1");
+            assert_eq!(
+                s.tab_counts("a", "inbox-id", "focused").unwrap(),
+                (2, 0),
+                "{summary:?}"
+            );
+            assert_eq!(
+                s.conversation_counts("a", "inbox-id", &c1).unwrap(),
+                (2, 0),
+                "{summary:?}"
+            );
+            let words = s
+                .tokens("Second P p@shop.test")
+                .into_iter()
+                .map(|w| ("inbox-id".to_owned(), w));
+            assert_eq!(
+                searched(&s, &id),
+                words.collect::<BTreeSet<_>>(),
+                "{summary:?}"
+            );
+        }
+    }
+
+    /// The message beside it has a summary that cannot tell either: its record does.
+    #[test]
+    fn a_message_without_a_summary_is_counted_by_its_record() {
+        for summary in useless_summaries() {
+            let (_tmp, s, id, beside) = spoiled_beside(false, true);
+            spoil_summary(&s, &id, Some(&json!({})));
+            spoil_summary(&s, &beside, summary.as_ref());
+
+            s.merge_remote(
+                "a",
+                "r1",
+                &full_mail("archive-id", "c2", "Second", false),
+                &[],
+            )
+            .unwrap();
+
+            let c1 = s.tag("g:c1");
+            assert_eq!(
+                s.tab_counts("a", "inbox-id", "focused").unwrap(),
+                (1, 1),
+                "{summary:?}"
+            );
+            assert_eq!(
+                s.conversation_counts("a", "inbox-id", &c1).unwrap(),
+                (1, 1),
+                "{summary:?}"
+            );
+        }
+    }
+
+    /// With its record spoiled too, what another message's summary says is no answer.
+    #[test]
+    fn a_message_is_never_counted_by_the_summary_of_another() {
+        let (_tmp, s, id, beside) = spoiled_beside(false, true);
+        spoil_summary(&s, &id, Some(&json!({})));
+        let another = json!({"id":"another","read":false,"title":"","sender":"","address":"","categories":[]});
+        spoil_summary(&s, &beside, Some(&another));
+        s.put_raw(&["record", "a", "Mail", &beside], &s.pack(&json!("text")))
+            .unwrap();
+
+        s.merge_remote(
+            "a",
+            "r1",
+            &full_mail("archive-id", "c2", "Second", false),
+            &[],
+        )
+        .unwrap();
+
+        let c1 = s.tag("g:c1");
+        assert_eq!(s.tab_counts("a", "inbox-id", "focused").unwrap(), (1, 0));
+        assert_eq!(s.conversation_counts("a", "inbox-id", &c1).unwrap(), (1, 0));
+    }
+
+    /// The entries that let a late parent find its replies are written before
+    /// the old ones are looked for: those of the new headers stay.
+    #[test]
+    fn a_rebuilt_reply_is_still_found_by_the_messages_it_names() {
+        let (_tmp, s) = store("imap");
+        let reply = |parent: &str| {
+            json!({"folder":"inbox-id","subject":"Re: Plan","isRead":true,"internetMessageId":"<r@x>",
+                "references":parent,"receivedDateTime":"2026-11-01T00:00:00Z",
+                "from":{"emailAddress":{"name":"P","address":"p@shop.test"}}})
+        };
+        s.merge_remote("a", "r1", &reply("<old@x>"), &[]).unwrap();
+        let id = s.remote_id("a", "r1").unwrap().unwrap();
+        s.put_raw(&["record", "a", "Mail", &id], &s.pack(&json!("text")))
+            .unwrap();
+
+        s.merge_remote("a", "r1", &reply("<new@x>"), &[]).unwrap();
+
+        assert_eq!(
+            s.row_keys(key(&["refby", "a"])).unwrap(),
+            s.refby_keys("a", &id, &reply("<new@x>"))
+        );
+    }
+
+    #[test]
+    fn backfilled_folder_and_folder_coverage_tolerate_non_object_values() {
+        let (_tmp, s) = store("outlook");
+        for bad in [json!("text"), json!(7), json!([1])] {
+            s.put_raw(&["backfill", "a"], &s.pack(&bad)).unwrap();
+            s.backfilled_folder("a", "inbox-id", None).unwrap();
+            assert_eq!(stored(&s, &["backfill", "a"]), bad);
+        }
+        s.put_raw(&["backfill", "a"], &s.pack(&json!({"done":[]})))
+            .unwrap();
+        s.backfilled_folder("a", "inbox-id", None).unwrap();
+        assert_eq!(
+            s.conversation_backfill("a").unwrap(),
+            Some(json!(["inbox-id"]))
+        );
+
+        let at = ["folder-coverage", "a", "inbox-id"];
+        s.folder_coverage("a", "inbox-id", &json!({"read":true}))
+            .unwrap();
+        for bad in [json!("text"), json!(7), json!([1])] {
+            s.folder_coverage("a", "inbox-id", &bad).unwrap();
+            assert_eq!(
+                stored(&s, &at)["read"],
+                true,
+                "{bad} says nothing about the folder"
+            );
+        }
+        s.folder_coverage("a", "inbox-id", &Value::Null).unwrap();
+        assert!(
+            s.db.get(key(&at)).unwrap().is_none(),
+            "null still forgets the folder"
+        );
     }
 }
 
