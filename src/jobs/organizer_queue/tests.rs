@@ -821,6 +821,8 @@ struct Dav {
     down: bool,
     /// The status every write is answered with, unless it is 0.
     refuse: u16,
+    /// The same for deletions alone.
+    refuse_delete: u16,
 }
 type SharedDav = std::sync::Arc<std::sync::Mutex<Dav>>;
 /// An account with a CalDAV calendar and a CardDAV address book, each with
@@ -852,6 +854,9 @@ fn dav() -> (tempfile::TempDir, Store, SharedDav, String) {
                 dav.files.insert(r.path.clone(), (1, r.body.clone()));
             }
             return (dav.refuse, vec![], String::new());
+        }
+        if dav.refuse_delete != 0 && r.method == "DELETE" {
+            return (dav.refuse_delete, vec![], String::new());
         }
         match r.method.as_str() {
             "PROPFIND" => (207, vec![], r#"<multistatus xmlns="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><response><href>/home/one/</href><propstat><prop><resourcetype><c:calendar/></resourcetype><displayname>One</displayname><current-user-privilege-set><privilege><write/></privilege></current-user-privilege-set></prop><status>HTTP/1.1 200 OK</status></propstat></response></multistatus>"#.into()),
@@ -1475,5 +1480,109 @@ fn categories_of_an_event_wait_for_a_busy_server_but_not_after_a_refusal() {
         drain(&s, "a", &[OrganizerKind::Calendar]).unwrap();
         assert!(queue(&s).is_empty(), "{status}");
         assert_eq!(event.lock().unwrap()["categories"], json!(["Red"]));
+    }
+}
+
+#[test]
+fn a_carddav_merge_keeps_the_duplicate_in_line_until_the_server_deletes_it() {
+    const KEEP: &str = "/book/edited.vcf";
+    const DUPLICATE: &str = "/book/deleted.vcf";
+    for (status, state) in [
+        (429, MutationState::Pending),
+        (503, MutationState::AwaitingReconciliation),
+        (403, MutationState::Blocked),
+    ] {
+        let (_dir, s, dav, url) = dav();
+        // Only the duplicate has this address.
+        let there = |path: &str| dav.lock().unwrap().files.get(path).cloned();
+        let (_, card) = there(DUPLICATE).unwrap();
+        let card = card.replace("ann@example.test", "ann.b@example.test");
+        dav.lock()
+            .unwrap()
+            .files
+            .insert(DUPLICATE.into(), (1, card));
+        execute(&s, "a", json!({"op":"refresh-organizer","kind":"people"})).unwrap();
+        let ids = [KEEP, DUPLICATE].map(|path| format!("dav:{url}{path}"));
+        let both = ids
+            .each_ref()
+            .map(|id| s.record("a", "people", id).unwrap());
+        let contact = crate::contacts::merge_records(
+            &crate::contacts::hydrated(&both[0]),
+            &crate::contacts::hydrated(&both[1]),
+        );
+        let body =
+            json!({"id":ids[0],"contact":contact,"mergePrimary":both[0],"mergeSource":both[1]});
+        dav.lock().unwrap().down = true;
+        let answer = execute(&s, "a", json!({"op":"item","kind":"people","body":body})).unwrap();
+        assert_eq!(answer["queued"], true, "{answer}");
+        dav.lock().unwrap().down = false;
+
+        // The merged contact is saved, but its duplicate is not deleted yet.
+        dav.lock().unwrap().refuse_delete = status;
+        let replay = |now: i64| {
+            drain_with(&s, "a", &[OrganizerKind::People], now, &mut |request| {
+                call_value(&s, &s.config("a")?, request)
+            })
+            .unwrap()
+        };
+        replay(NOW);
+        let kept = there(KEEP).unwrap().1;
+        assert!(kept.contains("ann@example.test") && kept.contains("ann.b@example.test"));
+        assert!(there(DUPLICATE).is_some(), "{status}");
+        let [delete] = queue(&s).try_into().unwrap();
+        assert_eq!(delete.operation, MutationKind::Delete, "{status}");
+        assert_eq!((&delete.local_id, delete.state), (&ids[1], state));
+        assert_eq!(delete.depends_on, None);
+        assert!(
+            delete.retry_after.is_some_and(|at| at > NOW),
+            "{status}: {:?}",
+            delete.retry_after
+        );
+        assert_eq!(title_of(&s, "people", &ids[1]), None);
+
+        // It is not tried again before its time, and then it goes.
+        dav.lock().unwrap().refuse_delete = 0;
+        replay(NOW);
+        assert!(there(DUPLICATE).is_some(), "{status}");
+        assert_eq!(queue(&s).len(), 1, "{status}");
+        replay(NOW + 86400);
+        assert!(there(DUPLICATE).is_none(), "{status}");
+        assert!(there(KEEP).is_some());
+        assert!(queue(&s).is_empty(), "{status}: {:?}", queue(&s));
+        assert_eq!(title_of(&s, "people", &ids[1]), None);
+    }
+}
+
+#[test]
+fn a_refused_deletion_is_never_taken_for_done() {
+    for (refused, status, state) in [
+        ("rejected", 503, MutationState::AwaitingReconciliation),
+        ("rejected", 403, MutationState::Blocked),
+        ("changed", 200, MutationState::AwaitingReconciliation),
+    ] {
+        let (_dir, s, both) = merged_offline();
+        let server = |r: &Value, deletion: Value| {
+            if r["current"] == true {
+                return json!({"item":both[usize::from(r["id"] == "2")]});
+            }
+            if r["remove"] == true {
+                return deletion;
+            }
+            let mut saved = r["body"].clone();
+            saved["id"] = r["id"].clone();
+            versioned(saved, "2")
+        };
+        round(&s, NOW, |r| {
+            server(r, json!({"refused":refused,"status":status}))
+        });
+        let [delete] = queue(&s).try_into().unwrap();
+        assert_eq!(
+            (delete.local_id.as_str(), delete.state),
+            ("2", state),
+            "{refused} {status}"
+        );
+        assert!(delete.retry_after.is_some_and(|at| at > NOW));
+        round(&s, NOW + 86400, |r| server(r, json!({"ok":true})));
+        assert!(queue(&s).is_empty(), "{refused} {status}");
     }
 }

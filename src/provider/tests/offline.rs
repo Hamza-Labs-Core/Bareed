@@ -296,3 +296,55 @@ fn contact_and_task_normalization_strips_only_bareed_marker_and_preserves_foreig
         }
     }
 }
+
+#[test]
+fn a_task_mark_is_known_by_its_whole_name_alone() {
+    const MARK: &str = "dev.hamzalabs.bareed.operation";
+    const TYPES: [&str; 2] = [
+        "Microsoft.OutlookServices.OpenTypeExtension",
+        "microsoft.graph.openTypeExtension",
+    ];
+    let task = |extension: &Value| json!({"id":"x","title":"Pay rent","extensions":[extension]});
+    let ways = |extension: &Value| {
+        let there = task(extension);
+        let (url, _) = server(move |method, path, _, _, _| match (method, path) {
+            ("GET", TASKS) => (200, json!({"value":[there]})),
+            ("GET", "/me/todo/lists/L/tasks/x") => (200, there.clone()),
+            _ => missing(),
+        });
+        let current = ask(
+            &url,
+            json!({"kind":"tasks","id":"x","listId":"L","current":true}),
+        );
+        (
+            probe(&url, "Pay rent")["item"].clone(),
+            current["item"].clone(),
+        )
+    };
+    // Named by its ID alone, in each of the forms Microsoft gives it.
+    let own = [
+        MARK.to_owned(),
+        format!("{}.{MARK}", TYPES[0]),
+        format!("{}.{MARK}", TYPES[1]),
+    ];
+    for id in own {
+        let (found, current) = ways(&json!({"id":id,"operationId":OPERATION}));
+        assert_eq!(found["id"], "x", "{id}");
+        assert!(found.get("extensions").is_none(), "{id}: {found}");
+        assert_eq!(current["id"], "x", "{id}");
+        assert!(current.get("extensions").is_none(), "{id}: {current}");
+    }
+    // Another program's may end alike, and even hold the same value.
+    let name = format!("com.evil.{MARK}");
+    let foreign = [
+        name.clone(),
+        format!("{}.{name}", TYPES[0]),
+        format!("{}.{name}", TYPES[1]),
+    ];
+    for id in foreign {
+        let extension = json!({"id":id,"extensionName":name,"operationId":OPERATION});
+        let (found, current) = ways(&extension);
+        assert!(found.is_null(), "{id}: {found}");
+        assert_eq!(current["extensions"], json!([extension]), "{id}");
+    }
+}
