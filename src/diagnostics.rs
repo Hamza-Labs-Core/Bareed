@@ -21,6 +21,8 @@ const MAX_LOG_BYTES: u64 = 512 * 1024;
 const MAX_VALUE_CHARS: usize = 200;
 
 const OMITTED_FIELDS: &[&str] = &[
+    "account",
+    "account_id",
     "email",
     "address",
     "from",
@@ -471,13 +473,28 @@ fn is_unpacked_crate(name: &str) -> bool {
 
 /// The place in the source a panic names, without the folders of the computer
 /// it was built on: `src/...`, `<crate>/src/...`, or the last two names.
-/// What it returns, it returns unchanged when given again.
+/// Anything that is not the path of a Rust source file is `unknown`.
 pub(crate) fn sanitize_panic_file(raw: &str) -> String {
+    source_path(raw).unwrap_or_else(|| UNKNOWN.to_owned())
+}
+
+/// The short path of the source file `raw` names, if it names one. A name
+/// with anything unexpected in it is refused, not cleaned: what is left of
+/// an address or a link could still tell whose it was.
+fn source_path(raw: &str) -> Option<String> {
+    if !raw.bytes().all(|b| b.is_ascii_graphic())
+        || raw.contains("://")
+        || raw.contains(['?', '=', '&'])
+    {
+        return None;
+    }
     let path = raw.replace('\\', "/");
-    let absolute = path.starts_with('/') || path.as_bytes().get(1) == Some(&b':');
+    let drive = matches!(path.as_bytes(), [letter, b':', b'/', ..] if letter.is_ascii_alphabetic());
+    let absolute = drive || path.starts_with('/');
     let mut parts: Vec<&str> = path
         .split('/')
-        .filter(|p| !matches!(*p, "" | "." | "..") && !p.contains(':'))
+        .skip(usize::from(drive))
+        .filter(|p| !matches!(*p, "" | "." | ".."))
         .collect();
     if absolute {
         // Whose home folder it is in is nobody's business.
@@ -497,7 +514,7 @@ pub(crate) fn sanitize_panic_file(raw: &str) -> String {
         // git/checkouts/<repo>/<revision>/...
         let inside = source
             .filter(|at| *at > repo + 1)
-            .unwrap_or(parts.len().saturating_sub(1).max(repo + 1));
+            .unwrap_or_else(|| parts.len().saturating_sub(1).max(repo + 1));
         parts
             .get(repo)
             .into_iter()
@@ -507,24 +524,26 @@ pub(crate) fn sanitize_panic_file(raw: &str) -> String {
     } else if !absolute && parts.len() > 1 && is_unpacked_crate(parts[0]) {
         parts
     } else {
-        let from = source.unwrap_or(parts.len().saturating_sub(2));
+        let from = source.unwrap_or_else(|| parts.len().saturating_sub(2));
         parts.split_off(from)
     };
-    let clean = kept
-        .iter()
-        .map(|p| {
-            p.chars()
-                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
-                .collect::<String>()
-        })
-        .filter(|p| !p.is_empty())
-        .collect::<Vec<_>>()
-        .join("/");
-    if clean.is_empty() {
-        return UNKNOWN.to_owned();
+    let (file, folders) = kept.split_last()?;
+    let stem = file.strip_suffix(".rs")?;
+    let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-');
+    if stem.is_empty()
+        || !stem.bytes().all(plain)
+        || !folders
+            .iter()
+            .all(|f| f.bytes().all(|b| plain(b) || b == b'.'))
+    {
+        return None;
     }
-    // Every character left is one byte long.
-    clean.chars().take(MAX_SITE_BYTES).collect()
+    // Too long: the outer folders go first, and the file keeps its whole name.
+    let mut site = kept.join("/");
+    while site.len() > MAX_SITE_BYTES {
+        site = site.split_once('/')?.1.to_owned();
+    }
+    Some(site)
 }
 
 /// What kind of failure a panic is. Its text is read here and goes no further.

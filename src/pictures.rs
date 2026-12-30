@@ -3995,11 +3995,15 @@ pub(crate) fn is_junk_flag_list(flags: Option<&Value>) -> bool {
         .is_some_and(|arr| arr.iter().filter_map(Value::as_str).any(is_junk_label))
 }
 
+/// Laying a page out failed, so nobody knows what its links show.
+struct LayoutPanicked;
+
 /// The links of a page, or an error where laying it out failed. The fonts of
 /// the system and a stranger's HTML meet there, inside a sync as well: what
 /// goes wrong costs this one check, never the sync.
-fn safe_mail_anchors(html: &str) -> std::result::Result<Option<Vec<mail::Anchor>>, ()> {
+fn safe_mail_anchors(html: &str) -> std::result::Result<Option<Vec<mail::Anchor>>, LayoutPanicked> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| mail::anchors(html))).map_err(|_| {
+        mail::reset_trial_shaper();
         // Taken, so that a later failure of the same job is not told as this one.
         let site = crate::diagnostics::take_thread_panic();
         tracing::warn!(
@@ -4010,6 +4014,7 @@ fn safe_mail_anchors(html: &str) -> std::result::Result<Option<Vec<mail::Anchor>
             kind = site.kind,
             "Mail HTML layout panicked; falling back to conservative link check"
         );
+        LayoutPanicked
     })
 }
 
@@ -4029,7 +4034,7 @@ pub(crate) fn link_mismatch_changed(old_html: &str, new_html: &str, sender: &str
     // A link is read as the picture policy reads it, which is what decides
     // whether a logo is shown: as the page shows it, and as it is written.
     // Each copy is laid out once, and only when the two differ.
-    let read = |html: &str| -> std::result::Result<[Option<LinkMismatch>; 2], ()> {
+    let read = |html: &str| -> std::result::Result<[Option<LinkMismatch>; 2], LayoutPanicked> {
         let Some(bounded) = linked(html) else {
             return Ok([None, None]);
         };

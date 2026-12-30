@@ -1787,6 +1787,9 @@ impl<'a> KnownDomainMatcher<'a> {
     }
 }
 
+/// The key of an index entry, and the names in it.
+type IndexRow = (Box<[u8]>, Vec<String>);
+
 #[derive(Default)]
 struct WriteBatchCtx {
     accounts: std::collections::HashMap<String, AccountMeta>,
@@ -5336,6 +5339,148 @@ impl Store {
         }
         Ok(tag)
     }
+    /// The entries of a family that name message `id` at place `at` of their
+    /// key, each with the names in it. The whole family of the account is read.
+    fn message_keys(
+        tx: &Tx,
+        family: &str,
+        account: &str,
+        at: usize,
+        id: &str,
+    ) -> Result<Vec<IndexRow>> {
+        let prefix = key(&[family, account]);
+        let mut bounds = ReadOptions::default();
+        bounds.set_iterate_range(rocksdb::PrefixRange(prefix.as_slice()));
+        let mut out = vec![];
+        for row in tx.iterator_opt(IteratorMode::Start, bounds) {
+            let (k, _) = row?;
+            let names: Vec<String> = {
+                let parts = split_key(&k);
+                if parts.get(at) != Some(&id.as_bytes()) {
+                    continue;
+                }
+                parts
+                    .iter()
+                    .map(|p| String::from_utf8_lossy(p).into_owned())
+                    .collect()
+            };
+            out.push((k, names));
+        }
+        Ok(out)
+    }
+    /// Takes a message whose record is spoiled out of the index and the counts,
+    /// as `unlist_inner` does for one that can be read. What it was listed under
+    /// is found by its ID, which reads the index of the account: rare, and once
+    /// for a message. Returns the folders it was in.
+    fn purge_corrupt_mail_indexes(
+        &self,
+        tx: &Tx,
+        account: &str,
+        id: &str,
+        msg: &Value,
+        ctx: &mut WriteBatchCtx,
+    ) -> Result<BTreeSet<String>> {
+        let brief = tx
+            .get(key(&["brief", account, id]))?
+            .and_then(|v| self.unpack(&v).ok())
+            .filter(Value::is_object);
+        // Without its summary nobody knows: `count` keeps unread within the total.
+        let unread = brief.as_ref().is_some_and(|b| b["read"] != true);
+        let mut folders = BTreeSet::new();
+        let mut listed = BTreeSet::new();
+        for (k, names) in Self::message_keys(tx, "list", account, 4, id)? {
+            tx.delete(k)?;
+            listed.insert((names[2].clone(), names[3].clone()));
+        }
+        for (k, names) in Self::message_keys(tx, "tablist", account, 5, id)? {
+            tx.delete(k)?;
+            if let Some(tab) = crate::focused::normalize(&names[3]) {
+                let entry = ctx
+                    .tab_deltas
+                    .entry((account.to_owned(), names[2].clone(), tab))
+                    .or_insert((0, 0));
+                entry.0 -= 1;
+                if unread {
+                    entry.1 -= 1;
+                }
+            }
+            folders.insert(names[2].clone());
+        }
+        for (family, at) in [
+            ("tabthread", 6),
+            ("thread", 5),
+            ("members", 4),
+            ("woke", 3),
+            ("searchb", 4),
+            ("label", 4),
+            ("from", 4),
+        ] {
+            for (k, _) in Self::message_keys(tx, family, account, at, id)? {
+                tx.delete(k)?;
+            }
+        }
+        // Those of the new headers are written already, with its conversation.
+        let named = self.refby_keys(account, id, msg);
+        for (k, _) in Self::message_keys(tx, "refby", account, 3, id)? {
+            if !named.iter().any(|new| new[..] == k[..]) {
+                tx.delete(k)?;
+            }
+        }
+        let mut counted = vec![];
+        for (k, names) in Self::message_keys(tx, "conv", account, 5, id)? {
+            // Another write took it out, and counted it, since it was read.
+            if tx.get_for_update(&k, true)?.is_none() {
+                return Err(Box::new(RemoteChanged));
+            }
+            tx.delete(k)?;
+            folders.insert(names[2].clone());
+            counted.push((names[2].clone(), names[3].clone()));
+        }
+        // In one order, so that two writers do not wait for each other.
+        counted.sort();
+        for (folder, group) in counted {
+            self.count(
+                tx,
+                account,
+                &json!({"folder":folder,"isRead":!unread}),
+                &group,
+                -1,
+            )?;
+        }
+        let legacy = !self.search_v2_ready.load(Ordering::Acquire);
+        if let Some(brief) = brief.filter(|_| !listed.is_empty()) {
+            // By its words: reading every search entry would be slow.
+            let words = format!(
+                "{} {} {}",
+                val(&brief, "/title"),
+                val(&brief, "/sender"),
+                val(&brief, "/address")
+            );
+            let mut tokens = vec![("search2", self.tokens(&words))];
+            if legacy {
+                tokens.push(("search", self.legacy_tokens(&words)));
+            }
+            for (family, tokens) in &tokens {
+                for token in tokens {
+                    for (folder, sort) in &listed {
+                        tx.delete(key(&[family, account, folder, token, sort, id]))?;
+                    }
+                }
+            }
+        } else {
+            let families: &[&str] = if legacy {
+                &["search2", "search"]
+            } else {
+                &["search2"]
+            };
+            for family in families {
+                for (k, _) in Self::message_keys(tx, family, account, 5, id)? {
+                    tx.delete(k)?;
+                }
+            }
+        }
+        Ok(folders)
+    }
     /// The entries naming a message under each Message-ID its headers name,
     /// so a parent that arrives late finds its replies.
     fn refby_keys(&self, account: &str, id: &str, msg: &Value) -> Vec<Vec<u8>> {
@@ -8252,6 +8397,8 @@ impl Store {
             Some(old) => self.reusable_bloom(tx, account, id, old, msg)?,
             None => None,
         };
+        // The folders a message was listed in, when its record cannot tell.
+        let mut left = BTreeSet::new();
         if let Some(old) = old {
             let meta_changed = [
                 "folder",
@@ -8298,7 +8445,9 @@ impl Store {
             if meta_changed || junk_flag_changed || html_link_changed {
                 tx.queue_bimi_stamp(account, id);
             }
-            if let Some((folder, tab, unread)) = self.unlist_inner(tx, account, id, old)? {
+            if !old.is_object() {
+                left = self.purge_corrupt_mail_indexes(tx, account, id, msg, ctx)?;
+            } else if let Some((folder, tab, unread)) = self.unlist_inner(tx, account, id, old)? {
                 let entry = ctx.tab_deltas.entry((account.to_owned(), folder, tab)).or_insert((0, 0));
                 entry.0 -= 1;
                 if unread {
@@ -8414,9 +8563,12 @@ impl Store {
             msg
         };
         if !ctx.skip_rule_touch {
-            if let Some(old) = old.filter(|o| o["folder"] != msg["folder"]) {
+            if let Some(old) = old.filter(|o| o.is_object() && o["folder"] != msg["folder"]) {
                 // The folder it left changed too, for a rule that keeps the latest.
                 self.touch_for_rules(tx, account, id, &val(old, "/folder"))?;
+            }
+            for was_in in left.iter().filter(|f| !f.is_empty() && **f != folder) {
+                self.touch_for_rules(tx, account, id, was_in)?;
             }
         }
         self.put_mail_record(tx, account, id, msg, ctx)?;
