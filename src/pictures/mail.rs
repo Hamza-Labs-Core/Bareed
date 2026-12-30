@@ -348,10 +348,27 @@ fn names(anchors: &[tree::Anchor]) -> HashMap<usize, String> {
     names
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Stops every layout of links on this thread, as a broken font does.
+    pub(crate) static LAYOUT_PANICS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Stops it later: while a page is tried at several widths.
+    pub(crate) static UNCOVER_PANICS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// Whether this thread keeps a shaper for the next page that is tried.
+#[cfg(test)]
+pub(crate) fn keeps_trial_shaper() -> bool {
+    TRIAL.with_borrow(Option::is_some)
+}
+
 /// What every link of a message says, as the page shows it, for the check
 /// of each against where it leads. None: the page is not laid out, and
 /// the message is shown as rich text.
 pub(crate) fn anchors(html: &str) -> Option<Vec<tree::Anchor>> {
+    #[cfg(test)]
+    if LAYOUT_PANICS.get() {
+        panic!("no layout of {html}");
+    }
     Document::read(html).map(|doc| doc.anchors().to_vec())
 }
 
@@ -381,6 +398,26 @@ thread_local! {
     static TRIAL: RefCell<Option<text::Shaper>> = const { RefCell::new(None) };
 }
 
+/// Lends `work` the shaper of this thread. It is put back only when the work
+/// is done: one that a panic interrupted is dropped, never used again.
+fn with_trial_shaper<T>(work: impl FnOnce(&mut text::Shaper) -> T) -> T {
+    let mut shaper = TRIAL
+        .take()
+        .unwrap_or_else(|| text::Shaper::new(crate::window_theme::fonts(), &[], 1.));
+    let done = work(&mut shaper);
+    TRIAL.set(Some(shaper));
+    done
+}
+
+/// Has the next page that is tried on this thread start with a new shaper.
+pub(crate) fn reset_trial_shaper() {
+    TRIAL.with(|trial| {
+        if let Ok(mut kept) = trial.try_borrow_mut() {
+            *kept = None;
+        }
+    });
+}
+
 /// The parser marked every link that something pulled out of its place
 /// could lie over, without knowing where anything is. The layout knows:
 /// the page is laid out as the pane lays it out, at several widths, and a
@@ -406,12 +443,14 @@ fn uncover(tree: &mut tree::Tree, leaves: &[tree::Leaf]) {
     }
     let mut drawn = std::collections::HashSet::new();
     let mut under = std::collections::HashSet::new();
-    TRIAL.with(|trial| {
-        let mut trial = trial.borrow_mut();
-        let shaper = trial.get_or_insert_with(|| text::Shaper::new(slint::fontique_012::shared_collection(), &[], 1.));
+    with_trial_shaper(|shaper| {
         let mut shaped = HashMap::new();
         let natural = |_: &tree::Leaf| Picture::Unknown;
         for width in TRIED {
+            #[cfg(test)]
+            if UNCOVER_PANICS.get() {
+                panic!("no layout at {width}");
+            }
             let page = engine::layout_again(tree, leaves, shaper, &natural, width, &mut shaped);
             let (seen, covered) = covered(&page, leaves, &mut shaped, SLACK, &tree.anchors);
             drawn.extend(seen);
@@ -704,9 +743,7 @@ fn covered(
 #[cfg(test)]
 fn covered_at(html: &str, width: f32, slack: f32) -> (Vec<usize>, Vec<usize>) {
     let (tree, leaves) = tree::parse(html).expect("the page is read");
-    TRIAL.with(|trial| {
-        let mut trial = trial.borrow_mut();
-        let shaper = trial.get_or_insert_with(|| text::Shaper::new(slint::fontique_012::shared_collection(), &[], 1.));
+    with_trial_shaper(|shaper| {
         let mut shaped = HashMap::new();
         let natural = |_: &tree::Leaf| Picture::Unknown;
         let page = engine::layout_again(&tree, &leaves, shaper, &natural, width, &mut shaped);

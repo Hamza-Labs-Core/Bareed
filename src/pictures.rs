@@ -3995,6 +3995,29 @@ pub(crate) fn is_junk_flag_list(flags: Option<&Value>) -> bool {
         .is_some_and(|arr| arr.iter().filter_map(Value::as_str).any(is_junk_label))
 }
 
+/// Laying a page out failed, so nobody knows what its links show.
+struct LayoutPanicked;
+
+/// The links of a page, or an error where laying it out failed. The fonts of
+/// the system and a stranger's HTML meet there, inside a sync as well: what
+/// goes wrong costs this one check, never the sync.
+fn safe_mail_anchors(html: &str) -> std::result::Result<Option<Vec<mail::Anchor>>, LayoutPanicked> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| mail::anchors(html))).map_err(|_| {
+        mail::reset_trial_shaper();
+        // Taken, so that a later failure of the same job is not told as this one.
+        let site = crate::diagnostics::take_thread_panic();
+        tracing::warn!(
+            event = "mail.layout_panic",
+            panic_site = %site.file,
+            line = site.line,
+            col = site.col,
+            kind = site.kind,
+            "Mail HTML layout panicked; falling back to conservative link check"
+        );
+        LayoutPanicked
+    })
+}
+
 /// Returns true iff updating a message's HTML changes its link-mismatch
 /// assessment (checked both without and with the sender's own-domain exception),
 /// so harmless HTML/read-state updates do not flicker cached BIMI logos.
@@ -4011,14 +4034,20 @@ pub(crate) fn link_mismatch_changed(old_html: &str, new_html: &str, sender: &str
     // A link is read as the picture policy reads it, which is what decides
     // whether a logo is shown: as the page shows it, and as it is written.
     // Each copy is laid out once, and only when the two differ.
-    let read = |html: &str| -> [Option<LinkMismatch>; 2] {
-        let Some(bounded) = linked(html) else { return [None, None] };
-        let anchors = mail::anchors(bounded);
-        [None, own].map(|domain| {
+    let read = |html: &str| -> std::result::Result<[Option<LinkMismatch>; 2], LayoutPanicked> {
+        let Some(bounded) = linked(html) else {
+            return Ok([None, None]);
+        };
+        let anchors = safe_mail_anchors(bounded)?;
+        Ok([None, own].map(|domain| {
             anchors.as_deref().and_then(|anchors| shown_mismatch_in(anchors, domain)).or_else(|| written_link_mismatch(bounded, domain))
-        })
+        }))
     };
-    read(old_html) != read(new_html)
+    match (read(old_html), read(new_html)) {
+        (Ok(old), Ok(new)) => old != new,
+        // Nobody knows what one of the pages shows: judge the message again.
+        _ => true,
+    }
 }
 
 #[cfg(test)]
@@ -4357,7 +4386,7 @@ fn deceptive_link(input: &PolicyInput, sender_domain: Option<&str>) -> Option<Li
 
 /// The links as the page shows them.
 fn shown_link_mismatch(html: &str, sender_domain: Option<&str>) -> Option<LinkMismatch> {
-    shown_mismatch_in(&mail::anchors(html)?, sender_domain)
+    shown_mismatch_in(&safe_mail_anchors(html).ok().flatten()?, sender_domain)
 }
 
 fn shown_mismatch_in(anchors: &[mail::Anchor], sender_domain: Option<&str>) -> Option<LinkMismatch> {
@@ -8427,6 +8456,121 @@ mod tests {
         assert!(links_unchecked(&long));
         assert!(link_mismatch_changed(plain, &long, sender));
         assert!(link_mismatch_changed(&long, plain, sender));
+    }
+
+    /// The parser marks its link as one the footer may lie over. Only trying the
+    /// page at several widths clears it, which needs the shaper.
+    const PULLED: &str = r##"<p><a href="https://www.bank-example.test/">www.bank-example.test</a></p><p>One</p><p>Two</p><p>Three</p><div style="margin-top:-10px;background:#eeeeee;height:30px">Footer</div>"##;
+
+    /// A sync judges links on its own thread, while the windows are on another.
+    /// Slint gives its fonts to the thread of the windows, and panics on any other.
+    #[test]
+    fn a_worker_tries_a_page_while_another_thread_has_the_windows() {
+        const TEST: &str =
+            "pictures::tests::a_worker_tries_a_page_while_another_thread_has_the_windows";
+        let _ = crate::diagnostics::logged_in_child(TEST, || {
+            i_slint_backend_testing::init_integration_test_with_mock_time();
+            std::thread::spawn(|| {
+                let links = mail::anchors(PULLED).expect("the page is laid out");
+                assert!(links[0].pulled && !links[0].overlapped);
+                assert!(mail::keeps_trial_shaper());
+            })
+            .join()
+            .expect("the worker lays the page out");
+        });
+    }
+
+    /// The shaper of a thread is lent to each page that is tried. One that a
+    /// panic left half way through a line fails on every line after it, so it
+    /// must not be there for the next page.
+    #[test]
+    fn a_layout_that_panics_while_shaping_leaves_the_next_page_a_new_shaper() {
+        const TEST: &str =
+            "pictures::tests::a_layout_that_panics_while_shaping_leaves_the_next_page_a_new_shaper";
+        let Some(log) = crate::diagnostics::logged_in_child(TEST, || {
+            let plain = "<p>Hello</p>";
+            let sender = "news@acme.example";
+            let tried = || !mail::anchors(PULLED).expect("the page is laid out")[0].overlapped;
+            assert!(tried());
+            assert!(mail::keeps_trial_shaper());
+
+            mail::UNCOVER_PANICS.set(true);
+            assert!(link_mismatch_changed(plain, PULLED, sender));
+            assert!(
+                !mail::keeps_trial_shaper(),
+                "the shaper in use at the panic is kept"
+            );
+            assert!(first_link_mismatch(PULLED, None).is_none());
+            mail::UNCOVER_PANICS.set(false);
+
+            assert!(tried());
+            assert!(mail::keeps_trial_shaper());
+            assert!(!link_mismatch_changed(plain, PULLED, sender));
+        }) else {
+            return;
+        };
+        let told: Vec<&str> = log
+            .lines()
+            .filter(|l| l.contains("event=mail.layout_panic"))
+            .collect();
+        assert_eq!(told.len(), 2, "{log}");
+        for line in told {
+            assert!(
+                line.contains(r#"panic_site="src/pictures/mail.rs""#),
+                "{line}"
+            );
+        }
+    }
+
+    /// A sync judges the links of every message whose HTML changed. A layout
+    /// that fails must not end the sync, nor say what the message held.
+    #[test]
+    fn link_mismatch_changed_and_first_link_mismatch_survive_layout_panic_and_log_redacted_site() {
+        const TEST: &str = "pictures::tests::link_mismatch_changed_and_first_link_mismatch_survive_layout_panic_and_log_redacted_site";
+        let Some(log) = crate::diagnostics::logged_in_child(TEST, || {
+            let plain = "<p>Hello</p>";
+            let honest = r#"<p>Hi alice@contoso.com</p><a href="https://www.bank-example.test/">www.bank-example.test</a>"#;
+            let spoof = r#"<a href="https://x.evil-example.test/">www.bank-example.test</a>"#;
+            let sender = "news@acme.example";
+            assert!(!link_mismatch_changed(plain, honest, sender));
+            mail::LAYOUT_PANICS.set(true);
+            // Nobody knows what the page shows: the sender's logo is looked up again.
+            assert!(link_mismatch_changed(plain, honest, sender));
+            assert!(link_mismatch_changed(honest, plain, sender));
+            // The markup as written is still read.
+            assert!(first_link_mismatch(honest, None).is_none());
+            assert!(first_link_mismatch(spoof, None).is_some());
+            mail::LAYOUT_PANICS.set(false);
+            // What the layout recovered from is not told of a later failure.
+            let _ = crate::run_job("sync", || -> Result<()> {
+                std::panic::resume_unwind(Box::new("later"))
+            });
+        }) else {
+            return;
+        };
+        let told: Vec<&str> = log
+            .lines()
+            .filter(|l| l.contains("event=mail.layout_panic"))
+            .collect();
+        assert_eq!(told.len(), 4, "{log}");
+        for line in told {
+            assert!(
+                line.contains("WARN") && line.contains(r#"panic_site="src/pictures/mail.rs""#),
+                "{line}"
+            );
+            assert!(
+                line.contains(r#"kind="other""#) && !line.contains(r#"line="0""#),
+                "{line}"
+            );
+        }
+        let job = log
+            .lines()
+            .find(|l| l.contains("event=job.panic"))
+            .expect("the later failure is told");
+        assert!(job.contains(r#"panic_site="unknown""#), "{job}");
+        for leaked in ["contoso", "bank-example", "evil-example", "no layout of"] {
+            assert!(!log.contains(leaked), "log leaked {leaked:?}: {log}");
+        }
     }
 
     #[test]

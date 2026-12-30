@@ -2023,10 +2023,11 @@ impl Flow {
                         "li" => {
                             marker = match self.lists.last_mut() {
                                 Some(Some(n)) => {
-                                    *n += 1;
+                                    let current = *n;
+                                    *n = current.saturating_add(1);
                                     // In a right-to-left list the full stop follows the
                                     // digits on their left. The mark gives the run that direction.
-                                    format!("{}{}.", if style.rtl { "\u{200f}" } else { "" }, *n - 1)
+                                    format!("{}{current}.", if style.rtl { "\u{200f}" } else { "" })
                                 }
                                 _ => "\u{2022}".into(),
                             }

@@ -24,7 +24,12 @@ fn remap_rule(rule: &mut Value, map: &std::collections::HashMap<String, String>)
             }
         }
     }
-    for action in rule["actions"].as_array_mut().into_iter().flatten() {
+    for action in rule
+        .get_mut("actions")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
         if action["type"]
             .as_str()
             .is_some_and(|t| t.contains("move") || t.contains("copy"))
@@ -35,7 +40,12 @@ fn remap_rule(rule: &mut Value, map: &std::collections::HashMap<String, String>)
         }
     }
     for side in ["conditions", "exceptions"] {
-        for c in rule[side].as_array_mut().into_iter().flatten() {
+        for c in rule
+            .get_mut(side)
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
             if c["field"] == "folder" {
                 if let Some(v) = c.get_mut("value") {
                     swap(v);
@@ -1488,6 +1498,21 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rule_that_is_not_a_set_of_fields_is_left_as_it_is() {
+        let map = [("Old".to_owned(), "New".to_owned())].into_iter().collect();
+        for bad in [
+            json!("Old"),
+            json!(7),
+            json!(["Old"]),
+            json!({"actions":["Old"],"conditions":[7]}),
+        ] {
+            let mut rule = bad.clone();
+            assert!(!remap_rule(&mut rule, &map));
+            assert_eq!(rule, bad);
+        }
+    }
 
     #[test]
     fn a_rule_follows_its_folders_and_nothing_else() {

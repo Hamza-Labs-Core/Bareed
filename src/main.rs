@@ -571,11 +571,7 @@ fn compose_runner(ui: &Desktop) -> compose_pane::JobRunner {
         std::thread::spawn(move || {
             let _held = files;
             let _hold = store.holders.hold(holders::Holder::BackgroundTask);
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                jobs::execute(&store, &account, req)
-            }))
-            .unwrap_or_else(|_| Err(i18n::tr("Background task failed unexpectedly.").into()))
-            .map_err(|e| {
+            let result = run_job(&op, || jobs::execute(&store, &account, req)).map_err(|e| {
                 compose_pane::note(&format!("a save or send failed: {}", failure_kind(e.as_ref())));
                 e.to_string()
             });
@@ -1570,7 +1566,7 @@ fn workers(
             // A panicking job still reports back, so its in-flight marks
             // (due timers, pending draft writes) are always released.
             let mut source = None;
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let result = run_job(&op, || {
                 if op == "message-source" {
                     source = Some(jobs::message_source(&store, &work.account, &store::val(&work.request, "/id"))?);
                     return Ok(Value::Null);
@@ -1586,8 +1582,7 @@ fn workers(
                     });
                 }
                 jobs::execute(&store, &work.account, work.request)
-            }))
-            .unwrap_or_else(|_| Err(i18n::tr("Background task failed unexpectedly.").into()));
+            });
             let resume = (op == "sync" || op.starts_with("categories-"))
                 && store.category_rename_migration(&work.account).ok().flatten().is_some();
             let reconnect = result.as_ref().ok().and_then(|v| reconnect_target(&op, v));
@@ -2910,6 +2905,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     let initial = hint.as_deref().unwrap_or("System");
     window_theme::select(is_dark(initial)).map_err(|_| "Cannot initialize display")?;
     i18n::register_bundled_fonts();
+    window_theme::share_fonts();
     let guard = match install_paths::installed_lock() {
         // Setup may have given up on an unresponsive lock holder. Give the
         // holder a moment to release the lock as the progress window closes.
@@ -6045,9 +6041,26 @@ fn stop_background() -> Option<Arc<store::Store>> {
     DB.with(|d| d.borrow_mut().take())
 }
 fn install_diagnostics() {
-    std::panic::set_hook(Box::new(|_| {
-        eprintln!("Bareed E_PANIC: Unexpected application failure.")
+    std::panic::set_hook(Box::new(|info| {
+        diagnostics::record_panic_hook(info);
+        eprintln!("Bareed E_PANIC: Unexpected application failure.");
     }));
+}
+/// Runs one background job. One that panics ends as a failed job, and the log
+/// tells where it happened, never what the panic said.
+pub(crate) fn run_job<T>(op: &str, work: impl FnOnce() -> Result<T>) -> Result<T> {
+    diagnostics::begin_job_diagnostics();
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+        Ok(result) => {
+            // A panic the job recovered from is not one of the next job.
+            diagnostics::clear_thread_panic();
+            result
+        }
+        Err(_) => {
+            diagnostics::report_job_panic(op);
+            Err(i18n::tr("Background task failed unexpectedly.").into())
+        }
+    }
 }
 
 fn profile_message(error: &(dyn std::error::Error + 'static)) -> &'static str {
@@ -6147,6 +6160,73 @@ fn startup_classes_are_specific_and_path_free() {
         startup_message(&error),
         "Bareed E_DATABASE: Cannot open the mailbox database."
     );
+}
+
+#[test]
+fn job_panic_logs_redacted_location_kind_stage_and_ignores_recovered_inner_panic() {
+    const TEST: &str =
+        "job_panic_logs_redacted_location_kind_stage_and_ignores_recovered_inner_panic";
+    const SECRET: &str = "https://graph.microsoft.com/v1.0/me?token=secret&user=alice@contoso.com";
+    let Some(log) = diagnostics::logged_in_child(TEST, || {
+        // This job recovers from a panic of its own: it did not fail.
+        let recovered = run_job("mail", || {
+            let _ = std::panic::catch_unwind(|| panic!("{SECRET}"));
+            Ok(7)
+        });
+        assert_eq!(recovered.unwrap(), 7);
+        let failed = run_job("sync", || {
+            diagnostics::set_job_provider("outlook");
+            diagnostics::set_job_stage("load_rules_cursors");
+            let mut cursors = json!({ "inbox": SECRET });
+            cursors["inbox"]["scan"] = json!({ "next": SECRET });
+            Ok(cursors)
+        });
+        assert_eq!(
+            failed.unwrap_err().to_string(),
+            i18n::tr("Background task failed unexpectedly.")
+        );
+        // The hook does not see this one. Nothing of the jobs before may be told as its own.
+        let _ = run_job("mail", || {
+            let _ = std::panic::catch_unwind(|| panic!("{SECRET}"));
+            Ok(())
+        });
+        let _ = run_job(SECRET, || -> Result<()> {
+            std::panic::resume_unwind(Box::new(SECRET))
+        });
+    }) else {
+        return;
+    };
+    let told: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("event=job.panic"))
+        .collect();
+    assert_eq!(told.len(), 2, "{log}");
+    for part in [
+        "ERROR",
+        "op=\"sync\"",
+        "provider=\"outlook\"",
+        "stage=\"load_rules_cursors\"",
+        "kind=\"json_index_mut\"",
+        "panic_site=\"serde_json-",
+        "/src/value/index.rs\"",
+        " line=\"",
+        " col=\"",
+    ] {
+        assert!(told[0].contains(part), "{part}: {}", told[0]);
+    }
+    assert!(!told[0].contains(" line=\"0\""), "{}", told[0]);
+    for part in [
+        "op=\"other\"",
+        "provider=\"unknown\"",
+        "stage=\"init\"",
+        "kind=\"other\"",
+        "panic_site=\"unknown\"",
+    ] {
+        assert!(told[1].contains(part), "{part}: {}", told[1]);
+    }
+    for leaked in ["graph.microsoft.com", "secret", "alice@contoso.com"] {
+        assert!(!log.contains(leaked), "log leaked {leaked:?}: {log}");
+    }
 }
 
 #[test]
