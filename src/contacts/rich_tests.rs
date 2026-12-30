@@ -1293,3 +1293,145 @@ fn a_birthday_that_is_a_date_stays_one_and_other_edits_leave_its_line() {
         assert!(new.contains("TITLE:Lead"));
     }
 }
+
+#[test]
+fn a_birthday_without_a_year_marked_as_text_stays_text() {
+    let lines = [
+        ("4.0", "BDAY;VALUE=text:--05-17"),
+        ("3.0", "X-BAREED-BDAY-TEXT:--05-17"),
+    ];
+    for (version, line) in lines {
+        let (_, given) = card_with(version, line);
+        let contact = cards(&given).unwrap().remove(0);
+        assert_eq!(contact.birthday, "--05-17");
+        assert!(contact.birthday_text, "{line}");
+        let item = contact.item();
+        assert_eq!(item["birthdayText"], "--05-17");
+        assert_eq!(item["birthdayIsText"], true);
+        assert!(item["birthday"].is_null());
+        let back = Contact::from_item(&item);
+        assert_eq!(back, contact);
+        for (version, line) in lines {
+            let (empty, _) = card_with(version, "");
+            assert_eq!(birthday_lines(&card(&back, &empty)), [line]);
+        }
+        // Another edit leaves the line alone.
+        let new = updated_card(&given, &item, &json!({"jobTitle":"Lead"})).unwrap();
+        assert_eq!(birthday_lines(&new), [line]);
+        // A date replaces it, with or without a year.
+        for (want, v3, v4) in [
+            (
+                json!({"birthday":"1990-05-17T00:00:00Z"}),
+                "BDAY:1990-05-17",
+                "BDAY:19900517",
+            ),
+            (
+                json!({"birthdayText":"--05-17"}),
+                "BDAY;X-APPLE-OMIT-YEAR=1604:1604-05-17",
+                "BDAY:--0517",
+            ),
+        ] {
+            let new = updated_card(&given, &item, &want).unwrap();
+            let date = if version == "3.0" { v3 } else { v4 };
+            assert_eq!(birthday_lines(&new), [date], "{want}");
+        }
+        let mut body = item.clone();
+        fold_for_microsoft(&mut body);
+        assert_eq!(body["personalNotes"], "--05-17");
+        for key in ["birthdayText", "birthdayIsText"] {
+            assert!(body.get(key).is_none(), "{key} in {body}");
+        }
+    }
+    // Only the text that reads as such a date needs the mark.
+    for text in ["1990-05-17", "--0517", "spring"] {
+        let (_, given) = card_with("4.0", &format!("BDAY;VALUE=text:{text}"));
+        let item = cards(&given).unwrap()[0].item();
+        assert!(item.get("birthdayIsText").is_none(), "{item}");
+    }
+    let (_, date) = card_with("4.0", "BDAY:--0517");
+    let item = cards(&date).unwrap()[0].item();
+    assert!(item.get("birthdayIsText").is_none(), "{item}");
+}
+
+#[test]
+fn a_merge_keeps_whether_a_birthday_is_text() {
+    let named = |more: Value| {
+        let mut record = json!({"displayName":"Nadia","mobilePhone":"1"});
+        let fields = record.as_object_mut().unwrap();
+        fields.extend(more.as_object().unwrap().clone());
+        record
+    };
+    let none = named(json!({}));
+    let text = named(json!({"birthdayText":"--05-17","birthdayIsText":true}));
+    let yearless = named(json!({"birthdayText":"--05-17"}));
+    let date = named(json!({"birthday":"1990-05-17T00:00:00Z"}));
+    for (primary, other, marked) in [
+        (&text, &none, true),
+        (&none, &text, true),
+        (&text, &yearless, true),
+        (&yearless, &text, false),
+        (&yearless, &none, false),
+        (&text, &Value::Null, true),
+    ] {
+        let merged = merge_records(primary, other);
+        assert_eq!(merged["birthdayText"], "--05-17");
+        let mark = merged.get("birthdayIsText");
+        assert_eq!(mark, marked.then_some(&json!(true)), "{merged}");
+        assert!(merged["personalNotes"].is_null(), "{merged}");
+    }
+    for (primary, other) in [(&text, &date), (&date, &text)] {
+        let merged = merge_records(primary, other);
+        assert_eq!(merged["birthday"], "1990-05-17T00:00:00Z");
+        assert_eq!(merged["personalNotes"], "--05-17");
+        for key in ["birthdayText", "birthdayIsText"] {
+            assert!(merged.get(key).is_none(), "{key} in {merged}");
+        }
+    }
+}
+
+#[test]
+fn a_birthday_kept_as_text_is_not_kept_as_a_date() {
+    let contact = |birthday: &str, birthday_text: bool| Contact {
+        name: "Nadia".into(),
+        birthday: birthday.into(),
+        birthday_text,
+        ..Contact::default()
+    };
+    for birthday in ["1990-05-17", "--05-17"] {
+        let (text, date) = (contact(birthday, true), contact(birthday, false));
+        assert!(!text.kept_in(&date), "{birthday}");
+        assert!(!date.kept_in(&text), "{birthday}");
+        assert!(text.kept_in(&text) && date.kept_in(&date), "{birthday}");
+        assert!(contact("", false).kept_in(&text), "{birthday}");
+    }
+}
+
+#[test]
+fn a_server_that_makes_a_text_birthday_a_date_never_loses_the_duplicate() {
+    for (text, written, date) in [
+        (
+            "1990-05-17",
+            "X-BAREED-BDAY-TEXT:1990-05-17",
+            "BDAY:1990-05-17",
+        ),
+        (
+            "--05-17",
+            "X-BAREED-BDAY-TEXT:--05-17",
+            "BDAY;X-APPLE-OMIT-YEAR=1604:1604-05-17",
+        ),
+    ] {
+        let line = format!("BDAY;VALUE=text:{text}");
+        let second = RICH_B.replace("BDAY:1990-05-17", &line);
+        let f = Fixture::with(RICH_A, &second);
+        f.merge().unwrap();
+        f.refresh();
+        let saved = Contact::from_item(&f.record(FIRST).unwrap());
+        assert_eq!((saved.birthday.as_str(), saved.birthday_text), (text, true));
+
+        let f = Fixture::with(RICH_A, &second);
+        f.book.lock().unwrap().rewrites = vec![(written, date)];
+        assert!(f.merge().is_err(), "{text}");
+        assert_eq!(f.methods(), ["PUT", "GET"], "{text}");
+        f.assert_kept(text);
+    }
+}

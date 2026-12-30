@@ -603,6 +603,16 @@ mod tests {
         ] {
             assert!(save(&[(0, "Sam")], &old).is_ok(), "{old}");
         }
+        // A birthday kept as text stays marked until a date replaces it.
+        let old = json!({"birthdayText":"--05-17","birthdayIsText":true});
+        let kept = save(&[(0, "Sam"), (4, "123")], &old).unwrap();
+        assert_eq!(kept["birthdayText"], "--05-17");
+        assert_eq!(kept["birthdayIsText"], true);
+        let dated = save(&[(0, "Sam"), (4, "123"), (7, "1990-05-17")], &old).unwrap();
+        assert_eq!(dated["birthday"], "1990-05-17T00:00:00Z");
+        for key in ["birthdayText", "birthdayIsText"] {
+            assert!(dated.get(key).is_none(), "{key} in {dated}");
+        }
         assert_eq!(
             save(&[(0, "Sam"), (2, "Acme")], &new).unwrap_err(),
             tr("Enter an email address, phone number, or address.")
