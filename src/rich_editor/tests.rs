@@ -1290,3 +1290,68 @@ fn random_styles_keep_all_text_and_the_caret_in_place() {
     }
     assert_eq!(fail, 0);
 }
+
+/// Finding the fonts of the system takes longer than laying out a draft: only the
+/// first editor does it, and the text of the later ones is laid out the same.
+#[test]
+fn later_editors_reuse_the_fonts_of_the_first() {
+    const TEST: &str = "rich_editor::tests::later_editors_reuse_the_fonts_of_the_first";
+    // In a process of its own, where no other test has made an editor yet.
+    let _ = crate::diagnostics::logged_in_child(TEST, || {
+        let tmp = tempfile::tempdir().unwrap();
+        let sub = crate::diagnostics::RedactedFileSubscriber::for_profile_at(
+            tmp.path(),
+            tracing::Level::DEBUG,
+        )
+        .unwrap();
+        let english = "Please read the plan today";
+        let arabic = "الرجاء قراءة الخطة اليوم";
+        let doc = RichDocument::from_plain_text(&format!("{english}\n{arabic}"));
+        assert_eq!(doc.blocks.len(), 2);
+        // The width and height of the page, then every caret on it.
+        let lay_out = || {
+            let mut layout = EditorLayout::new();
+            layout.rebuild(&doc, 600.0, &HashMap::new());
+            assert_eq!(layout.last_rebuilt_blocks(), 2);
+            let mut carets = Vec::new();
+            for (block, text) in [english, arabic].into_iter().enumerate() {
+                for (at, _) in text.char_indices() {
+                    let caret = layout.caret_rect(DocPos::new(block, at));
+                    carets.push((caret.x, caret.y, caret.height));
+                }
+            }
+            (layout.content_height(), carets)
+        };
+        let log_of_thread = sub.clone();
+        let (_, carets) = tracing::subscriber::with_default(sub, || {
+            let first = lay_out();
+            for _ in 0..4 {
+                assert_eq!(lay_out(), first);
+            }
+            // Another thread has no fonts of its own either.
+            let other = std::thread::scope(|s| {
+                s.spawn(|| tracing::subscriber::with_default(log_of_thread, lay_out))
+                    .join()
+                    .unwrap()
+            });
+            assert_eq!(other, first);
+            first
+        });
+        let (english_carets, arabic_carets) = carets.split_at(english.chars().count());
+        assert!(
+            english_carets.windows(2).all(|c| c[0].0 < c[1].0),
+            "{english_carets:?}"
+        );
+        assert!(
+            arabic_carets.windows(2).all(|c| c[0].0 > c[1].0),
+            "{arabic_carets:?}"
+        );
+        assert!(
+            arabic_carets[0].1 > english_carets[0].1,
+            "the second paragraph is below"
+        );
+        let log =
+            std::fs::read_to_string(tmp.path().join("logs").join("bareed.log")).unwrap_or_default();
+        assert_eq!(log.matches("Editor fonts loaded").count(), 1, "{log}");
+    });
+}

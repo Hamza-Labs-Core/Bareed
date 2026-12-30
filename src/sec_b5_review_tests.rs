@@ -681,3 +681,70 @@ fn server_settings_email_edit_recomputes_outside_domain_and_drops_published_note
         "warning must clear once email matches the hosts: {matching_email}"
     );
 }
+
+/// The names CI passes to skip the tests of large mailboxes. The first stands for
+/// two tests, the second with files.
+const LARGE_MAILBOX_TESTS: [&str; 3] = [
+    "searching_fifty_thousand_messages_stays_bounded",
+    "a_thousand_rules_over_two_hundred_thousand_messages_stay_bounded",
+    "searches_of_two_hundred_thousand_messages_stay_quick",
+];
+
+fn source(path: &str) -> String {
+    std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(path))
+        .unwrap_or_else(|e| panic!("read {path}: {e}"))
+}
+
+#[test]
+fn the_generated_window_is_compiled_in_one_crate_only() {
+    // It takes longer to compile than everything else together, and once took over
+    // an hour of every macOS run. The library has it; the program and the title
+    // bar test use it from there.
+    const EXPANDED: &str = "slint::include_modules!()";
+    assert_eq!(source("src/fuzz_lib.rs").matches(EXPANDED).count(), 1);
+    for path in ["src/main.rs", "tests/cashmere.rs"] {
+        assert!(
+            !source(path).contains(EXPANDED),
+            "{path} compiles the whole window again"
+        );
+    }
+    assert!(
+        !source(".github/workflows/desktop.yml").contains("-j 1 --no-run"),
+        "the test programs no longer need to be built one after the other"
+    );
+}
+
+#[test]
+fn large_mailbox_tests_run_once_on_every_system_and_on_their_own() {
+    let workflow = source(".github/workflows/desktop.yml");
+    let runs: Vec<&str> = workflow
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            line.contains("cargo test --release") && line.contains(LARGE_MAILBOX_TESTS[0])
+        })
+        .collect();
+    let (ordinary, own): (Vec<&str>, Vec<&str>) =
+        runs.into_iter().partition(|line| line.contains("--skip"));
+    assert_eq!(ordinary.len(), 3, "Linux, macOS and Windows: {ordinary:?}");
+    assert_eq!(own.len(), 1, "one step for every system: {own:?}");
+    assert!(own[0].contains("--test-threads=1"), "{own:?}");
+    for name in LARGE_MAILBOX_TESTS {
+        for line in &ordinary {
+            assert!(
+                line.contains(&format!("--skip {name}")),
+                "{name} skews the clock of: {line}"
+            );
+        }
+        assert!(own[0].contains(name), "{name} is skipped and never run");
+    }
+    let (_, step) = workflow
+        .split_once("- name: Check search and rule scaling on large mailboxes")
+        .expect("the step of the large mailboxes");
+    let step = step.split("\n      - ").next().unwrap();
+    assert!(step.contains(own[0]), "{step}");
+    assert!(
+        !step.contains("runner.os"),
+        "it runs on every system: {step}"
+    );
+}
