@@ -1448,7 +1448,7 @@ impl Graph {
             if check_protected_size(&encoded).is_ok() {
                 return self.send_mime(&encoded, step);
             }
-            tracing::warn!(event = "graph.reply_unthreaded", size, "A reply is too large to name the message it answers");
+            tracing::info!(event = "graph.reply_as_draft", size, "A reply too large for one request names its message in a draft");
             return self.send_large(draft, files, |_| Ok(()), step).map(drop);
         }
         if size >= INLINE_LIMIT {
@@ -1457,8 +1457,9 @@ impl Graph {
         self.send_inline(draft, &ids, step)
     }
     /// Whether this answers a message Microsoft can't answer from here, as it
-    /// is in another mailbox. Graph's JSON takes no `In-Reply-To`; without
-    /// one, the answer would start a conversation of its own.
+    /// is in another mailbox. Sent whole, it carries its own `In-Reply-To`
+    /// and `References`; one too large for that names them as `name_parent`
+    /// does.
     fn names_its_parent(draft: &Value) -> Result<bool> {
         Ok(Self::reply_method(draft)?.is_none()
             && !val(draft, "/inReplyTo").trim().is_empty()
@@ -1486,6 +1487,29 @@ impl Graph {
         // Room for the attachments array itself.
         Ok(size + 64)
     }
+    /// Has a new message name the one it answers. Graph takes no standard
+    /// header in `internetMessageHeaders`, but Exchange writes these
+    /// properties as `In-Reply-To` and `References`. A reply Microsoft makes
+    /// itself has them already.
+    fn name_parent(draft: &Value, msg: &mut Value) -> Result<()> {
+        if Self::reply_method(draft)?.is_some() {
+            return Ok(());
+        }
+        let (parents, references) = mime::thread_ids(&val(draft, "/inReplyTo"), &val(draft, "/references"));
+        if parents.is_empty() {
+            return Ok(());
+        }
+        let header = |ids: Vec<String>| ids.iter().map(|id| format!("<{id}>")).collect::<Vec<_>>().join(" ");
+        let named = [
+            json!({"id":"String 0x1042","value":header(parents)}),
+            json!({"id":"String 0x1039","value":header(references)}),
+        ];
+        match msg["singleValueExtendedProperties"].as_array_mut() {
+            Some(list) => list.extend(named),
+            None => msg["singleValueExtendedProperties"] = json!(named),
+        }
+        Ok(())
+    }
     pub(crate) fn message(draft: &Value) -> Result<Value> {
         let mut msg = json!({"subject":val(draft, "/subject"),"body":{"contentType":"Text","content":val(draft, "/body")}});
         if draft["plainTextOnly"] != true && !val(draft, "/html").is_empty() {
@@ -1507,6 +1531,7 @@ impl Graph {
         }
         super::delivery::graph(draft, &mut msg);
         votes::apply(draft, &mut msg)?;
+        Self::name_parent(draft, &mut msg)?;
         // Microsoft Graph rejects standard headers such as `Auto-Submitted` in
         // `internetMessageHeaders` (only custom `X-*` headers are accepted).
         // Stamp both Bareed's loop marker and Exchange's `X-Auto-Response-Suppress: All`,

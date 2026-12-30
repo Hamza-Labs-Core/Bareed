@@ -1392,7 +1392,7 @@ export component ComposePane inherits Rectangle {
                     font-size: 11.5px;
                 }
 
-                if !root.view.signature && (root.view.identities.length > 1 || root.view.identities.length == 1 && root.view.identity-index < 0): identity-bar := ComposeIdentityBar {
+                if !root.view.signature && (root.view.identities.length > 1 || (root.view.identities.length == 1 && root.view.identity-index < 0)): identity-bar := ComposeIdentityBar {
                     identities: root.view.identities; index: root.view.identity-index;
                     on-behalf: root.view.on-behalf; preview: root.view.sender-preview; enabled: !root.locked;
                     pick(id) => { root.field-edited("delegate", id); }

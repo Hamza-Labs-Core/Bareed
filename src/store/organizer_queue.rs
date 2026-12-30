@@ -172,13 +172,12 @@ impl OrganizerMutation {
         }
         self
     }
-    fn runnable(&self, now: i64, waiting: &BTreeSet<String>) -> bool {
+    /// Whether it may be sent now. One that waits for another is freed only
+    /// when that one is acknowledged, not because it is nowhere to be found.
+    fn runnable(&self, now: i64) -> bool {
         self.state != MutationState::Conflict
             && self.retry_after.is_none_or(|at| at <= now)
-            && self
-                .depends_on
-                .as_ref()
-                .is_none_or(|id| !waiting.contains(id))
+            && self.depends_on.is_none()
     }
 }
 
@@ -563,6 +562,9 @@ impl Store {
                 first => first.clone(),
             };
             if m.operation == MutationKind::Delete {
+                // What was merged into it is not in it on any server: its
+                // duplicate comes back rather than go too.
+                self.undo_merge_tx(tx, &account, &old.operation_id)?;
                 next.operation = MutationKind::Delete;
                 next.request = m.request.clone();
                 if old.operation == MutationKind::Create {
@@ -617,11 +619,10 @@ impl Store {
         kind: OrganizerKind,
         now: i64,
     ) -> Result<Vec<OrganizerMutation>> {
-        let all = self.organizer_queue(account)?;
-        let waiting: BTreeSet<_> = all.iter().map(|m| m.operation_id.clone()).collect();
-        Ok(all
+        Ok(self
+            .organizer_queue(account)?
             .into_iter()
-            .filter(|m| m.collection == kind && m.runnable(now, &waiting))
+            .filter(|m| m.collection == kind && m.runnable(now))
             .collect())
     }
     fn change_org(
@@ -644,24 +645,30 @@ impl Store {
     }
     /// Claims an entry before it is sent. The claim is on disk first, so a
     /// crash is known to have left the outcome open. Returns the entry as it
-    /// was, or none when it is gone or no longer to be sent.
+    /// was, or none when it is gone or not to be sent now: since it was found
+    /// due, it may have been deferred or made to wait for another.
     pub fn begin_organizer(
         &self,
         account: &str,
         sequence: u64,
-        _now: i64,
+        now: i64,
     ) -> Result<Option<OrganizerMutation>> {
-        let before = std::cell::RefCell::new(None);
-        self.change_org(account, sequence, |m| {
-            *before.borrow_mut() = Some(m.clone());
-            if m.state != MutationState::Conflict {
-                m.state = MutationState::InFlight;
-                m.attempts = m.attempts.saturating_add(1);
+        self.retrying(|| {
+            let tx = self.synced_tx();
+            let Some(raw) = tx.get_for_update(Self::org_queue_key(account, sequence), true)? else {
+                return Ok(None);
+            };
+            let before: OrganizerMutation = serde_json::from_value(self.unpack(&raw)?)?;
+            if !before.runnable(now) {
+                return Ok(None);
             }
-        })?;
-        Ok(before
-            .into_inner()
-            .filter(|m: &OrganizerMutation| m.state != MutationState::Conflict))
+            let mut m = before.clone();
+            m.state = MutationState::InFlight;
+            m.attempts = m.attempts.saturating_add(1);
+            self.put_org_tx(&tx, &mut m)?;
+            self.commit(tx)?;
+            Ok(Some(before))
+        })
     }
     /// Puts an entry that did not go through back in line.
     pub fn defer_organizer(
@@ -747,6 +754,8 @@ impl Store {
             let mut id = m.local_id.clone();
             if m.operation == MutationKind::Delete {
                 self.put_org_record_tx(&tx, account, m.collection, &id, None)?;
+                // Nothing may go ahead on the strength of what is now gone.
+                self.undo_merge_tx(&tx, account, &m.operation_id)?;
             } else {
                 // The record as it is now: other work may have noted something on it.
                 let mut record = match tx
@@ -768,6 +777,11 @@ impl Store {
                     id = named;
                 }
                 self.put_org_record_tx(&tx, account, m.collection, &id, Some(&record))?;
+                // The server has it: what waited for it may go.
+                for mut other in self.waiting_for_tx(&tx, account, &m.operation_id)? {
+                    other.depends_on = None;
+                    self.put_org_tx(&tx, &mut other)?;
+                }
             }
             self.commit(tx)?;
             Ok(Some(m))
@@ -801,9 +815,6 @@ impl Store {
                 continue;
             }
             let before = other.clone();
-            if other.depends_on.as_deref() == Some(done.operation_id.as_str()) {
-                other.depends_on = None;
-            }
             if other.container_id == done.local_id {
                 other.container_id = named.into();
             }

@@ -223,6 +223,7 @@ const ACCOUNT_FAMILIES: &[&str] = &[
     "label",
     "list",
     "mail-sorts",
+    "mailbox-unmount",
     "members",
     "msgid",
     "organizer-version",
@@ -2464,6 +2465,7 @@ impl Store {
         for account in store.accounts()? {
             store.resume_folder_relocation(&account.id)?;
             store.recover_folders(&account.id)?;
+            store.resume_mailbox_unmounts(&account.id)?;
             for row in store.rows(key(&["record", &account.id, "drafts"])) {
                 let Ok(d) = store.unpack(&row?.1) else { continue };
                 if d["delivery"] == "sending" {

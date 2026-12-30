@@ -6767,13 +6767,27 @@ pub(crate) fn run_with_clock(
             } else {
                 String::new()
             };
-            let _ev_lock = if !existing_event_id.is_empty() {
-                Some(s.lock_event(account, &existing_event_id))
+            // A merge changes both contacts, so neither may be on its way.
+            let merge_source_id = if kind == "people" && op == "item" && b["mergeSource"].is_object() {
+                s.organizer_id(account, "people", &val(b, "/mergeSource/id"))?
+            } else {
+                String::new()
+            };
+            let (_ev_lock, _source_lock) = if !existing_event_id.is_empty() {
+                (Some(s.lock_event(account, &existing_event_id)), None)
             } else if matches!(kind.as_str(), "people" | "tasks") && !task_id.is_empty() {
                 // The queue sends under the same lock.
-                Some(s.lock_event(account, &task_id))
+                if merge_source_id.is_empty() || merge_source_id == task_id {
+                    (Some(s.lock_event(account, &task_id)), None)
+                } else {
+                    // Always in the same order, so two merges can't wait for each other.
+                    let first = task_id.as_str().min(merge_source_id.as_str());
+                    let second = task_id.as_str().max(merge_source_id.as_str());
+                    let first = s.lock_event(account, first);
+                    (Some(first), Some(s.lock_event(account, second)))
+                }
             } else {
-                None
+                (None, None)
             };
             // Check after taking the event lock. A second cancellation must
             // not send another notice after the first removed the record.

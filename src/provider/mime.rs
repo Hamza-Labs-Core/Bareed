@@ -657,8 +657,27 @@ pub fn build_as(identity: &Identity, from: &str, draft: &Value) -> Result<Vec<u8
     build_for_protection(identity, from, draft, false)
 }
 
-/// The message Microsoft submits as it is: the only form that can name the
-/// message it answers when that one is in another mailbox.
+/// The IDs a reply names, without their brackets: what it answers, and the
+/// whole thread ending in that, each once.
+pub(super) fn thread_ids(reply: &str, references: &str) -> (Vec<String>, Vec<String>) {
+    let clean = |s: &str| -> Vec<String> {
+        s.split_whitespace()
+            .map(|i| i.trim_matches(['<', '>']).to_owned())
+            .filter(|i| !i.is_empty())
+            .collect()
+    };
+    let parents = clean(reply);
+    let mut thread: Vec<String> = vec![];
+    for id in clean(references).into_iter().chain(parents.iter().cloned()) {
+        if !thread.contains(&id) {
+            thread.push(id);
+        }
+    }
+    (parents, thread)
+}
+
+/// The message Microsoft submits as it is, with its own `In-Reply-To` when
+/// the message it answers is in another mailbox.
 pub(super) fn build_for_graph(identity: &Identity, from: &str, draft: &Value) -> Result<Vec<u8>> {
     if super::protection::requested(draft) {
         return Err(crate::i18n::tr("Protected mail requires a verified MIME envelope.").into());
@@ -746,21 +765,9 @@ pub(super) fn build_for_protection(identity: &Identity, from: &str, draft: &Valu
     }
     let reply = field("inReplyTo");
     if !reply.trim().is_empty() {
-        let clean = |s: String| -> Vec<String> {
-            s.split_whitespace()
-                .map(|i| i.trim_matches(['<', '>']).to_owned())
-                .filter(|i| !i.is_empty())
-                .collect()
-        };
-        b = b.in_reply_to(clean(reply.clone()));
-        let refs = clean(format!("{} {}", field("references"), reply));
-        let mut unique = vec![];
-        for r in refs {
-            if !unique.contains(&r) {
-                unique.push(r);
-            }
-        }
-        b = b.references(unique);
+        let (parents, references) = thread_ids(&reply, &field("references"));
+        b = b.in_reply_to(parents);
+        b = b.references(references);
     }
     use mail_builder::mime::MimePart;
     let html = if draft["plainTextOnly"] == true {

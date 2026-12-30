@@ -140,16 +140,18 @@ fn drain_with(
             let due: Vec<_> = s
                 .organizer_due(account, *kind, now)?
                 .into_iter()
-                .filter(|m| tried.insert(m.sequence))
+                .filter(|m| !tried.contains(&m.sequence))
                 .collect();
             if due.is_empty() {
                 break;
             }
             for m in due {
                 let _item = s.lock_event(account, &m.local_id);
+                // Not to be sent now after all: a later round may find it due.
                 let Some(m) = s.begin_organizer(account, m.sequence, now)? else {
                     continue;
                 };
+                tried.insert(m.sequence);
                 if let Err(e) = send_one(s, account, &m, send) {
                     if m.only_categories() {
                         refused.get_or_insert_with(|| e.to_string());

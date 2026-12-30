@@ -216,7 +216,7 @@ export component ComposeIdentityBar inherits VerticalLayout {
     /// Moves the keys to a row and scrolls it into view.
     function go(to: int) {
         root.mark = clamp(to, 0, max(0, root.identities.length - 1));
-        root.list-y = clamp(root.list-y, -root.mark * 52px, root.list-height - (root.mark + 1) * 52px);
+        root.list-y = clamp(root.list-y, -root.mark * 52px, max(0px, root.list-height - 52px) - root.mark * 52px);
     }
     function open() {
         if (!root.enabled) { return; }

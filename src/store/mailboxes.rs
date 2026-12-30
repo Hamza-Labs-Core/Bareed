@@ -49,6 +49,15 @@ impl SharedMailbox {
     }
 }
 
+/// What there is to remove of a mailbox being closed, kept until it is done.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct Unmount {
+    folders: BTreeSet<String>,
+    /// By the IDs on this computer, which name no mailbox.
+    messages: BTreeSet<String>,
+}
+
 /// What parts a mailbox's name from its folder's in a folder name, as
 /// Microsoft's folders are parted from those they are in.
 const SEPARATOR: &str = " / ";
@@ -256,49 +265,96 @@ impl Store {
     /// changes on the server. Changes still waiting for it are dropped.
     /// Callers hold the account's sync claim.
     pub fn unmount_mailbox(&self, account: &str, mount: &str) -> Result<()> {
-        // First, so nothing new is stored or sent for it.
-        let k = key(&["shared-mailboxes", account, mount]);
+        // In one write, so nothing new is stored or sent for it, and what is
+        // left to remove is known even if Bareed stops half way.
         self.retrying(|| {
             let tx = self.synced_tx();
-            tx.delete(&k)?;
+            let config = self.unpack(
+                &tx.get_for_update(key(&["account", account]), true)?
+                    .ok_or("Account missing")?,
+            )?;
+            let journal = key(&["mailbox-unmount", account, mount]);
+            let mut left: Unmount = match tx.get_for_update(&journal, true)? {
+                Some(raw) => serde_json::from_value(self.unpack(&raw)?)?,
+                None => Unmount::default(),
+            };
+            left.folders.extend(
+                config["folders"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|f| f["mailbox"] == mount)
+                    .map(|f| val(f, "/id")),
+            );
+            left.messages
+                .extend(self.mounted_messages(account, mount, &left.folders)?);
+            tx.put(&journal, self.pack(&serde_json::to_value(&left)?))?;
+            tx.delete(key(&["shared-mailboxes", account, mount]))?;
             self.commit(tx)
         })?;
-        let config = self.config(account)?;
-        let folders: Vec<String> = config["folders"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|f| f["mailbox"] == mount)
-            .map(|f| val(f, "/id"))
-            .collect();
+        self.finish_unmount(account, mount)
+    }
+    /// Finishes closing the mailboxes Bareed was closing when it stopped.
+    pub(super) fn resume_mailbox_unmounts(&self, account: &str) -> Result<()> {
+        let mut mounts = vec![];
+        for row in self.rows(key(&["mailbox-unmount", account])) {
+            if let Some(mount) = key_part(&row?.0, 2) {
+                mounts.push(mount.to_owned());
+            }
+        }
+        for mount in mounts {
+            self.finish_unmount(account, &mount)?;
+        }
+        Ok(())
+    }
+    /// Removes what is left of a mailbox being closed, and only then the
+    /// record of what there was to remove.
+    fn finish_unmount(&self, account: &str, mount: &str) -> Result<()> {
+        let journal = key(&["mailbox-unmount", account, mount]);
+        let Some(raw) = self.db.get(&journal)? else {
+            return Ok(());
+        };
+        let mut left: Unmount = serde_json::from_value(self.unpack(&raw)?)?;
         self.change_shared(account, mount, vec![], false)?;
-        let removed = self.purge_mounted_mailbox_data(account, mount, &folders)?;
+        // What else is found goes on record before any message goes: other
+        // changes name a message by an ID only the message ties to a mailbox.
+        let known = left.messages.len();
+        left.messages
+            .extend(self.mounted_messages(account, mount, &left.folders)?);
+        if left.messages.len() != known {
+            self.retrying(|| {
+                let tx = self.synced_tx();
+                tx.put(&journal, self.pack(&serde_json::to_value(&left)?))?;
+                self.commit(tx)
+            })?;
+        }
+        let removed = self.purge_mounted_mailbox_data(account, mount, &left)?;
+        self.retrying(|| {
+            let tx = self.synced_tx();
+            tx.delete(&journal)?;
+            self.commit(tx)
+        })?;
         tracing::info!(
             event = "mailbox.unmounted",
-            folders = folders.len(),
+            folders = left.folders.len(),
             messages = removed,
             "Closed a shared mailbox"
         );
         Ok(())
     }
-    /// Removes everything stored for a closed mailbox: its mail, changed or
-    /// snoozed mail included, the changes waiting for it and what syncing its
-    /// folders left. Returns how many messages went.
-    ///
-    /// Safe to run again after it stopped half way.
-    pub(super) fn purge_mounted_mailbox_data(
+    /// The messages that may be a mailbox's: those with an ID of its, and
+    /// those listed in its folders. Snoozed mail is in no folder of the
+    /// mailbox, and mail moved on this computer may not have its server ID yet.
+    fn mounted_messages(
         &self,
         account: &str,
         mount: &str,
-        folders: &[String],
-    ) -> Result<usize> {
-        let ours = |id: &str| owner(id) == Some(mount) || folders.iter().any(|f| f == id);
-        // Snoozed mail is listed in no folder of the mailbox, and mail moved
-        // on this computer may not have its server ID yet.
+        folders: &BTreeSet<String>,
+    ) -> Result<BTreeSet<String>> {
         let mut ids = BTreeSet::new();
         for row in self.rows(key(&["remote", account])) {
             let (k, id) = row?;
-            if key_part(&k, 2).is_some_and(ours) {
+            if key_part(&k, 2).is_some_and(|r| owner(r) == Some(mount) || folders.contains(r)) {
                 ids.insert(String::from_utf8(id.to_vec())?);
             }
         }
@@ -309,13 +365,33 @@ impl Store {
                 }
             }
         }
-        let mut removed = BTreeSet::new();
-        for id in ids {
-            if self.retrying(|| self.purge_message(account, &id, &ours))? {
-                removed.insert(id);
+        Ok(ids)
+    }
+    /// Removes everything stored for a closed mailbox: its mail, changed or
+    /// snoozed mail included, the changes waiting for it and what syncing its
+    /// folders left. Returns how many messages went.
+    ///
+    /// Safe to run again after it stopped half way.
+    fn purge_mounted_mailbox_data(
+        &self,
+        account: &str,
+        mount: &str,
+        left: &Unmount,
+    ) -> Result<usize> {
+        let ours = |id: &str| owner(id) == Some(mount) || left.folders.contains(id);
+        let mut removed = 0;
+        let mut gone = BTreeSet::new();
+        for id in &left.messages {
+            if self.retrying(|| self.purge_message(account, id, &ours))? {
+                removed += 1;
+            } else if self.record_if_present(account, "Mail", id)?.is_some() {
+                // Another mailbox's, so it keeps the changes waiting for it.
+                continue;
             }
+            // Removed now, or by an earlier try that stopped half way.
+            gone.insert(id.as_str());
         }
-        let gone = |s: &str| ours(s) || removed.contains(s);
+        let gone = |s: &str| ours(s) || gone.contains(s);
         for family in ["pending", "pending-action"] {
             for row in self.rows(key(&[family, account])) {
                 let (k, raw) = row?;
@@ -388,7 +464,7 @@ impl Store {
             }
             self.commit(tx)
         })?;
-        Ok(removed.len())
+        Ok(removed)
     }
     /// Forgets message `id` if it is the closed mailbox's, whatever waits for
     /// it.
