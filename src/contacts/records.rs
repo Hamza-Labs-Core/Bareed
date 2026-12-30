@@ -143,6 +143,16 @@ pub fn merge_records(primary: &Value, other: &Value) -> Value {
             fields.remove("birthdayText");
         }
         notes.extend(primary["birthdayText"].as_str().map(str::to_owned));
+    } else {
+        // The mark belongs to the text it came with.
+        let from = if blank(&primary["birthdayText"]) {
+            other
+        } else {
+            primary
+        };
+        if from["birthdayIsText"] == true {
+            out["birthdayIsText"] = json!(true);
+        }
     }
     let listed = |key: &str| key == "mobilePhone" || PLACES.iter().any(|p| p.0 == key);
     for key in SINGLES {

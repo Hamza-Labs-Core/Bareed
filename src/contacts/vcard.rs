@@ -2,9 +2,7 @@
 //! whose fields changed: everything else a server or another program put in
 //! it, such as types, labels, photos and extensions, stays as written.
 use super::{
-    fields::{
-        birthday, find, no_date, stays_text, whole_date, yearless_date, Contact, PHONES, PLACES,
-    },
+    fields::{birthday, find, no_date, whole_date, yearless_date, Contact, PHONES, PLACES},
     invalid,
 };
 use crate::{bidi::strip_bidi_controls, Result};
@@ -79,14 +77,14 @@ fn parameter<'a>(key: &'a str, name: &str) -> Option<&'a str> {
             .then(|| value.trim_matches('"'))
     })
 }
-/// A birthday kept as text, and whether it has to stay text.
+/// A birthday kept as text, and whether there is one.
 fn text_birthday(value: &str) -> (String, bool) {
     let mut text = clean(value);
     if text.trim().is_empty() {
         text.clear();
     }
-    let stays = stays_text(&text);
-    (text, stays)
+    let any = !text.is_empty();
+    (text, any)
 }
 /// The date on a `BDAY` line, without a year the line says to leave out, and
 /// whether it is text instead. What the line calls text is not read as a date.

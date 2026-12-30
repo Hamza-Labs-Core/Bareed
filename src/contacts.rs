@@ -162,10 +162,15 @@ pub fn updated_card(card: &str, seen: &Value, want: &Value) -> Result<String> {
     let mut now = seen.clone();
     if let (Some(now), Some(want)) = (now.as_object_mut(), want.as_object()) {
         now.extend(want.clone());
-        if want.get("birthday").is_some_and(|d| !d.is_null()) {
+        let names = |key: &str| want.get(key).is_some_and(|d| !d.is_null());
+        if names("birthday") {
             now.remove("birthdayText");
-        } else if want.get("birthdayText").is_some_and(|d| !d.is_null()) {
+            now.remove("birthdayIsText");
+        } else if names("birthdayText") {
             now.remove("birthday");
+            if want.get("birthdayIsText") != Some(&json!(true)) {
+                now.remove("birthdayIsText");
+            }
         }
     }
     let have = cards(card)?.pop().ok_or_else(invalid)?;

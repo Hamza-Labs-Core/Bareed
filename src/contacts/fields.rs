@@ -6,7 +6,13 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 
 /// Keys the contact form does not show. An edit carries them over.
-pub const KEPT: [&str; 4] = ["department", "birthdayText", "morePhones", "moreAddresses"];
+pub const KEPT: [&str; 5] = [
+    "department",
+    "birthdayText",
+    "birthdayIsText",
+    "morePhones",
+    "moreAddresses",
+];
 
 /// One kind of phone number or address: its name in a record, its vCard types
 /// and its column in an Outlook CSV file. In this order in every list.
@@ -172,8 +178,9 @@ pub(super) fn birthday(text: &str) -> String {
 pub(super) fn no_date(birthday: &str) -> bool {
     !birthday.is_empty() && !whole_date(birthday) && yearless_date(birthday).is_none()
 }
-/// Whether a birthday kept as text is more than a date without a year. Records
-/// keep `--05-17` as text too, so that one is always a date.
+/// Whether the `birthdayText` of a record can only be text. Records keep dates
+/// like `--05-17` there too, so text that reads as one is marked with
+/// `birthdayIsText`.
 pub(super) fn stays_text(birthday: &str) -> bool {
     let yearless = yearless_date(birthday)
         .is_some_and(|(month, day)| birthday == format!("--{month:02}-{day:02}"));
@@ -208,6 +215,7 @@ pub fn fold_for_microsoft(body: &mut Value) {
     let mut take = |key: &str| fields.remove(key).unwrap_or_default();
     let (phones, addresses) = (take("morePhones"), take("moreAddresses"));
     let birthday = string(&take("birthdayText"));
+    take("birthdayIsText");
     let mut lines = vec![];
     for phone in list(&phones) {
         let number = string(&phone["number"]);
@@ -245,7 +253,8 @@ impl Contact {
         c.birthday_text = no_date(&c.birthday);
         if c.birthday.is_empty() {
             c.birthday = get("birthdayText");
-            c.birthday_text = stays_text(&c.birthday);
+            c.birthday_text =
+                !c.birthday.is_empty() && (v["birthdayIsText"] == true || stays_text(&c.birthday));
         }
         for entry in list(&v["emailAddresses"]) {
             c.add_email(&string(&entry["address"]));
@@ -290,6 +299,9 @@ impl Contact {
             v["birthday"] = json!(format!("{}T00:00:00Z", self.birthday));
         } else if !self.birthday.is_empty() {
             v["birthdayText"] = json!(self.birthday);
+            if self.birthday_text && !stays_text(&self.birthday) {
+                v["birthdayIsText"] = json!(true);
+            }
         }
         if !self.categories.is_empty() {
             v["categories"] = json!(self.categories);
@@ -438,8 +450,9 @@ impl Contact {
 
     /// Whether `stored` still has everything in this contact: each text,
     /// email address and category, and each phone number and address as the
-    /// same kind. A server may space text, order lists, write the case of
-    /// categories and word the types of a line in its own way.
+    /// same kind, and a birthday as text or a date, whichever it is. A server
+    /// may space text, order lists, write the case of categories and word the
+    /// types of a line in its own way.
     pub fn kept_in(&self, stored: &Self) -> bool {
         let words = |s: &str| {
             strip_bidi_controls(s)
@@ -466,6 +479,7 @@ impl Contact {
             (&self.notes, &stored.notes),
         ];
         singles.iter().all(|(a, b)| a.is_empty() || same(a, b))
+            && (self.birthday.is_empty() || self.birthday_text == stored.birthday_text)
             && self
                 .emails()
                 .all(|a| stored.emails().any(|b| a.eq_ignore_ascii_case(b)))

@@ -142,7 +142,8 @@ pub(super) fn contact_value(f: &impl Fn(usize) -> String, old: &Value) -> Result
         v[*key] = address;
     }
     for key in crate::contacts::KEPT {
-        if !old[key].is_null() && (key != "birthdayText" || v["birthday"].is_null()) {
+        let birthday = matches!(key, "birthdayText" | "birthdayIsText");
+        if !old[key].is_null() && (!birthday || v["birthday"].is_null()) {
             v[key] = old[key].clone();
         }
     }
