@@ -919,11 +919,15 @@ fn pixel(picture: &Picture, x: f32, y: f32) -> [f32; 3] {
 /// one of the two, or lies between them at a soft edge.
 fn inked(picture: &Picture, what: &str, place: [f32; 4], ink: [f32; 3], ground: [f32; 3]) {
     let [left, top, right, bottom] = place;
+    // Measured where the two differ most.
+    let gap = |c: usize| (ink[c] - ground[c]).abs();
+    let widest = (0..3).max_by(|a, b| gap(*a).total_cmp(&gap(*b))).unwrap();
+    assert!(gap(widest) > 100., "{what}: {ink:?} on {ground:?}");
     let mut most = 0_f32;
     for y in top.ceil() as u32..bottom.floor() as u32 {
         for x in left.ceil() as u32..right.floor() as u32 {
             let seen = pixel(picture, x as f32, y as f32);
-            let share = (seen[0] - ground[0]) / (ink[0] - ground[0]);
+            let share = (seen[widest] - ground[widest]) / (ink[widest] - ground[widest]);
             for c in 0..3 {
                 let wanted = ground[c] + share * (ink[c] - ground[c]);
                 assert!(
@@ -937,8 +941,61 @@ fn inked(picture: &Picture, what: &str, place: [f32; 4], ink: [f32; 3], ground: 
     assert!(most > 0.6, "{what}: {most}");
 }
 
+/// The picture with the pointer over `e`, and with its button held down there. The
+/// pointer leaves before the button is let go, so that nothing is clicked.
+fn under_the_pointer(v: &View, e: &ElementHandle) -> [(&'static str, Picture); 2] {
+    let position = middle(e);
+    let button = PointerEventButton::Left;
+    let taken_after = |event: WindowEvent| {
+        v.ui.window().dispatch_event(event);
+        settled(v);
+        v.ui.window().take_snapshot().unwrap()
+    };
+    let hovered = taken_after(WindowEvent::PointerMoved { position });
+    let pressed = taken_after(WindowEvent::PointerPressed { position, button });
+    taken_after(WindowEvent::PointerExited);
+    [("hovered", hovered), ("pressed", pressed)]
+}
+
+/// What the system says its colours are.
+struct Contrast {
+    dark: bool,
+    window: [f32; 3],
+    ink: [f32; 3],
+    highlight: [f32; 3],
+    highlighted_text: [f32; 3],
+}
+
 #[test]
 fn high_contrast_uses_the_colours_of_the_system() {
+    high_contrast(Contrast {
+        dark: true,
+        window: [4., 8., 12.],
+        ink: [255., 255., 255.],
+        highlight: [255., 210., 0.],
+        highlighted_text: [0., 0., 0.],
+    });
+}
+
+#[test]
+fn light_high_contrast_uses_the_colours_of_the_system() {
+    high_contrast(Contrast {
+        dark: false,
+        window: [255., 250., 239.],
+        ink: [0., 0., 0.],
+        highlight: [0., 60., 140.],
+        highlighted_text: [255., 255., 255.],
+    });
+}
+
+fn high_contrast(system: Contrast) {
+    let Contrast {
+        dark,
+        window,
+        ink,
+        highlight,
+        highlighted_text,
+    } = system;
     let _l = english();
     let mut v = mailboxes(4);
     // Each of the three signs, and one on the row that is lit.
@@ -951,13 +1008,12 @@ fn high_contrast_uses_the_colours_of_the_system() {
     v.w.show_sync_state(&v.ui);
     listening(&v, 1500, 900);
     let colors = v.ui.global::<crate::Colors>();
-    let (window, ink) = ([4., 8., 12.], [255., 255., 255.]);
-    let (highlight, highlighted_text) = ([255., 210., 0.], [0., 0., 0.]);
     let rgb = |c: [f32; 3]| slint::Color::from_rgb_u8(c[0] as u8, c[1] as u8, c[2] as u8);
     colors.set_window(rgb(window));
     colors.set_foreground(rgb(ink));
     colors.set_highlight(rgb(highlight));
     colors.set_highlighted_text(rgb(highlighted_text));
+    v.ui.set_dark(dark);
     colors.set_high_contrast(true);
     settled(&v);
     // The name of the account in the folder pane.
@@ -995,6 +1051,29 @@ fn high_contrast_uses_the_colours_of_the_system() {
     };
     let manage = words("AccountSwitcher::manage-button");
     inked(&picture, "manage", manage, ink, window);
+    // Under the pointer: the dots of the lit row get an outline, and a button is lit.
+    let [left, ..] = sides(&dots[0]);
+    let edge = |picture: &Picture| pixel(picture, left, middle(&dots[0]).y);
+    assert_eq!(edge(&picture), highlight);
+    for (how, picture) in under_the_pointer(&v, &dots[0]) {
+        assert_eq!(edge(&picture), highlighted_text, "dots {how}");
+        let place = sides(&dots[0]);
+        inked(
+            &picture,
+            &format!("dots {how}"),
+            place,
+            highlighted_text,
+            highlight,
+        );
+    }
+    let lit = |id: &str| {
+        for (how, picture) in under_the_pointer(&v, &one(&v, id)) {
+            let what = format!("{id} {how}");
+            inked(&picture, &what, words(id), highlighted_text, highlight);
+        }
+    };
+    lit("AccountSwitcher::manage-button");
+    assert!(v.ui.get_switcher_open(), "nothing was clicked");
     // The sign still says what it means.
     assert!(labelled(&v, "Offline") > 0);
 
@@ -1002,6 +1081,8 @@ fn high_contrast_uses_the_colours_of_the_system() {
     let picture = v.ui.window().take_snapshot().unwrap();
     let back = words("AccountSwitcher::back");
     inked(&picture, "back", back, ink, window);
+    lit("AccountSwitcher::back");
+    assert!(v.ui.get_switcher_add_view(), "nothing was clicked");
     for (i, card) in found(&v, "AccountSwitcher::provider").iter().enumerate() {
         let [left, top, right, bottom] = sides(card);
         let name = [left + 54., top + 14., right - 10., bottom - 14.];
