@@ -23014,6 +23014,160 @@ mod folder_checks {
 }
 
 #[cfg(test)]
+mod sync_panic_tests {
+    use super::*;
+
+    const DELTA: &str =
+        "https://graph.microsoft.com/v1.0/me/mailFolders/inbox-id/messages/delta?$deltatoken=x";
+
+    fn store(provider: &str) -> (tempfile::TempDir, Store) {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = Store::open(tmp.path()).unwrap();
+        s.save_config(
+            "a",
+            &json!({"id":"a","email":"me@x.test","provider":provider,"folders":[
+                {"id":"inbox-id","name":"Inbox","role":"inbox"},
+                {"id":"real-junk","name":"Junk Email","role":"junk"}]}),
+        )
+        .unwrap();
+        (tmp, s)
+    }
+    fn stored(s: &Store, parts: &[&str]) -> Value {
+        s.unpack(&s.db.get(key(parts)).unwrap().unwrap()).unwrap()
+    }
+
+    /// Outlook keeps a folder's delta link as text, which no scan can be put in.
+    #[test]
+    fn cursors_with_scan_gens_ignores_scan_on_outlook_string_cursor() {
+        let scan = json!({"next":7,"count":3});
+        let (_tmp, s) = store("outlook");
+        s.set_cursor("a", "inbox-id", &json!(DELTA)).unwrap();
+        for folder in ["inbox-id", "never-synced"] {
+            assert!(s.set_scan_if_gen("a", folder, &scan, 0).unwrap());
+        }
+        let (cursors, gens) = s.cursors_with_scan_gens("a").unwrap();
+        assert_eq!(cursors, json!({ "inbox-id": DELTA }));
+        assert_eq!(gens.get("inbox-id"), Some(&0));
+
+        // Any other provider's cursor that is not a set of fields is left as it is too.
+        let (_tmp, s) = store("imap");
+        s.set_cursor("a", "text", &json!("text cursor")).unwrap();
+        s.set_cursor("a", "fields", &json!({"validity":4})).unwrap();
+        for folder in ["text", "fields", "new"] {
+            assert!(s.set_scan_if_gen("a", folder, &scan, 0).unwrap());
+        }
+        assert_eq!(
+            s.cursors("a").unwrap(),
+            json!({"text":"text cursor","fields":{"validity":4,"scan":scan},"new":{"scan":scan}})
+        );
+    }
+
+    #[test]
+    fn migrate_junkemail_alias_tolerates_non_object_rule_and_job() {
+        let (_tmp, s) = store("outlook");
+        let bad = [
+            json!("text"),
+            json!(7),
+            json!([1]),
+            json!({"actions":["text", 7]}),
+        ];
+        for (i, value) in bad.iter().enumerate() {
+            let id = format!("0-bad-{i}");
+            s.put_raw(&["record", "a", "Rules", &id], &s.pack(value))
+                .unwrap();
+            s.put_raw(&["pending", "a", &id], &s.pack(value)).unwrap();
+        }
+        let action = json!({"type":"move","value":"junkemail"});
+        s.put_raw(
+            &["record", "a", "Rules", "good"],
+            &s.pack(&json!({"id":"good","actions":[action]})),
+        )
+        .unwrap();
+        s.put_raw(
+            &["pending", "a", "good"],
+            &s.pack(&json!({"id":"m","action":action})),
+        )
+        .unwrap();
+
+        s.migrate_junkemail_alias("a", "real-junk").unwrap();
+
+        for (i, value) in bad.iter().enumerate() {
+            let id = format!("0-bad-{i}");
+            assert_eq!(stored(&s, &["record", "a", "Rules", &id]), *value);
+            assert_eq!(stored(&s, &["pending", "a", &id]), *value);
+        }
+        assert_eq!(
+            stored(&s, &["record", "a", "Rules", "good"])["actions"][0]["value"],
+            "real-junk"
+        );
+        assert_eq!(
+            stored(&s, &["pending", "a", "good"])["action"]["value"],
+            "real-junk"
+        );
+    }
+
+    #[test]
+    fn merge_remote_once_tolerates_non_object_cached_mail() {
+        let (_tmp, s) = store("outlook");
+        let mail = |subject: &str| {
+            json!({"folder":"inbox-id","subject":subject,"isRead":false,"conversationId":"c1",
+                "receivedDateTime":"2026-11-01T00:00:00Z",
+                "from":{"emailAddress":{"name":"P","address":"p@shop.test"}}})
+        };
+        for (i, bad) in [json!("text"), json!(7), json!([1]), Value::Null]
+            .iter()
+            .enumerate()
+        {
+            let remote = format!("r{i}");
+            s.merge_remote("a", &remote, &mail("First"), &[]).unwrap();
+            let id = s.remote_id("a", &remote).unwrap().unwrap();
+            s.put_raw(&["record", "a", "Mail", &id], &s.pack(bad))
+                .unwrap();
+
+            s.merge_remote("a", &remote, &mail("Second"), &[]).unwrap();
+
+            let msg = s.record("a", "Mail", &id).unwrap();
+            assert_eq!(msg["subject"], "Second", "{bad}");
+            assert_eq!(msg["remote"], remote.as_str(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn backfilled_folder_and_folder_coverage_tolerate_non_object_values() {
+        let (_tmp, s) = store("outlook");
+        for bad in [json!("text"), json!(7), json!([1])] {
+            s.put_raw(&["backfill", "a"], &s.pack(&bad)).unwrap();
+            s.backfilled_folder("a", "inbox-id", None).unwrap();
+            assert_eq!(stored(&s, &["backfill", "a"]), bad);
+        }
+        s.put_raw(&["backfill", "a"], &s.pack(&json!({"done":[]})))
+            .unwrap();
+        s.backfilled_folder("a", "inbox-id", None).unwrap();
+        assert_eq!(
+            s.conversation_backfill("a").unwrap(),
+            Some(json!(["inbox-id"]))
+        );
+
+        let at = ["folder-coverage", "a", "inbox-id"];
+        s.folder_coverage("a", "inbox-id", &json!({"read":true}))
+            .unwrap();
+        for bad in [json!("text"), json!(7), json!([1])] {
+            s.folder_coverage("a", "inbox-id", &bad).unwrap();
+            assert_eq!(
+                stored(&s, &at)["read"],
+                true,
+                "{bad} says nothing about the folder"
+            );
+        }
+        s.folder_coverage("a", "inbox-id", &Value::Null).unwrap();
+        assert!(
+            s.db.get(key(&at)).unwrap().is_none(),
+            "null still forgets the folder"
+        );
+    }
+}
+
+#[cfg(test)]
 mod review_probe_tests {
     use super::*;
 

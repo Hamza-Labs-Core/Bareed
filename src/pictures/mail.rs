@@ -348,10 +348,20 @@ fn names(anchors: &[tree::Anchor]) -> HashMap<usize, String> {
     names
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Stops every layout of links on this thread, as a broken font does.
+    pub(crate) static LAYOUT_PANICS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// What every link of a message says, as the page shows it, for the check
 /// of each against where it leads. None: the page is not laid out, and
 /// the message is shown as rich text.
 pub(crate) fn anchors(html: &str) -> Option<Vec<tree::Anchor>> {
+    #[cfg(test)]
+    if LAYOUT_PANICS.get() {
+        panic!("no layout of {html}");
+    }
     Document::read(html).map(|doc| doc.anchors().to_vec())
 }
 

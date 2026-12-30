@@ -977,6 +977,21 @@ fn seventh_10_a_right_to_left_list_number_carries_its_direction() {
     assert_eq!(markers, ["\u{200f}1.", "\u{200f}2.", "1."]);
 }
 
+/// Without the check the second number starts over at the lowest one, and a
+/// build that checks its sums stops.
+#[test]
+fn ol_start_i64_max_does_not_overflow_in_tree_parse() {
+    let laid = lay(r#"<ol start="9223372036854775807"><li>One</li><li>Two</li></ol>"#);
+    let markers: Vec<&str> = laid
+        .page
+        .items
+        .iter()
+        .filter(|i| i.kind == Kind::Marker)
+        .map(|i| i.marker.as_str())
+        .collect();
+    assert_eq!(markers, ["9223372036854775807.", "9223372036854775807."]);
+}
+
 // Eighth review.
 
 #[test]

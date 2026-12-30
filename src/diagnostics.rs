@@ -381,8 +381,100 @@ pub(crate) fn close_profile_log() {
 }
 
 #[cfg(test)]
+pub(crate) fn set_job_provider(_provider: &str) {}
+#[cfg(test)]
+pub(crate) fn set_job_stage(_stage: &'static str) {}
+
+/// Runs `work` in a process of its own, where Bareed's panic hook does not
+/// change what the other tests print, and returns what `work` logged there.
+/// `None`: this is that process, and `work` is done.
+#[cfg(test)]
+pub(crate) fn logged_in_child(test: &str, work: impl FnOnce()) -> Option<String> {
+    const CHILD: &str = "BAREED_PANIC_LOG_CHILD";
+    if let Some(root) = std::env::var_os(CHILD) {
+        crate::install_diagnostics();
+        let sub = RedactedFileSubscriber::for_profile(Path::new(&root)).unwrap();
+        tracing::subscriber::with_default(sub, work);
+        return None;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let output = maktab_kit::update::command_without_console(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env(CHILD, tmp.path())
+        .output()
+        .unwrap();
+    let log = fs::read_to_string(tmp.path().join("logs").join("bareed.log")).unwrap_or_default();
+    assert!(
+        output.status.success(),
+        "{test} failed in its own process: {}{}{log}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Some(log)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sanitize_panic_file_preserves_nested_and_crate_paths_without_host_leakage_in_log() {
+        let sites = [
+            (r"C:\Users\alice\Bareed\src\pictures\mail\engine.rs", "src/pictures/mail/engine.rs"),
+            ("/home/alice/Bareed/src/store.rs", "src/store.rs"),
+            (r"src\pictures\mail\engine.rs", "src/pictures/mail/engine.rs"),
+            (
+                r"C:\Users\alice\.cargo\registry\src\index.crates.io-abc\parley-0.12.0\src\layout\line\greedy.rs",
+                "parley-0.12.0/src/layout/line/greedy.rs",
+            ),
+            // As the mail process sends it: already short.
+            ("parley-0.12.0/src/layout/line/greedy.rs", "parley-0.12.0/src/layout/line/greedy.rs"),
+            (
+                "/home/alice/.cargo/git/checkouts/maktab-kit-ab1b2c3d4e5f6071/9f8e7d6/crates/kit/src/update.rs",
+                "maktab-kit-ab1b2c3d4e5f6071/src/update.rs",
+            ),
+            ("/rustc/0123456789abcdef0123456789abcdef01234567/library/alloc/src/vec/mod.rs", "src/vec/mod.rs"),
+            (r"C:\Users\alice\notes.rs", "notes.rs"),
+            ("/Users/alice", "unknown"),
+            (r"D:\build\alice@contoso.com\gen\out.rs", "gen/out.rs"),
+            ("", "unknown"),
+        ];
+        let tmp = tempfile::tempdir().unwrap();
+        let sub = RedactedFileSubscriber::for_profile(tmp.path()).unwrap();
+        tracing::subscriber::with_default(sub, || {
+            for (raw, _) in sites {
+                // Only the site is let through: the same path elsewhere stays hidden.
+                tracing::error!(event = "job.panic", panic_site = %raw, file = raw, error = %raw, "Panicked");
+            }
+            tracing::error!(event = "job.panic", panic_site = %"x".repeat(500), "Panicked");
+        });
+        let log = fs::read_to_string(tmp.path().join("logs").join("bareed.log")).unwrap();
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(lines.len(), sites.len() + 1, "{log}");
+        for (line, (raw, site)) in lines.iter().zip(sites) {
+            assert!(
+                line.contains(&format!("panic_site=\"{site}\"")),
+                "{raw}: {line}"
+            );
+        }
+        assert!(
+            lines[sites.len()].contains(&format!("panic_site=\"{}\"", "x".repeat(120))),
+            "{log}"
+        );
+        assert!(lines[0].contains("error=\"[path]\""), "{log}");
+        for leaked in [
+            "alice",
+            "Users",
+            "C:",
+            "D:",
+            "contoso",
+            ".cargo",
+            "index.crates.io",
+            " file=",
+        ] {
+            assert!(!log.contains(leaked), "log leaked {leaked:?}: {log}");
+        }
+    }
 
     #[test]
     fn file_logger_records_sync_diagnostics_and_redacts_sensitive_fields() {

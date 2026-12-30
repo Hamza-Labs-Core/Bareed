@@ -2451,6 +2451,19 @@ pub fn paused_explanation(rule: &Value) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn mark_ran_tolerates_non_object_message() {
+        let rule = json!({"id":"r1","activeSince":5});
+        for bad in [json!("text"), json!(7), json!([1]), Value::Null] {
+            let mut msg = bad.clone();
+            mark_ran(&rule, &mut msg);
+            assert_eq!(msg, bad);
+        }
+        let mut msg = json!({"id":"m1"});
+        mark_ran(&rule, &mut msg);
+        assert!(already_ran(&rule, &msg));
+    }
+
     fn account_cfg(provider: &str) -> Value {
         json!({
             "id": "a",

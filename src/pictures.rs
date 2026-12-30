@@ -8429,6 +8429,57 @@ mod tests {
         assert!(link_mismatch_changed(&long, plain, sender));
     }
 
+    /// A sync judges the links of every message whose HTML changed. A layout
+    /// that fails must not end the sync, nor say what the message held.
+    #[test]
+    fn link_mismatch_changed_and_first_link_mismatch_survive_layout_panic_and_log_redacted_site() {
+        const TEST: &str = "pictures::tests::link_mismatch_changed_and_first_link_mismatch_survive_layout_panic_and_log_redacted_site";
+        let Some(log) = crate::diagnostics::logged_in_child(TEST, || {
+            let plain = "<p>Hello</p>";
+            let honest = r#"<p>Hi alice@contoso.com</p><a href="https://www.bank-example.test/">www.bank-example.test</a>"#;
+            let spoof = r#"<a href="https://x.evil-example.test/">www.bank-example.test</a>"#;
+            let sender = "news@acme.example";
+            assert!(!link_mismatch_changed(plain, honest, sender));
+            mail::LAYOUT_PANICS.set(true);
+            // Nobody knows what the page shows: the sender's logo is looked up again.
+            assert!(link_mismatch_changed(plain, honest, sender));
+            assert!(link_mismatch_changed(honest, plain, sender));
+            // The markup as written is still read.
+            assert!(first_link_mismatch(honest, None).is_none());
+            assert!(first_link_mismatch(spoof, None).is_some());
+            mail::LAYOUT_PANICS.set(false);
+            // What the layout recovered from is not told of a later failure.
+            let _ = crate::run_job("sync", || -> Result<()> {
+                std::panic::resume_unwind(Box::new("later"))
+            });
+        }) else {
+            return;
+        };
+        let told: Vec<&str> = log
+            .lines()
+            .filter(|l| l.contains("event=mail.layout_panic"))
+            .collect();
+        assert_eq!(told.len(), 4, "{log}");
+        for line in told {
+            assert!(
+                line.contains("WARN") && line.contains(r#"panic_site="src/pictures/mail.rs""#),
+                "{line}"
+            );
+            assert!(
+                line.contains(r#"kind="other""#) && !line.contains(r#"line="0""#),
+                "{line}"
+            );
+        }
+        let job = log
+            .lines()
+            .find(|l| l.contains("event=job.panic"))
+            .expect("the later failure is told");
+        assert!(job.contains(r#"panic_site="unknown""#), "{job}");
+        for leaked in ["contoso", "bank-example", "evil-example", "no layout of"] {
+            assert!(!log.contains(leaked), "log leaked {leaked:?}: {log}");
+        }
+    }
+
     #[test]
     fn psl_private_suffixes_idna_and_bounded_link_text() {
         // Private PSL suffix: bank.github.io != attacker.github.io, sub.bank.github.io == bank.github.io.

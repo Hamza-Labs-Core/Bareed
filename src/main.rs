@@ -6135,6 +6135,80 @@ fn startup_classes_are_specific_and_path_free() {
     );
 }
 
+/// What both places that run background jobs do with one that panics.
+#[cfg(test)]
+pub(crate) fn run_job<T>(_op: &str, work: impl FnOnce() -> Result<T>) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+        .unwrap_or_else(|_| Err(i18n::tr("Background task failed unexpectedly.").into()))
+}
+
+#[test]
+fn job_panic_logs_redacted_location_kind_stage_and_ignores_recovered_inner_panic() {
+    const TEST: &str =
+        "job_panic_logs_redacted_location_kind_stage_and_ignores_recovered_inner_panic";
+    const SECRET: &str = "https://graph.microsoft.com/v1.0/me?token=secret&user=alice@contoso.com";
+    let Some(log) = diagnostics::logged_in_child(TEST, || {
+        // This job recovers from a panic of its own: it did not fail.
+        let recovered = run_job("mail", || {
+            let _ = std::panic::catch_unwind(|| panic!("{SECRET}"));
+            Ok(7)
+        });
+        assert_eq!(recovered.unwrap(), 7);
+        let failed = run_job("sync", || {
+            diagnostics::set_job_provider("outlook");
+            diagnostics::set_job_stage("load_rules_cursors");
+            let mut cursors = json!({ "inbox": SECRET });
+            cursors["inbox"]["scan"] = json!({ "next": SECRET });
+            Ok(cursors)
+        });
+        assert_eq!(
+            failed.unwrap_err().to_string(),
+            i18n::tr("Background task failed unexpectedly.")
+        );
+        // The hook does not see this one. Nothing of the jobs before may be told as its own.
+        let _ = run_job("mail", || {
+            let _ = std::panic::catch_unwind(|| panic!("{SECRET}"));
+            Ok(())
+        });
+        let _ = run_job(SECRET, || -> Result<()> {
+            std::panic::resume_unwind(Box::new(SECRET))
+        });
+    }) else {
+        return;
+    };
+    let told: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("event=job.panic"))
+        .collect();
+    assert_eq!(told.len(), 2, "{log}");
+    for part in [
+        "ERROR",
+        "op=\"sync\"",
+        "provider=\"outlook\"",
+        "stage=\"load_rules_cursors\"",
+        "kind=\"json_index_mut\"",
+        "panic_site=\"serde_json-",
+        "/src/value/index.rs\"",
+        " line=\"",
+        " col=\"",
+    ] {
+        assert!(told[0].contains(part), "{part}: {}", told[0]);
+    }
+    assert!(!told[0].contains(" line=\"0\""), "{}", told[0]);
+    for part in [
+        "op=\"other\"",
+        "provider=\"unknown\"",
+        "stage=\"init\"",
+        "kind=\"other\"",
+        "panic_site=\"unknown\"",
+    ] {
+        assert!(told[1].contains(part), "{part}: {}", told[1]);
+    }
+    for leaked in ["graph.microsoft.com", "secret", "alice@contoso.com"] {
+        assert!(!log.contains(leaked), "log leaked {leaked:?}: {log}");
+    }
+}
+
 #[test]
 fn diagnostics_omit_sensitive_payloads() {
     const SECRET: &str = "subject body user@example.com https://example.com/?token=secret";

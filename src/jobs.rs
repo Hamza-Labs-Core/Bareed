@@ -728,6 +728,55 @@ fn handoff_stalled_provider_is_bounded_and_cancel_prevents_commit() {
 }
 
 #[test]
+fn provider_panic_ipc_frame_logs_provider_panic_and_returns_worker_lost() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let logs = tempfile::tempdir().unwrap();
+    let sub = crate::diagnostics::RedactedFileSubscriber::for_profile(logs.path()).unwrap();
+    let site = r"C:\Users\alice\.cargo\registry\src\index.crates.io-abc\ureq-3.1.0\src\run.rs";
+    tracing::subscriber::with_default(sub, || {
+        crate::diagnostics::set_job_provider("outlook");
+        crate::diagnostics::set_job_stage("transport_open");
+        for kind in ["index_oob", "alice@contoso.com"] {
+            let frame = json!({"providerPanic":true,"site":site,"line":41,"col":9,"kind":kind});
+            let mut io = Transport {
+                store: &store,
+                account: String::new(),
+                refresh: None,
+                input: Box::new(std::io::sink()),
+                lines: spawn_ipc_reader(Box::new(std::io::Cursor::new(
+                    format!("{frame}\n").into_bytes(),
+                ))),
+                read_timeout: Duration::from_secs(5),
+            };
+            // The sync starts the mail process again, or skips a message, on this error alone.
+            let error = io.read().unwrap_err();
+            assert!(error.is::<WorkerLost>(), "{error}");
+        }
+    });
+    let log = std::fs::read_to_string(logs.path().join("logs").join("bareed.log")).unwrap();
+    let told: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("event=provider.panic"))
+        .collect();
+    assert_eq!(told.len(), 2, "{log}");
+    for (line, kind) in told.iter().zip(["index_oob", "other"]) {
+        for part in [
+            "ERROR".to_owned(),
+            "provider=\"outlook\"".into(),
+            "stage=\"transport_open\"".into(),
+            "panic_site=\"ureq-3.1.0/src/run.rs\"".into(),
+            " line=\"41\"".into(),
+            " col=\"9\"".into(),
+            format!("kind=\"{kind}\""),
+        ] {
+            assert!(line.contains(&part), "{part}: {line}");
+        }
+    }
+    assert!(!log.contains("alice"), "{log}");
+}
+
+#[test]
 fn ipc_connect_timeout_keeps_660s_for_non_grant_and_90s_for_oauth_grant() {
     assert_eq!(
         ipc_read_timeout(

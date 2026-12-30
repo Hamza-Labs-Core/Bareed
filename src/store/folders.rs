@@ -1490,6 +1490,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_rule_that_is_not_a_set_of_fields_is_left_as_it_is() {
+        let map = [("Old".to_owned(), "New".to_owned())].into_iter().collect();
+        for bad in [
+            json!("Old"),
+            json!(7),
+            json!(["Old"]),
+            json!({"actions":["Old"],"conditions":[7]}),
+        ] {
+            let mut rule = bad.clone();
+            assert!(!remap_rule(&mut rule, &map));
+            assert_eq!(rule, bad);
+        }
+    }
+
+    #[test]
     fn a_rule_follows_its_folders_and_nothing_else() {
         let map: std::collections::HashMap<String, String> =
             [("Projects".to_owned(), "Work/Projects".to_owned())]
