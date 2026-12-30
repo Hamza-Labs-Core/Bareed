@@ -8458,6 +8458,28 @@ mod tests {
         assert!(link_mismatch_changed(&long, plain, sender));
     }
 
+    /// The parser marks its link as one the footer may lie over. Only trying the
+    /// page at several widths clears it, which needs the shaper.
+    const PULLED: &str = r##"<p><a href="https://www.bank-example.test/">www.bank-example.test</a></p><p>One</p><p>Two</p><p>Three</p><div style="margin-top:-10px;background:#eeeeee;height:30px">Footer</div>"##;
+
+    /// A sync judges links on its own thread, while the windows are on another.
+    /// Slint gives its fonts to the thread of the windows, and panics on any other.
+    #[test]
+    fn a_worker_tries_a_page_while_another_thread_has_the_windows() {
+        const TEST: &str =
+            "pictures::tests::a_worker_tries_a_page_while_another_thread_has_the_windows";
+        let _ = crate::diagnostics::logged_in_child(TEST, || {
+            i_slint_backend_testing::init_integration_test_with_mock_time();
+            std::thread::spawn(|| {
+                let links = mail::anchors(PULLED).expect("the page is laid out");
+                assert!(links[0].pulled && !links[0].overlapped);
+                assert!(mail::keeps_trial_shaper());
+            })
+            .join()
+            .expect("the worker lays the page out");
+        });
+    }
+
     /// The shaper of a thread is lent to each page that is tried. One that a
     /// panic left half way through a line fails on every line after it, so it
     /// must not be there for the next page.
@@ -8468,25 +8490,22 @@ mod tests {
         let Some(log) = crate::diagnostics::logged_in_child(TEST, || {
             let plain = "<p>Hello</p>";
             let sender = "news@acme.example";
-            // The parser marks the link as one the footer may lie over. Only trying the
-            // page at several widths clears it, which needs the shaper.
-            let pulled = r##"<p><a href="https://www.bank-example.test/">www.bank-example.test</a></p><p>One</p><p>Two</p><p>Three</p><div style="margin-top:-10px;background:#eeeeee;height:30px">Footer</div>"##;
-            let tried = || !mail::anchors(pulled).expect("the page is laid out")[0].overlapped;
+            let tried = || !mail::anchors(PULLED).expect("the page is laid out")[0].overlapped;
             assert!(tried());
             assert!(mail::keeps_trial_shaper());
 
             mail::UNCOVER_PANICS.set(true);
-            assert!(link_mismatch_changed(plain, pulled, sender));
+            assert!(link_mismatch_changed(plain, PULLED, sender));
             assert!(
                 !mail::keeps_trial_shaper(),
                 "the shaper in use at the panic is kept"
             );
-            assert!(first_link_mismatch(pulled, None).is_none());
+            assert!(first_link_mismatch(PULLED, None).is_none());
             mail::UNCOVER_PANICS.set(false);
 
             assert!(tried());
             assert!(mail::keeps_trial_shaper());
-            assert!(!link_mismatch_changed(plain, pulled, sender));
+            assert!(!link_mismatch_changed(plain, PULLED, sender));
         }) else {
             return;
         };
