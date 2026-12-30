@@ -657,6 +657,15 @@ pub fn build_as(identity: &Identity, from: &str, draft: &Value) -> Result<Vec<u8
     build_for_protection(identity, from, draft, false)
 }
 
+/// The message Microsoft submits as it is: the only form that can name the
+/// message it answers when that one is in another mailbox.
+pub(super) fn build_for_graph(identity: &Identity, from: &str, draft: &Value) -> Result<Vec<u8>> {
+    if super::protection::requested(draft) {
+        return Err(crate::i18n::tr("Protected mail requires a verified MIME envelope.").into());
+    }
+    build_for_protection(identity, from, draft, true)
+}
+
 /// Only Graph needs Bcc on its submission copy. SMTP has a separate envelope.
 pub(super) fn build_for_protection(identity: &Identity, from: &str, draft: &Value, graph: bool) -> Result<Vec<u8>> {
     let field = |k: &str| draft[k].as_str().unwrap_or("").to_owned();

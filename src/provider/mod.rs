@@ -474,7 +474,7 @@ pub fn provider_error(e: &(dyn std::error::Error + 'static)) -> Value {
         "uncertain":e.downcast_ref::<Uncertain>().is_some(),
         "transient":transient(e),
         "unreachable":unreachable(e),
-        "status":graph::status_of(e),
+        "status":graph::status_of(e).or_else(|| e.downcast_ref::<address_book::Refused>().map(|r| r.0)),
         "permanent":e.is::<smtp::Permanent>() || certificate,
         "certificate":certificate,
         "needsConsent":oauth::is_consent_required(e)
@@ -1110,7 +1110,17 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                     if data["body"]["receiptOriginal"].is_string() {
                         data["body"]["receiptSender"] = config["email"].clone();
                     }
-                    let reply_to = delivery::identity(&config, &data["body"]).reply_to;
+                    let identity = delivery::identity(&config, &data["body"]);
+                    if data["body"].is_object() {
+                        let chosen = val(&data, "/body/deliveryFrom");
+                        let from = match &delegated {
+                            Some(d) => d.owner.clone(),
+                            None if chosen.is_empty() => val(&config, "/email"),
+                            None => chosen,
+                        };
+                        data["body"]["mimeSender"] = json!({"address":from,"name":identity.name,"replyTo":identity.reply_to});
+                    }
+                    let reply_to = identity.reply_to;
                     if !reply_to.is_empty() && data["body"].is_object() {
                         data["body"]["senderReplyTo"] = json!(reply_to);
                     }

@@ -1442,10 +1442,38 @@ impl Graph {
             draft["attachments"].as_array().map(Vec::as_slice).unwrap_or(&[])
         };
         let ids = crate::pictures::references(&mime::outgoing(draft["html"].as_str().unwrap_or("")));
-        if Self::inline_size(draft, files)? >= INLINE_LIMIT {
+        let size = Self::inline_size(draft, files)?;
+        if Self::names_its_parent(draft)? {
+            let encoded = if size <= GRAPH_MESSAGE_LIMIT { Self::whole_mime(draft)? } else { String::new() };
+            if check_protected_size(&encoded).is_ok() {
+                return self.send_mime(&encoded, step);
+            }
+            tracing::warn!(event = "graph.reply_unthreaded", size, "A reply is too large to name the message it answers");
+            return self.send_large(draft, files, |_| Ok(()), step).map(drop);
+        }
+        if size >= INLINE_LIMIT {
             return self.send_large(draft, files, |_| Ok(()), step).map(drop);
         }
         self.send_inline(draft, &ids, step)
+    }
+    /// Whether this answers a message Microsoft can't answer from here, as it
+    /// is in another mailbox. Graph's JSON takes no `In-Reply-To`; without
+    /// one, the answer would start a conversation of its own.
+    fn names_its_parent(draft: &Value) -> Result<bool> {
+        Ok(Self::reply_method(draft)?.is_none()
+            && !val(draft, "/inReplyTo").trim().is_empty()
+            && draft["mimeSender"].is_object()
+            && !draft["sendAt"].is_number()
+            // What only the JSON form carries, or has its own form.
+            && ["voting", "voteResponse", "receiptOriginal", "internetMessageHeaders"].iter().all(|f| draft[*f].is_null())
+            && val(draft, "/bareedAuto").trim().is_empty())
+    }
+    fn whole_mime(draft: &Value) -> Result<String> {
+        use base64::Engine;
+        let sender = &draft["mimeSender"];
+        let identity = mime::Identity { name: val(sender, "/name"), reply_to: val(sender, "/replyTo") };
+        let bytes = mime::build_for_graph(&identity, &val(sender, "/address"), draft)?;
+        Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
     }
     /// The size of the one-request form of a message, as sent: counted
     /// without copying the files.
@@ -1866,6 +1894,9 @@ impl Graph {
 
     pub(super) fn send_protected(&self, encoded: &str, step: &mut dyn FnMut(Step) -> Result<()>) -> Result<()> {
         check_protected_size(encoded)?;
+        self.send_mime(encoded, step)
+    }
+    fn send_mime(&self, encoded: &str, step: &mut dyn FnMut(Step) -> Result<()>) -> Result<()> {
         let request = self.agent.post(self.url(&self.route("/me/sendMail", None)?.0)?)
             .header("Authorization", &format!("Bearer {}", self.token))
             .content_type("text/plain");
@@ -1913,7 +1944,7 @@ impl Graph {
         let (start, end) = (val(data, "/start"), val(data, "/end"));
         let (path, query): (String, Vec<(&str, &str)>) = match kind.as_str() {
             "calendar" => return self.list_calendars(io, &start, &end),
-            "people" => (self.item_path("people")?, vec![("$select", "id,displayName,companyName,emailAddresses,businessPhones,homePhones,mobilePhone,homeAddress,businessAddress,otherAddress,jobTitle,department,birthday,personalNotes,businessHomePage,categories")]),
+            "people" => (self.item_path("people")?, vec![("$select", offline::CONTACT_FIELDS)]),
             "tasks" => {
                 // Project flags from mail, including non-Microsoft mailboxes.
                 self.pages("/me/todo/lists", &[], |list| {
@@ -2110,7 +2141,7 @@ impl Graph {
             path = format!("{path}/{}", quote(&id));
         }
         if data["probe"] == true {
-            return self.find_created(&kind, &path, data);
+            return self.find_created(&kind, &path, &list, &name, data);
         }
         if data["current"] == true {
             return self.current_item(&kind, &path, &list, &name);
@@ -2179,6 +2210,9 @@ impl Graph {
             return Ok(body);
         }
         let mut result = result;
+        if let Some(fields) = result.as_object_mut().filter(|_| kind == "tasks") {
+            fields.remove("extensions");
+        }
         if kind == "tasks" && !list.is_empty() {
             result["listId"] = json!(list);
             result["listName"] = json!(name);

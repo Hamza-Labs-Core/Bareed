@@ -12559,7 +12559,7 @@ impl Workspace {
             self.draft_base["afterReply"] = step.clone();
         }
         let account = if sender.is_object() {
-            self.draft_base[crate::compose_pane::delegated::FIELD] = sender;
+            crate::compose_pane::delegated::stamp(&mut self.draft_base, sender);
             self.current().clone()
         } else {
             self.compose_sender(action).clone()

@@ -2611,78 +2611,18 @@ fn drain_tracking(
     }
     Ok(())
 }
-/// Drains queued calendar category updates to Microsoft Graph, serialized per
-/// event and PATCHing only the `categories` field computed from latest state.
+/// Sends what waits for a mailbox's calendars, contacts and tasks. Changes that
+/// can't go now wait on without a word; a category change that was refused is
+/// told, as its rename was.
 pub(crate) fn drain_calendar_queue(s: &Store, account: &str, config: &Value) -> Result<()> {
-    if config["provider"] != "outlook" {
-        return Ok(());
-    }
-    // First: a category change alters the version these started from.
-    if organizer_queue::drain(s, account, &crate::store::organizer_queue::OrganizerKind::ALL).is_err() {
-        tracing::debug!(event = "organizer.queue_waits", "Queued changes wait for a connection");
-    }
-    let mut after: Option<Vec<u8>> = None;
-    let mut failed = HashSet::new();
-    let mut first_error = None;
-    loop {
-        let batch = s.pending_calendar_after(account, after.as_deref())?;
-        if batch.is_empty() {
-            break;
-        }
-        for (key, job) in batch {
-            let eid = required(&job, "/event")?;
-            after = Some(key.clone());
-            if failed.contains(&eid) {
-                continue;
-            }
-            let _ev_lock = s.lock_event(account, &eid);
-            if !s.calendar_pending(&key)? {
-                continue;
-            }
-            let Ok(ev) = s.record(account, "calendar", &eid) else {
-                s.ack_calendar(account, &eid, &key)?;
-                continue;
-            };
-            let cats = crate::categories::names_of(&ev);
-            let mut request = json!({
-                "op":"organizer",
-                "kind":"calendar",
-                "id":eid,
-                "remove":false,
-                "body":{"categories":cats}
-            });
-            let cal = val(&ev, "/calendarId");
-            let cal = if cal.is_empty() { val(&job, "/calendar") } else { cal };
-            if !cal.is_empty() {
-                request["calendar"] = json!(cal);
-            }
-            let response = Transport::open(s, config, request).and_then(|mut t| t.read());
-            match response.and_then(|v| {
-                if matches!(v["status"].as_u64(), Some(403 | 404)) {
-                    return Ok(Value::Null);
-                }
-                checked(v)
-            }) {
-                Ok(patched) => {
-                    if patched["categories"].is_array() {
-                        let reconciled = crate::categories::names_of(&patched);
-                        if reconciled != cats {
-                            let _ = s.update_event_categories(account, &eid, &reconciled);
-                        }
-                    }
-                    s.ack_calendar(account, &eid, &key)?;
-                }
-                Err(e) => {
-                    failed.insert(eid);
-                    first_error.get_or_insert_with(|| e.to_string());
-                }
-            }
+    match organizer_queue::drain(s, account, &crate::store::organizer_queue::OrganizerKind::ALL) {
+        Ok(None) => Ok(()),
+        Ok(Some(refused)) => Err(refused.into()),
+        Err(_) => {
+            tracing::debug!(event = "organizer.queue_waits", provider = %val(config, "/provider"), "Queued changes wait for a connection");
+            Ok(())
         }
     }
-    if let Some(e) = first_error {
-        return Err(e.into());
-    }
-    Ok(())
 }
 /// Resumes a persisted `CategoryRenameMigration` from its last completed step.
 /// Caller must hold `s.begin_category_change(account)`.
@@ -3798,6 +3738,8 @@ fn refresh_organizer_range(s: &Store, account: &str, kind: &str, range: Option<&
     let config = s.config(account)?;
     if kind == "calendar" && config["provider"] != "outlook" {
         if let Some(settings) = s.dav_settings(account)? {
+            // What waits goes first, so the list has it.
+            let _ = organizer_queue::drain(s, account, &[crate::store::organizer_queue::OrganizerKind::Calendar]);
             return caldav::refresh(s, account, &settings);
         }
         return Ok(());
@@ -3809,7 +3751,7 @@ fn refresh_organizer_range(s: &Store, account: &str, kind: &str, range: Option<&
     let cal_queue_result = if kind == "calendar" {
         drain_calendar_queue(s, account, &config)
     } else {
-        if let Some(queued) = crate::store::organizer_queue::OrganizerKind::parse(kind).filter(|_| !dav) {
+        if let Some(queued) = crate::store::organizer_queue::OrganizerKind::parse(kind) {
             let _ = organizer_queue::drain(s, account, &[queued]);
         }
         Ok(())
@@ -7061,15 +7003,14 @@ pub(crate) fn run_with_clock(
             }
             let caldav_event = kind == "calendar" && !outlook && calendar.starts_with("dav:");
             if caldav_event {
-                let settings = s.dav_settings(account)?.ok_or(crate::i18n::tr("Connect CalDAV first."))?;
-                let list = s.calendars(account)?;
-                let source = list.iter().find(|c| c["id"] == calendar && c["canEdit"] == true)
+                s.dav_settings(account)?.ok_or(crate::i18n::tr("Connect CalDAV first."))?;
+                s.calendars(account)?.iter().find(|c| c["id"] == calendar && c["canEdit"] == true)
                     .ok_or(crate::i18n::tr("This calendar cannot be changed."))?;
-                caldav::write(&settings, source, &previous_event, &mut v, op == "remove-item")?;
             }
             let contact_id = if op == "item" { val(&v, "/id") } else { id.clone() };
             let carddav_contact = kind == "people" && provider.as_ref().is_some_and(crate::contacts::dav)
-                && (contact_id.is_empty() || contact_id.starts_with("dav:"));
+                && (contact_id.is_empty() || contact_id.starts_with("dav:")
+                    || s.organizer_pending(account, "people", &contact_id)?);
             if kind == "people" && contact_id.starts_with("dav:") && !carddav_contact {
                 return Err(crate::i18n::tr("Configure a CardDAV address book or use a Microsoft account.").into());
             }
@@ -7100,12 +7041,19 @@ pub(crate) fn run_with_clock(
             }
             // Kept to be sent later, instead of an answer from the server.
             let mut deferred = None;
-            if let Some(c) = provider.as_ref().filter(|_| outlook || carddav_contact) {
+            if let Some(c) = provider.as_ref().filter(|_| outlook || carddav_contact || caldav_event) {
                 let target = if op == "item" { val(&v, "/id") } else { id.clone() };
-                let queued = outlook && s.organizer_pending(account, &kind, &target)?;
+                let queued = s.organizer_pending(account, &kind, &target)?
+                    || merging && s.organizer_pending(account, &kind, &val(b, "/mergeSource/id"))?;
                 let mut request = json!({"op":"organizer","kind":kind,"id":if op=="item"{val(&v,"/id")}else{id.clone()},"remove":op=="remove-item","body":v});
                 if outlook && kind == "people" && op == "item" {
                     crate::contacts::fold_for_microsoft(&mut request["body"]);
+                }
+                if caldav_event {
+                    request["provider"] = json!("caldav");
+                    request["body"] = caldav::edited(&v);
+                } else if carddav_contact {
+                    request["provider"] = json!("carddav");
                 }
                 if !calendar.is_empty() {
                     request["calendar"] = json!(calendar);
@@ -7162,17 +7110,19 @@ pub(crate) fn run_with_clock(
                     }
                 }
                 let previous = if target.is_empty() { Value::Null } else { s.record_if_present(account, &kind, &target)?.unwrap_or_default() };
-                let deferrable = outlook && organizer_queue::deferrable(b, &previous);
+                // CalDAV takes no invitations from here: told now, not once it is sent.
+                let invites = caldav_event && v["attendees"].as_array().is_some_and(|a| !a.is_empty());
+                let deferrable = !invites && organizer_queue::deferrable(b, &previous);
                 if queued && !deferrable {
                     return Err(crate::i18n::tr("This item still waits to sync. Try again when it has synced.").into());
                 }
-                if deferrable && val(&request, "/id").is_empty() {
+                if (deferrable || caldav_event) && val(&request, "/id").is_empty() {
                     request["operation"] = json!(uuid::Uuid::new_v4().to_string());
                 }
                 // A change to an item that waits joins it, in order.
                 let sent = !queued && !crate::connectivity::POLICY.paused();
                 let answer = if queued { None } else {
-                    match call(s, c, request.clone()) {
+                    match organizer_queue::ask_now(s, account, c, request.clone()) {
                         Ok(answer) => Some(answer),
                         Err(e) if deferrable && organizer_queue::may_wait(e.as_ref()) => None,
                         Err(e) => return Err(e),
@@ -7181,11 +7131,19 @@ pub(crate) fn run_with_clock(
                 let mut result = match answer {
                     Some(answer) => answer,
                     None => {
+                        if merging {
+                            // The duplicate goes only once the server is seen to have all of this.
+                            request["verify"] = json!(true);
+                            request["mergeExpected"] = request["body"].clone();
+                        }
                         deferred = Some(organizer_queue::waiting(account, &kind, &request, &previous, sent)?);
                         // Shown as it will be once sent.
                         let mut shown = if previous.is_object() { previous } else { json!({}) };
                         if let (Some(shown), Some(changes)) = (shown.as_object_mut(), v.as_object()) {
                             shown.extend(changes.clone());
+                            // The card doesn't have the change yet, and would bring back what it took away.
+                            shown.remove("davCard");
+                            shown.remove("davEtag");
                         }
                         shown
                     }
@@ -7267,6 +7225,19 @@ pub(crate) fn run_with_clock(
                             }
                         }
                     }
+                }
+                if let Some(change) = deferred.take_if(|_| merging) {
+                    let source = &b["mergeSource"];
+                    let mut delete = json!({"id":required(source, "/id")?,"remove":true,"merged":true});
+                    for field in ["davCard", "davEtag"] {
+                        if !source[field].is_null() {
+                            delete[field] = source[field].clone();
+                        }
+                    }
+                    delete["provider"] = json!(change.provider);
+                    let delete = organizer_queue::waiting(account, &kind, &delete, source, false)?;
+                    s.queue_contact_merge(change, v, delete, source)?;
+                    return Ok(json!({"ok":true,"queued":true,"note":crate::i18n::tr("Saved on this computer. It will sync when you're back online.")}));
                 }
                 if merging {
                     // Never remove a source if the provider dropped any email.

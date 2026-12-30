@@ -74,10 +74,16 @@ impl Store {
             {
                 return Err(terminal_err(crate::i18n::tr(STALE_DRAFT)));
             }
+            // Another account can't send for that mailbox, and without it the
+            // draft would go out in the user's own name.
+            if draft.get("delegatedSender").is_some() || draft.get("senderKind").is_some_and(|kind| kind != "personal") {
+                tracing::warn!(event = "delegated.move_refused", "Kept a delegated draft in its account");
+                return Err(terminal_err(crate::i18n::tr("Choose your own address in From before you move this draft to another account.")));
+            }
             let next = revision.saturating_add(1);
             draft["revision"] = json!(next);
             if let Some(fields) = draft.as_object_mut() {
-                for name in ["deliveryFrom", "delegatedSender", "voting", "voteResponse", "mentionRecipients", "messageReplyTo"] {
+                for name in ["deliveryFrom", "senderKind", "voting", "voteResponse", "mentionRecipients", "messageReplyTo"] {
                     fields.remove(name);
                 }
             }

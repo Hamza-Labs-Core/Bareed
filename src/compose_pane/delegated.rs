@@ -7,6 +7,8 @@ use crate::{store::val, ComposeIdentity};
 
 /// The draft's field for it, read by `provider::delivery::delegated`.
 pub(crate) const FIELD: &str = "delegatedSender";
+/// Says that a draft has such a sender, should the sender itself get lost.
+pub(crate) const KIND: &str = "senderKind";
 
 /// A draft's sender: this mailbox, by Send As until the user chooses otherwise.
 pub(crate) fn from_mailbox(mailbox: &SharedMailbox) -> Value {
@@ -15,6 +17,11 @@ pub(crate) fn from_mailbox(mailbox: &SharedMailbox) -> Value {
 /// The same for a mailbox that isn't in the folder pane.
 pub(crate) fn from_address(address: &str) -> Value {
     json!({"owner":address,"name":"","mode":"as"})
+}
+/// Makes `sender` the one a draft is from.
+pub(crate) fn stamp(draft: &mut Value, sender: Value) {
+    draft[KIND] = json!("delegated");
+    draft[FIELD] = sender;
 }
 fn id_of(sender: &Value) -> String {
     sender["mount"].as_str().map_or_else(
@@ -25,7 +32,11 @@ fn id_of(sender: &Value) -> String {
 
 impl DraftSession {
     pub(super) fn delegated(&self) -> bool {
-        !self.draft_base[FIELD].is_null()
+        self.draft_base.get(FIELD).is_some()
+            || self
+                .draft_base
+                .get(KIND)
+                .is_some_and(|kind| kind != "personal")
     }
     /// Every sender but the user's own, the draft's included when it is not
     /// among the open mailboxes.
@@ -75,11 +86,12 @@ impl DraftSession {
         if let Some(fields) = self.draft_base.as_object_mut() {
             if next.is_null() {
                 fields.remove(FIELD);
+                fields.remove(KIND);
             } else {
                 // An alias or a Reply-To of the user's own has no place on it.
                 fields.remove("deliveryFrom");
                 fields.remove("messageReplyTo");
-                fields.insert(FIELD.into(), next);
+                stamp(&mut self.draft_base, next);
             }
         }
         // What was approved was approved for the other sender.
@@ -105,7 +117,10 @@ impl DraftSession {
                 i18n::tr("Turn off message protection to send for a shared mailbox.").into(),
             );
         }
-        let readable = crate::provider::delivery::delegated(&self.draft_base).is_ok();
+        let readable = matches!(
+            crate::provider::delivery::delegated(&self.draft_base),
+            Ok(Some(_))
+        );
         let open = match self.draft_base[FIELD]["mount"].as_str() {
             Some(mount) => self
                 .accounts
@@ -121,11 +136,15 @@ impl DraftSession {
     /// The senders to choose from, the one chosen, and what recipients see.
     pub(super) fn identities(&self) -> (Vec<ComposeIdentity>, i32, String) {
         let delegates = self.delegates();
-        if delegates.is_empty() {
+        let chosen = &self.draft_base[FIELD];
+        // A sender that can't be read is shown as none, so any can be picked.
+        let lost = self.delegated() && !chosen.is_object();
+        if delegates.is_empty() && !(lost && self.provider == "outlook") {
             return (vec![], -1, String::new());
         }
-        let chosen = &self.draft_base[FIELD];
-        let index = if chosen.is_object() {
+        let index = if lost {
+            None
+        } else if chosen.is_object() {
             delegates.iter().position(|d| id_of(d) == id_of(chosen))
         } else {
             Some(delegates.len())

@@ -51,6 +51,7 @@ export component ComposeIdentityBar inherits VerticalLayout {
     pure function named(one: ComposeIdentity) -> string {
         return one.name == "" || one.name == one.address ? one.address : one.name + " <" + one.address + ">";
     }
+    property <string> chosen-name: root.index < 0 ? @tr("Choose a From address") : root.named(root.shown);
     pure function role(one: ComposeIdentity) -> string { return one.id == "" ? @tr("You") : @tr("Shared"); }
     spacing: 6px;
 
@@ -67,8 +68,8 @@ export component ComposeIdentityBar inherits VerticalLayout {
             border-color: self.lit ? Colors.highlighted-text : root.delegated || chip-keys.has-focus ? Colors.accent : Colors.edge;
             opacity: root.enabled ? 1 : 0.55;
             accessible-role: combobox; accessible-label: @tr("From");
-            accessible-value: root.named(root.shown);
-            accessible-description: root.delegated ? (root.on-behalf ? @tr("Send on Behalf") : @tr("Send As")) : root.role(root.shown);
+            accessible-value: root.chosen-name;
+            accessible-description: root.index < 0 ? "" : root.delegated ? (root.on-behalf ? @tr("Send on Behalf") : @tr("Send As")) : root.role(root.shown);
             accessible-enabled: root.enabled; accessible-expandable: true; accessible-expanded: list.is-open;
             accessible-action-default => { root.open(); }
             accessible-action-expand => { root.open(); }
@@ -86,7 +87,7 @@ export component ComposeIdentityBar inherits VerticalLayout {
             from-name := Words {
                 x: Dir.rtl ? 32px + mode-pill.width : 10px;
                 width: max(0px, parent.width - 42px - mode-pill.width); height: 100%;
-                text: root.named(root.shown); font-size: 13px; color: from-chip.ink; accessible-role: none;
+                text: root.chosen-name; font-size: 13px; color: from-chip.ink; accessible-role: none;
             }
             mode-pill := Rectangle {
                 visible: root.delegated;
@@ -108,20 +109,21 @@ export component ComposeIdentityBar inherits VerticalLayout {
             list := PopupWindow {
                 x: 0px; y: from-chip.height + 4px;
                 width: max(280px, from-chip.width);
-                height: min(6, root.identities.length) * 52px + 38px;
+                height: root.list-height + 38px;
                 close-policy: close-on-click-outside;
                 forward-focus: list-keys;
                 list-keys := FocusScope {
                     accessible-role: list-item;
                     accessible-label: root.named(root.identities[root.mark]) + ", " + root.role(root.identities[root.mark]);
                     accessible-item-selectable: true; accessible-item-selected: root.mark == root.index;
+                    accessible-item-index: root.mark; accessible-item-count: root.identities.length;
                     key-pressed(e) => {
                         if (e.text == Key.Escape) { root.shut(); return accept; }
                         if (e.text == Key.Tab || e.text == Key.Backtab) { root.shut(); return accept; }
-                        if (e.text == Key.UpArrow) { root.mark = max(0, root.mark - 1); return accept; }
-                        if (e.text == Key.DownArrow) { root.mark = min(root.identities.length - 1, root.mark + 1); return accept; }
-                        if (e.text == Key.Home) { root.mark = 0; return accept; }
-                        if (e.text == Key.End) { root.mark = root.identities.length - 1; return accept; }
+                        if (e.text == Key.UpArrow) { root.go(root.mark - 1); return accept; }
+                        if (e.text == Key.DownArrow) { root.go(root.mark + 1); return accept; }
+                        if (e.text == Key.Home) { root.go(0); return accept; }
+                        if (e.text == Key.End) { root.go(root.identities.length - 1); return accept; }
                         if (e.text == Key.Return || e.text == " ") { if (!e.repeat) { root.take(root.mark); } return accept; }
                         return accept;
                     }
@@ -134,7 +136,8 @@ export component ComposeIdentityBar inherits VerticalLayout {
                         text: @tr("Send from"); font-size: 11px; font-weight: 600; color: Colors.muted;
                     }
                     ScrollView {
-                        x: 4px; y: 30px; width: parent.width - 8px; height: parent.height - 34px; content-width: self.width;
+                        x: 4px; y: 30px; width: parent.width - 8px; height: root.list-height; content-width: self.width;
+                        content-y <=> root.list-y;
                         VerticalLayout {
                             alignment: start;
                             for one[i] in root.identities: identity-row := Rectangle {
@@ -207,9 +210,17 @@ export component ComposeIdentityBar inherits VerticalLayout {
 
     // The row of the list the keys are on.
     property <int> mark;
+    // Six rows show at once; the rest scroll.
+    property <length> list-height: min(6, root.identities.length) * 52px;
+    property <length> list-y;
+    /// Moves the keys to a row and scrolls it into view.
+    function go(to: int) {
+        root.mark = clamp(to, 0, max(0, root.identities.length - 1));
+        root.list-y = clamp(root.list-y, -root.mark * 52px, root.list-height - (root.mark + 1) * 52px);
+    }
     function open() {
         if (!root.enabled) { return; }
-        root.mark = max(0, root.index);
+        root.go(root.index);
         list.show();
     }
     function shut() { list.close(); chip-keys.focus(); }

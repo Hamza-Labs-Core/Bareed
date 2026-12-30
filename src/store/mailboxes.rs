@@ -272,16 +272,178 @@ impl Store {
             .map(|f| val(f, "/id"))
             .collect();
         self.change_shared(account, mount, vec![], false)?;
-        for folder in &folders {
-            self.clear_seen(account, folder)?;
-            self.prune_snapshot(account, folder, folder)?;
-            self.db.delete(key(&["cursor", account, folder]))?;
-        }
+        let removed = self.purge_mounted_mailbox_data(account, mount, &folders)?;
         tracing::info!(
             event = "mailbox.unmounted",
             folders = folders.len(),
+            messages = removed,
             "Closed a shared mailbox"
         );
         Ok(())
     }
+    /// Removes everything stored for a closed mailbox: its mail, changed or
+    /// snoozed mail included, the changes waiting for it and what syncing its
+    /// folders left. Returns how many messages went.
+    ///
+    /// Safe to run again after it stopped half way.
+    pub(super) fn purge_mounted_mailbox_data(
+        &self,
+        account: &str,
+        mount: &str,
+        folders: &[String],
+    ) -> Result<usize> {
+        let ours = |id: &str| owner(id) == Some(mount) || folders.iter().any(|f| f == id);
+        // Snoozed mail is listed in no folder of the mailbox, and mail moved
+        // on this computer may not have its server ID yet.
+        let mut ids = BTreeSet::new();
+        for row in self.rows(key(&["remote", account])) {
+            let (k, id) = row?;
+            if key_part(&k, 2).is_some_and(ours) {
+                ids.insert(String::from_utf8(id.to_vec())?);
+            }
+        }
+        for folder in folders {
+            for row in self.rows(key(&["list", account, folder])) {
+                if let Some(id) = key_part(&row?.1, 2) {
+                    ids.insert(id.to_owned());
+                }
+            }
+        }
+        let mut removed = BTreeSet::new();
+        for id in ids {
+            if self.retrying(|| self.purge_message(account, &id, &ours))? {
+                removed.insert(id);
+            }
+        }
+        let gone = |s: &str| ours(s) || removed.contains(s);
+        for family in ["pending", "pending-action"] {
+            for row in self.rows(key(&[family, account])) {
+                let (k, raw) = row?;
+                let entry = self.unpack(&raw)?;
+                if !names(&entry, &gone) {
+                    continue;
+                }
+                self.retrying(|| {
+                    let tx = self.synced_tx();
+                    if family == "pending" {
+                        self.drop_queued(&tx, account, &val(&entry, "/message"), &k)?;
+                    } else {
+                        tx.delete(&k)?;
+                    }
+                    self.commit(tx)
+                })?;
+            }
+        }
+        for row in self.rows(key(&["folder-job", account])) {
+            let Ok(job) = self.folder_decode::<FolderJob>(&row?.1) else {
+                continue;
+            };
+            if [&job.folder, &job.source, &job.destination]
+                .into_iter()
+                .any(|id| ours(id))
+            {
+                self.clean_folder(&job)?;
+            }
+        }
+        for family in [
+            "cursor",
+            "sync-scan",
+            "sync-seen",
+            "folder-coverage",
+            "tabstat",
+        ] {
+            self.purge_keys(key(&[family, account]), 2, &ours)?;
+        }
+        self.purge_keys(key(&["picture-sync", account, "missing"]), 3, &ours)?;
+        self.retrying(|| {
+            let tx = self.tx();
+            for family in ["favorite-folders", "folder-sort"] {
+                let k = key(&[family, account]);
+                let Some(raw) = tx.get_for_update(&k, true)? else {
+                    continue;
+                };
+                let mut list = self.unpack(&raw)?;
+                if keep_other(&mut list, &ours) {
+                    tx.put(k, self.pack(&list))?;
+                }
+            }
+            let k = key(&["folder-layout", account]);
+            if let Some(raw) = tx.get_for_update(&k, true)? {
+                let mut layout: FolderLayout = self.folder_decode(&raw)?;
+                layout.favorites.retain(|id| !ours(id));
+                for order in [&mut layout.folder_order, &mut layout.favorite_order]
+                    .into_iter()
+                    .flatten()
+                {
+                    order.retain(|id| !ours(id));
+                }
+                tx.put(k, self.pack(&json!(layout)))?;
+            }
+            let k = key(&["backfill", account]);
+            if let Some(raw) = tx.get_for_update(&k, true)? {
+                let mut plan = self.unpack(&raw)?;
+                if keep_other(&mut plan["done"], &ours) {
+                    tx.put(k, self.pack(&plan))?;
+                }
+            }
+            self.commit(tx)
+        })?;
+        Ok(removed.len())
+    }
+    /// Forgets message `id` if it is the closed mailbox's, whatever waits for
+    /// it.
+    fn purge_message(&self, account: &str, id: &str, ours: &impl Fn(&str) -> bool) -> Result<bool> {
+        let tx = self.synced_tx();
+        let Some(raw) = tx.get_for_update(Self::record_key(account, "Mail", id), true)? else {
+            return Ok(false);
+        };
+        let msg = self.unpack(&raw)?;
+        let remote = val(&msg, "/remote");
+        // Mail with a server ID is the mailbox that ID names, wherever it is
+        // listed.
+        if !ours(&remote) && !(remote.is_empty() && ours(&val(&msg, "/folder"))) {
+            return Ok(false);
+        }
+        self.forget(&tx, account, id, &msg)?;
+        self.commit(tx)?;
+        Ok(true)
+    }
+    /// Deletes the keys under `prefix` whose part `at` is the closed mailbox's.
+    fn purge_keys(&self, prefix: Vec<u8>, at: usize, ours: &impl Fn(&str) -> bool) -> Result<()> {
+        for row in self.rows(prefix) {
+            let (k, _) = row?;
+            if key_part(&k, at).is_some_and(ours) {
+                self.db.delete(k)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Part `at` of a stored key, as text.
+fn key_part(k: &[u8], at: usize) -> Option<&str> {
+    std::str::from_utf8(split_key(k).get(at).copied()?).ok()
+}
+/// Whether any text in `v` is one of `gone`.
+fn names(v: &Value, gone: &impl Fn(&str) -> bool) -> bool {
+    match v {
+        Value::String(s) => gone(s),
+        Value::Array(rows) => rows.iter().any(|v| names(v, gone)),
+        Value::Object(fields) => fields.values().any(|v| names(v, gone)),
+        _ => false,
+    }
+}
+/// Takes the closed mailbox's folders out of `list`, whose entries are IDs or
+/// objects with one as `folder`. Returns whether there were any.
+fn keep_other(list: &mut Value, ours: &impl Fn(&str) -> bool) -> bool {
+    let Some(rows) = list.as_array_mut() else {
+        return false;
+    };
+    let before = rows.len();
+    rows.retain(|v| {
+        !v.as_str()
+            .or_else(|| v["folder"].as_str())
+            .is_some_and(ours)
+    });
+    rows.len() != before
 }

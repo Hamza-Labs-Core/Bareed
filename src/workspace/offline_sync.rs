@@ -200,6 +200,7 @@ fn card(m: &OrganizerMutation) -> SyncConflict {
             .into(),
         local: local.into(),
         server: server.into(),
+        can_copy: m.can_copy(),
     }
 }
 
@@ -253,10 +254,9 @@ impl Workspace {
         ui: &Desktop,
     ) -> Result<Option<Value>> {
         if !ui.get_sync_resolving().is_empty()
-            || !ui
-                .get_sync_conflicts()
-                .iter()
-                .any(|c| c.id == operation && c.account == account)
+            || !ui.get_sync_conflicts().iter().any(|c| {
+                c.id == operation && c.account == account && (c.can_copy || choice != "copy")
+            })
         {
             return Ok(None);
         }

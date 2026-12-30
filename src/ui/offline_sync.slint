@@ -9,6 +9,8 @@ import { Icons } from "@maktab_kit/kit.slint";
 export struct SyncConflict {
     id: string, account: string, kind: string, fields: string, title: string,
     local: string, server: string,
+    /// Whether there is a local version to save beside the server's; a deletion has none.
+    can-copy: bool,
 }
 
 component VersionBox inherits Rectangle {
@@ -29,6 +31,7 @@ component VersionChoice inherits Rectangle {
     in property <bool> chosen;
     in property <bool> enabled: true;
     in property <int> index;
+    in property <int> count;
     callback choose();
     property <bool> lit: Colors.high-contrast && (root.chosen || hit.has-hover || hit.pressed);
     property <color> words: root.lit ? Colors.highlighted-text : root.chosen ? Colors.chip-ink : Colors.body;
@@ -39,7 +42,7 @@ component VersionChoice inherits Rectangle {
     border-color: root.lit ? Colors.highlighted-text : keys.has-focus || root.chosen ? Colors.accent : Colors.edge;
     accessible-role: radio-button; accessible-label: root.text;
     accessible-checkable: true; accessible-checked: root.chosen; accessible-enabled: root.enabled;
-    accessible-item-index: root.index; accessible-item-count: 3;
+    accessible-item-index: root.index; accessible-item-count: root.count;
     accessible-action-default => { if (root.enabled) { root.choose(); } }
     forward-focus: keys;
     keys := FocusScope {
@@ -164,6 +167,7 @@ export component OfflineSyncPanel inherits Rectangle {
                         property <string> shown: c.id;
                         changed shown => { self.choice = ""; }
                         property <bool> busy: root.resolving != "";
+                        property <int> choices: c.can-copy ? 3 : 2;
                         border-radius: 10px; border-width: 1px; background: Colors.paper;
                         border-color: Colors.high-contrast ? Colors.edge : Colors.accent.with-alpha(0.55);
                         VerticalLayout {
@@ -196,15 +200,15 @@ export component OfflineSyncPanel inherits Rectangle {
                                 VerticalLayout {
                                     spacing: 6px;
                                     keep-mine := VersionChoice {
-                                        index: 0; text: @tr("Keep my version"); enabled: !card.busy;
+                                        index: 0; count: card.choices; text: @tr("Keep my version"); enabled: !card.busy;
                                         chosen: card.choice == "local"; choose => { card.choice = "local"; }
                                     }
                                     keep-server := VersionChoice {
-                                        index: 1; text: @tr("Keep server version"); enabled: !card.busy;
+                                        index: 1; count: card.choices; text: @tr("Keep server version"); enabled: !card.busy;
                                         chosen: card.choice == "server"; choose => { card.choice = "server"; }
                                     }
-                                    save-copy := VersionChoice {
-                                        index: 2; text: @tr("Save my version as a copy"); enabled: !card.busy;
+                                    if c.can-copy: save-copy := VersionChoice {
+                                        index: 2; count: card.choices; text: @tr("Save my version as a copy"); enabled: !card.busy;
                                         chosen: card.choice == "copy"; choose => { card.choice = "copy"; }
                                     }
                                 }
@@ -212,7 +216,7 @@ export component OfflineSyncPanel inherits Rectangle {
                             resolve-button := Action {
                                 height: 34px; text: root.resolving == c.id ? @tr("Resolving...") : @tr("Resolve");
                                 hint: @tr("Resolve the conflict in {}", c.title);
-                                enabled: card.choice != "" && !card.busy;
+                                enabled: card.choice != "" && (c.can-copy || card.choice != "copy") && !card.busy;
                                 primary: !Colors.high-contrast;
                                 bar-ink: Colors.high-contrast ? Colors.highlighted-text : transparent;
                                 background: Colors.high-contrast ? Colors.highlight

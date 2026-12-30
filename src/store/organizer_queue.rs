@@ -83,6 +83,22 @@ pub struct OrganizerMutation {
     /// earlier version.
     #[serde(default)]
     pub edited: bool,
+    /// The server has more than one item made by this change. It is looked
+    /// for again, but never made a second time.
+    #[serde(default)]
+    pub ambiguous: bool,
+}
+/// The version of a record, as its server names it.
+pub fn revision(record: &Value) -> Value {
+    match crate::calendar::revision(record) {
+        Value::Null => record["davEtag"]
+            .as_str()
+            .map(str::trim)
+            .filter(|tag| !tag.is_empty())
+            .map(|tag| json!(tag))
+            .unwrap_or_default(),
+        tag => tag,
+    }
 }
 impl OrganizerMutation {
     pub fn new(
@@ -124,18 +140,34 @@ impl OrganizerMutation {
             request,
             created_at: Utc::now().timestamp(),
             edited: false,
+            ambiguous: false,
         }
     }
-    #[cfg(test)]
+    /// Whether the change is of an event's categories alone. Those come from
+    /// a renamed category, for many events at once: one the server refuses or
+    /// no longer has is let go, as the next refresh brings its version.
+    pub fn only_categories(&self) -> bool {
+        self.collection == OrganizerKind::Calendar
+            && self.operation == MutationKind::Update
+            && self.request["body"]
+                .as_object()
+                .is_some_and(|fields| fields.len() == 1 && fields.contains_key("categories"))
+    }
+    /// Whether there is a version of the user's to save beside the server's.
     pub fn can_copy(&self) -> bool {
-        self.local.is_some()
+        self.operation != MutationKind::Delete && self.local.is_some()
+    }
+    fn unsettled(&self) -> bool {
+        self.ambiguous
+            || matches!(
+                self.state,
+                MutationState::InFlight | MutationState::AwaitingReconciliation
+            )
     }
     /// Starts from the record as it was before the change.
     pub fn based_on(mut self, record: &Value) -> Self {
         if !record.is_null() {
-            self.base_revision = crate::calendar::revision(record)
-                .as_str()
-                .map(str::to_owned);
+            self.base_revision = revision(record).as_str().map(str::to_owned);
             self.base = Some(record.clone());
         }
         self
@@ -170,7 +202,7 @@ impl Resolution {
 }
 
 /// The fields a new item is made of, from the record Bareed keeps.
-fn whole_body(kind: OrganizerKind, record: &Value) -> Value {
+fn whole_body(provider: &str, kind: OrganizerKind, record: &Value) -> Value {
     let fields: &[&str] = match kind {
         OrganizerKind::Calendar => &[
             "subject",
@@ -216,7 +248,13 @@ fn whole_body(kind: OrganizerKind, record: &Value) -> Value {
         ],
     };
     let mut out = json!({});
-    for field in fields {
+    // What only a CardDAV card holds.
+    let more: &[&str] = if provider == "carddav" {
+        &crate::contacts::KEPT
+    } else {
+        &[]
+    };
+    for field in fields.iter().chain(more) {
         if let Some(value) = record.get(*field).filter(|v| !v.is_null()) {
             out[*field] = value.clone();
         }
@@ -302,6 +340,22 @@ impl Store {
             self.pack(&serde_json::to_value(&*m)?),
         )?;
         Ok(())
+    }
+    /// Whether an event's categories still wait to be sent.
+    pub(super) fn org_sends_categories(&self, tx: &Tx, account: &str, id: &str) -> Result<bool> {
+        let marker = Self::org_marker("org-dirty", account, OrganizerKind::Calendar, id);
+        let Some(raw) = tx.get(marker)? else {
+            return Ok(false);
+        };
+        let sequence = u64::from_be_bytes(
+            raw.as_slice()
+                .try_into()
+                .map_err(|_| "Invalid queue sequence")?,
+        );
+        Ok(match tx.get(Self::org_queue_key(account, sequence))? {
+            Some(raw) => self.unpack(&raw)?["request"]["body"]["categories"].is_array(),
+            None => false,
+        })
     }
     fn drop_org_tx(tx: &Tx, m: &OrganizerMutation) -> Result<()> {
         for family in FAMILIES {
@@ -406,57 +460,13 @@ impl Store {
     ) -> Result<Value> {
         let (account, kind) = (change.account_id.clone(), change.collection);
         let saved = self.retrying(|| {
-            let mut m = change.clone();
-            let id = m.local_id.clone();
-            let mut record = record.clone();
-            if let Some(record) = &mut record {
-                record["id"] = json!(id);
-            }
-            m.local = record.clone();
             let tx = self.synced_tx();
             // A mailbox removed meanwhile leaves nothing behind.
             tx.get_for_update(key(&["account", &account]), true)?
                 .ok_or("Account missing")?;
-            let mut cancelled = false;
-            if let Some(old) = self.org_entry_tx(&tx, &account, kind, &id)? {
-                let known =
-                    old.state == MutationState::Pending || old.state == MutationState::Blocked;
-                cancelled = old.operation == MutationKind::Create
-                    && m.operation == MutationKind::Delete
-                    && known;
-                let mut next = old.clone();
-                next.local = m.local.clone();
-                next.retry_after = None;
-                next.edited |= matches!(
-                    old.state,
-                    MutationState::InFlight | MutationState::AwaitingReconciliation
-                );
-                if old.state == MutationState::Blocked {
-                    next.state = MutationState::Pending;
-                }
-                if m.operation == MutationKind::Delete {
-                    next.operation = MutationKind::Delete;
-                    next.request = m.request.clone();
-                    if old.operation == MutationKind::Create {
-                        // It may be on the server already: what to look for.
-                        next.request["created"] = old.request["body"].clone();
-                    }
-                } else {
-                    let mut body = old.request["body"].clone();
-                    extend(&mut body, &m.request["body"]);
-                    next.request["body"] = body;
-                }
-                if cancelled {
-                    Self::drop_org_tx(&tx, &old)?;
-                }
-                m = next;
-            }
-            if !cancelled {
-                self.put_org_tx(&tx, &mut m)?;
-            }
-            self.put_org_record_tx(&tx, &account, kind, &id, record.as_ref())?;
+            let saved = self.queue_org_tx(&tx, change.clone(), record.clone())?;
             self.commit(tx)?;
-            Ok((m, record))
+            Ok(saved)
         })?;
         self.changed(kind.name());
         let (m, record) = saved;
@@ -469,9 +479,122 @@ impl Store {
         );
         Ok(record.unwrap_or(Value::Null))
     }
-    #[cfg(test)]
-    pub fn migrate_legacy_calendar_queue(&self, _account: &str) -> Result<()> {
+    /// Queues a merge of two contacts: `keep` writes everything into one, and
+    /// `delete` deletes the other. Both are saved in one write, and the second
+    /// waits until the server is seen to have the first. `duplicate` is the
+    /// record to be deleted, as the user saw it.
+    pub fn queue_contact_merge(
+        &self,
+        keep: OrganizerMutation,
+        record: Value,
+        delete: OrganizerMutation,
+        duplicate: &Value,
+    ) -> Result<()> {
+        let account = keep.account_id.clone();
+        self.retrying(|| {
+            let tx = self.synced_tx();
+            tx.get_for_update(key(&["account", &account]), true)?
+                .ok_or("Account missing")?;
+            let stored = tx
+                .get_for_update(Self::record_key(&account, "people", &delete.local_id), true)?
+                .map(|raw| self.unpack(&raw))
+                .transpose()?;
+            if stored.as_ref() != Some(duplicate) {
+                return Err(crate::i18n::tr("Contact changed. Review duplicates again.").into());
+            }
+            let waited =
+                self.org_entry_tx(&tx, &account, OrganizerKind::People, &delete.local_id)?;
+            let (first, _) = self.queue_org_tx(&tx, keep.clone(), Some(record.clone()))?;
+            let mut second = delete.clone();
+            second.depends_on = Some(first.operation_id);
+            // What comes back if the user keeps the server's version instead.
+            second.request["restore"] = json!({"record":duplicate,"change":waited});
+            self.queue_org_tx(&tx, second, None)?;
+            self.commit(tx)
+        })?;
+        self.changed("people");
+        tracing::info!(
+            event = "organizer.merge_queued",
+            "Saved a contact merge to send later"
+        );
         Ok(())
+    }
+    /// Adds a change to the queue, or folds it into the one its item has.
+    fn queue_org_tx(
+        &self,
+        tx: &Tx,
+        mut m: OrganizerMutation,
+        mut record: Option<Value>,
+    ) -> Result<(OrganizerMutation, Option<Value>)> {
+        let (account, kind) = (m.account_id.clone(), m.collection);
+        let id = m.local_id.clone();
+        if let Some(record) = &mut record {
+            record["id"] = json!(id);
+        }
+        m.local = record.clone();
+        let mut cancelled = false;
+        if let Some(old) = self.org_entry_tx(tx, &account, kind, &id)? {
+            // One that may be on the server is looked for before anything else.
+            let unsettled = old.unsettled();
+            // A merged contact stays in line, to come back if the merge fails.
+            cancelled = old.operation == MutationKind::Create
+                && m.operation == MutationKind::Delete
+                && !unsettled
+                && old.state != MutationState::Conflict
+                && m.depends_on.is_none();
+            let mut next = old.clone();
+            next.local = m.local.clone();
+            next.retry_after = None;
+            next.edited |= unsettled;
+            if old.state == MutationState::Blocked {
+                next.state = if unsettled {
+                    MutationState::AwaitingReconciliation
+                } else {
+                    MutationState::Pending
+                };
+            }
+            if m.depends_on.is_some() {
+                next.depends_on = m.depends_on.clone();
+            }
+            // It may be on the server already, as it was first sent: that
+            // is what to look for, not what it became since.
+            let created = match &old.request["created"] {
+                Value::Null => old.request["body"].clone(),
+                first => first.clone(),
+            };
+            if m.operation == MutationKind::Delete {
+                next.operation = MutationKind::Delete;
+                next.request = m.request.clone();
+                if old.operation == MutationKind::Create {
+                    next.request["created"] = created;
+                }
+            } else {
+                if old.operation == MutationKind::Create && unsettled {
+                    next.request["created"] = created;
+                }
+                if old.request["mergeExpected"].is_object() {
+                    // What the server must hold follows the user's edits.
+                    extend(&mut next.request["mergeExpected"], &m.request["body"]);
+                }
+                for field in ["verify", "mergeExpected"] {
+                    if let Some(value) = m.request.get(field).filter(|v| !v.is_null()) {
+                        next.request[field] = value.clone();
+                    }
+                }
+                let mut body = old.request["body"].clone();
+                extend(&mut body, &m.request["body"]);
+                next.request["body"] = body;
+            }
+            if cancelled {
+                Self::drop_org_tx(tx, &old)?;
+            }
+            m = next;
+        }
+        if !cancelled {
+            self.put_org_tx(tx, &mut m)?;
+        }
+        self.put_org_record_tx(tx, &account, kind, &id, record.as_ref())?;
+        Ok((m, record))
     }
     /// Every queued change of a mailbox, the oldest first.
     pub fn organizer_queue(&self, account: &str) -> Result<Vec<OrganizerMutation>> {
@@ -553,6 +676,31 @@ impl Store {
         })?;
         Ok(())
     }
+    /// Notes that an earlier create did not go through, so it is made now as
+    /// it is now. From here on this is what to look for.
+    pub fn create_anew(&self, account: &str, sequence: u64) -> Result<()> {
+        self.change_org(account, sequence, |m| {
+            m.edited = false;
+            m.ambiguous = false;
+            if let Some(fields) = m.request.as_object_mut() {
+                fields.remove("created");
+            }
+        })?;
+        Ok(())
+    }
+    /// Holds a change whose item can't be told apart on the server.
+    pub fn hold_ambiguous(&self, account: &str, sequence: u64, retry_after: i64) -> Result<()> {
+        self.change_org(account, sequence, |m| {
+            m.ambiguous = true;
+            m.state = MutationState::Blocked;
+            m.retry_after = Some(retry_after);
+        })?;
+        tracing::warn!(
+            event = "organizer.ambiguous",
+            "More than one item on the server was made by one change"
+        );
+        Ok(())
+    }
     /// Keeps what the change started from, the change, and the server's
     /// version side by side until the user chooses. `server` is none when the
     /// item was deleted there.
@@ -599,16 +747,15 @@ impl Store {
             if m.operation == MutationKind::Delete {
                 self.put_org_record_tx(&tx, account, m.collection, &id, None)?;
             } else {
-                let mut record = m.local.clone().unwrap_or_else(|| json!({}));
-                let answer = answer.cloned().unwrap_or_default();
-                let categories = record["categories"].clone();
-                extend(&mut record, &answer);
-                // A category change still in its own queue is newer.
-                if m.collection == OrganizerKind::Calendar
-                    && tx.get(key(&["cal-dirty", account, &id]))?.is_some()
+                // The record as it is now: other work may have noted something on it.
+                let mut record = match tx
+                    .get_for_update(Self::record_key(account, m.collection.name(), &id), true)?
                 {
-                    record["categories"] = categories;
-                }
+                    Some(raw) => self.unpack(&raw)?,
+                    None => m.local.clone().unwrap_or_else(|| json!({})),
+                };
+                let answer = answer.cloned().unwrap_or_default();
+                extend(&mut record, &answer);
                 let named = val(&answer, "/id");
                 if !named.is_empty() && named != id {
                     self.put_org_record_tx(&tx, account, m.collection, &id, None)?;
@@ -701,6 +848,9 @@ impl Store {
                 return Err(crate::i18n::tr("This conflict was already resolved.").into());
             }
             let kind = m.collection;
+            if choice == Resolution::Copy && !m.can_copy() {
+                return Err(crate::i18n::tr("A deleted item cannot be saved as a copy.").into());
+            }
             if choice == Resolution::Local {
                 m.state = MutationState::Pending;
                 m.attempts = 0;
@@ -708,16 +858,17 @@ impl Store {
                     if m.operation != MutationKind::Delete {
                         // Gone from the server: the user's version is made anew.
                         m.operation = MutationKind::Create;
-                        m.operation_id = Uuid::new_v4().to_string();
+                        let before = std::mem::replace(&mut m.operation_id, Uuid::new_v4().to_string());
+                        self.follow_org_tx(&tx, account, &before, &m.operation_id)?;
                         m.remote_id = None;
-                        m.request["body"] = whole_body(kind, m.local.as_ref().unwrap_or(&Value::Null));
+                        m.request["body"] = whole_body(&m.provider, kind, m.local.as_ref().unwrap_or(&Value::Null));
                         m.created_at = Utc::now().timestamp();
                     }
                     m.base = None;
                     m.base_revision = None;
                 } else {
                     let server = m.server.take().unwrap_or_default();
-                    m.base_revision = crate::calendar::revision(&server).as_str().map(str::to_owned);
+                    m.base_revision = revision(&server).as_str().map(str::to_owned);
                     m.base = Some(server);
                 }
                 m.server = None;
@@ -725,6 +876,7 @@ impl Store {
                 self.put_org_tx(&tx, &mut m)?;
             } else {
                 Self::drop_org_tx(&tx, &m)?;
+                self.undo_merge_tx(&tx, account, &m.operation_id)?;
                 let server = m.server.clone().map(|server| {
                     // The server sends no colour or list names; keep them.
                     let mut record = m.base.clone().unwrap_or_else(|| json!({}));
@@ -733,7 +885,7 @@ impl Store {
                 });
                 self.put_org_record_tx(&tx, account, kind, &m.local_id, server.as_ref())?;
                 if let Some(local) = m.local.as_ref().filter(|_| choice == Resolution::Copy) {
-                    let mut request = json!({"op":"organizer","kind":kind.name(),"remove":false,"body":whole_body(kind, local)});
+                    let mut request = json!({"op":"organizer","kind":kind.name(),"remove":false,"body":whole_body(&m.provider, kind, local)});
                     for field in ["calendar", "listId", "listName"] {
                         if let Some(value) = m.request.get(field) {
                             request[field] = value.clone();
@@ -746,7 +898,7 @@ impl Store {
                     let mut copy = OrganizerMutation::new(account, &m.provider, kind, MutationKind::Create, "", request);
                     let mut record = local.clone();
                     if let Some(fields) = record.as_object_mut() {
-                        for field in ["@odata.etag", "changeKey", "attendees"] {
+                        for field in ["@odata.etag", "changeKey", "attendees", "davCard", "davEtag", "davRaw", "iCalUId"] {
                             fields.remove(field);
                         }
                     }
@@ -763,28 +915,160 @@ impl Store {
         tracing::info!(event = "organizer.resolved", kind = kind.name(), choice = ?choice, "Resolved a sync conflict");
         Ok(kind)
     }
-    /// Folds a category change into an event that still waits to be sent.
-    pub(super) fn fold_event_categories_tx(
+    /// Has what waited for one operation wait for another.
+    fn follow_org_tx(&self, tx: &Tx, account: &str, from: &str, to: &str) -> Result<()> {
+        for mut other in self.waiting_for_tx(tx, account, from)? {
+            other.depends_on = Some(to.to_owned());
+            self.put_org_tx(tx, &mut other)?;
+        }
+        Ok(())
+    }
+    fn waiting_for_tx(
+        &self,
+        tx: &Tx,
+        account: &str,
+        operation_id: &str,
+    ) -> Result<Vec<OrganizerMutation>> {
+        let mut out = vec![];
+        for row in self.rows(key(&["org-queue", account])) {
+            let Some(raw) = tx.get_for_update(row?.0, true)? else {
+                continue;
+            };
+            let other: OrganizerMutation = serde_json::from_value(self.unpack(&raw)?)?;
+            if other.depends_on.as_deref() == Some(operation_id) {
+                out.push(other);
+            }
+        }
+        Ok(out)
+    }
+    /// The merged contact is not kept, so its duplicate comes back: deleting
+    /// it now would lose what only it holds.
+    fn undo_merge_tx(&self, tx: &Tx, account: &str, operation_id: &str) -> Result<()> {
+        for other in self.waiting_for_tx(tx, account, operation_id)? {
+            let restore = &other.request["restore"];
+            if other.operation != MutationKind::Delete || !restore["record"].is_object() {
+                continue;
+            }
+            Self::drop_org_tx(tx, &other)?;
+            if restore["change"].is_object() {
+                let mut before: OrganizerMutation =
+                    serde_json::from_value(restore["change"].clone())?;
+                self.put_org_tx(tx, &mut before)?;
+            }
+            self.put_org_record_tx(
+                tx,
+                account,
+                other.collection,
+                &other.local_id,
+                Some(&restore["record"]),
+            )?;
+            tracing::info!(
+                event = "organizer.merge_undone",
+                "Kept a duplicate contact after its merge was given up"
+            );
+        }
+        Ok(())
+    }
+    /// Queues the categories of `event`, which has them already. `before` is
+    /// the event without the change. Joins a change that still waits.
+    pub(super) fn queue_event_categories_tx(
         &self,
         tx: &Tx,
         account: &str,
         id: &str,
-    ) -> Result<bool> {
-        let Some(mut m) = self.org_entry_tx(tx, account, OrganizerKind::Calendar, id)? else {
-            return Ok(false);
-        };
-        if m.operation == MutationKind::Delete {
-            return Ok(false);
+        calendar: &str,
+        before: &Value,
+        event: &Value,
+    ) -> Result<()> {
+        let categories = json!(crate::categories::names_of(event));
+        if let Some(mut m) = self.org_entry_tx(tx, account, OrganizerKind::Calendar, id)? {
+            if m.operation != MutationKind::Delete {
+                extend(&mut m.request["body"], &json!({"categories":categories}));
+                if let Some(local) = &mut m.local {
+                    local["categories"] = categories;
+                }
+                self.put_org_tx(tx, &mut m)?;
+            }
+            return Ok(());
         }
-        let Some(raw) = tx.get_for_update(Self::record_key(account, "calendar", id), true)? else {
-            return Ok(false);
-        };
-        let categories = json!(crate::categories::names_of(&self.unpack(&raw)?));
-        extend(&mut m.request["body"], &json!({"categories":categories}));
-        if let Some(local) = &mut m.local {
-            local["categories"] = categories;
+        if !calendar.is_empty()
+            && self
+                .calendars(account)?
+                .iter()
+                .any(|c| c["id"] == calendar && c["canEdit"] == false)
+        {
+            return Ok(());
         }
-        self.put_org_tx(tx, &mut m)?;
-        Ok(true)
+        let mut request = json!({"body":{"categories":categories}});
+        if !calendar.is_empty() {
+            request["calendar"] = json!(calendar);
+        }
+        let mut m = OrganizerMutation::new(
+            account,
+            "outlook",
+            OrganizerKind::Calendar,
+            MutationKind::Update,
+            id,
+            request,
+        )
+        .based_on(before);
+        m.local = Some(event.clone());
+        self.put_org_tx(tx, &mut m)
     }
+    /// Moves the category changes an earlier version queued on their own into
+    /// this queue, where each names the version it started from. Safe to
+    /// repeat: every change is moved and removed in one write.
+    pub fn migrate_legacy_calendar_queue(&self, account: &str) -> Result<()> {
+        let mut moved = 0_usize;
+        for row in self.rows(key(&["cal-pending", account])) {
+            let k = row?.0;
+            self.retrying(|| {
+                let tx = self.synced_tx();
+                let Some(raw) = tx.get_for_update(&k, true)? else {
+                    return Ok(());
+                };
+                let job = self.unpack(&raw)?;
+                let id = val(&job, "/event");
+                let record = tx.get_for_update(Self::record_key(account, "calendar", &id), true)?;
+                if let Some(raw) = record {
+                    let event = self.unpack(&raw)?;
+                    let calendar = match val(&event, "/calendarId") {
+                        named if named.is_empty() => val(&job, "/calendar"),
+                        named => named,
+                    };
+                    let before = before_rename(&event, &job["action"]);
+                    self.queue_event_categories_tx(&tx, account, &id, &calendar, &before, &event)?;
+                }
+                tx.delete(&k)?;
+                tx.delete(key(&["cal-dirty", account, &id]))?;
+                self.commit(tx)
+            })?;
+            moved += 1;
+        }
+        // Nothing counts these any more; one left over would hold an event's categories.
+        for row in self.rows(key(&["cal-dirty", account])) {
+            self.db.delete(row?.0)?;
+        }
+        if moved > 0 {
+            tracing::info!(
+                event = "organizer.legacy_moved",
+                moved,
+                "Moved queued category changes"
+            );
+        }
+        Ok(())
+    }
+}
+/// The event as it was before the category rename `action` tells of.
+pub(super) fn before_rename(event: &Value, action: &Value) -> Value {
+    let mut before = event.clone();
+    let (old, new) = (val(action, "/old"), val(action, "/new"));
+    if !old.is_empty() && !new.is_empty() {
+        let names: Vec<String> = crate::categories::names_of(event)
+            .into_iter()
+            .map(|name| if name == new { old.clone() } else { name })
+            .collect();
+        before["categories"] = json!(names);
+    }
+    before
 }

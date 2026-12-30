@@ -2,7 +2,9 @@
 //! mailbox, directory membership or place permissions.
 use super::*;
 
-const EXCHANGE_SCOPES: [&str; 7] = [
+/// What an account can be given beyond its first sign-in, one permission at
+/// a time. File access is not here: it is asked for each upload and never kept.
+const INCREMENTAL_SCOPES: [&str; 10] = [
     "Mail.Read.Shared",
     "Mail.ReadWrite.Shared",
     "Mail.Send.Shared",
@@ -10,6 +12,9 @@ const EXCHANGE_SCOPES: [&str; 7] = [
     "Calendars.ReadWrite.Shared",
     "GroupMember.Read.All",
     "Place.Read.All",
+    "User.ReadBasic.All",
+    "Notes.ReadWrite",
+    "MailboxSettings.ReadWrite",
 ];
 
 pub(crate) fn exchange_permission(action: &str) -> Option<&'static str> {
@@ -35,19 +40,19 @@ pub(crate) fn has_exchange_scope(config: &Value, scope: &str) -> bool {
     })
 }
 
-/// The shared permissions this account already has. Asking for a token
-/// without them would leave a mounted mailbox behind.
+/// The incremental permissions this account already has. A token asked for
+/// without them replaces the account's own, and would take them away.
 fn granted(scope: &str) -> Vec<&'static str> {
     let listed: Vec<&str> = scope
         .split_whitespace()
         .map(|s| s.rsplit('/').next().unwrap_or_default())
         .collect();
-    EXCHANGE_SCOPES
+    INCREMENTAL_SCOPES
         .into_iter()
         .filter(|known| listed.iter().any(|s| s.eq_ignore_ascii_case(known)))
         .collect()
 }
-/// `scopes`, with the shared permissions already in `before` and `more`.
+/// `scopes`, with the incremental permissions already in `before` and `more`.
 pub(super) fn with_granted(before: &str, scopes: &str, more: Option<&str>) -> String {
     let mut out = scopes.to_owned();
     for scope in granted(before).into_iter().chain(more) {
@@ -68,31 +73,57 @@ pub(super) fn interactive_scopes(config: &Value) -> String {
     if let Some(scope) = exchange_permission(&val(config, "/exchangeConsent")) {
         with_granted(&before, SIGN_IN_SCOPES, Some(scope))
     } else if config["notesConsent"] == true {
-        NOTES_SCOPES.into()
+        with_granted(&before, NOTES_SCOPES, None)
     } else if config["driveConsent"] == true {
         DRIVE_SCOPES.into()
     } else if config["directoryConsent"] == true {
-        DIRECTORY_SIGN_IN_SCOPES.into()
+        with_granted(&before, DIRECTORY_SIGN_IN_SCOPES, None)
     } else {
         with_granted(&before, SIGN_IN_SCOPES, None)
     }
 }
 
-pub(crate) fn exchange_access(config: &Value, env: &Env, scope: &str) -> Result<Value> {
-    let refresh = config["oauth"]["refreshToken"].as_str().ok_or(EXPIRED)?;
+/// Exchanges the refresh token for one with `scopes` and every incremental
+/// permission the account has. When Microsoft refuses the whole set, an
+/// administrator may have taken one back: `scopes` alone is asked for then,
+/// so one lost permission ends neither the mail nor the feature at hand.
+pub(super) fn refresh_with(config: &Value, env: &Env, scopes: &str) -> Result<Value> {
+    let oauth = &config["oauth"];
+    let refresh = oauth["refreshToken"].as_str().ok_or(EXPIRED)?;
+    let before = oauth["scope"].as_str();
     let client = client_id(config)?;
-    let scopes = with_granted(&val(config, "/oauth/scope"), SCOPES, Some(scope));
-    let token = token_request(
-        env,
-        &[
-            ("client_id", &client),
-            ("grant_type", "refresh_token"),
-            ("refresh_token", refresh),
-            ("scope", &scopes),
-        ],
-    )
-    .map_err(|_| crate::i18n::tr("Enable the required Microsoft permissions and try again."))?;
-    credentials_with_scope(&token, Some(refresh), None)
+    let ask = |scopes: &str| {
+        token_request(
+            env,
+            &[
+                ("client_id", &client),
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh),
+                ("scope", scopes),
+            ],
+        )
+    };
+    let wanted = with_granted(before.unwrap_or_default(), scopes, None);
+    match ask(&wanted) {
+        Err(e) if wanted != scopes && e.to_string() == EXPIRED => {
+            let token = ask(scopes)?;
+            tracing::warn!(
+                event = "oauth.scopes_narrowed",
+                "Microsoft refused a permission this account had"
+            );
+            // What was refused is no longer had, even if the answer names nothing.
+            credentials_with_scope(&token, Some(refresh), Some(scopes))
+        }
+        token => credentials_with_scope(&token?, Some(refresh), before),
+    }
+}
+
+pub(crate) fn exchange_access(config: &Value, env: &Env, scope: &str) -> Result<Value> {
+    config["oauth"]["refreshToken"].as_str().ok_or(EXPIRED)?;
+    client_id(config)?;
+    refresh_with(config, env, &with_granted("", SCOPES, Some(scope))).map_err(|_| {
+        crate::i18n::tr("Enable the required Microsoft permissions and try again.").into()
+    })
 }
 
 #[cfg(test)]

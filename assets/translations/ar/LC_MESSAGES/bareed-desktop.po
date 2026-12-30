@@ -11730,3 +11730,12 @@ msgstr[2] "تغييران في الانتظار"
 msgstr[3] "{n} تغييرات في الانتظار"
 msgstr[4] "{n} تغييرًا في الانتظار"
 msgstr[5] "{n} تغيير في الانتظار"
+
+msgid "A deleted item cannot be saved as a copy."
+msgstr "لا يمكن حفظ عنصر محذوف كنسخة."
+
+msgid "Choose your own address in From before you move this draft to another account."
+msgstr "اختر عنوانك في «من» قبل نقل هذه المسودة إلى حساب آخر."
+
+msgid "Choose a From address"
+msgstr "اختر عنوان «من»"

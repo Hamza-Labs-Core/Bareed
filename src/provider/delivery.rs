@@ -39,14 +39,22 @@ pub struct Delegated {
 fn unauthorized() -> Box<dyn std::error::Error> {
     i18n::tr("Choose an authorized From address.").into()
 }
-/// The draft's delegated sender. One that can't be read is an error, never
-/// the user's own address: what was meant for a shared mailbox must not go
-/// out in the user's name.
+/// The draft's delegated sender. One that can't be read, or that got lost, is
+/// an error, never the user's own address: what was meant for a shared
+/// mailbox must not go out in the user's name. `senderKind` stays behind when
+/// the sender itself is missing.
 pub fn delegated(draft: &Value) -> Result<Option<Delegated>> {
-    let chosen = &draft["delegatedSender"];
-    if chosen.is_null() {
-        return Ok(None);
-    }
+    let promised = match draft.get("senderKind") {
+        None => false,
+        Some(Value::String(kind)) if kind == "personal" => false,
+        Some(Value::String(kind)) if kind == "delegated" => true,
+        Some(_) => return Err(unauthorized()),
+    };
+    let chosen = match draft.get("delegatedSender") {
+        None if !promised => return Ok(None),
+        None | Some(Value::Null) => return Err(unauthorized()),
+        Some(chosen) => chosen,
+    };
     let owner = val(chosen, "/owner");
     if single(&owner).as_deref() != Some(owner.as_str()) {
         return Err(unauthorized());

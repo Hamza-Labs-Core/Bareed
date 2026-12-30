@@ -9,11 +9,60 @@ use super::*;
 
 /// Hidden property naming the change a contact was made by.
 const CREATED_BY: &str = "String {4f2e8c1a-7b3d-4e92-9a15-6c8d3f2e1b04} Name BareedOperation";
-const CONTACT_FIELDS: &str = "id,changeKey,displayName,companyName,emailAddresses,businessPhones,homePhones,mobilePhone,\
+/// Hidden extension naming the change a task was made by. Tasks take no
+/// extended property, and a title may belong to another task.
+const TASK_CREATED_BY: &str = "dev.hamzalabs.bareed.operation";
+pub(super) const CONTACT_FIELDS: &str = "id,changeKey,displayName,companyName,emailAddresses,businessPhones,homePhones,mobilePhone,\
 homeAddress,businessAddress,otherAddress,jobTitle,department,birthday,personalNotes,businessHomePage,categories";
 
+/// The fields a deletion compares when it has no version to name.
+fn compared(kind: &str) -> Vec<&'static str> {
+    match kind {
+        "people" => CONTACT_FIELDS
+            .split(',')
+            .filter(|f| !matches!(*f, "id" | "changeKey"))
+            .collect(),
+        "tasks" => vec![
+            "title",
+            "status",
+            "dueDateTime",
+            "reminderDateTime",
+            "isReminderOn",
+            "importance",
+            "body",
+            "categories",
+            "recurrence",
+        ],
+        _ => vec![
+            "subject",
+            "start",
+            "end",
+            "location",
+            "body",
+            "isAllDay",
+            "attendees",
+            "showAs",
+            "sensitivity",
+            "categories",
+            "recurrence",
+        ],
+    }
+}
+/// Whether a field holds nothing, in any of the ways Microsoft says so.
+fn empty(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::String(text) => text.is_empty(),
+        Value::Array(items) => items.is_empty(),
+        Value::Object(parts) => parts.values().all(empty),
+        _ => false,
+    }
+}
+fn same(a: &Value, b: &Value) -> bool {
+    a == b || empty(a) && empty(b)
+}
+
 /// Marks a new item so it can be found if the answer to its create is lost.
-/// Tasks take no such mark; they are found by title and time.
 pub(super) fn mark_created(kind: &str, operation: &str, body: &mut Value) {
     if operation.is_empty() || !body.is_object() {
         return;
@@ -23,8 +72,27 @@ pub(super) fn mark_created(kind: &str, operation: &str, body: &mut Value) {
         "people" => {
             body["singleValueExtendedProperties"] = json!([{"id":CREATED_BY,"value":operation}])
         }
+        "tasks" => {
+            body["extensions"] = json!([{"@odata.type":"#microsoft.graph.openTypeExtension",
+                "extensionName":TASK_CREATED_BY,"operationId":operation}])
+        }
         _ => {}
     }
+}
+fn made_by(task: &Value, operation: &str) -> bool {
+    task["extensions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|e| {
+            (e["extensionName"] == TASK_CREATED_BY
+                || e["id"].as_str().is_some_and(|id| {
+                    id == TASK_CREATED_BY || id.ends_with(&format!(".{TASK_CREATED_BY}"))
+                }))
+                && e["operationId"]
+                    .as_str()
+                    .is_some_and(|id| id.eq_ignore_ascii_case(operation))
+        })
 }
 fn in_list(mut task: Value, list: &str, name: &str) -> Value {
     if !list.is_empty() {
@@ -44,8 +112,17 @@ fn in_list(mut task: Value, list: &str, name: &str) -> Value {
 
 impl Graph {
     /// The item an earlier create made, as `{"item": …}`, or null when
-    /// Microsoft has none. `path` is the collection it was created in.
-    pub(super) fn find_created(&self, kind: &str, path: &str, data: &Value) -> Result<Value> {
+    /// Microsoft has none. More than one is `{"ambiguous": true}`: which one
+    /// the change is about can't be told, so none may be written. `path` is
+    /// the collection it was created in.
+    pub(super) fn find_created(
+        &self,
+        kind: &str,
+        path: &str,
+        list: &str,
+        name: &str,
+        data: &Value,
+    ) -> Result<Value> {
         let operation = val(data, "/operation");
         if operation.is_empty()
             || !operation
@@ -54,7 +131,7 @@ impl Graph {
         {
             return Err("Missing the change to look for.".into());
         }
-        let mut found = Value::Null;
+        let mut found = vec![];
         match kind {
             "calendar" => {
                 let day = |field: &str, days: i64| -> Result<String> {
@@ -79,7 +156,7 @@ impl Graph {
                 ];
                 self.pages(&view, &query, |event| {
                     if val(&event, "/transactionId").eq_ignore_ascii_case(&operation) {
-                        found = event;
+                        found.push(event);
                     }
                     Ok(())
                 })?;
@@ -90,32 +167,33 @@ impl Graph {
                     path,
                     &[("$select", CONTACT_FIELDS), ("$filter", &filter)],
                     |contact| {
-                        found = contact;
+                        found.push(contact);
                         Ok(())
                     },
                 )?;
             }
             "tasks" => {
-                let title = val(data, "/body/title");
-                let since = data["since"]
-                    .as_i64()
-                    .ok_or("Missing the change to look for.")?;
-                let filter = format!("title eq '{}'", title.replace('\'', "''"));
-                self.pages(path, &[("$filter", &filter)], |task| {
-                    let made =
-                        chrono::DateTime::parse_from_rfc3339(&val(&task, "/createdDateTime")).ok();
-                    // Two clocks rarely agree to the minute.
-                    if task["title"] == title.as_str()
-                        && made.is_some_and(|at| at.timestamp() >= since - 120)
-                    {
-                        found = in_list(task, &val(data, "/listId"), &val(data, "/listName"));
+                // Never by title: another task may have the same one, and
+                // this one may have a new one since.
+                self.pages(path, &[("$expand", "extensions")], |mut task| {
+                    if made_by(&task, &operation) {
+                        if let Some(fields) = task.as_object_mut() {
+                            fields.remove("extensions");
+                        }
+                        found.push(in_list(task, list, name));
                     }
                     Ok(())
                 })?;
             }
             _ => return Err("Unknown collection.".into()),
         }
-        Ok(json!({"item":found}))
+        // One listed on two pages is still one.
+        found.sort_by_key(|item| val(item, "/id"));
+        found.dedup_by_key(|item| val(item, "/id"));
+        if found.len() > 1 {
+            return Ok(json!({"ambiguous":true,"item":null}));
+        }
+        Ok(json!({"item":found.pop()}))
     }
     /// An item as Microsoft has it now, or `{"missing": true}`.
     pub(super) fn current_item(
@@ -155,24 +233,24 @@ impl Graph {
         }
         let current = &found["item"];
         let now = crate::calendar::revision(current);
+        let remove = data["remove"] == true;
+        let base = &data["base"];
+        let differs = |field: &str| !same(&base[field], &current[field]);
         let changed = match (data["etag"].as_str(), now.as_str()) {
             (Some(expected), Some(now)) => expected != now,
-            // Without a version to compare, compare what the change replaces.
+            // Without a version to compare, compare what the change replaces,
+            // and everything a deletion would take.
+            _ if !base.is_object() => true,
+            _ if remove => compared(kind).into_iter().any(differs),
             _ => data["body"]
                 .as_object()
                 .into_iter()
                 .flatten()
-                .any(|(field, _)| {
-                    field != "id"
-                        && data["base"]
-                            .get(field)
-                            .is_some_and(|old| !old.is_null() && *old != current[field.as_str()])
-                }),
+                .any(|(field, _)| field != "id" && differs(field)),
         };
         if changed {
             return Ok(json!({"conflict":412}));
         }
-        let remove = data["remove"] == true;
         let mut body = data["body"].clone();
         if let Some(fields) = body.as_object_mut() {
             fields.remove("id");
