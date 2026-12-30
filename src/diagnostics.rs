@@ -716,7 +716,19 @@ mod tests {
             (r"C:\Users\alice\notes.rs", "notes.rs"),
             ("/Users/alice", "unknown"),
             (r"D:\build\alice@contoso.com\gen\out.rs", "gen/out.rs"),
+            // Whatever is not the name of a source file is not let through, nor made into one.
             ("", "unknown"),
+            (".rs", "unknown"),
+            ("foo.bar.rs", "unknown"),
+            ("src/foo?a=1.rs", "unknown"),
+            ("src/two words.rs", "unknown"),
+            ("src/caf\u{e9}.rs", "unknown"),
+            ("src/alice:7/foo.rs", "unknown"),
+            ("alice@contoso.com", "unknown"),
+            ("alice@contoso.rs", "unknown"),
+            ("550e8400-e29b-41d4-a716-446655440000", "unknown"),
+            ("https://evil.test/hidden/foo.rs", "unknown"),
+            ("https://graph.microsoft.com/v1.0/me?token=hidden&user=alice@contoso.com", "unknown"),
         ];
         let tmp = tempfile::tempdir().unwrap();
         let sub = RedactedFileSubscriber::for_profile(tmp.path()).unwrap();
@@ -727,6 +739,17 @@ mod tests {
             }
             tracing::error!(event = "job.panic", panic_site = %"x".repeat(500), "Panicked");
         });
+        for (raw, site) in sites {
+            assert_eq!(sanitize_panic_file(raw), site, "{raw}");
+            assert_eq!(sanitize_panic_file(site), site, "{raw}, told again");
+        }
+        // Too long: the outer folders go, never the end of the file's name.
+        let deep = sanitize_panic_file(&format!("src/{}/leaf.rs", "dir/".repeat(40)));
+        assert!(deep.len() <= 120 && deep.ends_with("dir/leaf.rs"), "{deep}");
+        assert_eq!(
+            sanitize_panic_file(&format!("src/{}.rs", "a".repeat(130))),
+            "unknown"
+        );
         let log = fs::read_to_string(tmp.path().join("logs").join("bareed.log")).unwrap();
         let lines: Vec<&str> = log.lines().collect();
         assert_eq!(lines.len(), sites.len() + 1, "{log}");
@@ -737,7 +760,7 @@ mod tests {
             );
         }
         assert!(
-            lines[sites.len()].contains(&format!("panic_site=\"{}\"", "x".repeat(120))),
+            lines[sites.len()].contains("panic_site=\"unknown\""),
             "{log}"
         );
         assert!(lines[0].contains("error=\"[path]\""), "{log}");
@@ -750,6 +773,38 @@ mod tests {
             ".cargo",
             "index.crates.io",
             " file=",
+            "evil.test",
+            "hidden",
+        ] {
+            assert!(!log.contains(leaked), "log leaked {leaked:?}: {log}");
+        }
+    }
+
+    #[test]
+    fn which_account_an_event_is_about_never_reaches_the_log() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sub = RedactedFileSubscriber::for_profile(tmp.path()).unwrap();
+        tracing::subscriber::with_default(sub, || {
+            let account = "acct-secret-123";
+            tracing::warn!(account, error = %"lost", "skipping a message that stopped the mail process");
+            tracing::info!(
+                event = "sync.failed",
+                account_id = "acct-uuid-456",
+                accounts = 2_usize,
+                "Failed"
+            );
+        });
+        let log = fs::read_to_string(tmp.path().join("logs").join("bareed.log")).unwrap();
+        assert!(
+            log.contains("error=\"lost\"") && log.contains("event=sync.failed"),
+            "{log}"
+        );
+        assert!(log.contains("accounts=\"2\""), "{log}");
+        for leaked in [
+            "account=",
+            "account_id=",
+            "acct-secret-123",
+            "acct-uuid-456",
         ] {
             assert!(!log.contains(leaked), "log leaked {leaked:?}: {log}");
         }

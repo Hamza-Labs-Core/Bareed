@@ -352,6 +352,13 @@ fn names(anchors: &[tree::Anchor]) -> HashMap<usize, String> {
 thread_local! {
     /// Stops every layout of links on this thread, as a broken font does.
     pub(crate) static LAYOUT_PANICS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Stops it later: while a page is tried at several widths.
+    pub(crate) static UNCOVER_PANICS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// Whether this thread keeps a shaper for the next page that is tried.
+#[cfg(test)]
+pub(crate) fn keeps_trial_shaper() -> bool {
+    TRIAL.with_borrow(Option::is_some)
 }
 
 /// What every link of a message says, as the page shows it, for the check
@@ -422,6 +429,10 @@ fn uncover(tree: &mut tree::Tree, leaves: &[tree::Leaf]) {
         let mut shaped = HashMap::new();
         let natural = |_: &tree::Leaf| Picture::Unknown;
         for width in TRIED {
+            #[cfg(test)]
+            if UNCOVER_PANICS.get() {
+                panic!("no layout at {width}");
+            }
             let page = engine::layout_again(tree, leaves, shaper, &natural, width, &mut shaped);
             let (seen, covered) = covered(&page, leaves, &mut shaped, SLACK, &tree.anchors);
             drawn.extend(seen);

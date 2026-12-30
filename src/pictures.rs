@@ -8453,6 +8453,51 @@ mod tests {
         assert!(link_mismatch_changed(&long, plain, sender));
     }
 
+    /// The shaper of a thread is lent to each page that is tried. One that a
+    /// panic left half way through a line fails on every line after it, so it
+    /// must not be there for the next page.
+    #[test]
+    fn a_layout_that_panics_while_shaping_leaves_the_next_page_a_new_shaper() {
+        const TEST: &str =
+            "pictures::tests::a_layout_that_panics_while_shaping_leaves_the_next_page_a_new_shaper";
+        let Some(log) = crate::diagnostics::logged_in_child(TEST, || {
+            let plain = "<p>Hello</p>";
+            let sender = "news@acme.example";
+            // The parser marks the link as one the footer may lie over. Only trying the
+            // page at several widths clears it, which needs the shaper.
+            let pulled = r##"<p><a href="https://www.bank-example.test/">www.bank-example.test</a></p><p>One</p><p>Two</p><p>Three</p><div style="margin-top:-10px;background:#eeeeee;height:30px">Footer</div>"##;
+            let tried = || !mail::anchors(pulled).expect("the page is laid out")[0].overlapped;
+            assert!(tried());
+            assert!(mail::keeps_trial_shaper());
+
+            mail::UNCOVER_PANICS.set(true);
+            assert!(link_mismatch_changed(plain, pulled, sender));
+            assert!(
+                !mail::keeps_trial_shaper(),
+                "the shaper in use at the panic is kept"
+            );
+            assert!(first_link_mismatch(pulled, None).is_none());
+            mail::UNCOVER_PANICS.set(false);
+
+            assert!(tried());
+            assert!(mail::keeps_trial_shaper());
+            assert!(!link_mismatch_changed(plain, pulled, sender));
+        }) else {
+            return;
+        };
+        let told: Vec<&str> = log
+            .lines()
+            .filter(|l| l.contains("event=mail.layout_panic"))
+            .collect();
+        assert_eq!(told.len(), 2, "{log}");
+        for line in told {
+            assert!(
+                line.contains(r#"panic_site="src/pictures/mail.rs""#),
+                "{line}"
+            );
+        }
+    }
+
     /// A sync judges the links of every message whose HTML changed. A layout
     /// that fails must not end the sync, nor say what the message held.
     #[test]

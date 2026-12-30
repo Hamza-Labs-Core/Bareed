@@ -23053,10 +23053,39 @@ mod sync_panic_tests {
             "a",
             &json!({"id":"a","email":"me@x.test","provider":provider,"folders":[
                 {"id":"inbox-id","name":"Inbox","role":"inbox"},
+                {"id":"archive-id","name":"Archive","role":"archive"},
                 {"id":"real-junk","name":"Junk Email","role":"junk"}]}),
         )
         .unwrap();
         (tmp, s)
+    }
+    /// Every entry that lists message `id`, as the names in its key.
+    fn entries(s: &Store, id: &str) -> Vec<Vec<String>> {
+        [
+            "list",
+            "tablist",
+            "tabthread",
+            "thread",
+            "conv",
+            "members",
+            "woke",
+            "searchb",
+            "search2",
+            "search",
+            "from",
+            "label",
+            "refby",
+        ]
+        .into_iter()
+        .flat_map(|family| s.row_keys(key(&[family, "a"])).unwrap())
+        .map(|k| {
+            split_key(&k)
+                .iter()
+                .map(|p| String::from_utf8_lossy(p).into_owned())
+                .collect::<Vec<_>>()
+        })
+        .filter(|names| names[2..].iter().any(|name| name == id))
+        .collect()
     }
     fn stored(s: &Store, parts: &[&str]) -> Value {
         s.unpack(&s.db.get(key(parts)).unwrap().unwrap()).unwrap()
@@ -23156,6 +23185,166 @@ mod sync_panic_tests {
             assert_eq!(msg["subject"], "Second", "{bad}");
             assert_eq!(msg["remote"], remote.as_str(), "{bad}");
         }
+    }
+
+    fn full_mail(folder: &str, conversation: &str, subject: &str, new: bool) -> Value {
+        json!({"folder":folder,"subject":subject,"isRead":!new,"flagged":new,
+            "categories":if new { json!(["Work"]) } else { json!([]) },"conversationId":conversation,
+            "receivedDateTime":"2026-11-01T00:00:00Z","body":{"contentType":"text","content":"Some words"},
+            "from":{"emailAddress":{"name":"P","address":"p@shop.test"}}})
+    }
+
+    /// The record no longer says where the message was listed. Its old entries
+    /// are found by its ID, and leave with it.
+    #[test]
+    fn a_rebuilt_message_leaves_no_entry_or_count_where_it_was() {
+        // Its summary may be whole, spoiled as well, or gone.
+        for summary in ["whole", "spoiled", "gone"] {
+            let (_tmp, s) = store("outlook");
+            s.merge_remote("a", "r1", &full_mail("inbox-id", "c1", "First", true), &[])
+                .unwrap();
+            s.merge_remote(
+                "a",
+                "r2",
+                &full_mail("inbox-id", "c1", "Beside it", true),
+                &[],
+            )
+            .unwrap();
+            let id = s.remote_id("a", "r1").unwrap().unwrap();
+            let beside = s.remote_id("a", "r2").unwrap().unwrap();
+            let beside_entries = entries(&s, &beside);
+            assert_eq!(s.tab_counts("a", "inbox-id", "focused").unwrap(), (2, 2));
+            s.put_raw(&["record", "a", "Mail", &id], &s.pack(&json!("text")))
+                .unwrap();
+            match summary {
+                "spoiled" => s
+                    .put_raw(&["brief", "a", &id], &s.pack(&json!("text")))
+                    .unwrap(),
+                "gone" => s.db.delete(key(&["brief", "a", &id])).unwrap(),
+                _ => {}
+            }
+            s.db.delete(key(&["rule-touch", "a", &id])).unwrap();
+
+            s.merge_remote(
+                "a",
+                "r1",
+                &full_mail("archive-id", "c2", "Second", false),
+                &[],
+            )
+            .unwrap();
+
+            let now = entries(&s, &id);
+            for old in ["inbox-id", "@star", "Work"] {
+                assert!(
+                    !now.iter().flatten().any(|name| name == old),
+                    "{summary}, {old}: {now:?}"
+                );
+            }
+            for family in [
+                "list",
+                "tablist",
+                "tabthread",
+                "thread",
+                "conv",
+                "members",
+                "searchb",
+            ] {
+                assert_eq!(
+                    now.iter().filter(|e| e[0] == family).count(),
+                    1,
+                    "{summary}, {family}: {now:?}"
+                );
+            }
+            let words = s.tokens("Second P p@shop.test").len();
+            assert_eq!(
+                now.iter().filter(|e| e[0] == "search2").count(),
+                words,
+                "{summary}"
+            );
+            assert_eq!(
+                entries(&s, &beside),
+                beside_entries,
+                "{summary}: another message lost entries"
+            );
+
+            let (c1, c2) = (s.tag("g:c1"), s.tag("g:c2"));
+            assert_eq!(
+                s.tab_counts("a", "inbox-id", "focused").unwrap(),
+                (1, 1),
+                "{summary}"
+            );
+            assert_eq!(
+                s.conversation_counts("a", "inbox-id", &c1).unwrap(),
+                (1, 1),
+                "{summary}"
+            );
+            assert_eq!(
+                s.tab_counts("a", "archive-id", "focused").unwrap(),
+                (1, 0),
+                "{summary}"
+            );
+            assert_eq!(
+                s.conversation_counts("a", "archive-id", &c2).unwrap(),
+                (1, 0),
+                "{summary}"
+            );
+
+            // The rules that go over a folder hear of both folders, and of no nameless one.
+            let touched = s.db.get(key(&["rule-touch", "a", &id])).unwrap().unwrap();
+            let touched = String::from_utf8(touched).unwrap();
+            assert_eq!(
+                touched.split('\n').skip(1).collect::<Vec<_>>(),
+                ["inbox-id", "archive-id"],
+                "{summary}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_message_rebuilt_in_its_folder_is_counted_once_and_as_read() {
+        let (_tmp, s) = store("outlook");
+        s.merge_remote("a", "r1", &full_mail("inbox-id", "c1", "First", true), &[])
+            .unwrap();
+        let id = s.remote_id("a", "r1").unwrap().unwrap();
+        let c1 = s.tag("g:c1");
+        assert_eq!(s.tab_counts("a", "inbox-id", "focused").unwrap(), (1, 1));
+        assert_eq!(s.conversation_counts("a", "inbox-id", &c1).unwrap(), (1, 1));
+        s.put_raw(&["record", "a", "Mail", &id], &s.pack(&json!(7)))
+            .unwrap();
+
+        s.merge_remote(
+            "a",
+            "r1",
+            &full_mail("inbox-id", "c1", "Second", false),
+            &[],
+        )
+        .unwrap();
+
+        assert_eq!(s.tab_counts("a", "inbox-id", "focused").unwrap(), (1, 0));
+        assert_eq!(s.conversation_counts("a", "inbox-id", &c1).unwrap(), (1, 0));
+    }
+
+    /// The entries that let a late parent find its replies are written before
+    /// the old ones are looked for: those of the new headers stay.
+    #[test]
+    fn a_rebuilt_reply_is_still_found_by_the_messages_it_names() {
+        let (_tmp, s) = store("imap");
+        let reply = |parent: &str| {
+            json!({"folder":"inbox-id","subject":"Re: Plan","isRead":true,"internetMessageId":"<r@x>",
+                "references":parent,"receivedDateTime":"2026-11-01T00:00:00Z",
+                "from":{"emailAddress":{"name":"P","address":"p@shop.test"}}})
+        };
+        s.merge_remote("a", "r1", &reply("<old@x>"), &[]).unwrap();
+        let id = s.remote_id("a", "r1").unwrap().unwrap();
+        s.put_raw(&["record", "a", "Mail", &id], &s.pack(&json!("text")))
+            .unwrap();
+
+        s.merge_remote("a", "r1", &reply("<new@x>"), &[]).unwrap();
+
+        assert_eq!(
+            s.row_keys(key(&["refby", "a"])).unwrap(),
+            s.refby_keys("a", &id, &reply("<new@x>"))
+        );
     }
 
     #[test]
