@@ -23476,6 +23476,186 @@ mod sync_panic_tests {
         assert_eq!(s.conversation_counts("a", "inbox-id", &c1).unwrap(), (1, 0));
     }
 
+    /// Stores `value` as the summary of a message, or leaves it none.
+    fn spoil_summary(s: &Store, id: &str, value: Option<&Value>) {
+        match value {
+            Some(value) => s.put_raw(&["brief", "a", id], &s.pack(value)).unwrap(),
+            None => s.db.delete(key(&["brief", "a", id])).unwrap(),
+        }
+    }
+
+    /// The folders and words message `id` is found under by a search.
+    fn searched(s: &Store, id: &str) -> BTreeSet<(String, String)> {
+        entries(s, id)
+            .into_iter()
+            .filter(|e| e[0] == "search2")
+            .map(|e| (e[2].clone(), e[3].clone()))
+            .collect()
+    }
+
+    /// `r1` and `r2` in one conversation of the inbox, each unread or not, and
+    /// the record of `r1` spoiled.
+    fn spoiled_beside(
+        first_unread: bool,
+        second_unread: bool,
+    ) -> (tempfile::TempDir, Store, String, String) {
+        let (tmp, s) = store("outlook");
+        for (remote, subject, unread) in [
+            ("r1", "First", first_unread),
+            ("r2", "Beside it", second_unread),
+        ] {
+            s.merge_remote(
+                "a",
+                remote,
+                &full_mail("inbox-id", "c1", subject, unread),
+                &[],
+            )
+            .unwrap();
+        }
+        let id = s.remote_id("a", "r1").unwrap().unwrap();
+        let beside = s.remote_id("a", "r2").unwrap().unwrap();
+        let before = (2, u64::from(first_unread) + u64::from(second_unread));
+        assert_eq!(s.tab_counts("a", "inbox-id", "focused").unwrap(), before);
+        assert_eq!(
+            s.conversation_counts("a", "inbox-id", &s.tag("g:c1"))
+                .unwrap(),
+            before
+        );
+        s.put_raw(&["record", "a", "Mail", &id], &s.pack(&json!("text")))
+            .unwrap();
+        (tmp, s, id, beside)
+    }
+
+    /// Summaries that cannot tell whether their message was read.
+    fn useless_summaries() -> [Option<Value>; 5] {
+        [
+            None,
+            Some(json!("text")),
+            Some(json!({})),
+            Some(json!({"read":true,"title":"Fir"})),
+            Some(
+                json!({"id":"another","read":true,"title":"","sender":"","address":"","categories":[]}),
+            ),
+        ]
+    }
+
+    /// Whether the message that left was unread is in no place that can be
+    /// trusted. The ones that stay are counted again.
+    #[test]
+    fn those_a_rebuilt_message_leaves_behind_are_counted_as_they_are() {
+        for summary in useless_summaries() {
+            for (first_unread, second_unread, left) in
+                [(true, false, (1, 0)), (false, true, (1, 1))]
+            {
+                let (_tmp, s, id, _) = spoiled_beside(first_unread, second_unread);
+                spoil_summary(&s, &id, summary.as_ref());
+
+                s.merge_remote(
+                    "a",
+                    "r1",
+                    &full_mail("archive-id", "c2", "Second", false),
+                    &[],
+                )
+                .unwrap();
+
+                let (c1, c2) = (s.tag("g:c1"), s.tag("g:c2"));
+                let told = format!("{summary:?}, {first_unread}, {second_unread}");
+                assert_eq!(
+                    s.tab_counts("a", "inbox-id", "focused").unwrap(),
+                    left,
+                    "{told}"
+                );
+                assert_eq!(
+                    s.conversation_counts("a", "inbox-id", &c1).unwrap(),
+                    left,
+                    "{told}"
+                );
+                assert_eq!(
+                    s.tab_counts("a", "archive-id", "focused").unwrap(),
+                    (1, 0),
+                    "{told}"
+                );
+                assert_eq!(
+                    s.conversation_counts("a", "archive-id", &c2).unwrap(),
+                    (1, 0),
+                    "{told}"
+                );
+                let words = s
+                    .tokens("Second P p@shop.test")
+                    .into_iter()
+                    .map(|w| ("archive-id".to_owned(), w));
+                assert_eq!(searched(&s, &id), words.collect::<BTreeSet<_>>(), "{told}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_message_rebuilt_beside_another_in_its_folder_is_not_counted_twice() {
+        for summary in useless_summaries() {
+            let (_tmp, s, id, _) = spoiled_beside(true, false);
+            spoil_summary(&s, &id, summary.as_ref());
+
+            s.merge_remote(
+                "a",
+                "r1",
+                &full_mail("inbox-id", "c1", "Second", false),
+                &[],
+            )
+            .unwrap();
+
+            let c1 = s.tag("g:c1");
+            assert_eq!(
+                s.tab_counts("a", "inbox-id", "focused").unwrap(),
+                (2, 0),
+                "{summary:?}"
+            );
+            assert_eq!(
+                s.conversation_counts("a", "inbox-id", &c1).unwrap(),
+                (2, 0),
+                "{summary:?}"
+            );
+            let words = s
+                .tokens("Second P p@shop.test")
+                .into_iter()
+                .map(|w| ("inbox-id".to_owned(), w));
+            assert_eq!(
+                searched(&s, &id),
+                words.collect::<BTreeSet<_>>(),
+                "{summary:?}"
+            );
+        }
+    }
+
+    /// The message beside it has a summary that cannot tell either: its record does.
+    #[test]
+    fn a_message_without_a_summary_is_counted_by_its_record() {
+        for summary in [None, Some(json!("text")), Some(json!({}))] {
+            let (_tmp, s, id, beside) = spoiled_beside(false, true);
+            spoil_summary(&s, &id, Some(&json!({})));
+            spoil_summary(&s, &beside, summary.as_ref());
+
+            s.merge_remote(
+                "a",
+                "r1",
+                &full_mail("archive-id", "c2", "Second", false),
+                &[],
+            )
+            .unwrap();
+
+            let c1 = s.tag("g:c1");
+            assert_eq!(
+                s.tab_counts("a", "inbox-id", "focused").unwrap(),
+                (1, 1),
+                "{summary:?}"
+            );
+            assert_eq!(
+                s.conversation_counts("a", "inbox-id", &c1).unwrap(),
+                (1, 1),
+                "{summary:?}"
+            );
+        }
+    }
+
     /// The entries that let a late parent find its replies are written before
     /// the old ones are looked for: those of the new headers stay.
     #[test]
