@@ -1776,6 +1776,9 @@ impl Graph {
                 s @ 200..=299 => Err(Box::new(Uncertain(format!(
                     "Microsoft returned an unexpected send status ({s}). Check Sent before resending. {KEPT}"
                 )))),
+                408 => Err(Box::new(Uncertain(format!(
+                    "Delivery is uncertain. Check Sent before resending. {KEPT}"
+                )))),
                 s if s >= 500 => Err(Box::new(Uncertain(format!(
                     "Microsoft returned a server error. Check Sent before resending. {KEPT}"
                 )))),
@@ -1936,6 +1939,10 @@ impl Graph {
                 s @ 200..=299 => Err(Box::new(Uncertain(format!(
                     "Microsoft returned an unexpected send status ({s}). Check Sent before resending."
                 )))),
+                // The server gave up waiting, but may have read the message.
+                408 => Err(Box::new(Uncertain(
+                    "Delivery is uncertain. Check Sent before resending.".into(),
+                ))),
                 s if s >= 500 => Err(Box::new(Uncertain(
                     "Microsoft returned a server error. Check Sent before resending.".into(),
                 ))),

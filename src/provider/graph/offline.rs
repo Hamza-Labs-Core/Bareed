@@ -91,18 +91,33 @@ fn add(body: &mut Value, field: &str, entry: Value) {
         None => body[field] = json!([entry]),
     }
 }
-/// Whether an extension or extended property is Bareed's own mark.
-fn is_mark(entry: &Value) -> bool {
-    let id = entry["id"].as_str().unwrap_or_default();
-    entry["extensionName"] == TASK_CREATED_BY
+/// Whether a task's extension is Bareed's own mark. Microsoft may put the type
+/// before the name in its ID. Another program's name may end in the same words.
+fn is_task_mark(extension: &Value) -> bool {
+    let id = extension["id"].as_str().unwrap_or_default();
+    extension["extensionName"] == TASK_CREATED_BY
         || id == TASK_CREATED_BY
-        || id.ends_with(&format!(".{TASK_CREATED_BY}"))
-        || id.eq_ignore_ascii_case(CREATED_BY)
+        || [
+            "Microsoft.OutlookServices.OpenTypeExtension",
+            "microsoft.graph.openTypeExtension",
+        ]
+        .iter()
+        .any(|kind| id.eq_ignore_ascii_case(&format!("{kind}.{TASK_CREATED_BY}")))
+}
+/// Whether a contact's extended property is Bareed's own mark.
+fn is_contact_mark(property: &Value) -> bool {
+    property["id"]
+        .as_str()
+        .is_some_and(|id| id.eq_ignore_ascii_case(CREATED_BY))
 }
 /// Takes the mark off a contact or a task: it is not the user's to see, and an
 /// edit never sends it. What other programs added stays.
 pub(super) fn unmark(item: &mut Value) {
-    for field in ["extensions", "singleValueExtendedProperties"] {
+    let marks: [(&str, fn(&Value) -> bool); 2] = [
+        ("extensions", is_task_mark),
+        ("singleValueExtendedProperties", is_contact_mark),
+    ];
+    for (field, is_mark) in marks {
         let Some(entries) = item.get_mut(field).and_then(Value::as_array_mut) else {
             continue;
         };
@@ -131,7 +146,7 @@ fn made_by(task: &Value, operation: &str) -> bool {
         .into_iter()
         .flatten()
         .any(|e| {
-            is_mark(e)
+            is_task_mark(e)
                 && e["operationId"]
                     .as_str()
                     .is_some_and(|id| id.eq_ignore_ascii_case(operation))

@@ -278,7 +278,8 @@ pub(super) fn run(io: &mut Io, config: &Value, env: &Env, data: &Value) -> Resul
         }
         let gone = merged && matches!(status.as_u16(), 404 | 410);
         if !status.is_success() && !gone {
-            if merged {
+            // The queue tells a passing failure from a final one by its status.
+            if merged && !conditional {
                 return refuse("rejected", status.as_u16());
             }
             return Err(Box::new(Refused(status.as_u16())));

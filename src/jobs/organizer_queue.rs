@@ -312,6 +312,18 @@ fn ask(send: Send, request: Value, write: bool) -> Result<Value> {
             write,
         }));
     }
+    if answer["refused"].is_string() {
+        // The address book's own reason not to delete a duplicate: it is still there.
+        return Err(Box::new(Failed {
+            text: crate::i18n::tr(
+                "CardDAV sync failed. Check the address book URL and refresh before editing.",
+            )
+            .into(),
+            status: answer["status"].as_u64().filter(|status| *status >= 400),
+            unreachable: false,
+            write,
+        }));
+    }
     Ok(answer)
 }
 /// Whether the server's item has every field a change set. Servers add
