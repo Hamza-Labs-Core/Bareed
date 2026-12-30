@@ -328,6 +328,14 @@ pub(super) fn run(io: &mut Io, config: &Value, env: &Env, data: &Value) -> Resul
     if verify {
         // A server may accept a card and store less of it.
         (raw, tag) = read()?.ok_or_else(failure)?;
+    } else if !tag.as_deref().is_some_and(strong) {
+        // Many servers don't name the version they stored, and the next change
+        // needs it. This one is saved already, so a failed read is no failure.
+        if let Ok(Some(stored)) = read() {
+            if single(&stored.0).is_ok() {
+                (raw, tag) = stored;
+            }
+        }
     }
     // Report what the card holds, never what was asked for.
     io.emit(&item(&raw, tag)?)
