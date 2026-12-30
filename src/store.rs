@@ -23717,7 +23717,7 @@ mod sync_panic_tests {
     /// The message beside it has a summary that cannot tell either: its record does.
     #[test]
     fn a_message_without_a_summary_is_counted_by_its_record() {
-        for summary in [None, Some(json!("text")), Some(json!({}))] {
+        for summary in useless_summaries() {
             let (_tmp, s, id, beside) = spoiled_beside(false, true);
             spoil_summary(&s, &id, Some(&json!({})));
             spoil_summary(&s, &beside, summary.as_ref());
@@ -23742,6 +23742,29 @@ mod sync_panic_tests {
                 "{summary:?}"
             );
         }
+    }
+
+    /// With its record spoiled too, what another message's summary says is no answer.
+    #[test]
+    fn a_message_is_never_counted_by_the_summary_of_another() {
+        let (_tmp, s, id, beside) = spoiled_beside(false, true);
+        spoil_summary(&s, &id, Some(&json!({})));
+        let another = json!({"id":"another","read":false,"title":"","sender":"","address":"","categories":[]});
+        spoil_summary(&s, &beside, Some(&another));
+        s.put_raw(&["record", "a", "Mail", &beside], &s.pack(&json!("text")))
+            .unwrap();
+
+        s.merge_remote(
+            "a",
+            "r1",
+            &full_mail("archive-id", "c2", "Second", false),
+            &[],
+        )
+        .unwrap();
+
+        let c1 = s.tag("g:c1");
+        assert_eq!(s.tab_counts("a", "inbox-id", "focused").unwrap(), (1, 0));
+        assert_eq!(s.conversation_counts("a", "inbox-id", &c1).unwrap(), (1, 0));
     }
 
     /// The entries that let a late parent find its replies are written before
