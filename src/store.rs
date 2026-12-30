@@ -388,6 +388,18 @@ fn counts(bytes: Option<Vec<u8>>) -> (u64, u64) {
         _ => (0, 0),
     }
 }
+/// Whether a summary is whole, and of message `id`: only then does what it
+/// says tell how the message was listed and counted.
+fn is_valid_brief(brief: &Value, id: &str) -> bool {
+    brief["id"] == id
+        && brief["read"].is_boolean()
+        && ["title", "sender", "address"]
+            .iter()
+            .all(|field| brief[*field].is_string())
+        && brief["categories"]
+            .as_array()
+            .is_some_and(|names| names.iter().all(Value::is_string))
+}
 /// Messages of one conversation the reading pane lists.
 pub const THREAD_SHOWN: usize = 50;
 /// The components of a store key.
@@ -1794,6 +1806,8 @@ type IndexRow = (Box<[u8]>, Vec<String>);
 struct WriteBatchCtx {
     accounts: std::collections::HashMap<String, AccountMeta>,
     tab_deltas: std::collections::BTreeMap<(String, String, &'static str), (i64, i64)>,
+    /// The tabs whose messages are counted again, whatever `tab_deltas` says.
+    tab_recounts: BTreeSet<(String, String, &'static str)>,
     correspondents: BTreeSet<Vec<u8>>,
     correspondent_domains: std::collections::BTreeMap<Vec<u8>, String>,
     queued: Vec<(String, String, Value)>,
@@ -5196,17 +5210,72 @@ impl Store {
             }
             let k = key(&["tabstat", account, folder, tab]);
             let (total, unread) = counts(tx.get_for_update(&k, true)?);
-            let total = total.saturating_add_signed(dt);
-            let unread = unread.saturating_add_signed(du).min(total);
-            if total == 0 {
-                tx.delete(k)?;
-            } else {
-                let mut bytes = total.to_be_bytes().to_vec();
-                bytes.extend(unread.to_be_bytes());
-                tx.put(k, bytes)?;
-            }
+            Self::put_counts(
+                tx,
+                k,
+                total.saturating_add_signed(dt),
+                unread.saturating_add_signed(du),
+            )?;
         }
         Ok(())
+    }
+    /// Stores a counter, with no more unread than there are; none for nothing.
+    fn put_counts(tx: &Tx, k: Vec<u8>, total: u64, unread: u64) -> Result<()> {
+        if total == 0 {
+            tx.delete(k)?;
+        } else {
+            let mut bytes = total.to_be_bytes().to_vec();
+            bytes.extend(unread.min(total).to_be_bytes());
+            tx.put(k, bytes)?;
+        }
+        Ok(())
+    }
+    /// Counts the entries under `prefix`, and those of unread messages, as the
+    /// transaction sees them. `id_at` is the place of the message in their key.
+    fn recount_index_counts(
+        &self,
+        tx: &Tx,
+        account: &str,
+        prefix: Vec<u8>,
+        id_at: usize,
+    ) -> Result<(u64, u64)> {
+        let mut bounds = ReadOptions::default();
+        bounds.set_iterate_range(rocksdb::PrefixRange(prefix.as_slice()));
+        let (mut total, mut unread) = (0, 0);
+        for row in tx.iterator_opt(IteratorMode::Start, bounds) {
+            let (k, brief_key) = row?;
+            let id = split_key(&k).get(id_at).copied();
+            total += 1;
+            if self.is_listed_unread(tx, account, id, &brief_key)? {
+                unread += 1;
+            }
+        }
+        Ok((total, unread))
+    }
+    /// Whether a listed message is unread: by its summary, or by its record
+    /// where the summary cannot tell. Neither is locked, as a writer that has
+    /// a counter must not wait for a message.
+    fn is_listed_unread(
+        &self,
+        tx: &Tx,
+        account: &str,
+        id: Option<&[u8]>,
+        brief_key: &[u8],
+    ) -> Result<bool> {
+        let object = |raw: Option<Vec<u8>>| {
+            raw.and_then(|v| self.unpack(&v).ok())
+                .filter(Value::is_object)
+        };
+        let brief = object(tx.get(brief_key)?);
+        if let Some(read) = brief.as_ref().and_then(|b| b["read"].as_bool()) {
+            return Ok(!read);
+        }
+        if let Some(id) = id.and_then(|id| std::str::from_utf8(id).ok()) {
+            if let Some(msg) = object(tx.get(Self::record_key(account, "Mail", id))?) {
+                return Ok(msg["isRead"] != true);
+            }
+        }
+        Ok(brief.is_some_and(|b| b.get("read").is_some_and(|read| *read != true)))
     }
     /// A message's entry under its conversation in its folder. While it is
     /// there, the message is counted in that conversation's counters.
@@ -5220,15 +5289,12 @@ impl Store {
         let k = key(&["convstat", account, &val(msg, "/folder"), group]);
         let (total, unread) = counts(tx.get_for_update(&k, true)?);
         let total = total.saturating_add_signed(by);
-        let unread = if msg["isRead"] == true { unread } else { unread.saturating_add_signed(by) }.min(total);
-        if total == 0 {
-            tx.delete(k)?;
+        let unread = if msg["isRead"] == true {
+            unread
         } else {
-            let mut bytes = total.to_be_bytes().to_vec();
-            bytes.extend(unread.to_be_bytes());
-            tx.put(k, bytes)?;
-        }
-        Ok(())
+            unread.saturating_add_signed(by)
+        };
+        Self::put_counts(tx, k, total, unread)
     }
     /// Whether any key of `family` remains for `account`.
     #[cfg(test)]
@@ -5383,28 +5449,45 @@ impl Store {
         let brief = tx
             .get(key(&["brief", account, id]))?
             .and_then(|v| self.unpack(&v).ok())
-            .filter(Value::is_object);
-        // Without its summary nobody knows: `count` keeps unread within the total.
-        let unread = brief.as_ref().is_some_and(|b| b["read"] != true);
+            .filter(|b| is_valid_brief(b, id));
+        // Without its summary nobody knows: those it leaves are counted again.
+        let known_unread = brief
+            .as_ref()
+            .and_then(|b| b["read"].as_bool())
+            .map(|read| !read);
         let mut folders = BTreeSet::new();
         let mut listed = BTreeSet::new();
         for (k, names) in Self::message_keys(tx, "list", account, 4, id)? {
             tx.delete(k)?;
             listed.insert((names[2].clone(), names[3].clone()));
         }
-        for (k, names) in Self::message_keys(tx, "tablist", account, 5, id)? {
+        // In the order `unlist_inner` takes them: conversation, tab, counters.
+        let mut counted = BTreeSet::new();
+        for (k, names) in Self::message_keys(tx, "conv", account, 5, id)? {
+            // Another write took it out, and counted it, since it was read.
+            if tx.get_for_update(&k, true)?.is_none() {
+                return Err(Box::new(RemoteChanged));
+            }
             tx.delete(k)?;
+            folders.insert(names[2].clone());
+            counted.insert((names[2].clone(), names[3].clone()));
+        }
+        for (k, names) in Self::message_keys(tx, "tablist", account, 5, id)? {
+            if tx.get_for_update(&k, true)?.is_none() {
+                return Err(Box::new(RemoteChanged));
+            }
+            tx.delete(k)?;
+            folders.insert(names[2].clone());
             if let Some(tab) = crate::focused::normalize(&names[3]) {
-                let entry = ctx
-                    .tab_deltas
-                    .entry((account.to_owned(), names[2].clone(), tab))
-                    .or_insert((0, 0));
-                entry.0 -= 1;
-                if unread {
-                    entry.1 -= 1;
+                let stat = (account.to_owned(), names[2].clone(), tab);
+                if let Some(unread) = known_unread {
+                    let entry = ctx.tab_deltas.entry(stat).or_insert((0, 0));
+                    entry.0 -= 1;
+                    entry.1 -= i64::from(unread);
+                } else {
+                    ctx.tab_recounts.insert(stat);
                 }
             }
-            folders.insert(names[2].clone());
         }
         for (family, at) in [
             ("tabthread", 6),
@@ -5426,26 +5509,23 @@ impl Store {
                 tx.delete(k)?;
             }
         }
-        let mut counted = vec![];
-        for (k, names) in Self::message_keys(tx, "conv", account, 5, id)? {
-            // Another write took it out, and counted it, since it was read.
-            if tx.get_for_update(&k, true)?.is_none() {
-                return Err(Box::new(RemoteChanged));
-            }
-            tx.delete(k)?;
-            folders.insert(names[2].clone());
-            counted.push((names[2].clone(), names[3].clone()));
-        }
-        // In one order, so that two writers do not wait for each other.
-        counted.sort();
         for (folder, group) in counted {
-            self.count(
-                tx,
-                account,
-                &json!({"folder":folder,"isRead":!unread}),
-                &group,
-                -1,
-            )?;
+            if let Some(unread) = known_unread {
+                self.count(
+                    tx,
+                    account,
+                    &json!({"folder":folder,"isRead":!unread}),
+                    &group,
+                    -1,
+                )?;
+            } else {
+                let k = key(&["convstat", account, &folder, &group]);
+                // Locked first, so that no other writer changes it meanwhile.
+                tx.get_for_update(&k, true)?;
+                let members = key(&["conv", account, &folder, &group]);
+                let (total, unread) = self.recount_index_counts(tx, account, members, 5)?;
+                Self::put_counts(tx, k, total, unread)?;
+            }
         }
         let legacy = !self.search_v2_ready.load(Ordering::Acquire);
         if let Some(brief) = brief.filter(|_| !listed.is_empty()) {
@@ -8246,20 +8326,28 @@ impl Store {
             }
         }
         ctx.correspondent_domains.clear();
-        if !ctx.tab_deltas.is_empty() {
-            let mut by_account: std::collections::BTreeMap<&str, Vec<(String, &'static str, i64, i64)>> =
-                Default::default();
-            for ((account, folder, tab), (dt, du)) in &ctx.tab_deltas {
-                by_account
-                    .entry(account.as_str())
-                    .or_default()
-                    .push((folder.clone(), *tab, *dt, *du));
+        // Both in one order, so that two writers do not wait for each other.
+        let stats: BTreeSet<_> = ctx
+            .tab_deltas
+            .keys()
+            .chain(&ctx.tab_recounts)
+            .cloned()
+            .collect();
+        for stat in &stats {
+            let (account, folder, tab) = stat;
+            if ctx.tab_recounts.contains(stat) {
+                // Every entry of the batch is written, so its changes are counted too.
+                let k = key(&["tabstat", account, folder, tab]);
+                tx.get_for_update(&k, true)?;
+                let listed = key(&["tablist", account, folder, tab]);
+                let (total, unread) = self.recount_index_counts(tx, account, listed, 5)?;
+                Self::put_counts(tx, k, total, unread)?;
+            } else if let Some((dt, du)) = ctx.tab_deltas.get(stat) {
+                self.adjust_tabstat(tx, account, &[(folder.clone(), *tab, *dt, *du)])?;
             }
-            for (account, deltas) in by_account {
-                self.adjust_tabstat(tx, account, &deltas)?;
-            }
-            ctx.tab_deltas.clear();
         }
+        ctx.tab_deltas.clear();
+        ctx.tab_recounts.clear();
         if !ctx.queued.is_empty() {
             let mut by_account: std::collections::BTreeMap<&str, Vec<(&str, &Value)>> = Default::default();
             for (account, id, action) in &ctx.queued {
