@@ -223,7 +223,7 @@ export component AccountSwitcher inherits FocusScope {
     // The list: under the title, and under All inboxes with its line.
     property <length> list-x: 8px;
     property <length> list-width: root.card-width - 16px;
-    property <length> list-top: 46px + (root.show-all ? 65px : 0px);
+    property <length> list-top: 46px + (root.show-all ? 70px : 0px);
     property <length> list-height: root.count == 0 ? 0px
         : max(61px, min(min(315px, root.count * 63px - 2px), root.height - 16px - root.list-top - 69px));
     property <length> list-y;
@@ -237,12 +237,11 @@ export component AccountSwitcher inherits FocusScope {
         // The title, and the keys that open the list.
         Label {
             x: Dir.rtl ? parent.width - self.width - 16px : 16px; y: 12px;
-            width: parent.width - 32px - (keys.visible ? keys.width + 8px : 0px); height: 24px;
+            width: parent.width - 32px - keys.width - 8px; height: 24px;
             text: root.add-view ? @tr("Add email account") : @tr("Switch account");
             font-size: 12px; font-weight: 600; color: Colors.muted; accessible-role: none;
         }
         keys := Rectangle {
-            visible: !root.add-view;
             x: Dir.rtl ? 16px : parent.width - self.width - 16px; y: 15px;
             width: chord.preferred-width + 12px; height: 18px;
             border-radius: 4px; border-width: 1px; border-color: Colors.edge;
@@ -254,7 +253,7 @@ export component AccountSwitcher inherits FocusScope {
         }
 
         if !root.add-view && root.show-all: all-inboxes := Rectangle {
-            x: root.list-x; y: 46px; width: root.list-width; height: 56px; border-radius: 8px;
+            x: root.list-x; y: 46px; width: root.list-width; height: 61px; border-radius: 8px;
             property <bool> here: root.combined;
             property <bool> lit: Colors.high-contrast && self.here;
             background: self.lit ? Colors.highlight : self.here ? (Colors.dark ? Colors.hover : Colors.chip) : all-hit.has-hover ? Colors.hover : transparent;
@@ -268,12 +267,18 @@ export component AccountSwitcher inherits FocusScope {
                 x: Dir.rtl ? parent.width - 3px : 0px; y: 6px; width: 3px; height: parent.height - 12px;
                 border-radius: 1.5px; background: all-inboxes.lit ? Colors.highlighted-text : Colors.accent;
             }
-            AccountBadge { x: Dir.rtl ? parent.width - self.width - 12px : 12px; y: 10px; combined: true; on-chip: all-inboxes.here; }
+            AccountBadge { x: Dir.rtl ? parent.width - self.width - 12px : 12px; y: 12.5px; combined: true; on-chip: all-inboxes.here; }
             Label {
-                x: Dir.rtl ? parent.width - self.width - 60px : 60px; y: 0px;
-                width: parent.width - 60px - 42px - all-unread.width - 8px; height: parent.height;
+                x: Dir.rtl ? parent.width - self.width - 60px : 60px; y: 11px;
+                width: parent.width - 60px - 42px - all-unread.width - 8px; height: 20px;
                 text: @tr("All inboxes"); font-size: 14px; font-weight: 500; accessible-role: none;
                 color: all-inboxes.lit ? Colors.highlighted-text : Colors.ink;
+            }
+            all-count := Label {
+                x: Dir.rtl ? parent.width - self.width - 60px : 60px; y: 32px;
+                width: parent.width - 60px - 42px - all-unread.width - 8px; height: 18px;
+                text: @tr("{} connected accounts", root.count); font-size: 12px; accessible-role: none;
+                color: all-inboxes.lit ? Colors.highlighted-text : Colors.muted;
             }
             all-unread := UnreadPill {
                 x: Dir.rtl ? 42px : parent.width - self.width - 42px;
@@ -282,7 +287,7 @@ export component AccountSwitcher inherits FocusScope {
             all-hit := TouchArea { mouse-cursor: pointer; clicked => { root.pick-all(); } }
         }
         if !root.add-view && root.show-all: Rectangle {
-            x: 14px; y: 106px; width: parent.width - 28px; height: 1px; background: Colors.edge;
+            x: 14px; y: 111px; width: parent.width - 28px; height: 1px; background: Colors.edge;
         }
 
         if !root.add-view && root.count > 0: ScrollView {
@@ -354,11 +359,23 @@ export component AccountSwitcher inherits FocusScope {
                         kind: item.sync-kind == 1 ? "loading" : item.sync-kind == 2 ? "reconnect" : "error";
                         clicked => { root.pick(i); }
                     }
+                    // The icon has colours of its own. High contrast draws it over in the
+                    // system's, and leaves it the pointer and the screen reader.
+                    if Colors.high-contrast: Rectangle {
+                        border-radius: 9px; background: Colors.window;
+                        Path {
+                            width: 14px; height: 14px; viewbox-width: 24; viewbox-height: 24;
+                            stroke: Colors.ink; stroke-width: 1.75px;
+                            commands: item.sync-kind == 1 ? "M6 3h12M6 21h12M7.5 3c0 5 9 5 9 9s-9 4-9 9M16.5 3c0 5-9 5-9 9s9 4 9 9"
+                                : item.sync-kind == 2 ? "M9 9l4-4a4.3 4.3 0 0 1 6 6l-4 4M11 19a4.3 4.3 0 0 1-6-6l2-2M4 4l16 16"
+                                : "M12 3L2 20h20ZM12 9v5M12 17v.5";
+                        }
+                    }
                 }
                 more := IconAction {
                     x: Dir.rtl ? 8px : parent.width - self.width - 8px; y: 16.5px; width: 28px; height: 28px;
                     command: "More"; focus-id: ""; preserve-focus: true;
-                    tint: row.lit ? Colors.highlighted-text : Colors.ink;
+                    bar-ink: Colors.high-contrast ? (row.lit ? Colors.highlighted-text : Colors.ink) : transparent;
                     hint: @tr("Account actions for {}", item.display-name);
                     trigger => { root.menu(i, self.absolute-position.x, self.absolute-position.x + self.width, self.absolute-position.y + self.height); }
                 }
@@ -376,6 +393,7 @@ export component AccountSwitcher inherits FocusScope {
             manage-button := Action {
                 x: Dir.rtl ? 0px : parent.width - self.width; y: 11px; width: max(84px, self.preferred-width + 12px); height: 34px;
                 text: @tr("Manage"); hint: @tr("Manage accounts"); preserve-focus: true;
+                bar-ink: Colors.high-contrast ? Colors.ink : transparent;
                 trigger => { root.manage(); }
             }
             if root.ring && root.at >= root.add-stop: Rectangle {
@@ -409,13 +427,14 @@ export component AccountSwitcher inherits FocusScope {
                 }
                 Label {
                     x: Dir.rtl ? 10px : 54px; y: 0px; width: parent.width - 64px; height: parent.height;
-                    text: root.provider-name(id); font-size: 13px; font-weight: 500; accessible-role: none;
+                    text: root.provider-name(id); font-size: 13px; font-weight: 500; color: Colors.ink; accessible-role: none;
                 }
                 choose := TouchArea { mouse-cursor: pointer; clicked => { root.add(id); } }
             }
             back := Action {
                 x: 0px; y: 184px; width: parent.width; height: 34px;
                 text: @tr("Back to accounts"); preserve-focus: true;
+                bar-ink: Colors.high-contrast ? Colors.ink : transparent;
                 trigger => { root.show-providers(false); root.ring = false; }
             }
             if root.ring && root.at == root.providers.length: Rectangle {

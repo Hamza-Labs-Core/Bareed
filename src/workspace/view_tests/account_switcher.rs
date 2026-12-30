@@ -150,6 +150,22 @@ fn open(v: &View) {
     assert!(v.ui.get_switcher_open());
 }
 
+/// The keys go to the folder pane.
+fn in_folders(v: &View) {
+    press_keys(v, &[Key::Control.into(), "6".into()]);
+    settled(v);
+}
+
+/// Somebody writes in the text of a draft beside the list.
+fn writing(v: &View) {
+    let mut view = v.ui.get_compose_view();
+    view.open = true;
+    v.ui.set_compose_view(view);
+    v.ui.set_compose_focus_ask("text".into());
+    settled(v);
+    assert!(v.ui.get_keys_in_draft());
+}
+
 /// What a screen reader is told of the place the keys are on.
 fn place(v: &View) -> String {
     let root = one(v, "AccountSwitcher::root");
@@ -295,11 +311,8 @@ fn enter_and_space_open_it_from_the_folder_pane_which_gets_the_keys_back() {
     let _l = english();
     let v = mailboxes(2);
     let log = listening(&v, 1500, 900);
-    let folder = ElementHandle::find_by_accessible_label(&v.ui, "Projects")
-        .find(|e| e.size().height >= 30.)
-        .unwrap();
     for opener in [Key::Return.into(), slint::SharedString::from(" ")] {
-        tap(&v, &folder);
+        in_folders(&v);
         key(&v, Key::Home);
         assert_eq!(v.ui.get_folder_at(), 0);
         taken(&log);
@@ -584,6 +597,8 @@ fn add_account_offers_six_providers_in_place() {
             assert!(found(&v, "AccountSwitcher::row").is_empty());
             let cards = found(&v, "AccountSwitcher::provider");
             assert_eq!(cards.len(), 6);
+            // The title still has the keys of the list beside it.
+            assert_eq!(found(&v, "AccountSwitcher::keys").len(), 1);
             assert_eq!(cards[i].accessible_label().unwrap(), name);
             // Two in a row, from the leading edge.
             let [x, y, ..] = sides(&cards[i]);
@@ -715,12 +730,7 @@ fn a_draft_beside_the_list_keeps_the_keyboard() {
     let _l = english();
     let v = mailboxes(3);
     let log = listening(&v, 1500, 900);
-    let mut view = v.ui.get_compose_view();
-    view.open = true;
-    v.ui.set_compose_view(view);
-    v.ui.set_compose_focus_ask("text".into());
-    settled(&v);
-    assert!(v.ui.get_keys_in_draft());
+    writing(&v);
     // The shortcut is not for whoever writes.
     chord(&v, "B");
     assert!(!v.ui.get_switcher_open());
@@ -735,6 +745,81 @@ fn a_draft_beside_the_list_keeps_the_keyboard() {
     chord(&v, "B");
     assert!(!v.ui.get_switcher_open());
     assert!(taken(&log).is_empty());
+    v.ui.hide().unwrap();
+}
+
+#[test]
+fn the_menu_of_a_row_gives_the_keys_back_to_the_draft() {
+    let _l = english();
+    let v = mailboxes(3);
+    let log = listening(&v, 1500, 900);
+    let say = log.clone();
+    v.ui.on_folder_key(move |t, k| say.borrow_mut().push(format!("key {t} {k}")));
+    let say = log.clone();
+    v.ui.on_folder_command(move |c| say.borrow_mut().push(format!("command {c}")));
+    writing(&v);
+    let left_alone = |how: &str| {
+        assert_eq!(v.ui.get_folder_menu().row_count(), 0, "{how}");
+        assert!(v.ui.get_keys_in_draft(), "{how}");
+        taken(&log);
+        key(&v, Key::Delete);
+        assert!(v.ui.get_keys_in_draft(), "{how}");
+        assert!(taken(&log).is_empty(), "{how}: no folder is deleted");
+    };
+    // The dots, and Escape.
+    open(&v);
+    tap(&v, &found(&v, "AccountSwitcher::more")[1]);
+    assert_eq!(v.ui.get_folder_menu().row_count(), 1);
+    key(&v, Key::Escape);
+    left_alone("the dots");
+    // The keys of the list, and Escape.
+    open(&v);
+    press_keys(&v, &[Key::Shift.into(), Key::F10.into()]);
+    settled(&v);
+    assert_eq!(v.ui.get_folder_menu().row_count(), 1);
+    key(&v, Key::Escape);
+    left_alone("Shift+F10");
+    // A command of the menu.
+    open(&v);
+    tap(&v, &found(&v, "AccountSwitcher::more")[1]);
+    taken(&log);
+    key(&v, Key::Return);
+    assert_eq!(taken(&log), ["command Sync now"]);
+    left_alone("a command");
+    v.ui.hide().unwrap();
+}
+
+#[test]
+fn the_menu_of_a_row_gives_the_keys_back_to_where_the_list_was_opened() {
+    let _l = english();
+    let v = mailboxes(3);
+    let log = listening(&v, 1500, 900);
+    let say = log.clone();
+    v.ui.on_folder_key(move |t, k| say.borrow_mut().push(format!("key {t} {k}")));
+    let menu = |v: &View| {
+        press_keys(v, &[Key::Shift.into(), Key::F10.into()]);
+        settled(v);
+        assert_eq!(v.ui.get_folder_menu().row_count(), 1);
+        key(v, Key::Escape);
+        assert_eq!(v.ui.get_folder_menu().row_count(), 0);
+        taken(&log);
+    };
+    // The list of mail had them: no folder gets them.
+    chord(&v, "B");
+    menu(&v);
+    key(&v, Key::Delete);
+    assert!(!taken(&log).iter().any(|l| l.starts_with("key")));
+    // The folder pane had them.
+    in_folders(&v);
+    key(&v, Key::Home);
+    key(&v, Key::Return);
+    assert!(v.ui.get_switcher_open());
+    menu(&v);
+    key(&v, Key::DownArrow);
+    assert_eq!(v.ui.get_folder_at(), 1);
+    key(&v, Key::Delete);
+    let pressed = taken(&log);
+    assert!(pressed.iter().any(|l| l.starts_with("key")), "{pressed:?}");
     v.ui.hide().unwrap();
 }
 
@@ -756,6 +841,16 @@ fn it_stands_under_the_account_and_is_mirrored_in_arabic() {
         assert!(near(card[2] - card[0], 392.), "{card:?}");
         let edge = if rtl { 2 } else { 0 };
         assert!(near(card[edge], acct[edge]), "{card:?} {acct:?}");
+        // All inboxes has two lines, as a mailbox has.
+        let all = sides(&one(&v, "AccountSwitcher::all-inboxes"));
+        let count = sides(&one(&v, "AccountSwitcher::all-count"));
+        assert!(near(all[3] - all[1], 61.), "{all:?}");
+        assert!(
+            near(count[1], all[1] + 32.) && count[3] < all[3],
+            "{count:?}"
+        );
+        let first = sides(&found(&v, "AccountSwitcher::row")[0]);
+        assert!(near(first[1], card[1] + 116.), "{first:?} {card:?}");
         // From the leading edge: the badge, the unread mail, the dots.
         for i in 0..3 {
             let row = sides(&found(&v, "AccountSwitcher::row")[i]);
@@ -813,32 +908,104 @@ fn many_mailboxes_scroll_and_a_low_window_holds_it() {
     }
 }
 
+type Picture = slint::SharedPixelBuffer<slint::Rgba8Pixel>;
+
+fn pixel(picture: &Picture, x: f32, y: f32) -> [f32; 3] {
+    let p = picture.as_slice()[y as usize * picture.width() as usize + x as usize];
+    [p.r, p.g, p.b].map(f32::from)
+}
+
+/// The place shows something in `ink` on `ground`, and no other colour: each pixel is
+/// one of the two, or lies between them at a soft edge.
+fn inked(picture: &Picture, what: &str, place: [f32; 4], ink: [f32; 3], ground: [f32; 3]) {
+    let [left, top, right, bottom] = place;
+    let mut most = 0_f32;
+    for y in top.ceil() as u32..bottom.floor() as u32 {
+        for x in left.ceil() as u32..right.floor() as u32 {
+            let seen = pixel(picture, x as f32, y as f32);
+            let share = (seen[0] - ground[0]) / (ink[0] - ground[0]);
+            for c in 0..3 {
+                let wanted = ground[c] + share * (ink[c] - ground[c]);
+                assert!(
+                    (seen[c] - wanted).abs() <= 8.,
+                    "{what}: {seen:?} at {x} {y}"
+                );
+            }
+            most = most.max(share);
+        }
+    }
+    assert!(most > 0.6, "{what}: {most}");
+}
+
 #[test]
 fn high_contrast_uses_the_colours_of_the_system() {
     let _l = english();
-    let v = mailboxes(2);
+    let mut v = mailboxes(4);
+    // Each of the three signs, and one on the row that is lit.
+    v.w.syncing.insert("box-1".into(), 1);
+    v.w.sync_note.insert("box-2".into(), SyncNote::Offline);
+    for id in ["box-0", "box-3"] {
+        v.w.sync_note
+            .insert(id.into(), SyncNote::Failed("canary reason".into()));
+    }
+    v.w.show_sync_state(&v.ui);
     listening(&v, 1500, 900);
     let colors = v.ui.global::<crate::Colors>();
-    let rgb = slint::Color::from_rgb_u8;
-    let (window, highlight) = (rgb(4, 8, 12), rgb(255, 210, 0));
-    colors.set_window(window);
-    colors.set_foreground(rgb(255, 255, 255));
-    colors.set_highlight(highlight);
-    colors.set_highlighted_text(rgb(0, 0, 0));
+    let (window, ink) = ([4., 8., 12.], [255., 255., 255.]);
+    let (highlight, highlighted_text) = ([255., 210., 0.], [0., 0., 0.]);
+    let rgb = |c: [f32; 3]| slint::Color::from_rgb_u8(c[0] as u8, c[1] as u8, c[2] as u8);
+    colors.set_window(rgb(window));
+    colors.set_foreground(rgb(ink));
+    colors.set_highlight(rgb(highlight));
+    colors.set_highlighted_text(rgb(highlighted_text));
     colors.set_high_contrast(true);
     settled(&v);
+    // The name of the account in the folder pane.
+    let [left, top, right, _] = sides(&one(&v, "Desktop::acct"));
+    let name = [left + 47., top + 8., right - 25., top + 26.];
+    let picture = v.ui.window().take_snapshot().unwrap();
+    inked(&picture, "the account", name, ink, window);
+
     open(&v);
     let picture = v.ui.window().take_snapshot().unwrap();
-    let at = |x: f32, y: f32| {
-        let p = picture.as_slice()[y as usize * picture.width() as usize + x as usize];
-        rgb(p.r, p.g, p.b)
-    };
     let [left, top, ..] = sides(&one(&v, "AccountSwitcher::card"));
-    assert_eq!(at(left + 6., top + 30.), window);
+    assert_eq!(pixel(&picture, left + 6., top + 30.), window);
     let rows = found(&v, "AccountSwitcher::row");
-    for (row, wanted) in rows.iter().zip([highlight, window]) {
-        let [left, _, _, bottom] = sides(row);
-        assert_eq!(at(left + 54., bottom - 6.), wanted);
+    let dots = found(&v, "AccountSwitcher::more");
+    let signs = found(&v, "AccountSwitcher::sync");
+    assert_eq!((rows.len(), dots.len(), signs.len()), (4, 4, 4));
+    for i in 0..4 {
+        let (on, off) = if i == 0 {
+            (highlighted_text, highlight)
+        } else {
+            (ink, window)
+        };
+        let [left, _, _, bottom] = sides(&rows[i]);
+        assert_eq!(pixel(&picture, left + 54., bottom - 6.), off, "{i}");
+        inked(&picture, &format!("dots {i}"), sides(&dots[i]), on, off);
+        // Inside the round ground of the sign.
+        let at = middle(&signs[i]);
+        let sign = [at.x - 6., at.y - 6., at.x + 6., at.y + 6.];
+        inked(&picture, &format!("sign {i}"), sign, ink, window);
+    }
+    // The words of a button, inside its border.
+    let words = |id: &str| {
+        let [left, top, right, bottom] = sides(&one(&v, id));
+        [left + 9., top + 4., right - 9., bottom - 4.]
+    };
+    let manage = words("AccountSwitcher::manage-button");
+    inked(&picture, "manage", manage, ink, window);
+    // The sign still says what it means.
+    assert!(labelled(&v, "Offline") > 0);
+
+    tap(&v, &one(&v, "AccountSwitcher::add-button"));
+    let picture = v.ui.window().take_snapshot().unwrap();
+    let back = words("AccountSwitcher::back");
+    inked(&picture, "back", back, ink, window);
+    for (i, card) in found(&v, "AccountSwitcher::provider").iter().enumerate() {
+        let [left, top, right, bottom] = sides(card);
+        let name = [left + 54., top + 14., right - 10., bottom - 14.];
+        inked(&picture, &format!("provider {i}"), name, ink, window);
     }
     v.ui.hide().unwrap();
 }

@@ -526,14 +526,14 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let sub =
             RedactedFileSubscriber::for_profile_at(tmp.path(), tracing::Level::TRACE).unwrap();
-        let [id, mailbox, mailbox_name, display, sender, initials, email] = CANARIES.map(|c| c.1);
+        let [id, mailbox, mailbox_name, shown_name, sender, initials, email] = CANARIES.map(|c| c.1);
         tracing::subscriber::with_default(sub, || {
             tracing::trace!(
                 event = "mailbox.canary",
                 account_id = id,
                 mailbox = mailbox,
                 mailbox_name = %mailbox_name,
-                display_name = ?display,
+                display_name = ?shown_name,
                 sender_name = sender,
                 initials = initials,
                 email = email,

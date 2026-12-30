@@ -30816,7 +30816,7 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
     fn r21_settings_modal_tab_and_backtab_trap_never_reaches_background_checkboxes() {
         use slint::{
             ComponentHandle,
-            platform::{Key, Platform, WindowEvent, update_timers_and_animations},
+            platform::{Key, WindowEvent, update_timers_and_animations},
         };
         // Advance the test clock with each key so Settings can scroll toward the focus.
         struct Paced(std::rc::Rc<std::cell::Cell<std::time::Duration>>);

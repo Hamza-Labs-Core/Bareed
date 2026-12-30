@@ -1449,6 +1449,7 @@ export component Desktop inherits Window {
     function show-folder-menu(target: string, x: length, y: length) {
         if (root.form != "" || root.help-open || root.cat-manage-open) { return; }
         Tips.dismiss();
+        root.folder-menu-return-folders = !root.keys-in-draft && (!root.switcher-open || root.switcher-source == "folders");
         root.switcher-open = false;
         root.flyout = [];
         root.mail-menu = [];
@@ -1458,12 +1459,17 @@ export component Desktop inherits Window {
         root.folder-menu-y = y;
         root.folder-menu = root.folder-context(target);
     }
-    function folder-menu-close() { root.folder-menu = []; root.folder-keys-focus(); }
+    // The menu was opened from the folder pane, or from the switcher that the pane opened.
+    property <bool> folder-menu-return-folders;
+    function folder-menu-keys-back() {
+        if (!root.keys-in-draft && root.folder-menu-return-folders) { root.folder-keys-focus(); } else { root.keys-back(); }
+    }
+    function folder-menu-close() { root.folder-menu = []; root.folder-menu-keys-back(); }
     function folder-menu-take(at: int) {
         if (at < 0 || at >= root.folder-menu.length || !root.folder-menu[at].enabled) { return; }
         root.folder-pick = root.folder-menu[at].id;
         root.folder-menu = [];
-        root.folder-keys-focus();
+        root.folder-menu-keys-back();
         root.folder-command(root.folder-pick);
     }
     property <string> folder-pick;
@@ -4088,7 +4094,7 @@ export component Desktop inherits Window {
                         }
                         Label {
                             x: Dir.rtl ? 25px : 47px; y: 8px; width: parent.width - 72px; height: 18px;
-                            text: acct.name; font-size: 13px; font-weight: 600; accessible-role: none;
+                            text: acct.name; font-size: 13px; font-weight: 600; color: Colors.ink; accessible-role: none;
                         }
                         Label {
                             x: Dir.rtl ? 25px : 47px; y: 27px; width: parent.width - 72px; height: 16px;
