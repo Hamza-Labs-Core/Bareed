@@ -1624,7 +1624,7 @@ pub fn sync_with_options(
                         head["gmailLabels"] = json!(row.gmail_labels.as_deref().unwrap_or(&[]));
                     }
                     if proton {
-                        head.as_object_mut().unwrap().remove("categories");
+                        crate::store::remove_field(&mut head, "categories");
                     } else if no_keywords {
                         head["localCategories"] = json!(true);
                     }

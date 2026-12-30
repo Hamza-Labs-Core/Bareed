@@ -1233,6 +1233,9 @@ fn val_str<'v>(v: &'v Value, pointer: &str) -> &'v str {
 /// stays as they left it. Editing the rule starts it over.
 pub fn mark_ran(rule: &Value, msg: &mut Value) {
     let Some(id) = rule["id"].as_str().filter(|id| !id.is_empty()) else { return };
+    if !msg.is_object() {
+        return;
+    }
     if !msg["ruleRuns"].is_object() {
         msg["ruleRuns"] = json!({});
     }

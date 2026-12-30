@@ -3995,6 +3995,24 @@ pub(crate) fn is_junk_flag_list(flags: Option<&Value>) -> bool {
         .is_some_and(|arr| arr.iter().filter_map(Value::as_str).any(is_junk_label))
 }
 
+/// The links of a page, or an error where laying it out failed. The fonts of
+/// the system and a stranger's HTML meet there, inside a sync as well: what
+/// goes wrong costs this one check, never the sync.
+fn safe_mail_anchors(html: &str) -> std::result::Result<Option<Vec<mail::Anchor>>, ()> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| mail::anchors(html))).map_err(|_| {
+        // Taken, so that a later failure of the same job is not told as this one.
+        let site = crate::diagnostics::take_thread_panic();
+        tracing::warn!(
+            event = "mail.layout_panic",
+            panic_site = %site.file,
+            line = site.line,
+            col = site.col,
+            kind = site.kind,
+            "Mail HTML layout panicked; falling back to conservative link check"
+        );
+    })
+}
+
 /// Returns true iff updating a message's HTML changes its link-mismatch
 /// assessment (checked both without and with the sender's own-domain exception),
 /// so harmless HTML/read-state updates do not flicker cached BIMI logos.
@@ -4011,14 +4029,20 @@ pub(crate) fn link_mismatch_changed(old_html: &str, new_html: &str, sender: &str
     // A link is read as the picture policy reads it, which is what decides
     // whether a logo is shown: as the page shows it, and as it is written.
     // Each copy is laid out once, and only when the two differ.
-    let read = |html: &str| -> [Option<LinkMismatch>; 2] {
-        let Some(bounded) = linked(html) else { return [None, None] };
-        let anchors = mail::anchors(bounded);
-        [None, own].map(|domain| {
+    let read = |html: &str| -> std::result::Result<[Option<LinkMismatch>; 2], ()> {
+        let Some(bounded) = linked(html) else {
+            return Ok([None, None]);
+        };
+        let anchors = safe_mail_anchors(bounded)?;
+        Ok([None, own].map(|domain| {
             anchors.as_deref().and_then(|anchors| shown_mismatch_in(anchors, domain)).or_else(|| written_link_mismatch(bounded, domain))
-        })
+        }))
     };
-    read(old_html) != read(new_html)
+    match (read(old_html), read(new_html)) {
+        (Ok(old), Ok(new)) => old != new,
+        // Nobody knows what one of the pages shows: judge the message again.
+        _ => true,
+    }
 }
 
 #[cfg(test)]
@@ -4357,7 +4381,7 @@ fn deceptive_link(input: &PolicyInput, sender_domain: Option<&str>) -> Option<Li
 
 /// The links as the page shows them.
 fn shown_link_mismatch(html: &str, sender_domain: Option<&str>) -> Option<LinkMismatch> {
-    shown_mismatch_in(&mail::anchors(html)?, sender_domain)
+    shown_mismatch_in(&safe_mail_anchors(html).ok().flatten()?, sender_domain)
 }
 
 fn shown_mismatch_in(anchors: &[mail::Anchor], sender_domain: Option<&str>) -> Option<LinkMismatch> {

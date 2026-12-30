@@ -463,10 +463,26 @@ pub fn provider_error(e: &(dyn std::error::Error + 'static)) -> Value {
 pub fn main() -> ! {
     #[cfg(unix)]
     watch_parent();
-    let mut io = Io::new(std::io::BufReader::new(std::io::stdin()), std::io::BufWriter::new(std::io::stdout()));
-    let outcome = io.receive().and_then(|req| run(&mut io, req, &Env::default()));
-    if let Err(e) = outcome {
-        let _ = io.emit(&provider_error(e.as_ref()));
+    let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut io = Io::new(
+            std::io::BufReader::new(std::io::stdin()),
+            std::io::BufWriter::new(std::io::stdout()),
+        );
+        let outcome = io
+            .receive()
+            .and_then(|req| run(&mut io, req, &Env::default()));
+        if let Err(e) = outcome {
+            let _ = io.emit(&provider_error(e.as_ref()));
+        }
+    }));
+    if done.is_err() {
+        // Nobody reads the errors of this process: the desktop logs where it stopped.
+        let frame =
+            crate::diagnostics::provider_panic_frame(&crate::diagnostics::take_thread_panic());
+        let mut out = std::io::stdout();
+        let _ = writeln!(out, "{frame}");
+        let _ = out.flush();
+        std::process::exit(101)
     }
     std::process::exit(0)
 }

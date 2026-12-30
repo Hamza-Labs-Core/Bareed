@@ -6,6 +6,7 @@
 //! Sensitive field names and token/address/URL/path patterns are scrubbed before
 //! anything touches disk.
 use std::{
+    cell::{Cell, RefCell},
     fmt::Write as _,
     fs,
     io::Write as _,
@@ -246,6 +247,12 @@ impl RedactingVisitor {
         if is_sensitive_field(name) {
             return;
         }
+        // The one path that is let through, cut down to where in the source it is.
+        if name == "panic_site" {
+            self.fields
+                .push((name.to_owned(), sanitize_panic_file(&raw)));
+            return;
+        }
         let clean = redact_value(&raw);
         if clean.is_empty() {
             return;
@@ -380,10 +387,282 @@ pub(crate) fn close_profile_log() {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn set_job_provider(_provider: &str) {}
-#[cfg(test)]
-pub(crate) fn set_job_stage(_stage: &'static str) {}
+/// Where a panic happened and what kind it was. Never what it said: the text
+/// of a panic can quote mail, addresses and tokens.
+#[derive(Debug)]
+pub(crate) struct PanicSite {
+    pub file: String,
+    pub line: u32,
+    pub col: u32,
+    pub kind: &'static str,
+}
+
+const UNKNOWN: &str = "unknown";
+const MAX_SITE_BYTES: usize = 120;
+const PANIC_KINDS: &[&str] = &[
+    "json_index_mut",
+    "index_oob",
+    "utf8_boundary",
+    "unwrap_none",
+    "unwrap_err",
+    "refcell_borrow",
+    "div_zero",
+    "overflow",
+    "copy_slice_len",
+    "assert",
+    "other",
+];
+const PROVIDERS: &[&str] = &["outlook", "imap", "proton", "proton-native", "sample"];
+/// The jobs a log may name. Any other is "other".
+#[rustfmt::skip]
+const JOBS: &[&str] = &[
+    "account", "aliases", "archive-inbox", "attachments", "auto-replies", "auto-replies-read",
+    "autoconfig", "backup-account", "backup-and-remove-account", "blocked", "calendar-master",
+    "calendar-range", "calendar-reminders", "calendar-source", "calendar-visibility",
+    "categories-create", "categories-delete", "categories-recolor", "categories-rename",
+    "categories-sync", "check-invitation", "classification-override", "cleanup-folder",
+    "cleanup-preview", "connect", "contact-photo", "continue-rename", "conversation",
+    "copy-message", "download-attachments", "draft", "due", "event-categories", "exchange",
+    "export-csv", "export-markdown", "export-vcf", "flush-moves", "folder", "folder-check",
+    "folder-confirm", "folder-control", "folder-copy", "folder-delete", "folder-layout",
+    "folder-mark-read", "folder-move", "folder-properties", "folder-rename", "folder-step",
+    "ignore-conversation", "import-contacts", "import-server-rules", "inspect-backup", "item",
+    "junk-senders", "keep", "local-rule-preview", "mail", "mailbox-preferences",
+    "mark-folder-read", "message-details", "message-source", "move-draft", "open-attachment",
+    "organizer-periodic", "organizer-tools", "outbox-edit", "outbox-retry", "people-directory",
+    "placement", "print-calendar", "print-conversation", "print-message", "proton-purge",
+    "read-receipt", "recover-deleted", "recover-list", "refresh-organizer", "remove-account",
+    "remove-item", "remove-rule", "remove-step", "remove-template", "reorder-rule",
+    "report-phishing", "restore-backup", "resume-rule", "ribbon-delete", "rsvp", "rule",
+    "rule-check", "rule-effect", "rule-link", "rule-preview", "rules-batch", "run",
+    "run-rule-now", "run-step", "save-attachment", "save-step", "schedule-change", "selection",
+    "send", "sender", "sender-identity", "server-rules", "server-rules-batch", "signature",
+    "snooze", "sweep", "sweep-preview", "sweep-server", "sweep-tab", "sync", "template", "theme",
+    "toggle-rule", "undo-mail", "undo-send-cancel", "undo-send-commit", "undo-server-rule",
+    "unsubscribe", "update-rule-copy", "wake",
+];
+
+thread_local! {
+    static LAST_PANIC: RefCell<Option<PanicSite>> = const { RefCell::new(None) };
+    static JOB_PROVIDER: Cell<&'static str> = const { Cell::new(UNKNOWN) };
+    static JOB_STAGE: Cell<&'static str> = const { Cell::new("init") };
+}
+
+/// `name` as it stands in `known`, or `otherwise`: a log never takes a name from elsewhere.
+fn known_name(known: &[&'static str], name: &str, otherwise: &'static str) -> &'static str {
+    known
+        .iter()
+        .copied()
+        .find(|k| *k == name)
+        .unwrap_or(otherwise)
+}
+
+/// Whether a folder is named as cargo names a crate (`parley-0.12.0`) or a
+/// Git checkout (`kit-ab1b2c3d4e5f6071`) it unpacked.
+fn is_unpacked_crate(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes
+        .windows(2)
+        .any(|w| w[0] == b'-' && w[1].is_ascii_digit())
+        || name
+            .rsplit_once('-')
+            .is_some_and(|(_, hash)| hash.len() >= 7 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// The place in the source a panic names, without the folders of the computer
+/// it was built on: `src/...`, `<crate>/src/...`, or the last two names.
+/// What it returns, it returns unchanged when given again.
+pub(crate) fn sanitize_panic_file(raw: &str) -> String {
+    let path = raw.replace('\\', "/");
+    let absolute = path.starts_with('/') || path.as_bytes().get(1) == Some(&b':');
+    let mut parts: Vec<&str> = path
+        .split('/')
+        .filter(|p| !matches!(*p, "" | "." | "..") && !p.contains(':'))
+        .collect();
+    if absolute {
+        // Whose home folder it is in is nobody's business.
+        let home = parts
+            .iter()
+            .position(|p| p.eq_ignore_ascii_case("users") || p.eq_ignore_ascii_case("home"));
+        if let Some(home) = home {
+            parts.drain(..(home + 2).min(parts.len()));
+        }
+    }
+    let after = |folder: [&str; 2]| parts.windows(2).position(|w| w == folder).map(|at| at + 2);
+    let source = parts.iter().rposition(|p| *p == "src");
+    let kept: Vec<&str> = if let Some(index) = after(["registry", "src"]) {
+        // registry/src/<index>/<crate>/...
+        parts.iter().skip(index + 1).copied().collect()
+    } else if let Some(repo) = after(["git", "checkouts"]) {
+        // git/checkouts/<repo>/<revision>/...
+        let inside = source
+            .filter(|at| *at > repo + 1)
+            .unwrap_or(parts.len().saturating_sub(1).max(repo + 1));
+        parts
+            .get(repo)
+            .into_iter()
+            .chain(parts.iter().skip(inside))
+            .copied()
+            .collect()
+    } else if !absolute && parts.len() > 1 && is_unpacked_crate(parts[0]) {
+        parts
+    } else {
+        let from = source.unwrap_or(parts.len().saturating_sub(2));
+        parts.split_off(from)
+    };
+    let clean = kept
+        .iter()
+        .map(|p| {
+            p.chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+                .collect::<String>()
+        })
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join("/");
+    if clean.is_empty() {
+        return UNKNOWN.to_owned();
+    }
+    // Every character left is one byte long.
+    clean.chars().take(MAX_SITE_BYTES).collect()
+}
+
+/// What kind of failure a panic is. Its text is read here and goes no further.
+pub(crate) fn classify_panic_payload(info: &std::panic::PanicHookInfo<'_>) -> &'static str {
+    let payload = info.payload();
+    let text = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or_default();
+    let says = |parts: &[&str]| parts.iter().any(|p| text.contains(p));
+    if says(&["cannot access key", "cannot access index"]) {
+        "json_index_mut"
+    } else if says(&[
+        "index out of bounds",
+        "range end index",
+        "range start index",
+    ]) {
+        "index_oob"
+    } else if says(&["char boundary"]) {
+        "utf8_boundary"
+    } else if says(&["Option::unwrap()"]) {
+        "unwrap_none"
+    } else if says(&["Result::unwrap()"]) {
+        "unwrap_err"
+    } else if says(&["already borrowed", "already mutably borrowed"]) {
+        "refcell_borrow"
+    } else if says(&["divide by zero", "remainder with a divisor of zero"]) {
+        "div_zero"
+    } else if says(&["overflow"]) {
+        "overflow"
+    } else if says(&["copy_from_slice"]) {
+        "copy_slice_len"
+    } else if says(&["assertion"]) {
+        "assert"
+    } else {
+        "other"
+    }
+}
+
+/// Remembers where this thread panicked, for whoever catches it. Runs inside
+/// the panic hook, so it neither logs nor panics itself.
+pub(crate) fn record_panic_hook(info: &std::panic::PanicHookInfo<'_>) {
+    let (file, line, col) = info.location().map_or_else(
+        || (UNKNOWN.to_owned(), 0, 0),
+        |at| (sanitize_panic_file(at.file()), at.line(), at.column()),
+    );
+    let site = PanicSite {
+        file,
+        line,
+        col,
+        kind: classify_panic_payload(info),
+    };
+    let _ = LAST_PANIC.try_with(|last| {
+        if let Ok(mut last) = last.try_borrow_mut() {
+            *last = Some(site);
+        }
+    });
+}
+
+pub(crate) fn clear_thread_panic() {
+    LAST_PANIC.set(None);
+}
+
+/// The last panic of this thread, which is then forgotten.
+pub(crate) fn take_thread_panic() -> PanicSite {
+    LAST_PANIC.take().unwrap_or_else(|| PanicSite {
+        file: UNKNOWN.to_owned(),
+        line: 0,
+        col: 0,
+        kind: "other",
+    })
+}
+
+/// A worker thread runs one job after another: nothing of the last one is
+/// told of the next.
+pub(crate) fn begin_job_diagnostics() {
+    clear_thread_panic();
+    JOB_PROVIDER.set(UNKNOWN);
+    JOB_STAGE.set("init");
+}
+
+pub(crate) fn set_job_provider(provider: &str) {
+    JOB_PROVIDER.set(known_name(PROVIDERS, provider, UNKNOWN));
+}
+
+pub(crate) fn set_job_stage(stage: &'static str) {
+    JOB_STAGE.set(stage);
+}
+
+pub(crate) fn current_job_provider() -> &'static str {
+    JOB_PROVIDER.get()
+}
+
+pub(crate) fn current_job_stage() -> &'static str {
+    JOB_STAGE.get()
+}
+
+/// Logs the panic that ended the job `op` on this thread.
+pub(crate) fn report_job_panic(op: &str) {
+    let site = take_thread_panic();
+    tracing::error!(
+        event = "job.panic",
+        op = known_name(JOBS, op, "other"),
+        provider = current_job_provider(),
+        stage = current_job_stage(),
+        panic_site = %site.file,
+        line = site.line,
+        col = site.col,
+        kind = site.kind,
+        "Background job panicked"
+    );
+}
+
+/// The last line the mail process writes when it panics.
+pub(crate) fn provider_panic_frame(site: &PanicSite) -> serde_json::Value {
+    serde_json::json!({
+        "providerPanic": true,
+        "site": site.file,
+        "line": site.line,
+        "col": site.col,
+        "kind": site.kind,
+    })
+}
+
+/// Logs what [`provider_panic_frame`] told.
+pub(crate) fn report_provider_panic(frame: &serde_json::Value) {
+    tracing::error!(
+        event = "provider.panic",
+        provider = current_job_provider(),
+        stage = current_job_stage(),
+        panic_site = %frame["site"].as_str().unwrap_or(UNKNOWN),
+        line = frame["line"].as_u64().unwrap_or_default(),
+        col = frame["col"].as_u64().unwrap_or_default(),
+        kind = known_name(PANIC_KINDS, frame["kind"].as_str().unwrap_or_default(), "other"),
+        "Mail provider process panicked"
+    );
+}
 
 /// Runs `work` in a process of its own, where Bareed's panic hook does not
 /// change what the other tests print, and returns what `work` logged there.

@@ -1077,6 +1077,12 @@ pub fn val(v: &Value, path: &str) -> String {
         .unwrap_or_default()
         .to_owned()
 }
+/// Removes a field. A cached value that is not a set of fields has none.
+pub(crate) fn remove_field(v: &mut Value, field: &str) {
+    if let Some(fields) = v.as_object_mut() {
+        fields.remove(field);
+    }
+}
 /// The non-secret connection settings of an account config, as text: never
 /// a password, token or certificate.
 pub fn connection_settings(config: &Value) -> Value {
@@ -2712,7 +2718,7 @@ impl Store {
         let k = key(&["backfill", account]);
         let Some(v) = self.db.get(&k)? else { return Ok(()) };
         let mut plan = self.unpack(&v)?;
-        if let Some(done) = plan["done"].as_array_mut() {
+        if let Some(done) = plan.get_mut("done").and_then(Value::as_array_mut) {
             done.retain(|v| v["folder"] != folder);
             if let Some(page) = page {
                 done.push(page.clone());
@@ -4041,7 +4047,7 @@ impl Store {
                 }
             }
             next_cfg["id"] = json!(id);
-            next_cfg.as_object_mut().unwrap().remove("categoryConsentMissing");
+            remove_field(&mut next_cfg, "categoryConsentMissing");
             crate::junk::ensure_folder(&provider, &mut next_cfg["folders"]);
             tx.put(&lookup, id.as_bytes())?;
             tx.put(&ak, self.pack(&next_cfg))?;
@@ -4663,7 +4669,7 @@ impl Store {
                     return Ok(());
                 };
                 let old = self.unpack(&bytes)?;
-                if val(&old, "/folder").eq_ignore_ascii_case("junkemail") {
+                if old.is_object() && val(&old, "/folder").eq_ignore_ascii_case("junkemail") {
                     let mut msg = old.clone();
                     msg["folder"] = json!(real_junk);
                     self.write_mail(&tx, account, &id, Some(&old), &msg)?;
@@ -4687,9 +4693,11 @@ impl Store {
                 if job["action"]["type"] == "move"
                     && val(&job, "/action/value").eq_ignore_ascii_case("junkemail")
                 {
-                    job["action"]["value"] = json!(real_junk);
-                    tx.put(&k, self.pack(&job))?;
-                    self.commit(tx)?;
+                    if let Some(action) = job.get_mut("action").and_then(Value::as_object_mut) {
+                        action.insert("value".into(), json!(real_junk));
+                        tx.put(&k, self.pack(&job))?;
+                        self.commit(tx)?;
+                    }
                 }
                 Ok(())
             })?;
@@ -4707,11 +4715,13 @@ impl Store {
                 };
                 let mut rule = self.unpack(&bytes)?;
                 let mut changed = false;
-                if let Some(actions) = rule["actions"].as_array_mut() {
+                if let Some(actions) = rule.get_mut("actions").and_then(Value::as_array_mut) {
                     for a in actions {
                         if a["type"] == "move" && val(a, "/value").eq_ignore_ascii_case("junkemail") {
-                            a["value"] = json!(real_junk);
-                            changed = true;
+                            if let Some(action) = a.as_object_mut() {
+                                action.insert("value".into(), json!(real_junk));
+                                changed = true;
+                            }
                         }
                     }
                 }
@@ -7793,7 +7803,10 @@ impl Store {
         let mut references = BTreeSet::new();
         for row in self.rows(key(&["conv", account, folder, &tag])) {
             let (k, _) = row?;
-            let member = std::str::from_utf8(split_key(&k)[5])?.to_owned();
+            let Some(member) = split_key(&k).get(5).copied() else {
+                continue;
+            };
+            let member = std::str::from_utf8(member)?.to_owned();
             let mail = self.record(account, "Mail", &member)?;
             for path in ["/internetMessageId", "/references", "/inReplyTo"] {
                 references.extend(message_ids(&val(&mail, path)));
@@ -8170,7 +8183,7 @@ impl Store {
         let mut cleaned;
         let to_store = if strip_override {
             cleaned = msg.clone();
-            cleaned.as_object_mut().unwrap().remove("notJunkOverride");
+            remove_field(&mut cleaned, "notJunkOverride");
             &cleaned
         } else {
             msg
@@ -8226,13 +8239,13 @@ impl Store {
         }
         let assigned;
         let msg = match self.assign_conversation(tx, account, id, msg)? {
-            Some(conversation) => {
+            Some(conversation) if msg.is_object() => {
                 let mut m = msg.clone();
                 m["conversation"] = json!(conversation);
                 assigned = m;
                 &assigned
             }
-            None => msg,
+            _ => msg,
         };
         // Read before the message leaves the index below.
         let kept_bloom = match old {
@@ -8395,7 +8408,7 @@ impl Store {
         let mut fresh;
         let msg = if strip_cache {
             fresh = msg.clone();
-            fresh.as_object_mut().unwrap().remove("readerCache");
+            remove_field(&mut fresh, "readerCache");
             &fresh
         } else {
             msg
@@ -14280,8 +14293,8 @@ impl Store {
             _ => return Err(crate::i18n::tr("Unknown mail action").into()),
         };
         if field == "folder" && msg[field] != value {
-            msg.as_object_mut().unwrap().remove("wokeAt");
-            msg.as_object_mut().unwrap().remove("wakeAt");
+            remove_field(msg, "wokeAt");
+            remove_field(msg, "wakeAt");
             tx.delete(Self::record_key(account, "wake", id))?;
         }
         let follow_up = (field == "flagged").then(|| {
@@ -14477,7 +14490,7 @@ impl Store {
                 .and_then(Value::as_str)
                 .is_none_or(str::is_empty)
             {
-                msg.as_object_mut().unwrap().remove("protonRefused");
+                remove_field(&mut msg, "protonRefused");
             }
             for field in [
                 "body",
@@ -16092,7 +16105,13 @@ impl Store {
             if let Some(gen) = item["gen"].as_u64() {
                 scan_gens.insert(folder.clone(), gen);
             }
-            if !item["value"].is_null() {
+            // Outlook has no scans, and its cursor is a delta link: text,
+            // which no field can be put in.
+            let takes_scan = !is_outlook
+                && cursors
+                    .get(&folder)
+                    .is_none_or(|cursor| cursor.is_null() || cursor.is_object());
+            if takes_scan && !item["value"].is_null() {
                 cursors[&folder]["scan"] = item["value"].clone();
             }
         }
@@ -16607,8 +16626,8 @@ impl Store {
                     if let Some(from_source) = last_move {
                         let (owner, timer) = if from_source { (&msg, source_wake) } else { (&existing, dest_wake) };
                         if merged["folder"] == owner["folder"] {
-                            merged.as_object_mut().unwrap().remove("wokeAt");
-                            merged.as_object_mut().unwrap().remove("wakeAt");
+                            remove_field(&mut merged, "wokeAt");
+                            remove_field(&mut merged, "wakeAt");
                             tx.delete(Self::record_key(account, "wake", dest))?;
                             if owner["wokeAt"].is_number() {
                                 merged["wokeAt"] = owner["wokeAt"].clone();
@@ -17811,7 +17830,10 @@ impl Store {
         if let Some(previous) = old.as_ref().filter(|_| dirty) {
             // Its conversation never changes, so it is taken even now.
             let conversation = &patch["conversationId"];
-            if conversation.as_str().is_some_and(|c| !c.is_empty()) && previous["conversationId"] != *conversation {
+            if previous.is_object()
+                && conversation.as_str().is_some_and(|c| !c.is_empty())
+                && previous["conversationId"] != *conversation
+            {
                 let mut msg = previous.clone();
                 msg["conversationId"] = conversation.clone();
                 self.write_mail(&tx, account, &id, Some(previous), &msg)?;
@@ -17889,6 +17911,10 @@ impl Store {
             }
         }
         let mut msg = old.clone().unwrap_or_else(|| json!({}));
+        // A cached message that is not a set of fields is stored anew.
+        if !msg.is_object() {
+            msg = json!({});
+        }
         let patch_obj = patch.as_object().ok_or("Malformed provider message")?;
         for (k, v) in patch_obj {
             if matches!(
@@ -17915,7 +17941,7 @@ impl Store {
         if invalidate_proton_draft {
             for field in PROTON_DRAFT_CACHED_FIELDS {
                 if !patch_obj.contains_key(*field) {
-                    msg.as_object_mut().unwrap().remove(*field);
+                    remove_field(&mut msg, field);
                 }
             }
         }
@@ -17941,8 +17967,8 @@ impl Store {
         msg["remote"] = json!(remote);
         if old.as_ref().is_some_and(|v| v["folder"] != msg["folder"]) {
             tx.delete(Self::record_key(account, "wake", &id))?;
-            msg.as_object_mut().unwrap().remove("wakeAt");
-            msg.as_object_mut().unwrap().remove("wokeAt");
+            remove_field(&mut msg, "wakeAt");
+            remove_field(&mut msg, "wokeAt");
         }
         if is_junk_folder_in_config(&config, &val(&msg, "/folder")) {
             if let Some(fields) = msg.as_object_mut() {
@@ -18795,11 +18821,11 @@ impl Store {
         if draft["delivery"] != "sending" {
             return Ok(());
         }
-        draft.as_object_mut().unwrap().remove("handover");
+        remove_field(&mut draft, "handover");
         tx.delete(Self::record_key(account, "submitting", id))?;
         let recover = result == "recover" || (result == "uncertain" && draft["serverSchedule"].is_string());
         if result == "retry" || recover {
-            draft.as_object_mut().unwrap().remove("delivery");
+            remove_field(&mut draft, "delivery");
             if recover {
                 draft["recovering"] = json!(true);
             } else {
@@ -18819,17 +18845,17 @@ impl Store {
             return self.commit(tx);
         }
         if result == "scheduled" {
-            draft.as_object_mut().unwrap().remove("delivery");
+            remove_field(&mut draft, "delivery");
             draft["serverSchedule"] = sent["remote"].clone();
             self.index_send(&tx, account, id, &draft, false)?;
             tx.put(k, self.pack(&draft))?;
             return self.commit(tx);
         }
         for field in ["sendAt", "serverSchedule", "retryAt", "attempt", "delivery"] {
-            draft.as_object_mut().unwrap().remove(field);
+            remove_field(&mut draft, field);
         }
         tx.delete(Self::record_key(account, "outbox", id))?;
-        draft.as_object_mut().unwrap().remove("outboxReason");
+        remove_field(&mut draft, "outboxReason");
         if sent["outbox"] == true && matches!(result, "permanent" | "uncertain") {
             draft["outbox"] = json!(true);
         }
@@ -18849,18 +18875,18 @@ impl Store {
                 if sent["neverSent"] == true {
                     draft["deliveryNeverSent"] = json!(true);
                 } else {
-                    draft.as_object_mut().unwrap().remove("deliveryNeverSent");
+                    remove_field(&mut draft, "deliveryNeverSent");
                 }
                 if sent["protonKeyChanges"].is_array() {
                     draft["protonKeyChanges"] = sent["protonKeyChanges"].clone();
                 } else {
-                    draft.as_object_mut().unwrap().remove("protonKeyChanges");
+                    remove_field(&mut draft, "protonKeyChanges");
                 }
                 tx.put(k, self.pack(&draft))?;
             }
             "uncertain" => {
                 draft["deliveryNote"] = json!("May have been sent. Check Sent before resending.");
-                draft.as_object_mut().unwrap().remove("deliveryNeverSent");
+                remove_field(&mut draft, "deliveryNeverSent");
                 // Sync looks for it in Sent from now on (`settle_uncertain`).
                 // Keep `uncertainAt = now` so post-recovery Retry gating
                 // (`now - uncertainAt >= 86400`) never enables unconfirmed
@@ -18878,14 +18904,14 @@ impl Store {
                                 json!(s.saturating_add(RECOVERY_UNCERTAIN_BOUND_SECS).min(now));
                         }
                         None => {
-                            draft.as_object_mut().unwrap().remove("matchUntil");
+                            remove_field(&mut draft, "matchUntil");
                         }
                     }
                 } else {
                     if draft["sendStartedAt"].is_null() && now > 0 {
                         draft["sendStartedAt"] = json!(now);
                     }
-                    draft.as_object_mut().unwrap().remove("matchUntil");
+                    remove_field(&mut draft, "matchUntil");
                 }
                 draft["uncertainAt"] = json!(now);
                 let keeps = sent["serverSent"]
@@ -18894,7 +18920,7 @@ impl Store {
                 if keeps {
                     draft["serverSent"] = json!(true);
                 } else {
-                    draft.as_object_mut().unwrap().remove("serverSent");
+                    remove_field(&mut draft, "serverSent");
                 }
                 tx.put(Self::record_key(account, "uncertain", id), b"1")?;
                 tx.put(k, self.pack(&draft))?;
@@ -20643,7 +20669,7 @@ impl Store {
         let k = key(&["folder-coverage", a, id]);
         if coverage.is_null() {
             self.db.delete(k)?
-        } else {
+        } else if coverage.is_object() {
             let mut v = coverage.clone();
             v["version"] = json!(1);
             v["checkedAt"] = json!(Utc::now().timestamp());
@@ -21336,7 +21362,7 @@ impl Store {
             );
             for slot in queued.into_iter().rev() {
                 chunk.items[slot].sequence = Some(seq);
-                seq -= 1;
+                seq = seq.saturating_sub(1);
             }
         }
         if tx.get_for_update(&tk, true)?.as_ref() != Some(&raw) {
@@ -21707,7 +21733,7 @@ impl Store {
                 j.reason = val(r, "/error")
             } else if absent {
                 j.skipped += 1;
-                j.committed -= 1;
+                j.committed = j.committed.saturating_sub(1);
             } else {
                 j.acknowledged += 1;
             }

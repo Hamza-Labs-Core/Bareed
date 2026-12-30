@@ -379,6 +379,12 @@ impl<'a> Transport<'a> {
                 }
             };
             let event: Value = serde_json::from_slice(&buf).map_err(lost)?;
+            if event["providerPanic"] == true {
+                crate::diagnostics::report_provider_panic(&event);
+                return Err(lost(crate::i18n::tr(
+                    "The mail provider process ended before confirming the operation.",
+                )));
+            }
             if event["refreshProton"] == true {
                 let next = match refresh_proton(self.store, &self.account, self.refresh.as_deref())
                 {
@@ -3092,6 +3098,7 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
         return Ok(json!({}));
     }
     let provider_kind = val(&config, "/provider");
+    crate::diagnostics::set_job_provider(&provider_kind);
     tracing::info!(
         event = "sync.mail.start",
         provider = %provider_kind,
@@ -3099,12 +3106,15 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
     );
     require_connection()?;
     let months = crate::connectivity::POLICY.months();
+    crate::diagnostics::set_job_stage("prepare_history");
     s.prepare_history(account, months)?;
+    crate::diagnostics::set_job_stage("drain_queue");
     let queue_result = drain_at(s, account, &config, now.timestamp());
     let overrides_version = s.override_version(account);
     if queue_result.is_ok() {
         s.mail_retries.reset(account, "");
     }
+    crate::diagnostics::set_job_stage("category_rename");
     let mut rename_error = None;
     if config["provider"] == "outlook" && config["categoryConsentMissing"] != true && s.category_rename_migration(account)?.is_some() {
         if let Some(_edit) = s.try_begin_category_change(account) {
@@ -3116,7 +3126,9 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
             }
         }
     }
+    crate::diagnostics::set_job_stage("drain_calendar_queue");
     let cal_queue_result = drain_calendar_queue(s, account, &config);
+    crate::diagnostics::set_job_stage("load_rules_cursors");
     let cat_version = s.category_version(account);
     let rules = s.rules(account)?;
     // Blocked senders' new inbox mail goes to Junk; safe senders' never
@@ -3197,6 +3209,7 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
     let mut reading: Option<String> = None;
     let mut skip = std::collections::HashMap::<String, u64>::new();
     let mut restarts = 0;
+    crate::diagnostics::set_job_stage("transport_open");
     let mut t = open(&cursors, recover_images && !pending_headers.is_empty(), &skip)?;
     loop {
         let event = match t.read() {
@@ -3213,6 +3226,7 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
                 snapshot.full = false;
                 begun.clear();
                 (cursors, scan_gens) = s.cursors_with_scan_gens(account)?;
+                crate::diagnostics::set_job_stage("transport_open");
                 t = open(&cursors, recover_images && !pending_headers.is_empty(), &skip)?;
                 continue;
             }
@@ -3229,6 +3243,7 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
         }
         let inbox = event["incoming"] == true;
         if event["folders"].is_array() {
+            crate::diagnostics::set_job_stage("event_folders");
             proton_folders.extend(
                 event["folders"]
                     .as_array()
@@ -3241,6 +3256,7 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
             junk = s.junk_folder(account)?;
             meta = s.sync_meta(account);
         } else if let Some(list) = event["providerAliases"].as_array() {
+            crate::diagnostics::set_job_stage("event_aliases");
             let aliases: Vec<String> = list
                 .iter()
                 .filter_map(Value::as_str)
@@ -3250,6 +3266,7 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
             let _ = s.set_provider_aliases(account, &aliases, fetched_at);
             meta = s.sync_meta(account);
         } else if let Some(list) = event["providerAliasesMerge"].as_array() {
+            crate::diagnostics::set_job_stage("event_aliases");
             let aliases: Vec<String> = list
                 .iter()
                 .filter_map(Value::as_str)
@@ -3259,8 +3276,10 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
             let _ = s.merge_provider_aliases(account, &aliases, fetched_at);
             meta = s.sync_meta(account);
         } else if let Some(attempted_at) = event["providerAliasesAttemptedAt"].as_i64() {
+            crate::diagnostics::set_job_stage("event_aliases");
             let _ = s.note_provider_aliases_attempt(account, attempted_at);
         } else if let Some(list) = event["masterCategories"].as_array() {
+            crate::diagnostics::set_job_stage("event_categories");
             let cats: Vec<crate::categories::Category> = list
                 .iter()
                 .filter_map(|item| {
@@ -3279,6 +3298,7 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
                 .collect();
             s.store_synced_categories(account, &cats, cat_version)?;
         } else if let Some(fid) = event["scan"].as_str() {
+            crate::diagnostics::set_job_stage("event_scan");
             snapshot.flush()?;
             s.set_scan_if_gen(
                 account,
@@ -3288,6 +3308,7 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
             )?;
             snapshot.progress(event["value"]["count"].as_u64().unwrap_or_default());
         } else if let Some(fid) = event["cursor"].as_str() {
+            crate::diagnostics::set_job_stage("event_cursor");
             snapshot.flush()?;
             if bridge && bridge_label_folders.contains(fid) {
                 s.finish_bridge_label(account, fid, &bridge_generation)?;
@@ -3302,28 +3323,35 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
                 }
             }
         } else if event["protonSnapshotComplete"] == true && config["provider"] == "proton-native" {
+            crate::diagnostics::set_job_stage("event_end");
             snapshot.flush()?;
             for old in proton_folders.drain() {
                 s.prune_snapshot(account, &old, "proton")?;
             }
         } else if let Some(remote) = event["protonRemoved"].as_str() {
+            crate::diagnostics::set_job_stage("event_removed");
             if let Some(id) = s.remote_id(account, remote)? {
                 let msg = s.record(account, "Mail", &id)?;
                 s.remove_remote(account, &required(&msg, "/folder")?, remote)?;
             }
         } else if let Some(remote) = event["removed"].as_str() {
+            crate::diagnostics::set_job_stage("event_removed");
             s.remove_remote(account, &required(&event, "/folder")?, remote)?;
         } else if let Some(fid) = event["labelStart"].as_str() {
+            crate::diagnostics::set_job_stage("event_labels");
             snapshot.scope = fid.to_owned();
             snapshot.progress(0);
             s.clear_bridge_members(account, fid)?;
         } else if let Some(fid) = event["labelHeads"].as_str() {
+            crate::diagnostics::set_job_stage("event_labels");
             let ids = event["uids"].as_array().ok_or(crate::i18n::tr("Missing Bridge UIDs"))?;
             t.write(&s.bridge_keys(account, fid, &event["validity"], ids)?)?;
         } else if let Some(fid) = event["labelKeys"].as_str() {
+            crate::diagnostics::set_job_stage("event_labels");
             s.bridge_page(account, fid, &event, &bridge_generation)?;
             snapshot.progress(snapshot.count + event["keys"].as_object().map_or(0, |m| m.len() as u64));
         } else if let Some(fid)=event["begin"].as_str() {
+            crate::diagnostics::set_job_stage("event_begin");
             let restarted = !begun.insert(fid.to_owned());
             snapshot.scope = fid.to_owned();
             snapshot.pending.clear();
@@ -3353,6 +3381,7 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
             }
             snapshot.progress(if graph_page { saved["count"].as_u64() } else { event["count"].as_u64() }.unwrap_or_default());
         } else if let Some(heads) = event["heads"].as_array() {
+            crate::diagnostics::set_job_stage("event_heads");
             let mut need = vec![];
             let mut need_headers = vec![];
             for h in heads {
@@ -3397,6 +3426,7 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
                 t.write(&json!({"bodies": need, "headers": need_headers}))?;
             }
         } else if let Some(policy) = event.get("policy") {
+            crate::diagnostics::set_job_stage("event_policy");
             let remote = required(policy, "/remote")?;
             if let Some(id) = s.remote_id(account, &remote)? {
                 match s.cache_policy_headers(account, &id, &remote, policy) {
@@ -3421,6 +3451,7 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
                 let _ = s.clear_pending_policy_header(account, &remote);
             }
         } else if let Some(msg) = event.get_mut("message") {
+            crate::diagnostics::set_job_stage("event_message");
             if bridge {
                 msg["categories"] = s.bridge_categories(account, &bridge_label_folders, &required(msg, "/bridgeKey")?)?;
             }
@@ -3487,6 +3518,7 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
                 }
             }
         } else if let Some(fid) = event["end"].as_str() {
+            crate::diagnostics::set_job_stage("event_end");
             snapshot.flush()?;
             s.prune_snapshot(account, fid, fid)?;
             if config["provider"] != "outlook" {
@@ -3500,24 +3532,32 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
             }
             if event["coverage"].is_object() { s.folder_coverage(account,fid,&event["coverage"])?; }
         } else if let Some(listed) = event["conversations"].as_array() {
+            crate::diagnostics::set_job_stage("event_conversations");
             s.set_conversation_ids(account, listed)?;
         } else if let Some(fid) = event["backfilled"].as_str() {
+            crate::diagnostics::set_job_stage("event_conversations");
             s.backfilled_folder(account, fid, None)?;
         } else if let Some(fid) = event["backfillPage"]["folder"].as_str() {
+            crate::diagnostics::set_job_stage("event_conversations");
             s.backfilled_folder(account, fid, Some(&event["backfillPage"]))?;
         } else if event["backfillFinished"] == true {
+            crate::diagnostics::set_job_stage("event_conversations");
             s.backfill_finished(account)?;
         } else if let Some(overrides) = event["classificationOverrides"].as_array() {
+            crate::diagnostics::set_job_stage("event_overrides");
             s.sync_sender_overrides(account, overrides, Some(overrides_version))?;
         }
     }
     // Messages moved to Junk on sync and per-message rule send claims are
     // remembered for a while, not forever.
+    crate::diagnostics::set_job_stage("post_prune");
     let now_ts = chrono::Utc::now().timestamp();
     s.prune_junk_filtered(account, now_ts - crate::junk::FILTERED_DAYS * 86_400)?;
     s.prune_rule_send_state(account, now_ts - crate::rules::RULE_SENT_RETENTION_SECS)?;
     s.prune_layout(account)?;
+    crate::diagnostics::set_job_stage("run_sweeps");
     s.run_sweeps(account, Utc::now().timestamp_micros())?;
+    crate::diagnostics::set_job_stage("send_for_rules");
     let rule_sends = if !new_inbox_ids.is_empty() {
         // These all arrived in the inbox. A rule may have moved them since, and
         // it still sends what it said it would.
@@ -3532,6 +3572,7 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
     } else {
         RuleSendReport::default()
     };
+    crate::diagnostics::set_job_stage("sync_finish");
     if let Err(e) = queue_result {
         tracing::warn!(
             event = "sync.mail.queue_error",
@@ -7350,7 +7391,7 @@ pub(crate) fn run_with_clock(
             }
             crate::compose::finish(&mut draft)?;
             for field in ["moreText", "textPart", "attachmentsCached", "attachmentList"] {
-                draft.as_object_mut().unwrap().remove(field);
+                crate::store::remove_field(&mut draft, field);
             }
             let config = s.config(account)?;
             if op == "send" { crate::provider::delivery::validate(&config, &draft)?; }

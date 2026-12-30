@@ -571,11 +571,7 @@ fn compose_runner(ui: &Desktop) -> compose_pane::JobRunner {
         std::thread::spawn(move || {
             let _held = files;
             let _hold = store.holders.hold(holders::Holder::BackgroundTask);
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                jobs::execute(&store, &account, req)
-            }))
-            .unwrap_or_else(|_| Err(i18n::tr("Background task failed unexpectedly.").into()))
-            .map_err(|e| {
+            let result = run_job(&op, || jobs::execute(&store, &account, req)).map_err(|e| {
                 compose_pane::note(&format!("a save or send failed: {}", failure_kind(e.as_ref())));
                 e.to_string()
             });
@@ -1570,7 +1566,7 @@ fn workers(
             // A panicking job still reports back, so its in-flight marks
             // (due timers, pending draft writes) are always released.
             let mut source = None;
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let result = run_job(&op, || {
                 if op == "message-source" {
                     source = Some(jobs::message_source(&store, &work.account, &store::val(&work.request, "/id"))?);
                     return Ok(Value::Null);
@@ -1586,8 +1582,7 @@ fn workers(
                     });
                 }
                 jobs::execute(&store, &work.account, work.request)
-            }))
-            .unwrap_or_else(|_| Err(i18n::tr("Background task failed unexpectedly.").into()));
+            });
             let resume = (op == "sync" || op.starts_with("categories-"))
                 && store.category_rename_migration(&work.account).ok().flatten().is_some();
             let reconnect = result.as_ref().ok().and_then(|v| reconnect_target(&op, v));
@@ -6031,9 +6026,26 @@ fn stop_background() -> Option<Arc<store::Store>> {
     DB.with(|d| d.borrow_mut().take())
 }
 fn install_diagnostics() {
-    std::panic::set_hook(Box::new(|_| {
-        eprintln!("Bareed E_PANIC: Unexpected application failure.")
+    std::panic::set_hook(Box::new(|info| {
+        diagnostics::record_panic_hook(info);
+        eprintln!("Bareed E_PANIC: Unexpected application failure.");
     }));
+}
+/// Runs one background job. One that panics ends as a failed job, and the log
+/// tells where it happened, never what the panic said.
+pub(crate) fn run_job<T>(op: &str, work: impl FnOnce() -> Result<T>) -> Result<T> {
+    diagnostics::begin_job_diagnostics();
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+        Ok(result) => {
+            // A panic the job recovered from is not one of the next job.
+            diagnostics::clear_thread_panic();
+            result
+        }
+        Err(_) => {
+            diagnostics::report_job_panic(op);
+            Err(i18n::tr("Background task failed unexpectedly.").into())
+        }
+    }
 }
 
 fn profile_message(error: &(dyn std::error::Error + 'static)) -> &'static str {
@@ -6133,13 +6145,6 @@ fn startup_classes_are_specific_and_path_free() {
         startup_message(&error),
         "Bareed E_DATABASE: Cannot open the mailbox database."
     );
-}
-
-/// What both places that run background jobs do with one that panics.
-#[cfg(test)]
-pub(crate) fn run_job<T>(_op: &str, work: impl FnOnce() -> Result<T>) -> Result<T> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
-        .unwrap_or_else(|_| Err(i18n::tr("Background task failed unexpectedly.").into()))
 }
 
 #[test]
