@@ -1,7 +1,15 @@
-//! Transfer the three editable People fields. Keep DAV resource metadata private.
+//! Contacts from files, the organization directory and CardDAV. Keep DAV
+//! resource metadata private.
 use crate::{i18n, store::Store, Result};
 use serde_json::{json, Value};
 use std::collections::HashSet;
+
+mod fields;
+mod table;
+mod vcard;
+pub use fields::{Contact, KEPT};
+use table::csv;
+pub use vcard::{card, cards};
 
 pub fn dav(config: &Value) -> bool {
     config["provider"] == "imap"
@@ -36,7 +44,7 @@ pub fn directory(s: &Store, account: &str, query: &str, explicit: bool) -> Resul
         .map(|v| Contact {
             name: crate::bidi::strip_bidi_controls(v["displayName"].as_str().unwrap_or_default()),
             email: v["mail"].as_str().unwrap_or_default().to_owned(),
-            company: String::new(),
+            ..Contact::default()
         })
         .filter(Contact::valid)
         .collect::<Vec<_>>();
@@ -80,243 +88,75 @@ pub fn show_directory(s: &Store, account: &str, q: &str) -> Result<Value> {
     Ok(json!({"ok":true,"note":note}))
 }
 
-#[derive(Default, Debug, PartialEq, Clone)]
-pub struct Contact {
-    pub name: String,
-    pub email: String,
-    pub company: String,
-}
-
 fn invalid() -> &'static str {
     i18n::tr("Check the contact file. Each contact needs a name and an email address.")
 }
+fn usable(address: &str) -> bool {
+    crate::compose_recipients::is_valid_recipient_entry(address)
+        && !address.contains(['\n', '\r', ',', ';'])
+}
 impl Contact {
-    pub fn from_item(v: &Value) -> Self {
-        let get = |p: &str| {
-            v.pointer(p)
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned()
-        };
-        Self {
-            name: get("/displayName"),
-            email: get("/emailAddresses/0/address"),
-            company: get("/companyName"),
-        }
-    }
-    pub fn item(&self) -> Value {
-        json!({"displayName":self.name,"emailAddresses":[{"address":self.email}],"companyName":self.company})
-    }
     fn valid(&self) -> bool {
-        !self.name.trim().is_empty()
-            && crate::compose_recipients::is_valid_recipient_entry(&self.email)
-            && !self.email.contains(['\n', '\r', ',', ';'])
+        !self.name.trim().is_empty() && usable(&self.email)
+    }
+    /// A file can hold people known only by a phone number or an address.
+    fn importable(&self) -> bool {
+        self.valid() || self.email.is_empty() && !self.name.trim().is_empty() && self.reachable()
+    }
+    /// What makes two contacts of a file, or of the account, the same one.
+    fn identity(&self) -> String {
+        if !self.email.is_empty() {
+            return crate::avatar::normalize_email(&self.email);
+        }
+        let phone = self.phones.first().map_or("", |p| p.number.as_str());
+        format!("{}\n{phone}", self.name.trim().to_lowercase())
+    }
+    /// Moves further addresses that no message can go to into the notes.
+    fn set_aside_bad_emails(&mut self) {
+        let (good, bad) = std::mem::take(&mut self.other_emails)
+            .into_iter()
+            .partition(|a| usable(a));
+        self.other_emails = good;
+        self.add_notes(bad);
     }
 }
 
-fn unfold(input: &str) -> String {
-    input
-        .replace("\r\n", "\n")
-        .replace("\n ", "")
-        .replace("\n\t", "")
-}
-fn property(key: &str) -> String {
-    key.split(';')
-        .next()
-        .unwrap_or_default()
-        .rsplit('.')
-        .next()
-        .unwrap_or_default()
-        .to_ascii_uppercase()
-}
-fn unescape(s: &str) -> String {
-    let mut it = s.chars();
-    let mut out = String::new();
-    while let Some(c) = it.next() {
-        out.push(if c == '\\' {
-            match it.next() {
-                Some('n' | 'N') => '\n',
-                Some(v) => v,
-                None => '\\',
-            }
-        } else {
-            c
-        })
-    }
-    out
-}
-pub fn cards(input: &str) -> Result<Vec<Contact>> {
-    let mut all = vec![];
-    let mut current = None;
-    for line in unfold(input).lines().filter(|l| !l.is_empty()) {
-        let (key, v) = line.split_once(':').ok_or_else(invalid)?;
-        match property(key).as_str() {
-            "BEGIN" if v.eq_ignore_ascii_case("VCARD") && current.is_none() => {
-                current = Some(Contact::default())
-            }
-            "END" if v.eq_ignore_ascii_case("VCARD") => {
-                all.push(current.take().ok_or_else(invalid)?)
-            }
-            _ => {
-                let c = current.as_mut().ok_or_else(invalid)?;
-                match property(key).as_str() {
-                    "FN" => c.name = crate::bidi::strip_bidi_controls(&unescape(v)),
-                    "EMAIL" if c.email.is_empty() => {
-                        c.email = crate::bidi::strip_bidi_controls(&unescape(v.trim()))
-                    }
-                    "ORG" => c.company = crate::bidi::strip_bidi_controls(&unescape(v)),
-                    _ => {}
-                }
-            }
-        }
-    }
-    if current.is_some() || all.is_empty() {
-        return Err(invalid().into());
-    }
-    Ok(all)
-}
-pub fn card(c: &Contact, old: &str) -> String {
-    let esc = |s: &str| {
-        s.replace('\\', "\\\\")
-            .replace(';', "\\;")
-            .replace(',', "\\,")
-            .replace('\r', "")
-            .replace('\n', "\\n")
-    };
-    let mut lines = vec!["BEGIN:VCARD".to_owned()];
-    let fields = [
-        ("FN", esc(&c.name)),
-        ("EMAIL", esc(&c.email)),
-        ("ORG", esc(&c.company)),
-    ];
-    let mut written = [false; 3];
-    if old.is_empty() {
-        lines.extend([
-            "VERSION:3.0".into(),
-            format!("UID:{}", uuid::Uuid::new_v4()),
-            "N:;;;;".into(),
-        ]);
-    }
-    for line in unfold(old).lines() {
-        let Some((k, _)) = line.split_once(':') else {
-            continue;
-        };
-        let key = property(k);
-        if matches!(key.as_str(), "BEGIN" | "END") {
-            continue;
-        }
-        if let Some(i) = fields.iter().position(|(p, _)| *p == key) {
-            if !written[i] {
-                lines.push(format!("{k}:{}", fields[i].1));
-                written[i] = true;
-                continue;
-            }
-        }
-        lines.push(line.to_owned())
-    }
-    for (i, (k, v)) in fields.iter().enumerate() {
-        if !written[i] {
-            lines.push(format!("{k}:{v}"))
-        }
-    }
-    lines.push("END:VCARD".into());
-    let mut out = String::new();
-    for line in lines {
-        let mut n = 0;
-        for ch in line.chars() {
-            if n + ch.len_utf8() > 75 {
-                out.push_str("\r\n ");
-                n = 1;
-            }
-            n += ch.len_utf8();
-            out.push(ch)
-        }
-        out.push_str("\r\n")
-    }
-    out
-}
-
-fn csv(input: &str) -> Result<Vec<Contact>> {
-    let mut rows = vec![];
-    let mut row = vec![];
-    let mut field = String::new();
-    let mut quoted = false;
-    let mut chars = input.chars().chain(['\n']).peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' if quoted && chars.peek() == Some(&'"') => {
-                chars.next();
-                field.push('"')
-            }
-            '"' => quoted = !quoted,
-            ',' if !quoted => row.push(std::mem::take(&mut field)),
-            '\r' if !quoted => (),
-            '\n' if !quoted => {
-                row.push(std::mem::take(&mut field));
-                if row.iter().any(|v| !v.is_empty()) {
-                    rows.push(std::mem::take(&mut row))
-                } else {
-                    row.clear()
-                }
-            }
-            _ => field.push(ch),
-        }
-    }
-    if quoted || rows.len() < 2 {
-        return Err(invalid().into());
-    }
-    let column = |names: &[&str]| {
-        rows[0]
-            .iter()
-            .position(|k| names.iter().any(|n| k.trim().eq_ignore_ascii_case(n)))
-    };
-    let name = column(&["Name", "Display Name", "الاسم"]).ok_or_else(invalid)?;
-    let email = column(&[
-        "Email",
-        "E-mail Address",
-        "E-mail 1 - Value",
-        "البريد الإلكتروني",
-    ])
-    .ok_or_else(invalid)?;
-    let org = column(&["Company", "Organization", "الشركة"]);
-    Ok(rows
-        .iter()
-        .skip(1)
-        .map(|r| Contact {
-            name: crate::bidi::strip_bidi_controls(r.get(name).map(String::as_str).unwrap_or("")),
-            email: crate::bidi::strip_bidi_controls(r.get(email).map(String::as_str).unwrap_or("")),
-            company: crate::bidi::strip_bidi_controls(
-                org.and_then(|i| r.get(i)).map(String::as_str).unwrap_or(""),
-            ),
-        })
-        .collect())
-}
 fn export(rows: &[Contact], vcf: bool) -> String {
     if vcf {
         return rows.iter().map(|c| card(c, "")).collect();
     }
-    let mut out = String::from("\u{feff}Name,Email,Company\r\n");
-    for c in rows {
-        out.push_str(
-            &[&c.name, &c.email, &c.company]
-                .map(|s| format!("\"{}\"", s.replace('"', "\"\"")))
-                .join(","),
-        );
-        out.push_str("\r\n")
-    }
-    out
+    table::write(rows)
 }
-fn preview(rows: Vec<Contact>, saved: &[Contact]) -> Result<(Vec<Contact>, Vec<Contact>)> {
-    let mut seen: HashSet<_> = saved
-        .iter()
-        .map(|c| crate::avatar::normalize_email(&c.email))
-        .collect();
-    if rows.iter().any(|c| !c.valid()) {
+fn preview(mut rows: Vec<Contact>, saved: &[Contact]) -> Result<(Vec<Contact>, Vec<Contact>)> {
+    let mut seen: HashSet<_> = saved.iter().map(Contact::identity).collect();
+    if rows.iter().any(|c| !c.importable()) {
         return Err(invalid().into());
     }
-    Ok(rows
-        .into_iter()
-        .partition(|c| seen.insert(crate::avatar::normalize_email(&c.email))))
+    rows.iter_mut().for_each(Contact::set_aside_bad_emails);
+    Ok(rows.into_iter().partition(|c| seen.insert(c.identity())))
+}
+/// The secondary addresses of a stored contact, for an edit that names only
+/// its first one.
+pub fn with_other_addresses(mut item: Value, saved: &Value) -> Value {
+    if let Some(list) = item["emailAddresses"].as_array_mut() {
+        let others = saved["emailAddresses"].as_array().into_iter().flatten();
+        list.extend(others.skip(1).cloned());
+    }
+    item
+}
+/// The card a CardDAV server gets for `want`: `card` with what changed since
+/// the user saw `seen`.
+pub fn updated_card(card: &str, seen: &Value, want: &Value) -> Result<String> {
+    let mut now = seen.clone();
+    if let (Some(now), Some(want)) = (now.as_object_mut(), want.as_object()) {
+        now.extend(want.clone());
+        if want.get("birthday").is_some_and(|d| !d.is_null()) {
+            now.remove("birthdayText");
+        }
+    }
+    let have = cards(card)?.pop().ok_or_else(invalid)?;
+    let changed = have.with_changes(&Contact::from_item(seen), &Contact::from_item(&now));
+    Ok(vcard::card(&changed, card))
 }
 fn saved(s: &Store, account: &str) -> Result<Vec<Contact>> {
     let mut rows = vec![];
@@ -416,10 +256,16 @@ pub fn transfer(s: &Store, account: &str, action: &str) -> Result<Value> {
     {
         return Ok(cancel);
     }
+    let microsoft = s
+        .try_config(account)?
+        .is_some_and(|c| c["provider"] == "outlook");
     for (i, c) in new.iter().enumerate() {
-        let request = json!({"op":"item","kind":"people","body":{
-            "name":c.name,"email":c.email,"company":c.company
-        }});
+        let item = if microsoft {
+            c.for_microsoft().item()
+        } else {
+            c.item()
+        };
+        let request = json!({"op":"item","kind":"people","body":{"contact":item}});
         if crate::jobs::run_at(s, account, request, chrono::Utc::now()).is_err() {
             tracing::warn!(imported = i, "Contact import interrupted");
             return Err(i18n::tr_fmt(
@@ -450,11 +296,13 @@ mod tests {
                 name: "عمر 42, \"Omar\"".into(),
                 email: "omar@example.test".into(),
                 company: "شركة; London\nفرع 1".into(),
+                ..Contact::default()
             },
             Contact {
                 name: "Anne".repeat(25),
                 email: "anne@example.test".into(),
                 company: "Paris".into(),
+                ..Contact::default()
             },
         ];
         for vcf in [true, false] {

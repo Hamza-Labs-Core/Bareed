@@ -135,6 +135,11 @@ pub(super) fn contact_value(f: &impl Fn(usize) -> String, old: &Value) -> Result
         address["street"] = json!(f(11 + i));
         v[*key] = address;
     }
+    for key in crate::contacts::KEPT {
+        if !old[key].is_null() && (key != "birthdayText" || v["birthday"].is_null()) {
+            v[key] = old[key].clone();
+        }
+    }
     Ok(v)
 }
 
@@ -150,6 +155,22 @@ pub(super) fn summary(v: &Value) -> String {
             ));
         }
     }
+    // Known from files and CardDAV, without fields in the form.
+    let more: Vec<String> = v["morePhones"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|p| val(p, "/number"))
+        .collect();
+    for (label, value) in [
+        (tr("Department"), val(v, "/department")),
+        (tr("Other phones"), more.join(", ")),
+    ] {
+        if !value.is_empty() {
+            let value = crate::bidi::isolate_auto(&strip_bidi_controls(&value));
+            lines.push(format!("{label} · {value}"));
+        }
+    }
     lines.join("\n")
 }
 
@@ -160,9 +181,11 @@ fn merged(primary: &Value, other: &Value) -> Value {
     for key in [
         "displayName",
         "companyName",
+        "department",
         "jobTitle",
         "mobilePhone",
         "birthday",
+        "birthdayText",
         "businessHomePage",
         "personalNotes",
         "homeAddress",
@@ -182,6 +205,8 @@ fn merged(primary: &Value, other: &Value) -> Value {
         "businessPhones",
         "homePhones",
         "categories",
+        "morePhones",
+        "moreAddresses",
     ] {
         let mut values: Vec<Value> = vec![];
         for v in [primary, other] {
@@ -197,16 +222,28 @@ fn merged(primary: &Value, other: &Value) -> Value {
                 }
             }
         }
-        out[key] = json!(values);
+        // Microsoft has no such fields. Only cards that use them name them.
+        if !values.is_empty() || !crate::contacts::KEPT.contains(&key) {
+            out[key] = json!(values);
+        }
     }
     // Retain conflicting contact details in notes rather than discarding them.
     let mut notes = vec![val(&out, "/personalNotes")];
+    // A contact has one birthday: a whole date wins over a partial one.
+    if !out["birthday"].is_null() {
+        if let Some(fields) = out.as_object_mut() {
+            fields.remove("birthdayText");
+        }
+        notes.extend(primary["birthdayText"].as_str().map(str::to_owned));
+    }
     for key in [
         "personalNotes",
         "companyName",
+        "department",
         "jobTitle",
         "mobilePhone",
         "birthday",
+        "birthdayText",
         "businessHomePage",
         "homeAddress",
         "businessAddress",

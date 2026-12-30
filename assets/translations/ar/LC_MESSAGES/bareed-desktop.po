@@ -9748,6 +9748,12 @@ msgstr "عناوين البريد الإلكتروني (مفصولة بفواص�
 msgid "Job title"
 msgstr "المسمى الوظيفي"
 
+msgid "Department"
+msgstr "القسم"
+
+msgid "Other phones"
+msgstr "أرقام هاتف أخرى"
+
 msgid "Mobile phone"
 msgstr "الهاتف المحمول"
 
@@ -11485,6 +11491,12 @@ msgstr "تم التصدير بصيغة Markdown."
 
 msgid "Calendar exported."
 msgstr "تم تصدير التقويم."
+
+msgid "The calendar file is incomplete. Events exported: {}. Events that could not be exported: {}"
+msgstr "ملف التقويم غير مكتمل. الأحداث المُصدّرة: {}. الأحداث التي تعذّر تصديرها: {}"
+
+msgid "Repeating events saved as single events: {}"
+msgstr "أحداث متكررة حُفظت كأحداث مفردة: {}"
 
 msgid "Could not export the calendar file."
 msgstr "تعذر تصدير ملف التقويم."
