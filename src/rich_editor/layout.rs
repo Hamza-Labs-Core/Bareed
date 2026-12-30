@@ -5,12 +5,15 @@ use super::{
     BlockDir, BlockKind, DocPos, DocSelection, InlineStyle, RichDocument, TextAlign,
     DEFAULT_FONT_SIZE, OBJECT_REPLACEMENT,
 };
+use crate::window_theme;
 use parley::editing::{Cursor, Selection};
+use parley::fontique::{Blob, Collection, CollectionOptions};
 use parley::layout::{Affinity, Alignment, AlignmentOptions, PositionedLayoutItem};
 use parley::style::{FontFamily, FontFamilyName, FontStyle, FontWeight, GenericFamily, StyleProperty};
 use parley::{BaseDirection, FontContext, InlineBox, InlineBoxKind, Layout, LayoutContext, VerticalAlign};
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Horizontal padding inside the editor viewport.
 pub const PAD_X: f32 = 12.0;
@@ -187,6 +190,25 @@ fn block_layout_cache_key(
     h
 }
 
+/// The fonts of the system and those Bareed brings, for one more editor. Finding
+/// those of the system takes longer than laying out a draft, so it is done once.
+fn editor_fonts() -> Collection {
+    static FONTS: OnceLock<Mutex<Collection>> = OnceLock::new();
+    FONTS
+        .get_or_init(|| {
+            let mut fonts = Collection::new(CollectionOptions::default());
+            // Shaping and metrics are then the same on a computer without them.
+            for bundled in [window_theme::NOTO_ARABIC, window_theme::ALEXANDRIA] {
+                fonts.register_fonts(Blob::new(Arc::new(bundled)), None);
+            }
+            tracing::debug!("Editor fonts loaded");
+            Mutex::new(fonts)
+        })
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
 /// Stateful Parley layout cache for a `RichDocument`.
 pub struct EditorLayout {
     fcx: FontContext,
@@ -212,14 +234,11 @@ impl Default for EditorLayout {
 
 impl EditorLayout {
     pub fn new() -> Self {
-        let mut fcx = FontContext::new();
-        // Register Bareed's bundled Arabic variable font so Arabic shaping and
-        // metrics work consistently even in minimal headless test environments.
-        let arabic_font: &[u8] = include_bytes!("../../assets/fonts/NotoSansArabic-Variable.ttf");
-        fcx.collection
-            .register_fonts(parley::fontique::Blob::new(std::sync::Arc::new(arabic_font)), None);
         Self {
-            fcx,
+            fcx: FontContext {
+                collection: editor_fonts(),
+                source_cache: Default::default(),
+            },
             lcx: LayoutContext::new(),
             blocks: Vec::new(),
             viewport_width: 600.0,

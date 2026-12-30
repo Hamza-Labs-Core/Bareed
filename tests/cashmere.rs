@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Keep the software backend and bundled language selection in their own process.
+use bareed_fuzz_lib::*;
 use i_slint_backend_testing::{ElementHandle, TestingBackend, TestingBackendOptions};
 use maktab_kit::graphic::{check_cover, inks};
 use slint::{
     platform::WindowEvent, ComponentHandle, Image, LogicalSize, Rgba8Pixel, SharedPixelBuffer,
 };
 use std::{path::Path, time::Duration};
-
-slint::include_modules!();
 
 const SCALES: [usize; 5] = [100, 125, 150, 175, 200];
 

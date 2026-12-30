@@ -108,7 +108,8 @@ use windows_sys::Win32::{
 };
 use workspace::Workspace;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-slint::include_modules!();
+// The generated window: src/fuzz_lib.rs compiles it, once for all that use it.
+pub(crate) use bareed_fuzz_lib::*;
 
 #[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {

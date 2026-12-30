@@ -136,39 +136,33 @@ jobs:
         run: cargo rustc --release --locked --lib --features fuzz-lib -- --emit=metadata
       # Run the ordinary suite without a password service. Only the isolated
       # vault tests and the release smoke test need the system store.
-      - id: linux-tests
+      - name: Compile and run UI and unit tests
+        id: linux-tests
         if: runner.os == 'Linux'
         run: |
-          # The app, its unit tests and the title bar test each compile the whole UI. Side by
-          # side they run the runner out of memory, so build them one after the other.
-          cargo test --release --locked --bin bareed-desktop --no-run
-          cargo test --release --locked -j 1 --no-run
-          BAREED_FUZZ_SECS=10 cargo test --release --locked -- --include-ignored --skip vault:: --skip searching_fifty_thousand_messages_stays_bounded --skip a_thousand_rules_over_two_hundred_thousand_messages_stay_bounded
-          cargo test --release --locked -- searching_fifty_thousand_messages_stays_bounded a_thousand_rules_over_two_hundred_thousand_messages_stay_bounded --test-threads=1 --nocapture
+          BAREED_FUZZ_SECS=10 cargo test --release --locked -- --include-ignored --skip vault:: --skip searching_fifty_thousand_messages_stays_bounded --skip a_thousand_rules_over_two_hundred_thousand_messages_stay_bounded --skip searches_of_two_hundred_thousand_messages_stay_quick
           dbus-run-session -- bash -ec '
             eval "$(printf test | gnome-keyring-daemon --unlock --components=secrets)"
             cargo test --release --locked --bin bareed-desktop vault:: -- --include-ignored --test-threads=1
             xvfb-run -a cargo xtask smoke
           '
-      - if: runner.os == 'macOS'
+      - name: Compile and run UI and unit tests
+        if: runner.os == 'macOS'
         run: |
-          # The app, its unit tests and the title bar test each compile the whole UI. Side by
-          # side they swap heavily on hosted macOS runners, so build them one after the other.
-          cargo test --release --locked --bin bareed-desktop --no-run
-          cargo test --release --locked -j 1 --no-run
-          cargo test --release --locked -- --include-ignored --skip vault:: --skip searching_fifty_thousand_messages_stays_bounded --skip a_thousand_rules_over_two_hundred_thousand_messages_stay_bounded
-          cargo test --release --locked -- searching_fifty_thousand_messages_stays_bounded a_thousand_rules_over_two_hundred_thousand_messages_stay_bounded --test-threads=1 --nocapture
+          cargo test --release --locked -- --include-ignored --skip vault:: --skip searching_fifty_thousand_messages_stays_bounded --skip a_thousand_rules_over_two_hundred_thousand_messages_stay_bounded --skip searches_of_two_hundred_thousand_messages_stay_quick
           cargo test --release --locked --bin bareed-desktop vault:: -- --include-ignored --test-threads=1
           cargo xtask smoke
-      # The two timing tests run on their own: other tests running beside them skew the clock.
       # The native window test needs an unlocked interactive desktop, which hosted Windows runners lack.
-      - id: windows-tests
+      - name: Compile and run UI and unit tests
+        id: windows-tests
         if: runner.os == 'Windows'
         run: |
-          cargo test --release --locked -- --skip vault:: --skip searching_fifty_thousand_messages_stays_bounded --skip a_thousand_rules_over_two_hundred_thousand_messages_stay_bounded
-          cargo test --release --locked -- searching_fifty_thousand_messages_stays_bounded a_thousand_rules_over_two_hundred_thousand_messages_stay_bounded --test-threads=1 --nocapture
+          cargo test --release --locked -- --skip vault:: --skip searching_fifty_thousand_messages_stays_bounded --skip a_thousand_rules_over_two_hundred_thousand_messages_stay_bounded --skip searches_of_two_hundred_thousand_messages_stay_quick
           cargo test --release --locked --bin bareed-desktop vault:: -- --include-ignored --test-threads=1
           cargo xtask smoke
+      # The four timing tests run on their own: other tests running beside them skew the clock.
+      - name: Check search and rule scaling on large mailboxes
+        run: cargo test --release --locked --bin bareed-desktop -- searching_fifty_thousand_messages_stays_bounded a_thousand_rules_over_two_hundred_thousand_messages_stay_bounded searches_of_two_hundred_thousand_messages_stay_quick --test-threads=1 --nocapture
       # The tests above draw without a window of the system. This one needs a desktop, but
       # nobody at it. Like the steps below, it also runs after a failed test above.
       - name: Open a long folder list in a real window
