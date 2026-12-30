@@ -484,6 +484,7 @@ fn missing_category(master: &[Category], id: &str) -> bool {
     !id.is_empty() && !master.iter().any(|c| c.id == id)
 }
 
+mod account_switcher;
 mod contacts;
 mod server;
 pub mod finding;
@@ -3021,6 +3022,7 @@ impl Workspace {
                     Some(SyncNote::Offline)
                 ),
         );
+        self.show_account_items(ui);
         if ui.get_work_offline() {
             ui.set_syncing(false);
             ui.set_sync_error("".into());
@@ -3484,13 +3486,7 @@ impl Workspace {
     }
 
     pub fn switch_account(&mut self, i: usize, ui: &Desktop) -> Result<()> {
-        if i >= self.accounts.len() {
-            return Ok(());
-        }
-        tracing::debug!("Switching mailbox and clearing mail selection");
-        self.account = i;
-        self.folder = self.role("inbox").unwrap_or_default();
-        self.navigate("Mail", ui)
+        self.switch_account_from(i, account_switcher::picked_in(ui), ui)
     }
     pub fn navigate(&mut self, section: &str, ui: &Desktop) -> Result<()> {
         self.navigate_mail_view(section, false, ui)
@@ -3979,6 +3975,7 @@ impl Workspace {
             tracing::trace!("Refreshing mailbox badges");
             ui.set_account_unread(model(unread));
         }
+        self.show_account_items(ui);
         let colors: Vec<slint::Color> = self
             .accounts
             .iter()
@@ -8630,8 +8627,7 @@ impl Workspace {
         if action == "All inboxes" && self.section == "Mail" {
             if self.accounts.len() > 1 {
                 let combined = !ui.get_combined_inbox();
-                self.folder = self.role("inbox").unwrap_or_default();
-                self.navigate_mail_view("Mail", combined, ui)?;
+                self.switch_view(self.account, combined, account_switcher::picked_in(ui), ui)?;
             }
             return Ok(None);
         }
@@ -9732,13 +9728,7 @@ impl Workspace {
             }
             "Add account" => {
                 self.setup_email.clear();
-                self.dialog(
-                    ui,
-                    "Add account",
-                    vec![field("Email address", String::new())],
-                    None,
-                    &["Cancel", "Advanced setup", "Continue"],
-                );
+                self.address_form(ui);
                 ui.set_status(crate::i18n::tr("Enter your email address. Bareed finds the right settings.").into());
             }
             "New" | "Edit" => {
@@ -11294,6 +11284,17 @@ impl Workspace {
         ui.set_form_message(crate::provider::autoconfig::guidance(kind).into());
         ui.set_form_focus_target("Use IMAP".into());
         ui.set_form_focus_tick(ui.get_form_focus_tick() + 1);
+    }
+
+    /// The first step of account setup: the address, which leads to the rest.
+    fn address_form(&mut self, ui: &Desktop) {
+        self.dialog(
+            ui,
+            "Add account",
+            vec![field("Email address", String::new())],
+            None,
+            &["Cancel", "Advanced setup", "Continue"],
+        );
     }
 
     fn google_setup(&mut self, ui: &Desktop) {
@@ -13035,7 +13036,7 @@ impl Workspace {
         // Fallback if legacy modal is active (non-compose-pane tests).
         if self.current().id != acct_obj.id {
             if let Some(i) = self.accounts.iter().position(|a| a.id == acct_obj.id) {
-                let _ = self.switch_account(i, ui);
+                let _ = self.switch_account_from(i, "draft", ui);
             }
         }
         self.draft_base = draft_base;
@@ -18422,6 +18423,7 @@ fn compose_height_accounts_for_schedule_fields_and_files() {
 /// answered as its threads answer them, in the order a test picks.
 #[cfg(test)]
 mod view_tests {
+    mod account_switcher;
     mod folder_pane;
     mod navigation_keys;
     mod drop_down;
@@ -30814,7 +30816,7 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
     fn r21_settings_modal_tab_and_backtab_trap_never_reaches_background_checkboxes() {
         use slint::{
             ComponentHandle,
-            platform::{Key, Platform, WindowEvent, update_timers_and_animations},
+            platform::{Key, WindowEvent, update_timers_and_animations},
         };
         // Advance the test clock with each key so Settings can scroll toward the focus.
         struct Paced(std::rc::Rc<std::cell::Cell<std::time::Duration>>);

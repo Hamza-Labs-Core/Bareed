@@ -37,6 +37,17 @@ For Proton Mail Bridge, Bridge must be running on the same computer. Use the pas
 
 Bareed never sends your password to a server without encryption.
 
+## Switch accounts
+
+Click the account at the top of the folder pane, or press <kbd>Ctrl+Shift+B</kbd> (<kbd>Cmd+Shift+B</kbd> on a Mac). The list shows each mailbox with its unread mail, and an icon when it is syncing, offline or could not sync.
+
+- Choose a mailbox, or **All inboxes** to see them together.
+- `⋮` opens the actions of a mailbox, as a right-click on its row does.
+- **Add account** offers Gmail, Outlook, Proton, Fastmail, iCloud and IMAP / SMTP. The form that fits opens right away.
+- **Manage** opens the **Accounts** view.
+
+With the keyboard, use the arrow keys and <kbd>Enter</kbd>, or press <kbd>1</kbd> to <kbd>9</kbd> for a mailbox and <kbd>0</kbd> for **All inboxes**. <kbd>Esc</kbd> closes the list.
+
 ## Manage accounts
 
 In the **Accounts** view, choose an account. You then have:

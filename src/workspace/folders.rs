@@ -561,7 +561,7 @@ impl Workspace {
                 });
             }
             if i != self.account {
-                self.switch_account(i, ui)?;
+                self.switch_account_from(i, "menu", ui)?;
             }
         }
         if let Some(done) = self.saved_search_command(&id, action, ui) {

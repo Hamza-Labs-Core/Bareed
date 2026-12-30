@@ -20,6 +20,7 @@
 | <kbd>Ctrl+Shift+M</kbd> | رسالة جديدة من أي قسم على Windows وLinux |
 | <kbd>Ctrl+Shift+A</kbd>، <kbd>Ctrl+Shift+C</kbd>، <kbd>Ctrl+Shift+K</kbd> | حدث أو جهة اتصال أو مهمة جديدة |
 | <kbd>Ctrl+Y</kbd> | اختيار مجلد لفتحه |
+| <kbd>Ctrl+Shift+B</kbd> | تبديل الحساب: مفاتيح الأسهم ثم <kbd>Enter</kbd>، أو <kbd>1</kbd> إلى <kbd>9</kbd> لصندوق بريد و<kbd>0</kbd> لكل صناديق الوارد |
 | <kbd>Ctrl+Shift+I</kbd>، <kbd>Ctrl+Shift+O</kbd> | علبة الوارد أو علبة الصادر |
 | <kbd>Ctrl+6</kbd> | نقل التركيز إلى جزء المجلدات |
 | <kbd>Ctrl+N</kbd> | رسالة جديدة. وفي الأقسام الأخرى: حدث أو جهة اتصال أو مهمة أو قاعدة جديدة |
