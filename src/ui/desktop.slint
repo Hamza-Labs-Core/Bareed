@@ -2,7 +2,7 @@ import { PickerAnchor, SearchableCombo, HeaderPicker, PickerOverlay } from "pick
 import { LineEdit, TextEdit, ListView, Palette, AboutSlint } from "std-widgets.slint";
 import { MeetingInfo, MeetingCard } from "meeting_card.slint";
 import { Colors, Modal, Dir, Label, Toolbar, Tips, Action, IconAction, ToolbarToggle, InfoLink, InfoBar, StatusChip, KeyChangeRow, RecipientChip, AutocompleteItem, Avatar, ChipRemoveButton, RecipientChipBar } from "widgets.slint";
-import { AccountItem, AccountBadge, AccountSwitcher } from "account_switcher.slint";
+import { AccountItem, AccountBadge, AccountSwitcher, Words } from "account_switcher.slint";
 import { FilterChip, SearchHint, FilterChipButton, FilterField, SearchHints, SavedSearchRow, MarkedLine } from "search_parts.slint";
 import { ScrollBar, ScrollMetrics, ScrollView } from "scroller.slint";
 import { PickBox } from "list_parts.slint";
@@ -4092,11 +4092,11 @@ export component Desktop inherits Window {
                             initials: acct.known ? acct.shown.initials : "@";
                             accent: root.account-accent(root.active-account);
                         }
-                        Label {
+                        Words {
                             x: Dir.rtl ? 25px : 47px; y: 8px; width: parent.width - 72px; height: 18px;
                             text: acct.name; font-size: 13px; font-weight: 600; color: Colors.ink; accessible-role: none;
                         }
-                        Label {
+                        Words {
                             x: Dir.rtl ? 25px : 47px; y: 27px; width: parent.width - 72px; height: 16px;
                             text: acct.detail; font-size: 11px; color: Colors.muted; accessible-role: none;
                         }

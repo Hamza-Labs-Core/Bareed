@@ -1,7 +1,7 @@
 // The account switcher: a list over the window, under the account at the top of the
 // folder pane. It names every mailbox with its unread mail, adds one, and leads to
 // Accounts. It has the keyboard while it is open; the window decides when that is.
-import { Colors, Dir, Label, Toolbar, Tips, Action, IconAction } from "widgets.slint";
+import { Colors, Dir, Toolbar, Tips, Action, IconAction } from "widgets.slint";
 import { ScrollView } from "scroller.slint";
 import { Keys } from "keys.slint";
 import { Icons, StatusIcon } from "@maktab_kit/kit.slint";
@@ -11,6 +11,14 @@ import { Icons, StatusIcon } from "@maktab_kit/kit.slint";
 export struct AccountItem {
     display-name: string, email: string, initials: string, provider-tag: string,
     unread: int, accent: color, sync-kind: int,
+}
+
+/// Words that a row or a button around them already says to a screen reader. A `Label`
+/// has its role inside, where the `accessible-role: none` of its user doesn't reach: it
+/// takes one here and one where it is used.
+export component Words inherits Text {
+    color: Colors.ink; vertical-alignment: center; horizontal-alignment: Dir.start; overflow: elide;
+    accessible-role: none;
 }
 
 /// The round badge of a mailbox: its initials on its colour, or the inbox for all of them.
@@ -235,7 +243,7 @@ export component AccountSwitcher inherits FocusScope {
         TouchArea { scroll-event(e) => { accept } }
 
         // The title, and the keys that open the list.
-        Label {
+        Words {
             x: Dir.rtl ? parent.width - self.width - 16px : 16px; y: 12px;
             width: parent.width - 32px - keys.width - 8px; height: 24px;
             text: root.add-view ? @tr("Add email account") : @tr("Switch account");
@@ -268,13 +276,13 @@ export component AccountSwitcher inherits FocusScope {
                 border-radius: 1.5px; background: all-inboxes.lit ? Colors.highlighted-text : Colors.accent;
             }
             AccountBadge { x: Dir.rtl ? parent.width - self.width - 12px : 12px; y: 12.5px; combined: true; on-chip: all-inboxes.here; }
-            Label {
+            Words {
                 x: Dir.rtl ? parent.width - self.width - 60px : 60px; y: 11px;
                 width: parent.width - 60px - 42px - all-unread.width - 8px; height: 20px;
                 text: @tr("All inboxes"); font-size: 14px; font-weight: 500; accessible-role: none;
                 color: all-inboxes.lit ? Colors.highlighted-text : Colors.ink;
             }
-            all-count := Label {
+            all-count := Words {
                 x: Dir.rtl ? parent.width - self.width - 60px : 60px; y: 32px;
                 width: parent.width - 60px - 42px - all-unread.width - 8px; height: 18px;
                 text: @tr("{} connected accounts", root.count); font-size: 12px; accessible-role: none;
@@ -315,13 +323,13 @@ export component AccountSwitcher inherits FocusScope {
                     x: Dir.rtl ? parent.width - self.width - 12px : 12px; y: 12.5px;
                     initials: item.initials; accent: Colors.dark ? item.accent.brighter(0.38) : item.accent;
                 }
-                name := Label {
+                name := Words {
                     x: Dir.rtl ? parent.width - self.width - 60px : 60px; y: 11px;
                     width: parent.width - 60px - 42px - unread.width - 8px; height: 20px;
                     text: item.display-name; font-size: 14px; font-weight: 500; accessible-role: none;
                     color: row.lit ? Colors.highlighted-text : Colors.ink;
                 }
-                email := Label {
+                email := Words {
                     x: Dir.rtl ? parent.width - self.width - 60px : 60px; y: 32px;
                     width: min(self.preferred-width, name.width - tag.width - 6px); height: 18px;
                     text: item.email; font-size: 12px; color: row.soft; accessible-role: none;
@@ -430,7 +438,7 @@ export component AccountSwitcher inherits FocusScope {
                         horizontal-alignment: center; vertical-alignment: center; accessible-role: none;
                     }
                 }
-                Label {
+                Words {
                     x: Dir.rtl ? 10px : 54px; y: 0px; width: parent.width - 64px; height: parent.height;
                     text: root.provider-name(id); font-size: 13px; font-weight: 500; color: Colors.ink; accessible-role: none;
                 }

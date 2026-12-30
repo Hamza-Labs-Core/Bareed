@@ -197,8 +197,18 @@ fn closed_it_adds_one_name_to_the_window_and_repeats_none() {
             1,
             "{name}"
         );
-        assert_eq!(labelled(&v, &name), 0, "{name}");
+        // Its own label says the name too, as it did before there was a switcher.
+        assert_eq!(labelled(&v, &name), 1, "{name}");
     }
+    // The button at the top says who is shown, and the words on it don't say it again.
+    for item in v.ui.get_accounts_meta().iter() {
+        assert_eq!(labelled(&v, &item.display_name), 0, "{item:?}");
+    }
+    let detail = format!(
+        "{} \u{b7} IMAP",
+        v.ui.get_account_names().row_data(0).unwrap()
+    );
+    assert_eq!(labelled(&v, &detail), 0, "{detail}");
     for name in [
         "Manage",
         "Back to accounts",
@@ -208,6 +218,21 @@ fn closed_it_adds_one_name_to_the_window_and_repeats_none() {
     ] {
         assert_eq!(labelled(&v, name), 0, "{name}");
     }
+    v.ui.hide().unwrap();
+}
+
+#[test]
+fn open_it_says_each_name_once() {
+    let _l = english();
+    let v = mailboxes(3);
+    listening(&v, 1500, 900);
+    open(&v);
+    for item in v.ui.get_accounts_meta().iter() {
+        assert_eq!(labelled(&v, &item.display_name), 1, "{item:?}");
+        // The row tells the address in its description. This is the list at the bottom.
+        assert_eq!(labelled(&v, &item.email), 1, "{item:?}");
+    }
+    assert_eq!(labelled(&v, "3 connected accounts"), 0);
     v.ui.hide().unwrap();
 }
 
