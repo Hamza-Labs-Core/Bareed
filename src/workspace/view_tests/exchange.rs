@@ -174,7 +174,7 @@ fn delegated_event_never_becomes_a_personal_calendar_job() {
 }
 
 #[test]
-fn unconfirmed_send_restores_draft_and_requires_fresh_confirmation() {
+fn delegated_mail_is_written_in_the_full_editor() {
     let _lang = ScopedLang::new(Lang::En);
     let mut v = work_view();
     v.command("Microsoft resources").unwrap();
@@ -182,20 +182,8 @@ fn unconfirmed_send_restores_draft_and_requires_fresh_confirmation() {
         v.w.edit_field(0, value.into(), &v.ui);
         assert!(v.w.submit("Continue", &v.ui).unwrap().is_none());
     }
-    for (i, value) in ["guest@example.test", "Plan", "Meeting notes"]
-        .into_iter()
-        .enumerate()
-    {
-        v.w.edit_field(i, value.into(), &v.ui);
-    }
-    assert!(v.w.submit("Continue", &v.ui).unwrap().is_none());
-    let job = v.w.submit("Send", &v.ui).unwrap().unwrap();
-    assert_eq!(job["body"]["owner"], "team@example.test");
-    v.w.finish_exchange(Err("internal error".into()), &v.ui);
-    assert_eq!(v.w.form_value(2), "Meeting notes");
-    assert_eq!(v.ui.get_form_actions().row_data(1).unwrap(), "Continue");
-    assert!(v.ui.get_form_message().contains("team@example.test"));
-    assert!(!v.ui.get_form_message().contains("internal error"));
-    assert!(v.w.submit("Continue", &v.ui).unwrap().is_none());
-    assert!(v.ui.get_form_message().contains("guest@example.test"));
+    assert_eq!(v.ui.get_form(), "New message");
+    let sender = &v.w.draft_base["delegatedSender"];
+    assert_eq!(sender["owner"], "team@example.test");
+    assert_eq!(sender["mode"], "as");
 }

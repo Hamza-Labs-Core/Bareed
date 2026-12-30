@@ -485,6 +485,7 @@ fn missing_category(master: &[Category], id: &str) -> bool {
 }
 
 mod account_switcher;
+mod offline_sync;
 mod contacts;
 mod server;
 pub mod finding;
@@ -1319,6 +1320,7 @@ impl Workspace {
         self.accounts
             .iter()
             .map(|a| crate::compose_pane::ComposeAccountChoice {
+                shared: vec![],
                 id: a.id.clone(),
                 email: a.email.clone(),
                 senders: std::iter::once(a.email.clone()).chain(a.provider_aliases.iter()
@@ -18448,6 +18450,8 @@ mod view_tests {
     mod selection;
     mod signatures;
     mod sweep_and_rules;
+    mod offline_sync;
+    mod shared_mailboxes;
     use super::*;
     use slint::ComponentHandle;
     use crate::reader::{Lane, Reader};

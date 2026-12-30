@@ -1318,6 +1318,8 @@ pub use recents::SavedSearch;
 mod search_more;
 mod sizes;
 mod organizer;
+pub mod organizer_queue;
+pub mod mailboxes;
 mod storage;
 #[cfg(test)]
 mod organizer_tests;

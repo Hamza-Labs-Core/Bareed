@@ -25,6 +25,7 @@ mod rule_effects;
 pub(crate) mod meetings;
 pub(crate) mod caldav;
 mod organizer;
+mod organizer_queue;
 
 static ACTIVE: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 /// One lifecycle lock per mailbox. Every job for an account holds it shared;

@@ -1,0 +1,270 @@
+//! Sending for a shared mailbox: who the message is from, where it is made,
+//! and that it never goes out in the user's own name instead.
+use super::shared_mailboxes::{missing, mounted, server};
+use super::*;
+
+fn draft(mode: &str) -> Value {
+    json!({"to":"ann@example.test","subject":"Offer","body":"Hello",
+        "delegatedSender":{"owner":"sales@example.test","name":"Sales","mode":mode,"mount":"m1"}})
+}
+fn send(url: &str, body: Value) -> (Vec<Value>, Result<()>) {
+    run_with(json!({"op":"send","config":mounted(url),"body":body}), &[])
+}
+fn body_of(r: &Request) -> Value {
+    serde_json::from_str(&r.body).unwrap()
+}
+fn accepts() -> (String, Arc<Mutex<Vec<Request>>>) {
+    server(|method, path, _, _, _| match (method, path) {
+        ("POST", p)
+            if p.ends_with("/sendMail") || p.ends_with("/reply") || p.ends_with("/replyAll") =>
+        {
+            (202, Value::Null)
+        }
+        _ => missing(),
+    })
+}
+
+#[test]
+fn send_as_names_the_mailbox_and_send_on_behalf_names_both() {
+    let (url, log) = accepts();
+    for mode in ["as", "onBehalf"] {
+        send(&url, draft(mode)).1.unwrap();
+    }
+    let log = log.lock().unwrap();
+    assert!(log
+        .iter()
+        .all(|r| r.path == "/v1.0/users/sales%40example.test/sendMail"));
+    let messages: Vec<Value> = log.iter().map(|r| body_of(r)["message"].clone()).collect();
+    let sales = json!({"emailAddress":{"address":"sales@example.test","name":"Sales"}});
+    assert_eq!(
+        (&messages[0]["from"], &messages[1]["from"]),
+        (&sales, &sales)
+    );
+    assert!(messages[0]["sender"].is_null());
+    assert_eq!(
+        messages[1]["sender"]["emailAddress"]["address"],
+        "me@example.test"
+    );
+}
+
+#[test]
+fn mime_carries_the_sender_only_on_behalf() {
+    let build = |mode: &str, by: &str| {
+        let mut d = draft(mode);
+        d["delegatedSender"]["by"] = json!(by);
+        mime::build("sales@example.test", &d).map(|raw| String::from_utf8(raw).unwrap())
+    };
+    let behalf = build("onBehalf", "me@example.test").unwrap();
+    assert!(
+        behalf
+            .lines()
+            .any(|l| l.starts_with("From:") && l.contains("sales@example.test")),
+        "{behalf}"
+    );
+    assert!(
+        behalf
+            .lines()
+            .any(|l| l.starts_with("Sender:") && l.contains("me@example.test")),
+        "{behalf}"
+    );
+    let sent_as = build("as", "me@example.test").unwrap();
+    assert!(
+        !sent_as.contains("Sender:") && !sent_as.contains("me@example.test"),
+        "{sent_as}"
+    );
+    assert!(build("onBehalf", "me@example.test\r\nBcc: x@example.test").is_err());
+    assert!(build("onBehalf", "").is_err());
+}
+
+#[test]
+fn delegated_html_cc_bcc_cid_and_attachments_round_trip() {
+    let (url, log) = accepts();
+    let mut d = draft("as");
+    d["cc"] = json!("cc@example.test");
+    d["bcc"] = json!("bcc@example.test");
+    d["html"] = json!("<p>Hi</p><img src=\"cid:pic@bareed\">");
+    d["attachments"] = json!([
+        {"name":"pic.png","contentType":"image/png","contentBytes":"AQID","isInline":true,"contentId":"pic@bareed"},
+        {"name":"doc.txt","contentType":"text/plain","contentBytes":"aGk="}]);
+    send(&url, d).1.unwrap();
+    let sent = body_of(&log.lock().unwrap()[0])["message"].clone();
+    assert_eq!(
+        sent["ccRecipients"][0]["emailAddress"]["address"],
+        "cc@example.test"
+    );
+    assert_eq!(
+        sent["bccRecipients"][0]["emailAddress"]["address"],
+        "bcc@example.test"
+    );
+    assert!(sent["body"]["content"]
+        .as_str()
+        .unwrap()
+        .contains("cid:pic@bareed"));
+    assert_eq!(sent["attachments"][0]["contentId"], "pic@bareed");
+    assert_eq!(sent["attachments"][0]["contentBytes"], "AQID");
+    assert_eq!(sent["attachments"][1]["name"], "doc.txt");
+}
+
+#[test]
+fn shared_reply_all_preserves_source_owner_and_thread() {
+    let (url, log) = accepts();
+    let mut d = draft("as");
+    d["replyRemote"] = json!("v1:shared:m1:source");
+    d["replyMethod"] = json!("replyAll");
+    send(&url, d.clone()).1.unwrap();
+    // The source is in the user's own mailbox, or in another shared one:
+    // Microsoft can't answer it from here, so it goes as a new message.
+    for elsewhere in ["source", "v1:shared:m2:source"] {
+        d["replyRemote"] = json!(elsewhere);
+        send(&url, d.clone()).1.unwrap();
+    }
+    let log = log.lock().unwrap();
+    let paths: Vec<_> = log.iter().map(|r| r.path.as_str()).collect();
+    let mailbox = "/v1.0/users/sales%40example.test";
+    assert_eq!(
+        paths,
+        [
+            format!("{mailbox}/messages/source/replyAll"),
+            format!("{mailbox}/sendMail"),
+            format!("{mailbox}/sendMail")
+        ]
+    );
+}
+
+#[test]
+fn revoked_send_scope_never_falls_back_to_personal() {
+    let (url, log) = accepts();
+    let mut config = mounted(&url);
+    config["oauth"]["scope"] = json!("Mail.ReadWrite Mail.Send Mail.ReadWrite.Shared");
+    let (_, result) = run_with(json!({"op":"send","config":config,"body":draft("as")}), &[]);
+    assert!(result.is_err());
+    // The mailbox was closed, or the choice can't be read.
+    let mut config = mounted(&url);
+    config["sharedMailboxes"] = json!({"m2":"help@example.test"});
+    assert!(
+        run_with(json!({"op":"send","config":config,"body":draft("as")}), &[])
+            .1
+            .is_err()
+    );
+    for broken in [
+        json!("sales@example.test"),
+        json!({"owner":"sales@example.test","mode":"other"}),
+        json!({"owner":"","mode":"as"}),
+    ] {
+        let mut d = draft("as");
+        d["delegatedSender"] = broken;
+        assert!(send(&url, d).1.is_err());
+    }
+    assert_eq!(
+        log.lock().unwrap().len(),
+        0,
+        "nothing goes out, from anyone"
+    );
+}
+
+#[test]
+fn delegated_403_keeps_the_original_draft() {
+    let (url, log) = server(|_, _, _, _, _| {
+        (
+            403,
+            json!({"error":{"code":"ErrorSendAsDenied","message":"sales@example.test"}}),
+        )
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let s = crate::store::Store::open(dir.path()).unwrap();
+    let mut config = mounted(&url);
+    config["id"] = json!("a");
+    config["folders"] = json!([]);
+    s.save_config("a", &config).unwrap();
+    let mut d = draft("onBehalf");
+    // Not among the open mailboxes: named by its address alone.
+    d["delegatedSender"]
+        .as_object_mut()
+        .unwrap()
+        .remove("mount");
+    let answer =
+        crate::jobs::execute(&s, "a", json!({"op":"send","bypassUndo":true,"body":d})).unwrap();
+    let told = val(&answer, "/error");
+    assert!(!told.is_empty() && !told.contains('@'), "{told}");
+    assert_ne!(answer["uncertain"], true);
+    let kept = s.record("a", "drafts", &val(&answer, "/draftId")).unwrap();
+    assert_eq!(kept["delegatedSender"], d["delegatedSender"]);
+    assert_eq!(
+        (&kept["subject"], &kept["body"]),
+        (&d["subject"], &d["body"])
+    );
+    assert_eq!(
+        log.lock().unwrap().len(),
+        1,
+        "one attempt, and none from the user's own address"
+    );
+}
+
+#[test]
+fn ambiguous_handover_never_automatically_resubmits() {
+    let (url, log) = server(|_, _, _, _, _| (503, json!({"error":{"code":"ServiceUnavailable"}})));
+    let error = send(&url, draft("as")).1.unwrap_err();
+    assert!(error.is::<Uncertain>(), "{error}");
+    assert_eq!(log.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn scheduled_and_outbox_retry_revalidate_original_identity() {
+    let (url, log) = server(|method, path, _, _, _| match (method, path) {
+        ("POST", p) if p.ends_with("/send") => (202, Value::Null),
+        ("POST", p) if p.ends_with("/messages") => (201, json!({"id":"d1"})),
+        _ => missing(),
+    });
+    let mut d = draft("as");
+    d["sendAt"] = json!(4_000_000_000_i64);
+    let request = |config: Value, d: &Value| {
+        run_with(
+            json!({"op":"send","config":config,"body":d,"checkpoint":true,"due":true}),
+            &[json!({"continue":true})],
+        )
+    };
+    let (events, result) = request(mounted(&url), &d);
+    result.unwrap();
+    // The ID says whose Outbox it waits in, for when it is cancelled.
+    assert_eq!(events.last().unwrap()["remote"], "v1:shared:m1:d1");
+    assert!(log
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|r| r.path.starts_with("/v1.0/users/sales%40example.test/")));
+    log.lock().unwrap().clear();
+    let mut later = mounted(&url);
+    later["oauth"]["scope"] = json!("Mail.ReadWrite Mail.Send");
+    assert!(request(later, &d).1.is_err());
+    assert!(log.lock().unwrap().is_empty());
+}
+
+#[test]
+fn delegated_large_upload_cleanup_uses_original_mailbox() {
+    use base64::engine::general_purpose::STANDARD as B64;
+    let (url, log) = server(|method, path, _, _, _| match (method, path) {
+        ("POST", p) if p.ends_with("/createUploadSession") => {
+            (500, json!({"error":{"code":"ServerBusy"}}))
+        }
+        ("POST", p) if p.ends_with("/messages") => (201, json!({"id":"d1"})),
+        ("DELETE", _) => (204, Value::Null),
+        _ => missing(),
+    });
+    let mut d = draft("as");
+    d["attachments"] = json!([{"name":"video.mp4","contentType":"video/mp4","contentBytes":B64.encode(vec![7_u8; 4 << 20])}]);
+    assert!(send(&url, d).1.is_err());
+    // A draft an earlier try left is removed where it was made, though the
+    // message is sent from the user's own address now.
+    let own = json!({"to":"ann@example.test","subject":"Offer","body":"Hello","serverDrafts":["v1:shared:m2:left"]});
+    let _ = send(&url, own);
+    let log = log.lock().unwrap();
+    let mailbox = "/v1.0/users/sales%40example.test/messages";
+    assert_eq!(log[0].path, mailbox);
+    assert!(log
+        .iter()
+        .any(|r| r.method == "DELETE" && r.path == format!("{mailbox}/d1")));
+    assert!(log.iter().any(|r| r
+        .path
+        .starts_with("/v1.0/users/help%40example.test/messages/left")));
+    assert!(!log.iter().any(|r| r.path.contains("/me/messages/left")));
+}

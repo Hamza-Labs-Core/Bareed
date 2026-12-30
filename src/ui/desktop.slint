@@ -1423,6 +1423,8 @@ export component Desktop inherits Window {
     // The row of the pane the keys are on: 0 the account, then Favorites
     // (when open), then Folders; -1 none yet.
     in-out property <int> folder-at: -1;
+    in-out property <bool> sync-open;
+    callback resolve-conflict(string, string, string);
     property <length> folder-at-x;
     property <length> folder-at-y;
     pure function folder-target(at: int) -> string {

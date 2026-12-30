@@ -1,6 +1,8 @@
 //! Provider behaviour against loopback fixtures: real sockets, real TLS.
+mod delegated;
 mod folders;
 mod server_rules;
+mod shared_mailboxes;
 mod visual;
 use super::{fixtures::*, *};
 use base64::Engine;

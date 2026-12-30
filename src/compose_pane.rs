@@ -532,6 +532,8 @@ impl DraftLifecycle {
 /// Account metadata available for in-compose `From` switching on new drafts.
 #[derive(Clone, Debug)]
 pub struct ComposeAccountChoice {
+    /// Shared mailboxes open beside it, which it may send for.
+    pub shared: Vec<crate::store::mailboxes::SharedMailbox>,
     pub id: String,
     pub senders: Vec<String>,
     #[allow(dead_code)]
