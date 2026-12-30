@@ -68,15 +68,24 @@ fn field_of(key: &str) -> String {
         name
     }
 }
-/// The date on a `BDAY` line, without a year the line says to leave out.
+/// The value of one parameter of a line.
+fn parameter<'a>(key: &'a str, name: &str) -> Option<&'a str> {
+    pieces(key, ';').into_iter().skip(1).find_map(|parameter| {
+        let (named, value) = parameter.split_once('=')?;
+        named
+            .eq_ignore_ascii_case(name)
+            .then(|| value.trim_matches('"'))
+    })
+}
+/// The date on a `BDAY` line, without a year the line says to leave out. What
+/// the line calls text is not read as a date.
 fn birthday_on(key: &str, value: &str) -> String {
-    let date = birthday(&clean(value));
-    let omitted = pieces(key, ';').into_iter().skip(1).find_map(|parameter| {
-        let (name, year) = parameter.split_once('=')?;
-        name.eq_ignore_ascii_case(OMIT_YEAR)
-            .then(|| year.trim_matches('"'))
-    });
-    match omitted.and_then(|year| date.strip_prefix(year)) {
+    let value = clean(value);
+    if parameter(key, "VALUE").is_some_and(|v| v.eq_ignore_ascii_case("text")) {
+        return value.trim().to_owned();
+    }
+    let date = birthday(&value);
+    match parameter(key, OMIT_YEAR).and_then(|year| date.strip_prefix(year)) {
         Some(rest) if whole_date(&date) && rest.len() == 6 => format!("-{rest}"),
         _ => date,
     }
@@ -84,7 +93,10 @@ fn birthday_on(key: &str, value: &str) -> String {
 /// A `BDAY` line both versions allow for this text. `key` is the name of the
 /// line, with its group and parameters.
 fn birthday_line(key: &str, text: &str, v4: bool) -> String {
-    match (whole_date(text), yearless_date(text), v4) {
+    // Any other spelling was given as text, and reads back only as text.
+    let yearless =
+        yearless_date(text).filter(|(month, day)| text == format!("--{month:02}-{day:02}"));
+    match (whole_date(text), yearless, v4) {
         (true, _, true) => format!("{key}:{}", text.replace('-', "")),
         (true, _, false) => format!("{key}:{text}"),
         (_, Some((month, day)), true) => format!("{key}:--{month:02}{day:02}"),
@@ -279,6 +291,32 @@ pub fn cards(input: &str) -> Result<Vec<Contact>> {
         return Err(invalid().into());
     }
     Ok(all)
+}
+
+/// Whether two copies of a card say the same: the same lines, however they are
+/// folded and ordered, except for the time a server stamps on them.
+pub fn same_card(a: &str, b: &str) -> bool {
+    let (a, b) = (unfold(a), unfold(b));
+    let lines = |text: &str| {
+        let mut lines: Vec<String> = text
+            .lines()
+            .filter(|l| !l.is_empty())
+            .filter(|l| split(l).is_none_or(|(key, _)| property(key) != "REV"))
+            .map(str::to_owned)
+            .collect();
+        lines.sort_unstable();
+        lines
+    };
+    lines(&a) == lines(&b)
+}
+/// Whether `company` is all of `ORG`, units included, as older versions read
+/// the company of a card.
+pub(super) fn whole_org(card: &str, company: &str) -> bool {
+    !company.is_empty()
+        && unfold(card)
+            .lines()
+            .filter_map(split)
+            .any(|(key, value)| property(key) == "ORG" && clean(value) == company)
 }
 
 /// The values of one property as (kind, text on the line), without empty ones.

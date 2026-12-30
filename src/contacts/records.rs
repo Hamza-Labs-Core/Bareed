@@ -1,7 +1,7 @@
 //! People records as the store keeps them: completing one from its CardDAV
 //! card, and merging two. The preview of a merge and the check before anything
 //! is deleted both use these, so they always agree.
-use super::{cards, KEPT};
+use super::{cards, vcard::whole_org, KEPT};
 use crate::store::val;
 use serde_json::{json, Value};
 
@@ -28,6 +28,26 @@ const LISTS: [&str; 6] = [
     "moreAddresses",
 ];
 
+/// Whether a field holds nothing. The contact form stores an empty street for
+/// an address nobody entered.
+fn blank(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::String(text) => text.trim().is_empty(),
+        Value::Object(parts) => parts.values().all(blank),
+        _ => false,
+    }
+}
+/// Whether two fields say the same, whichever empty parts they name.
+fn same(a: &Value, b: &Value) -> bool {
+    let (Some(x), Some(y)) = (a.as_object(), b.as_object()) else {
+        return a == b;
+    };
+    x.keys()
+        .chain(y.keys())
+        .all(|key| a[key] == b[key] || blank(&a[key]) && blank(&b[key]))
+}
+
 /// The fields of `primary`, with those only `other` has. Only editable
 /// properties: local metadata and provider IDs must never become fields in a
 /// Microsoft PATCH.
@@ -35,7 +55,7 @@ fn united(primary: &Value, other: &Value) -> Value {
     let mut out = json!({});
     for key in SINGLES {
         let mut value = &primary[key];
-        if value.is_null() || value == "" {
+        if blank(value) {
             value = &other[key];
         }
         if !value.is_null() {
@@ -81,7 +101,7 @@ pub fn merge_records(primary: &Value, other: &Value) -> Value {
         notes.extend(primary["birthdayText"].as_str().map(str::to_owned));
     }
     for key in SINGLES.into_iter().filter(|key| *key != "displayName") {
-        if !other[key].is_null() && other[key] != "" && other[key] != out[key] {
+        if !blank(&other[key]) && !same(&other[key], &out[key]) {
             notes.push(
                 other[key]
                     .as_str()
@@ -90,21 +110,32 @@ pub fn merge_records(primary: &Value, other: &Value) -> Value {
             );
         }
     }
-    out["personalNotes"] = json!(notes.join("\n").trim());
+    let notes = match &notes[..] {
+        [only] => only.clone(),
+        all => all.join("\n").trim().to_owned(),
+    };
+    // A contact that never had notes does not get empty ones.
+    if !notes.is_empty() || !primary["personalNotes"].is_null() {
+        out["personalNotes"] = json!(notes);
+    }
     out
 }
 
 /// A CardDAV contact with everything on its card. Older versions cached only
-/// the name, one address and the company, or details the card never got.
+/// the name, one address and the company, or details the card never got. Those
+/// details win, as the user last saw them, and the notes keep what the card
+/// says instead.
 pub fn hydrated(record: &Value) -> Value {
-    let parsed = record["davCard"]
-        .as_str()
-        .filter(|raw| !raw.is_empty())
-        .and_then(|raw| cards(raw).ok());
+    let raw = record["davCard"].as_str().unwrap_or_default();
+    let parsed = cards(raw).ok();
     let Some([card]) = parsed.as_deref() else {
         return record.clone();
     };
-    let mut out = united(&card.item(), record);
+    let mut known = record.clone();
+    if whole_org(raw, &val(record, "/companyName")) {
+        known["companyName"] = Value::Null;
+    }
+    let mut out = merge_records(&known, &card.item());
     for key in [
         "id",
         "davCard",

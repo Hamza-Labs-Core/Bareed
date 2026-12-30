@@ -7067,7 +7067,9 @@ pub(crate) fn run_with_clock(
                     request["davCard"] = saved["davCard"].clone();
                     request["davEtag"] = saved["davEtag"].clone();
                     request["verify"] = json!(merging);
-                    let mut seen = if merging {
+                    // The form, too, shows everything on the card. A short edit
+                    // names only fields of the record as it is stored.
+                    let mut seen = if merging || b["contact"].is_object() {
                         crate::contacts::hydrated(&saved)
                     } else {
                         saved

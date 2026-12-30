@@ -89,11 +89,54 @@ fn string(v: &Value) -> String {
 fn list(v: &Value) -> &[Value] {
     v.as_array().map(Vec::as_slice).unwrap_or_default()
 }
+/// The date `YYYY-MM-DD` or `YYYYMMDD`, and nothing else.
 fn day(text: &str) -> Option<NaiveDate> {
-    NaiveDate::parse_from_str(text, "%Y-%m-%d").ok()
+    let digits = match text.as_bytes() {
+        [_, _, _, _, b'-', _, _, b'-', _, _] => text.replace('-', ""),
+        _ => text.to_owned(),
+    };
+    if digits.len() != 8 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (year, rest) = digits.split_at(4);
+    let (month, day) = rest.split_at(2);
+    NaiveDate::from_ymd_opt(year.parse().ok()?, month.parse().ok()?, day.parse().ok()?)
 }
 pub(super) fn whole_date(text: &str) -> bool {
-    day(text).is_some()
+    text.len() == 10 && day(text).is_some()
+}
+/// Whether `text` is one to `most` pairs of digits, an hour first, all with
+/// colons between them or all without.
+fn clock(text: &str, most: usize) -> bool {
+    let bytes = text.as_bytes();
+    let pairs: Vec<&[u8]> = if text.contains(':') {
+        bytes.split(|b| *b == b':').collect()
+    } else {
+        bytes.chunks(2).collect()
+    };
+    (1..=most).contains(&pairs.len())
+        && pairs.iter().enumerate().all(|(i, pair)| match pair {
+            [a @ b'0'..=b'9', b @ b'0'..=b'9'] => {
+                let most = if i == 0 { 23 } else { 59 };
+                // A leap second.
+                let most = if i == 2 { 60 } else { most };
+                (a - b'0') * 10 + (b - b'0') <= most
+            }
+            _ => false,
+        })
+}
+/// Whether `text` is a whole ISO 8601 time, with or without a time zone.
+fn time(text: &str) -> bool {
+    let (local, zone) = match text.find(['Z', 'z', '+', '-']) {
+        Some(at) => text.split_at(at),
+        None => (text, ""),
+    };
+    let (local, fraction) = local.split_once(['.', ',']).unwrap_or((local, "0"));
+    clock(local, 3)
+        && !fraction.is_empty()
+        && fraction.bytes().all(|b| b.is_ascii_digit())
+        && (matches!(zone, "" | "Z" | "z")
+            || zone.strip_prefix(['+', '-']).is_some_and(|z| clock(z, 2)))
 }
 /// The month and day of a birthday without a year, `--05-17` or `--0517`.
 pub(super) fn yearless_date(text: &str) -> Option<(u32, u32)> {
@@ -110,22 +153,17 @@ pub(super) fn yearless_date(text: &str) -> Option<(u32, u32)> {
     NaiveDate::from_ymd_opt(1604, month, day).map(|_| (month, day))
 }
 /// Reads the date of a birthday with or without dashes, a year and a time.
+/// Text that says anything more stays as written.
 pub(super) fn birthday(text: &str) -> String {
     let text = text.trim();
     if let Some((month, day)) = yearless_date(text) {
         return format!("--{month:02}-{day:02}");
     }
-    let head = |n: usize| text.get(..n).unwrap_or_default();
-    day(head(10))
-        .or_else(|| {
-            let digits = head(8);
-            digits
-                .bytes()
-                .all(|b| b.is_ascii_digit())
-                .then(|| NaiveDate::parse_from_str(digits, "%Y%m%d").ok())
-                .flatten()
-        })
-        .map_or_else(|| text.to_owned(), |d| d.format("%Y-%m-%d").to_string())
+    let date = match text.split_once(['T', 't']) {
+        Some((date, rest)) if time(rest) => date,
+        _ => text,
+    };
+    day(date).map_or_else(|| text.to_owned(), |d| d.format("%Y-%m-%d").to_string())
 }
 
 impl Contact {
@@ -143,7 +181,7 @@ impl Contact {
             ..Self::default()
         };
         if c.birthday.is_empty() {
-            c.birthday = birthday(&get("birthdayText"));
+            c.birthday = get("birthdayText");
         }
         for entry in list(&v["emailAddresses"]) {
             c.add_email(&string(&entry["address"]));
@@ -287,30 +325,27 @@ impl Contact {
         !(self.email.is_empty() && self.phones.is_empty() && self.addresses.is_empty())
     }
 
-    /// This card with the user's changes: whatever `want` has that differs
-    /// from `seen`, the record they edited. A field the record never showed,
-    /// because an older version cached it, stays as the card has it. One the
-    /// record showed but the card never got is written.
+    /// This card with what the user wants on it. `seen` is the record they
+    /// edited. A field it never showed, because an older version cached it,
+    /// stays as the card has it, and so does each address, number and place
+    /// it did not list. Everything it did show becomes what `want` says, also
+    /// when the user cleared it or the card never got it.
     pub(super) fn with_changes(&self, seen: &Self, want: &Self) -> Self {
         fn one<T: Clone + Default + PartialEq>(have: &T, seen: &T, want: &T) -> T {
-            let keep = want == seen && *have != T::default();
-            let kept = if keep { have } else { want };
+            let hidden = *seen == T::default() && *want == T::default();
+            let kept = if hidden { have } else { want };
             kept.clone()
         }
-        fn many<T: Clone + PartialEq>(have: Vec<T>, seen: &[T], want: Vec<T>) -> Vec<T> {
-            if have == seen {
-                return want;
-            }
-            let mut out: Vec<T> = have
-                .into_iter()
-                .filter(|x| want.contains(x) || !seen.contains(x))
-                .collect();
-            for x in want {
-                if !out.contains(&x) {
-                    out.push(x);
-                }
-            }
-            out
+        // What the user wants comes first, so their first address stays first.
+        fn many<T: Clone>(
+            have: &[T],
+            seen: &[T],
+            want: &[T],
+            same: impl Fn(&T, &T) -> bool,
+        ) -> Vec<T> {
+            let has = |list: &[T], x: &T| list.iter().any(|y| same(x, y));
+            let hidden = have.iter().filter(|x| !has(seen, x) && !has(want, x));
+            want.iter().chain(hidden).cloned().collect()
         }
         let emails = |c: &Self| c.emails().cloned().collect::<Vec<_>>();
         let mut out = Self {
@@ -322,15 +357,18 @@ impl Contact {
             website: one(&self.website, &seen.website, &want.website),
             categories: one(&self.categories, &seen.categories, &want.categories),
             notes: one(&self.notes, &seen.notes, &want.notes),
-            phones: many(self.phones.clone(), &seen.phones, want.phones.clone()),
+            phones: many(&self.phones, &seen.phones, &want.phones, |a, b| a == b),
             addresses: many(
-                self.addresses.clone(),
+                &self.addresses,
                 &seen.addresses,
-                want.addresses.clone(),
+                &want.addresses,
+                |a, b| a == b,
             ),
             ..Self::default()
         };
-        out.set_emails(many(emails(self), &emails(seen), emails(want)));
+        out.set_emails(many(&emails(self), &emails(seen), &emails(want), |a, b| {
+            a.eq_ignore_ascii_case(b)
+        }));
         out.sort();
         out
     }

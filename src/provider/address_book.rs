@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    contacts::{card, cards, updated_card, Contact},
+    contacts::{card, cards, same_card, updated_card, Contact},
     i18n,
 };
 use base64::Engine;
@@ -34,10 +34,14 @@ fn tag_of<T>(resp: &ureq::http::Response<T>) -> Option<String> {
     tag.to_str().ok().map(|t| t.trim().to_owned())
 }
 /// `If-Match` needs a strong tag: a weak one never matches (RFC 9110 13.1.1).
+/// Between its quotes stand only the characters of section 8.8.3.
 fn strong(tag: &str) -> bool {
     tag.strip_prefix('"')
         .and_then(|rest| rest.strip_suffix('"'))
-        .is_some_and(|inner| !inner.chars().any(|c| c == '"' || c.is_ascii_control()))
+        .is_some_and(|inner| {
+            let mut bytes = inner.bytes();
+            bytes.all(|b| b == 0x21 || (0x23..=0x7e).contains(&b) || b >= 0x80)
+        })
 }
 fn parse(book: &url::Url, xml: &str) -> Result<Vec<Value>> {
     let doc = roxmltree::Document::parse(xml).map_err(|_| failure())?;
@@ -173,7 +177,9 @@ pub(super) fn run(io: &mut Io, config: &Value, env: &Env, data: &Value) -> Resul
             let Some((now, current)) = read()? else {
                 return io.emit(&json!({"ok":true}));
             };
-            if old.is_empty() || single(&now)? != single(&old)? {
+            // The fields alone don't show a new photo or another program's
+            // changes, which would be lost with the card.
+            if old.is_empty() || single(&now)? != single(&old)? || !same_card(&now, &old) {
                 return refuse("changed", 200);
             }
             // Without a version to name, a change made after this read would

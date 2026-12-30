@@ -11,7 +11,7 @@ mod vcard;
 pub use fields::{Contact, KEPT};
 pub use records::{hydrated, merge_records, shown_address};
 use table::csv;
-pub use vcard::{card, cards};
+pub use vcard::{card, cards, same_card};
 
 pub fn dav(config: &Value) -> bool {
     config["provider"] == "imap"
@@ -157,7 +157,13 @@ pub fn updated_card(card: &str, seen: &Value, want: &Value) -> Result<String> {
         }
     }
     let have = cards(card)?.pop().ok_or_else(invalid)?;
-    let changed = have.with_changes(&Contact::from_item(seen), &Contact::from_item(&now));
+    let (mut seen, mut want) = (Contact::from_item(seen), Contact::from_item(&now));
+    if want.company == seen.company && vcard::whole_org(card, &seen.company) {
+        // Cached by an older version, and not what the user changed.
+        seen.company.clone_from(&have.company);
+        want.company.clone_from(&have.company);
+    }
+    let changed = have.with_changes(&seen, &want);
     Ok(vcard::card(&changed, card))
 }
 fn saved(s: &Store, account: &str) -> Result<Vec<Contact>> {
@@ -166,7 +172,8 @@ fn saved(s: &Store, account: &str) -> Result<Vec<Contact>> {
         let items = s.items(account, "people", "", page, &|| false)?;
         let more = items.len() > crate::store::PAGE;
         for e in items.into_iter().take(crate::store::PAGE) {
-            rows.push(Contact::from_item(&s.record(account, "people", &e.id)?))
+            let record = s.record(account, "people", &e.id)?;
+            rows.push(Contact::from_item(&hydrated(&record)));
         }
         if !more {
             break;
