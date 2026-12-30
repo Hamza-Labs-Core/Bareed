@@ -18422,6 +18422,7 @@ fn compose_height_accounts_for_schedule_fields_and_files() {
 /// answered as its threads answer them, in the order a test picks.
 #[cfg(test)]
 mod view_tests {
+    mod account_switcher;
     mod folder_pane;
     mod navigation_keys;
     mod drop_down;

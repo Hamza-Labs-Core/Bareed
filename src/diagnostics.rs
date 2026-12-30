@@ -425,4 +425,106 @@ mod tests {
             );
         }
     }
+
+    const CANARIES: [(&str, &str); 7] = [
+        ("account_id", "canary-account-7f3a"),
+        ("mailbox", "canary-mailbox-box"),
+        ("mailbox_name", "canary-mailbox-label"),
+        ("display_name", "Canary Displayname"),
+        ("sender_name", "Canary Sendername"),
+        ("initials", "CanaryInitials"),
+        ("email", "canary@example.com"),
+    ];
+
+    /// One event at each level, then what reached `<profile>/logs/bareed.log`.
+    fn logged_at(level: tracing::Level) -> String {
+        let tmp = tempfile::tempdir().unwrap();
+        let sub = RedactedFileSubscriber::for_profile_at(tmp.path(), level).unwrap();
+        tracing::subscriber::with_default(sub, || {
+            tracing::info!(event = "level.info", "Info");
+            tracing::debug!(event = "level.debug", "Debug");
+            tracing::trace!(event = "level.trace", "Trace");
+            tracing::trace!(target: "h2::codec", event = "level.dependency", "Frame");
+        });
+        fs::read_to_string(tmp.path().join("logs").join("bareed.log")).unwrap()
+    }
+
+    #[test]
+    fn bareed_log_chooses_the_most_verbose_level_written() {
+        use tracing::Level;
+        for (value, level) in [
+            (None, Level::INFO),
+            (Some(""), Level::INFO),
+            (Some("0"), Level::INFO),
+            (Some("info"), Level::INFO),
+            (Some("1"), Level::DEBUG),
+            (Some("debug"), Level::DEBUG),
+            (Some(" DEBUG "), Level::DEBUG),
+            (Some("trace"), Level::TRACE),
+            (Some("Trace\n"), Level::TRACE),
+        ] {
+            assert_eq!(level_from(value), level, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn trace_events_reach_the_log_only_when_asked_for() {
+        use tracing::Level;
+        for (level, debug, trace) in [
+            (Level::INFO, false, false),
+            (Level::DEBUG, true, false),
+            (Level::TRACE, true, true),
+        ] {
+            let log = logged_at(level);
+            assert!(log.contains("event=level.info"), "{level}: {log}");
+            assert_eq!(log.contains("event=level.debug"), debug, "{level}: {log}");
+            assert_eq!(log.contains("event=level.trace"), trace, "{level}: {log}");
+            // What the libraries trace is protocol data, which nothing here names or redacts.
+            assert!(!log.contains("level.dependency"), "{level}: {log}");
+        }
+    }
+
+    #[test]
+    fn who_a_mailbox_belongs_to_never_reaches_the_log() {
+        for (name, _) in CANARIES {
+            assert!(is_sensitive_field(name), "{name}");
+            assert!(is_sensitive_field(&name.to_ascii_uppercase()), "{name}");
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let sub =
+            RedactedFileSubscriber::for_profile_at(tmp.path(), tracing::Level::TRACE).unwrap();
+        let [id, mailbox, mailbox_name, display, sender, initials, email] = CANARIES.map(|c| c.1);
+        tracing::subscriber::with_default(sub, || {
+            tracing::trace!(
+                event = "mailbox.canary",
+                account_id = id,
+                mailbox = mailbox,
+                mailbox_name = %mailbox_name,
+                display_name = ?display,
+                sender_name = sender,
+                initials = initials,
+                email = email,
+                account_count = 3_u64,
+                combined = true,
+                "Canary"
+            );
+            // The numbers and flags of such a field are left out too.
+            tracing::info!(
+                event = "mailbox.numbers",
+                account_id = 90_210_u64,
+                mailbox = true,
+                "Numbers"
+            );
+        });
+        let log = fs::read_to_string(tmp.path().join("logs").join("bareed.log")).unwrap();
+        assert!(log.contains("event=mailbox.canary"), "{log}");
+        assert!(log.contains("account_count=\"3\""), "{log}");
+        assert!(log.contains("combined=\"true\""), "{log}");
+        assert!(log.contains("event=mailbox.numbers"), "{log}");
+        for (name, value) in CANARIES {
+            assert!(!log.contains(value), "{name} leaked: {log}");
+            assert!(!log.contains(&format!("{name}=")), "{name} is named: {log}");
+        }
+        assert!(!log.contains("90210"), "{log}");
+    }
 }

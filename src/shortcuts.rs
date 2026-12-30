@@ -970,4 +970,98 @@ mod tests {
         assert!(fits_a_draft("Previous pane"));
         assert!(help(false).iter().any(|(k, _)| k.contains("F6")));
     }
+
+    #[test]
+    fn ctrl_shift_b_opens_the_account_switcher_in_every_view_and_layout() {
+        // Shift turns the letter upper case; the Arabic 101 key of B types a ligature.
+        for text in ["b", "B", "لا", "لآ"] {
+            for mode in [
+                "Mail", "Drafts", "Calendar", "People", "Tasks", "Rules", "Accounts", "Settings",
+            ] {
+                for mac in [false, true] {
+                    let c = Context {
+                        mode,
+                        mac,
+                        ..Default::default()
+                    };
+                    assert_eq!(
+                        command(press(text, true, true), &c),
+                        Some("Switch account"),
+                        "{text} {mode} {mac}"
+                    );
+                    let alt = Press {
+                        alt: true,
+                        ..press(text, true, true)
+                    };
+                    assert_eq!(command(alt, &c), None, "{text} {mode} {mac}");
+                }
+            }
+            assert_eq!(command(press(text, true, false), &mail()), None, "{text}");
+            assert_eq!(command(press(text, false, true), &mail()), None, "{text}");
+        }
+        // A found list is still a list.
+        let searching = Context {
+            searching: true,
+            ..mail()
+        };
+        assert_eq!(
+            command(press("B", true, true), &searching),
+            Some("Switch account")
+        );
+    }
+
+    #[test]
+    fn the_account_switcher_leaves_typing_dialogs_and_drafts_alone() {
+        for c in [
+            Context {
+                typing: true,
+                ..mail()
+            },
+            Context {
+                typing: true,
+                searching: true,
+                ..mail()
+            },
+            Context {
+                form: "New folder",
+                ..mail()
+            },
+            Context {
+                form: COMPOSE,
+                ..mail()
+            },
+            Context {
+                help: true,
+                ..mail()
+            },
+        ] {
+            for text in ["b", "B", "لا", "لآ"] {
+                assert_eq!(command(press(text, true, true), &c), None, "{text} {c:?}");
+            }
+        }
+        assert!(!fits_a_draft("Switch account"));
+        // In a draft, B stays Bold.
+        assert_eq!(
+            compose_command(press("b", true, false), false),
+            Some("Bold")
+        );
+        assert_eq!(compose_command(press("B", true, true), false), None);
+    }
+
+    #[test]
+    fn help_names_the_account_switcher_once() {
+        for lang in [crate::i18n::Lang::En, crate::i18n::Lang::Ar] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+            for (mac, keys) in [(false, "Ctrl+Shift+B"), (true, "⇧⌘B")] {
+                let rows = help(mac);
+                let name = crate::i18n::tr("Switch account");
+                let found: Vec<_> = rows
+                    .iter()
+                    .filter(|r| r.1 == name)
+                    .map(|r| r.0.as_str())
+                    .collect();
+                assert_eq!(found, [keys], "{lang:?}");
+            }
+        }
+    }
 }
