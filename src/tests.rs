@@ -22572,6 +22572,8 @@ impl StuckServer {
     fn mailbox(&self, s: &Store, token_ends_in: i64) -> String {
         s.connect_account(json!({
             "provider":"outlook","email":"busy@outlook.com","homeId":"u.t",
+            // Without it no sign-in is renewed.
+            "clientId":"5182090e-0573-4349-9975-bb5106527f51",
             "oauth":{"accessToken":"live","refreshToken":"r",
                 "expiresAt":chrono::Utc::now().timestamp() + token_ends_in},
             "folders":[{"id":"inbox-id","name":"Inbox","role":"inbox"}],
@@ -23360,9 +23362,11 @@ fn an_overtaken_schedule_change_is_made_by_the_timer_pass() {
     assert_eq!(writes(&log).len(), 1, "once");
 }
 
-/// Bareed ended between a click on Retry and the worker. The next timer pass sends the message.
-#[test]
-fn a_listed_outbox_retry_is_sent_by_the_timer_pass() {
+/// The mailbox `box` with a message in its Outbox that the server refused for good, and takes
+/// from now on. Returns the message, and what the server got: one submission so far.
+fn mailbox_with_refused_mail(
+    s: &Store,
+) -> (Value, Arc<Mutex<crate::provider::fixtures::SmtpState>>) {
     use crate::provider::fixtures;
     let cert = fixtures::cert();
     let refuses = fixtures::SmtpState {
@@ -23372,35 +23376,103 @@ fn a_listed_outbox_retry_is_sent_by_the_timer_pass() {
     let smtp = Arc::new(Mutex::new(refuses));
     let smtp_port = fixtures::smtp(cert.server.clone(), smtp.clone());
     let imap_port = fixtures::imap(cert.server.clone(), Default::default());
-    let tmp = tempfile::tempdir().unwrap();
-    let s = Store::open(tmp.path()).unwrap();
-    let mut config = outbox_mailbox(&s, closed_port(), imap_port, &cert.pem);
-    let id = send_offline(&s, "Again");
-    reconnect_smtp(&s, &mut config, smtp_port);
+    let mut config = outbox_mailbox(s, closed_port(), imap_port, &cert.pem);
+    let id = send_offline(s, "Again");
+    reconnect_smtp(s, &mut config, smtp_port);
     s.wake_outbox("box", at(5).timestamp()).unwrap();
-    let due = |seconds| jobs::run_at(&s, "box", json!({"op":"due"}), at(seconds)).unwrap();
-    due(5);
+    timer_pass(s, 5);
     let failed = s.record("box", "drafts", &id).unwrap();
     assert_eq!(failed["deliveryNeverSent"], true, "{failed}");
     assert_eq!(smtp.lock().unwrap().submissions, 1);
-
     smtp.lock().unwrap().reject_data = false;
-    due(100);
-    assert_eq!(
-        smtp.lock().unwrap().submissions,
-        1,
-        "nothing goes by itself"
-    );
-    let retry = json!({"op":"outbox-retry","id":id,"revision":failed["revision"]});
+    (failed, smtp)
+}
+fn timer_pass(s: &Store, seconds: i64) {
+    jobs::run_at(s, "box", json!({"op":"due"}), at(seconds)).unwrap();
+}
+
+/// Bareed ended between a click on Retry and the worker. The next timer pass sends the message.
+#[test]
+fn a_listed_outbox_retry_is_sent_by_the_timer_pass() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let (failed, smtp) = mailbox_with_refused_mail(&s);
+    let sent = || smtp.lock().unwrap().submissions;
+    timer_pass(&s, 100);
+    assert_eq!(sent(), 1, "nothing goes by itself");
+    let retry = json!({"op":"outbox-retry","id":failed["id"],"revision":failed["revision"]});
     list_durable(&s, "box", &retry)
         .unwrap()
         .expect("it is listed");
-    due(200);
+    timer_pass(&s, 200);
     assert!(waiting_for(&s, "box").is_empty());
-    assert_eq!(smtp.lock().unwrap().submissions, 2);
+    assert_eq!(sent(), 2);
     assert_eq!(s.outbox_count("box"), 0);
-    due(300);
-    assert_eq!(smtp.lock().unwrap().submissions, 2, "once");
+    timer_pass(&s, 300);
+    assert_eq!(sent(), 2, "once");
+}
+
+/// Another worker sends a message for minutes. A listed schedule change and Outbox retry keep
+/// their place until it is done, and hold up neither the timer pass nor what else is listed.
+#[test]
+fn listed_changes_of_timed_mail_wait_for_a_worker_that_sends() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Arc::new(Store::open(tmp.path()).unwrap());
+    let (failed, smtp) = mailbox_with_refused_mail(&s);
+    let sent = || smtp.lock().unwrap().submissions;
+    let fields = json!({"to":"friend@example.test","subject":"Later","body":"Hello",
+        "sendAt":at(100_000).timestamp()});
+    let later = s.store_item("box", "drafts", fields, false).unwrap();
+    let (later_id, failed_id) = (val(&later, "/id"), val(&failed, "/id"));
+    for request in [
+        json!({"op":"schedule-change","id":later_id,"revision":later["revision"],"cancel":true}),
+        json!({"op":"outbox-retry","id":failed_id,"revision":failed["revision"]}),
+        json!({"op":"rule-effect","id":"other","body":{"type":"show alert"}}),
+    ] {
+        list_durable(&s, "box", &request)
+            .unwrap()
+            .expect("it is listed");
+    }
+
+    let (holds, held) = mpsc::channel();
+    let (free, freed) = mpsc::channel::<()>();
+    let worker = std::thread::spawn({
+        let s = s.clone();
+        move || {
+            let _sends = jobs::AccountSync::claim(&s, "timed/box").unwrap();
+            holds.send(()).unwrap();
+            let _ = freed.recv_timeout(Duration::from_secs(60));
+        }
+    });
+    held.recv_timeout(Duration::from_secs(20)).unwrap();
+    let asked = Instant::now();
+    for seconds in [200, 201] {
+        timer_pass(&s, seconds);
+        assert_eq!(
+            waiting_for(&s, "box"),
+            [later_id.as_str(), failed_id.as_str()]
+        );
+    }
+    assert!(
+        asked.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        asked.elapsed()
+    );
+    assert_eq!(sent(), 1);
+    assert_eq!(
+        s.record("box", "drafts", &later_id).unwrap()["sendAt"],
+        later["sendAt"]
+    );
+
+    free.send(()).unwrap();
+    worker.join().unwrap();
+    timer_pass(&s, 202);
+    assert!(waiting_for(&s, "box").is_empty());
+    assert!(s.record("box", "drafts", &later_id).unwrap()["sendAt"].is_null());
+    assert_eq!(sent(), 2);
+    assert_eq!(s.outbox_count("box"), 0);
+    timer_pass(&s, 300);
+    assert_eq!(sent(), 2, "once");
 }
 
 /// What only the server can do fails at once when the user works offline already, and does not
