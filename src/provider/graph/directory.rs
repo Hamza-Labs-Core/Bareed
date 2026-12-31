@@ -4,6 +4,9 @@ use super::*;
 /// The people a compose field asks for, and those a search asks for.
 const FEW: usize = 10;
 const MANY: usize = 200;
+/// Pages of one search. A directory that keeps on sending pages without
+/// anyone to show is not followed for ever.
+const MAX_PAGES: usize = 20;
 /// The members of a group shown before it is picked.
 const PREVIEW: usize = 25;
 
@@ -35,6 +38,36 @@ fn group_kind(group: &Value) -> Option<&'static str> {
 }
 
 impl Graph {
+    /// Reads a collection page by page while `each` wants more, but no more
+    /// than `most` pages and none twice. Says how many pages were read, and
+    /// whether there are others that were not.
+    pub(super) fn some_pages(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        most: usize,
+        mut each: impl FnMut(&Value) -> bool,
+    ) -> Result<(usize, bool)> {
+        let mut told = std::collections::HashSet::new();
+        let mut next = path.to_owned();
+        for pages in 1..=most {
+            let query: &[(&str, &str)] = if pages == 1 { query } else { &[] };
+            let page = self.req("GET", &next, query, None)?;
+            let mut wanted = true;
+            for item in Self::items(&page)? {
+                wanted &= each(item);
+            }
+            let Some(link) = page["@odata.nextLink"].as_str() else {
+                return Ok((pages, !wanted));
+            };
+            if !wanted || !told.insert(link.to_owned()) {
+                return Ok((pages, true));
+            }
+            next = link.to_owned();
+        }
+        Ok((most, true))
+    }
+
     /// Entries of `collection` whose name or address has `query`, up to
     /// `limit`. Microsoft searches words; where it refuses to, the start of
     /// the name or address is compared.
@@ -61,16 +94,11 @@ impl Graph {
                 ("$count", "true"),
                 ("$top", top.as_str()),
             ];
-            let (mut out, mut pages) = (vec![], 0);
-            let mut next = Some(collection.to_owned());
-            while let Some(path) = next.take() {
-                let page = self.req("GET", &path, if pages == 0 { &query } else { &[] }, None)?;
-                pages += 1;
-                out.extend(Self::items(&page)?.iter().filter_map(keep));
-                if out.len() < limit {
-                    next = page["@odata.nextLink"].as_str().map(str::to_owned);
-                }
-            }
+            let mut out = vec![];
+            let (pages, _) = self.some_pages(collection, &query, MAX_PAGES, |entry| {
+                out.extend(keep(entry));
+                out.len() < limit
+            })?;
             out.truncate(limit);
             Ok((out, pages))
         };

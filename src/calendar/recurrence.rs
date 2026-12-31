@@ -237,10 +237,55 @@ pub fn continued_from(recurrence: &Value, day: NaiveDate, done: u64) -> Value {
     out
 }
 
-/// How many events of the series come before `occurrence`.
+/// A moment as Bareed keeps it. Microsoft writes the original start as one
+/// string, in UTC.
+pub fn moment(at: &Value) -> Value {
+    match at.as_str() {
+        Some(text) => json!({"dateTime":text.trim_end_matches('Z'),"timeZone":"UTC"}),
+        None => at.clone(),
+    }
+}
+/// When the series has an occurrence, wherever that was moved to since.
+pub fn original_start(occurrence: &Value) -> Value {
+    if occurrence["originalStart"].is_null() {
+        occurrence["start"].clone()
+    } else {
+        moment(&occurrence["originalStart"])
+    }
+}
+/// The start and end an occurrence has in its series, when it was moved from
+/// there. The rest of a series goes on from its own place, not from where one
+/// of its events was moved to.
+pub fn unmoved(series: &Value, occurrence: &Value) -> Option<(Value, Value)> {
+    let all_day = series["isAllDay"] == true;
+    let event = |start: &Value, end: &Value| {
+        super::event_in(&Utc, json!({"isAllDay":all_day,"start":start,"end":end}))
+    };
+    let (own, now) = (original_start(occurrence), moment(&occurrence["start"]));
+    let own = event(&own, &own)?;
+    if own.start == event(&now, &now)?.start {
+        return None;
+    }
+    let whole = event(&series["start"], &series["end"])?;
+    let zone = if all_day {
+        series["start"]["timeZone"].clone()
+    } else {
+        json!("UTC")
+    };
+    let write = |at: chrono::NaiveDateTime| json!({"dateTime":at.format("%Y-%m-%dT%H:%M:%S").to_string(),"timeZone":zone});
+    Some((
+        write(own.start),
+        write(own.start + (whole.end - whole.start)),
+    ))
+}
+
+/// How many events of the series come before `occurrence`, by its place in
+/// the series and not by where it was moved to.
 pub fn before(series: &Value, occurrence: &Value) -> u64 {
+    let start = original_start(occurrence);
+    let one = json!({"isAllDay":series["isAllDay"],"start":start,"end":start});
     let moment = |v: &Value| super::event_in(&Utc, v.clone());
-    let (Some(first), Some(one)) = (moment(series), moment(occurrence)) else {
+    let (Some(first), Some(one)) = (moment(series), moment(&one)) else {
         return 0;
     };
     let until = one.start.date() + Duration::days(1);

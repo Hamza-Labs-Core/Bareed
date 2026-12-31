@@ -10,6 +10,8 @@ const API: &str = "https://tasks.googleapis.com/tasks/v1";
 const MAX_REPLY: u64 = 16 << 20;
 /// Pages of one list. Far more than Google keeps in one.
 const MAX_PAGES: usize = 1000;
+/// Stands for an answer that ended before its list did.
+const INCOMPLETE: u16 = 502;
 
 /// Google's word on a request that failed: its status, told in Bareed's words.
 #[derive(Debug)]
@@ -29,6 +31,7 @@ fn refused(status: u16) -> Box<dyn std::error::Error> {
         match status {
             401 | 403 => crate::jobs::task_sync::NEEDS_CONSENT,
             404 | 410 => "This task or list is no longer in Google Tasks. Refresh the tasks.",
+            INCOMPLETE => "Google Tasks sent only part of a list. Try again later.",
             _ => "Google Tasks didn't take the request. Try again later.",
         },
     ))
@@ -231,8 +234,11 @@ impl Tasks {
         }
         serde_json::from_slice(&bytes).map_err(|_| refused(502))
     }
+    /// Every page of a list, or an error: part of one must never pass for the
+    /// whole, or what it lacks would be deleted here.
     fn pages(&self, path: &str, query: &[(&str, &str)]) -> Result<Vec<Value>> {
         let mut out = vec![];
+        let mut told = std::collections::HashSet::new();
         let mut next = String::new();
         for _ in 0..MAX_PAGES {
             let mut query = query.to_vec();
@@ -245,12 +251,21 @@ impl Tasks {
                 out.extend(items);
             }
             let token = val(&page, "/nextPageToken");
-            if token.is_empty() || token == next {
+            if token.is_empty() {
+                return Ok(out);
+            }
+            if !told.insert(token.clone()) {
                 break;
             }
             next = token;
         }
-        Ok(out)
+        tracing::warn!(
+            event = "tasks.list_incomplete",
+            provider = "google",
+            pages = told.len(),
+            items = out.len()
+        );
+        Err(refused(INCOMPLETE))
     }
     fn lists(&self) -> Result<Vec<Value>> {
         Ok(self
@@ -387,6 +402,8 @@ impl Tasks {
                 return Ok(json!({"conflict":404}))
             }
             Err(e) => return conflicted(e),
+            // Google still answers for a task that was deleted.
+            Ok(raw) if !new && raw["deleted"] == true => return Ok(json!({"conflict":404})),
             Ok(raw) => raw,
         };
         let id = val(&raw, "/id");

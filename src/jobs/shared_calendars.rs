@@ -10,12 +10,46 @@ pub(super) fn mounted(s: &Store, account: &str) -> Result<Value> {
     for mount in &mut list {
         if let Some(last) = known.iter().find(|c| c["id"] == mount["id"]) {
             mount["canEdit"] = last["canEdit"].clone();
+            mount["accessLost"] = last["accessLost"].clone();
             if val(mount, "/name").is_empty() {
                 mount["lastName"] = last["name"].clone();
             }
         }
     }
     Ok(json!(list))
+}
+
+/// Notes that calendars may no longer be seen. Their events are gone from
+/// here already or go now; the calendar itself stays until the user removes it.
+pub(super) fn note_access_lost(s: &Store, account: &str, lost: &HashSet<String>) -> Result<()> {
+    let mut list = s.calendars(account)?;
+    for c in &mut list {
+        if lost.contains(&val(c, "/id")) {
+            c["canEdit"] = json!(false);
+            c["accessLost"] = json!(true);
+        }
+    }
+    tracing::warn!(
+        event = "calendar.shared.access_lost",
+        provider = "graph",
+        calendars = lost.len()
+    );
+    s.set_calendars(account, &json!(list))
+}
+
+/// Hides what a private event in someone else's calendar is about, unless
+/// they let this account see it.
+pub(super) fn discreet(s: &Store, account: &str, event: &mut Value) -> Result<()> {
+    let id = val(event, "/calendarId");
+    if shared::is_shared(&id)
+        && !s
+            .calendars(account)?
+            .iter()
+            .any(|c| val(c, "/id") == id && shared::shows_private(c))
+    {
+        shared::conceal(event);
+    }
+    Ok(())
 }
 
 /// Checks that the owner lets this account see the calendar, then keeps it in

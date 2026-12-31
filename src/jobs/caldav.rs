@@ -224,7 +224,8 @@ impl Home {
             });
             let color = text(n, "calendar-color");
             let name = text(n, "displayname");
-            // A server that doesn't say what a calendar holds means events here.
+            // A server that doesn't say what a calendar holds takes everything
+            // in it (RFC 4791, 5.2.3).
             let holds: Vec<String> = props
                 .iter()
                 .flat_map(|p| p.descendants())
@@ -232,8 +233,8 @@ impl Home {
                 .filter_map(|e| e.attribute("name").map(str::to_ascii_uppercase))
                 .collect();
             let events = holds.is_empty() || holds.iter().any(|h| h == "VEVENT");
-            let tasks = holds.iter().any(|h| h == "VTODO");
-            list.push(json!({"events":events,"tasks":tasks,"id":format!("dav:{url}"),"name":if name.is_empty(){i18n::tr("Calendar")}else{&name},"canEdit":can,"hexColor":color.get(..7).unwrap_or_default()}));
+            let tasks = holds.is_empty() || holds.iter().any(|h| h == "VTODO");
+            list.push(json!({"events":events,"tasks":tasks,"assumed":holds.is_empty(),"id":format!("dav:{url}"),"name":if name.is_empty(){i18n::tr("Calendar")}else{&name},"canEdit":can,"hexColor":color.get(..7).unwrap_or_default()}));
         }
         Ok(list)
     }
@@ -328,8 +329,9 @@ pub(super) fn refresh(s: &Store, account: &str, settings: &Value) -> Result<()> 
     list.retain(|c| c["events"] != false);
     for c in &mut list {
         if let Some(fields) = c.as_object_mut() {
-            fields.remove("events");
-            fields.remove("tasks");
+            for field in ["events", "tasks", "assumed"] {
+                fields.remove(field);
+            }
         }
     }
     let mut seen = std::collections::HashSet::new();
@@ -621,14 +623,18 @@ fn carry_out(s: &Store, account: &str, request: &Value) -> Result<Value> {
             Err(e) => return conflicted(e),
         };
         let records = match home.request("GET", &url, "", None) {
-            Ok((raw, tag)) => events_of(source, &url, &raw, &tag)?,
+            Ok((raw, tag)) => match events_of(source, &url, &raw, &tag) {
+                Ok(records) => records,
+                // Written it is, whatever came back.
+                Err(_) => events_of(source, &url, &data, &saved)?,
+            },
             Err(_) => events_of(source, &url, &data, &saved)?,
         };
         tracing::info!(
             event = "calendar.occurrence.written",
             provider = "caldav",
             remove = request["remove"] == true,
-            exceptions = records.len() - 1
+            exceptions = records.len().saturating_sub(1)
         );
         // The file is one version: its series and occurrences change together.
         let _batch = s.calendar_batch();

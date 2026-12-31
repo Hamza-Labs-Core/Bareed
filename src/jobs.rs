@@ -4643,6 +4643,7 @@ fn calendar_master(s: &Store, account: &str, id: &str, calendar: &Value) -> Resu
             "id":id,"calendar":calendar}),
         )?;
         master["calendarId"] = calendar.clone();
+        shared_calendars::discreet(s, account, &mut master)?;
         master
     } else {
         s.record(account, "calendar", id)?
@@ -4749,6 +4750,9 @@ fn refresh_organizer_range(
     // The reminder clock hears once per calendar read, not once per event.
     let batch = s.calendar_batch();
     let mut listed: Option<HashSet<String>> = None;
+    // Calendars whose owner took the access back, and those whose private
+    // events may not be told.
+    let (mut revoked, mut discreet) = (HashSet::new(), HashSet::new());
     let mut done = HashSet::new();
     let mut failed = vec![];
     loop {
@@ -4759,6 +4763,11 @@ fn refresh_organizer_range(
         if let Some(list) = event["calendars"].as_array() {
             s.set_calendars(account, &event["calendars"])?;
             listed = Some(list.iter().map(|c| val(c, "/id")).collect());
+            discreet = list
+                .iter()
+                .filter(|c| !crate::calendar::shared::shows_private(c))
+                .map(|c| val(c, "/id"))
+                .collect();
             continue;
         }
         if let Some(id) = event["calendarDone"].as_str() {
@@ -4768,6 +4777,9 @@ fn refresh_organizer_range(
         }
         if let Some(id) = event["calendarFailed"].as_str() {
             batch.flush();
+            if event["revoked"] == true {
+                revoked.insert(id.to_owned());
+            }
             failed.push((
                 id.to_owned(),
                 format!(
@@ -4784,6 +4796,9 @@ fn refresh_organizer_range(
         seen.insert(id);
     }
     drop(t);
+    if !revoked.is_empty() {
+        shared_calendars::note_access_lost(s, account, &revoked)?;
+    }
     let in_window = |v: &Value| {
         crate::calendar::event_in(&Utc, v.clone()).is_some_and(|e| {
             let (start, end) = (e.start.and_utc(), e.end.and_utc());
@@ -4813,6 +4828,15 @@ fn refresh_organizer_range(
         match &listed {
             // The calendar was deleted or unshared: all its events go.
             Some(list) if !calendar.is_empty() && !list.contains(&calendar) => true,
+            // So does what may no longer be seen, whatever its date.
+            Some(_) if revoked.contains(&calendar) => true,
+            Some(_)
+                if discreet.contains(&calendar)
+                    && done.contains(&calendar)
+                    && crate::calendar::shared::tells_private(v) =>
+            {
+                true
+            }
             // Saved before Bareed knew its calendar: only a complete read
             // of every calendar shows it is gone.
             Some(_) if calendar.is_empty() => failed.is_empty() && in_window(v),
@@ -8454,7 +8478,10 @@ pub(crate) fn run_with_clock(
         }
         "item" | "remove-item" => {
             // An open form may still name an item by the ID it had offline.
-            let (followed, id) = organizer_queue::follow(s, account, &kind, b, &id)?;
+            let (mut followed, id) = organizer_queue::follow(s, account, &kind, b, &id)?;
+            if op == "item" && kind == "calendar" {
+                series::name_occurrence(s, account, &mut followed)?;
+            }
             let b = &followed;
             let task_id = if op == "item" {
                 val(b, "/id")
@@ -9096,9 +9123,17 @@ pub(crate) fn run_with_clock(
                             json!({"ok":true,"note":crate::i18n::tr("Series saved. Refresh to load the updated occurrences.")}),
                         );
                     }
-                    return Ok(
-                        json!({"ok":true,"note":crate::i18n::tr("Recurring series saved.")}),
-                    );
+                    // Said where the room is not known to be free on every date.
+                    let room = b["room"].is_object();
+                    let last = crate::calendar::horizon::checked_until(b).filter(|_| room);
+                    let note = match last {
+                        Some(last) => crate::i18n::tr1(
+                            "Recurring series saved. The room was checked for dates up to {}, not for later ones.",
+                            &crate::calendar::editor::preferences().date_label(last),
+                        ),
+                        None => crate::i18n::tr("Recurring series saved.").to_owned(),
+                    };
+                    return Ok(json!({"ok":true,"note":note}));
                 }
                 if kind == "calendar" && b["seriesMasterId"].is_string() {
                     v["seriesMasterId"] = b["seriesMasterId"].clone();

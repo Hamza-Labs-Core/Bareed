@@ -28,6 +28,12 @@ pub(super) fn root(calendar: &str) -> String {
     }
 }
 
+/// Whether Microsoft said that a calendar of someone else may no longer be
+/// read, and not only that it can't be read now.
+pub(super) fn access_lost(calendar: &str, e: &(dyn std::error::Error + 'static)) -> bool {
+    shared::is_shared(calendar) && matches!(status_of(e), Some(403 | 404))
+}
+
 /// Says what a refusal means when `calendar` is someone else's.
 pub(super) fn explained<T>(calendar: &str, result: Result<T>) -> Result<T> {
     result.map_err(|e| {
@@ -76,8 +82,11 @@ impl Graph {
             };
             if let Some(failed) = &failed {
                 // Out of reach for a moment, it can still be changed offline.
-                let refused = matches!(status_of(failed.as_ref()), Some(403 | 404));
-                record["canEdit"] = json!(mount["canEdit"] == true && !refused);
+                let lost = access_lost(&id, failed.as_ref());
+                record["canEdit"] = json!(mount["canEdit"] == true && !lost);
+                if lost || mount["accessLost"] == true {
+                    record["accessLost"] = json!(true);
+                }
             } else {
                 record["canEdit"] = json!(record["canEdit"] == true && may_write);
             }

@@ -5,7 +5,7 @@ import { Colors, Dir, Label, Action, Words } from "widgets.slint";
 
 export struct CalGutter { label: string, zone: string, hours: [string], main: bool }
 export struct ScheduleSlot { key: string, label: string, day: string, open: bool, picked: bool }
-export struct ScheduleRow { name: string, detail: string, room: bool, cells: [string] }
+export struct ScheduleRow { name: string, detail: string, room: bool, cells: [string], spoken: [string] }
 export struct DirectoryRow { id: string, name: string, detail: string, kind: string, initials: string, group: bool }
 
 // The soft colours of chips and tinted parts, each with an ink that reads on it.
@@ -20,8 +20,9 @@ export global Tints {
     out property <color> peach-ink: Colors.high-contrast ? Colors.ink : Colors.dark ? #f0c08a : #8f5a22;
     out property <color> sky: Colors.high-contrast ? Colors.paper : Colors.dark ? #1b3440 : #e2f3fb;
     out property <color> sky-ink: Colors.high-contrast ? Colors.ink : Colors.dark ? #9bd1ea : #35718e;
+    // The lines and the edge of a busy time stand out from what is under them by 3:1 or more.
     out property <color> hatch: Colors.high-contrast ? Colors.paper : Colors.dark ? #2a292f : #f7f7f7;
-    out property <color> hatch-line: Colors.high-contrast ? Colors.ink : Colors.dark ? #55535c : #cfcfcf;
+    out property <color> hatch-line: Colors.high-contrast ? Colors.ink : Colors.dark ? #85838f : #858585;
 }
 
 // Shown or hidden, next to a calendar's name. The row around it is the control.
@@ -169,7 +170,7 @@ export component ScheduleBoard inherits Rectangle {
     }
     for r[n] in root.rows: Rectangle {
         y: 12px + 38px + n * 30px; height: 28px;
-        accessible-role: text; accessible-label: r.name + ", " + r.detail;
+        accessible-role: groupbox; accessible-label: r.detail != "" ? r.name + ", " + r.detail : r.name;
         VerticalLayout { x: Dir.rtl ? parent.width - self.width - 12px : 12px; width: root.name-width - 6px; alignment: center;
             Words { text: r.name; font-size: 11px; font-weight: 600; }
             if r.detail != "": Words { text: r.detail; font-size: 10px; color: Colors.muted; }
@@ -178,11 +179,14 @@ export component ScheduleBoard inherits Rectangle {
             x: Dir.rtl ? 13px + (root.slots.length - 1 - i) * root.cell : 13px + root.name-width + i * root.cell;
             y: 2px; width: root.cell - 2px; height: 24px; border-radius: 4px; clip: true;
             background: c == "free" ? Tints.mint : c == "busy" ? Tints.hatch : Tints.peach;
+            border-width: c == "busy" ? 1px : 0px; border-color: Tints.hatch-line;
+            // Who or which room, when, and what the calendar says of it.
+            accessible-role: text; accessible-label: r.spoken[i];
             // Hatched as well as grey: the colour is not all that tells them apart.
             if c == "busy": Path { width: 100%; height: 100%; viewbox-width: 60; viewbox-height: 24; stroke: Tints.hatch-line; stroke-width: 1px;
                 commands: "M 0 24 L 24 0 M 12 24 L 36 0 M 24 24 L 48 0 M 36 24 L 60 0 M 48 24 L 72 0 M -12 24 L 12 0"; }
             if c != "busy": Text { text: c == "free" ? @tr("Free") : "?"; font-size: 9px; font-weight: 600;
-                color: c == "free" ? Tints.mint-ink : Tints.peach-ink; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+                color: c == "free" ? Tints.mint-ink : Tints.peach-ink; horizontal-alignment: center; vertical-alignment: center; overflow: elide; accessible-role: none; }
         }
     }
 }

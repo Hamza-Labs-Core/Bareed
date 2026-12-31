@@ -9566,6 +9566,8 @@ impl Workspace {
                 self.draft_base["calendarLabels"] = json!(labels);
             }
         }
+        // Whose calendar it is in: a search for a time asks about its owner.
+        self.draft_base["calendarId"] = v["calendarId"].clone();
         if v["seriesMasterId"].is_string() {
             self.draft_base["seriesMasterId"] = v["seriesMasterId"].clone();
             self.draft_base["originalStart"] = if v["originalStart"].is_null() {

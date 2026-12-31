@@ -89,12 +89,16 @@ impl Workspace {
         };
         let building = self.schedule_field(BUILDING);
         let rooms = self.schedule_field(ROOMS) == "Yes" || !building.is_empty() || capacity > 0;
+        let calendar = if event["calendar"].is_string() {
+            &event["calendar"]
+        } else {
+            &self.draft_base["calendarId"]
+        };
         let mut query = json!({"action":"schedule","start":event["start"],"end":event["end"],"people":people,"rooms":rooms,
-            "building":building,"capacity":capacity,"calendar":event["calendar"],"startZone":event["startZone"],"endZone":event["endZone"]});
+            "building":building,"capacity":capacity,"calendar":calendar,"zone":event["startZone"],"startZone":event["startZone"],"endZone":event["endZone"]});
         let days = self.schedule_field(DAYS).parse::<i64>().unwrap_or(0);
         if days > 0 {
             query["days"] = json!(days);
-            query["zone"] = event["startZone"].clone();
             let hours = self.schedule_field(HOURS);
             if hours != "Any hour" {
                 let prefs = calendar::editor::preferences();
@@ -110,6 +114,9 @@ impl Workspace {
         let repeats = horizon::occurrences(event);
         if !repeats.is_empty() {
             query["occurrences"] = json!(repeats);
+        }
+        if let Some(last) = horizon::checked_until(event) {
+            query["checkedUntil"] = json!(last.to_string());
         }
         Ok(query)
     }
@@ -153,6 +160,12 @@ impl Workspace {
         let mut board = Vec::new();
         let mut more = false;
         let zone = val(&query, "/startZone");
+        // Every time someone can pick comes before any room at it, so that a
+        // time on the board always has its option.
+        let slots = reply["slots"].as_array().map(Vec::as_slice);
+        let everyone = |slot: &Value| (0..people.len()).all(|i| slot["states"][i] == "free");
+        let open = slots.unwrap_or_default().iter().filter(|s| everyone(s));
+        let mut for_rooms = MOST_PICKS.saturating_sub(open.count());
         for slot in reply["slots"].as_array().into_iter().flatten() {
             let Ok(w) = Window::parse(slot) else { continue };
             let wall = |instant| {
@@ -175,9 +188,8 @@ impl Workspace {
                 },
                 _ => tr("Unknown availability").to_owned(),
             };
-            let mut available = true;
+            let available = everyone(slot);
             for (i, person) in people.iter().enumerate() {
-                available &= slot["states"][i] == "free";
                 if details.len() < MOST_LINES {
                     details.push(format!(
                         "{} · {} · {}",
@@ -189,14 +201,31 @@ impl Workspace {
             }
             let wall = crate::zones::wall_clock(w.start, &zone);
             let day = wall.map(|t| t.date());
-            board.push(json!({"key":if available { json!(candidates.len().to_string()) } else { Value::Null },
+            let status = |i: usize| match slot["kinds"][i].as_str() {
+                // Of a series, on how many of its dates.
+                _ if slot["of"].is_number() => state(i),
+                Some("tentative") => tr("Tentative").to_owned(),
+                Some("oof") => tr("Out of office").to_owned(),
+                Some("workingElsewhere") => tr("Working elsewhere").to_owned(),
+                _ => state(i),
+            };
+            let said: Vec<_> = (0..people.len() + rooms.len().min(BOARD_ROOMS))
+                .map(status)
+                .collect();
+            let bookable = available && candidates.len() < MOST_PICKS;
+            board.push(json!({"key":if bookable { json!(candidates.len().to_string()) } else { Value::Null },
+                "when":crate::bidi::isolate_ltr(&format!("{from} – {to}")),"said":said,
                 "time":wall.map(|t| prefs.clock(t)),
                 "day":day.map(|d| format!("{} {}", crate::i18n::weekday_short(d.weekday()), d.day())),
                 "states":slot["states"]}));
             let mut add = |name: String, room: &Value| {
-                if candidates.len() >= MOST_PICKS {
+                let full = room.is_object() && for_rooms == 0;
+                if full || candidates.len() >= MOST_PICKS {
                     more = true;
                     return;
+                }
+                if room.is_object() {
+                    for_rooms -= 1;
                 }
                 choices.push((candidates.len().to_string(), name));
                 candidates.push(json!({"start":slot["start"],"end":slot["end"],"room":room}));
@@ -265,6 +294,20 @@ impl Workspace {
         } else {
             tr1("Available options: {}", &candidates.len())
         };
+        let mut notes = vec![note];
+        if reply["moreRooms"] == true && !rooms.is_empty() {
+            notes.push(tr1(
+                "Only the first {} rooms were compared. Enter a building or a capacity to see others.",
+                &rooms.len(),
+            ));
+        }
+        if let Ok(last) = val(&query, "/checkedUntil").parse::<NaiveDate>() {
+            notes.push(tr1(
+                "Dates up to {} were compared, not later ones.",
+                &prefs.date_label(last),
+            ));
+        }
+        let note = notes.join(" ");
         self.show_schedule_board(ui);
         ui.set_form_message(note.as_str().into());
         ui.set_status(note.into());
@@ -302,6 +345,15 @@ impl Workspace {
                     name: val(r, "/name").into(),
                     detail: val(r, "/detail").into(),
                     room: r["room"] == true,
+                    spoken: model(
+                        times
+                            .iter()
+                            .map(|t| {
+                                let said = val(t, &format!("/said/{i}"));
+                                format!("{}, {}, {said}", val(r, "/name"), val(t, "/when")).into()
+                            })
+                            .collect(),
+                    ),
                     cells: model(
                         times
                             .iter()

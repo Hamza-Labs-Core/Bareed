@@ -2,10 +2,17 @@
 //! sync cursor, retry queue, sender alias list or cached calendar.
 use super::*;
 use crate::{
-    calendar::horizon::{self, Answer, Search},
+    calendar::{
+        horizon::{self, Answer, Search},
+        shared,
+    },
     i18n::tr,
     provider::delivery,
 };
+
+/// The rooms compared at once, and the pages read to find them.
+const MAX_ROOMS: usize = 200;
+const MAX_ROOM_PAGES: usize = 50;
 
 fn address(raw: &str) -> Result<String> {
     delivery::single(raw)
@@ -260,6 +267,10 @@ impl Graph {
     fn schedule_options(&self, b: &Value, own: &str) -> Result<Value> {
         let started = std::time::Instant::now();
         let search = Search::parse(b)?;
+        // A meeting in someone else's calendar is theirs: it is their time
+        // that has to be free.
+        let calendar = val(b, "/calendar");
+        let own = shared::parts(&calendar).map_or(own, |(owner, _)| owner);
         let mut people = Vec::new();
         for raw in b["people"]
             .as_array()
@@ -277,34 +288,41 @@ impl Graph {
             }
         }
         let mut rooms = Vec::new();
+        let mut more_rooms = false;
         let mut all = people.clone();
         if b["rooms"] == true {
             let building = val(b, "/building").trim().to_lowercase();
             let capacity = b["capacity"].as_u64().unwrap_or(0);
-            self.pages(
+            let (_, unread) = self.some_pages(
                 "/places/microsoft.graph.room",
                 &[
                     ("$select", "displayName,emailAddress,building,capacity"),
                     ("$top", "100"),
                 ],
+                MAX_ROOM_PAGES,
                 |room| {
-                    let Ok(mail) = address(&val(&room, "/emailAddress")) else {
-                        return Ok(());
+                    let Ok(mail) = address(&val(room, "/emailAddress")) else {
+                        return true;
                     };
                     if (building.is_empty()
-                        || val(&room, "/building").to_lowercase().contains(&building))
+                        || val(room, "/building").to_lowercase().contains(&building))
                         && room["capacity"].as_u64().unwrap_or_default() >= capacity
                         && !all.iter().any(|s| s.eq_ignore_ascii_case(&mail))
                     {
+                        if rooms.len() == MAX_ROOMS {
+                            more_rooms = true;
+                            return false;
+                        }
                         rooms.push(json!({
                             "address": mail, "name": room["displayName"],
                             "building": room["building"], "capacity": room["capacity"]
                         }));
                         all.push(mail);
                     }
-                    Ok(())
+                    true
                 },
             )?;
+            more_rooms |= unread;
         }
         let answers = self.schedules(&search, &all)?;
         let slots: Vec<_> = search
@@ -313,7 +331,8 @@ impl Graph {
             .map(|c| {
                 let found: Vec<_> = all.iter().map(|a| horizon::state(c, &answers, a)).collect();
                 let states: Vec<_> = found.iter().map(|(state, _)| *state).collect();
-                let mut slot = json!({"start":c.window.start,"end":c.window.end,"states":states});
+                let kinds: Vec<_> = all.iter().map(|a| horizon::kind(c, &answers, a)).collect();
+                let mut slot = json!({"start":c.window.start,"end":c.window.end,"states":states,"kinds":kinds});
                 if !c.repeats.is_empty() {
                     let busy: Vec<_> = found.iter().map(|(_, days)| *days).collect();
                     slot["conflicts"] = json!(busy);
@@ -327,12 +346,16 @@ impl Graph {
             provider = "graph",
             attendees = people.len(),
             rooms = rooms.len(),
+            more_rooms,
+            delegated = shared::is_shared(&calendar),
             slots = slots.len(),
             requests = answers.len() * all.len().div_ceil(20),
             repeating = b["occurrences"].is_array(),
             elapsed_ms = started.elapsed().as_millis() as u64
         );
-        Ok(json!({"action":"schedule","people":people,"rooms":rooms,"slots":slots}))
+        Ok(
+            json!({"action":"schedule","people":people,"rooms":rooms,"moreRooms":more_rooms,"slots":slots}),
+        )
     }
 
     pub(super) fn check_room(&self, check: &Value) -> Result<()> {

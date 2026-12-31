@@ -69,8 +69,8 @@ pub(super) fn unsettles(e: &(dyn std::error::Error + 'static)) -> bool {
     e.downcast_ref::<Retryable>().is_none_or(|r| r.unsettled)
 }
 /// Whether a change can wait at all. A series' occurrences exist only on the
-/// server, and a cancellation, a room or an online meeting needs its answer
-/// now.
+/// server, and a cancellation, a room, an online meeting or the rest of a
+/// series that is split needs its answer now.
 pub(super) fn deferrable(b: &Value, previous: &Value) -> bool {
     let series = |v: &Value| v["recurrence"].is_object() || v["seriesMasterId"].is_string();
     !series(b)
@@ -78,6 +78,7 @@ pub(super) fn deferrable(b: &Value, previous: &Value) -> bool {
         && !b["cancelNote"].is_string()
         && !b["room"].is_object()
         && b["teams"] != true
+        && b["sendNow"] != true
 }
 /// The request with temporary IDs replaced by those the server has given.
 pub(super) fn follow(

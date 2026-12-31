@@ -17,6 +17,120 @@ fn keeper(outlook: bool, master: &str) -> &'static str {
     }
 }
 
+fn on_outlook(s: &Store, account: &str) -> Result<bool> {
+    Ok(account != crate::calendar::LOCAL && s.config(account)?["provider"] == "outlook")
+}
+
+/// The day in the ID this computer gave an occurrence of `master` that it
+/// worked out itself. Microsoft knows no such ID.
+fn own_day(master: &str, id: &str) -> Option<NaiveDate> {
+    id.strip_prefix(master)?.strip_prefix('@')?.parse().ok()
+}
+/// The occurrence of a series on `day` as Microsoft has it, with its own ID.
+/// `shown` is when this computer shows it, if that is known.
+fn occurrence_there(
+    s: &Store,
+    account: &str,
+    config: &Value,
+    master_id: &str,
+    calendar: &Value,
+    day: NaiveDate,
+    shown: &Value,
+) -> Result<Value> {
+    let unknown = || {
+        crate::i18n::tr(
+            "This occurrence isn't synced yet. Connect and refresh the calendar, then try again.",
+        )
+    };
+    let around = |days: i64| {
+        let date = day + chrono::Duration::days(days);
+        format!("{date}T00:00:00Z")
+    };
+    let master = s
+        .record_if_present(account, "calendar", master_id)?
+        .ok_or_else(unknown)?;
+    // Wide enough for every time zone the series may be in.
+    let answer = require_connection().and_then(|()| {
+        call_value(
+            s,
+            config,
+            json!({"op":"organizer","kind":"calendar","instances":true,"id":master_id,
+                "calendar":calendar,"start":around(-1),"end":around(2)}),
+        )
+    });
+    let answer = answer.and_then(|answer| {
+        if matches!(answer["status"].as_u64(), Some(404 | 410)) {
+            // The whole series is unknown there.
+            return Err(unknown().into());
+        }
+        checked(answer)
+    });
+    let answer = match answer {
+        Err(e) if organizer_queue::may_wait(e.as_ref()) => return Err(unknown().into()),
+        answer => answer?,
+    };
+    let start = |v: &Value| crate::calendar::instants(&Utc, &json!({"start":v})).map(|at| at.0);
+    let shown = start(&recurrence::moment(shown));
+    let all = answer["instances"].as_array();
+    let mut found = all.into_iter().flatten().filter(|one| {
+        !val(one, "/id").is_empty()
+            && recurrence::occurrence_day(&master, one) == Some(day)
+            // One that moved there is not the one the user sees.
+            && (master["isAllDay"] == true || shown.is_none() || start(&one["start"]) == shown)
+    });
+    let one = found.next().filter(|_| found.next().is_none()).cloned();
+    tracing::info!(
+        event = "calendar.occurrence.resolved",
+        provider = "graph",
+        instances = all.map_or(0, Vec::len),
+        found = one.is_some()
+    );
+    let mut one = one.ok_or_else(unknown)?;
+    if one["seriesMasterId"].is_null() {
+        one["seriesMasterId"] = json!(master_id);
+    }
+    for field in ["calendarId", "calendarName", "calendarColor"] {
+        one[field] = master[field].clone();
+    }
+    shared_calendars::discreet(s, account, &mut one)?;
+    Ok(one)
+}
+/// Gives an edit of an occurrence that this computer worked out itself the ID
+/// and version Microsoft has for it, and keeps that occurrence here.
+pub(super) fn name_occurrence(s: &Store, account: &str, b: &mut Value) -> Result<()> {
+    let (id, master) = (val(b, "/id"), val(b, "/seriesMasterId"));
+    let Some(day) = own_day(&master, &id).filter(|_| !master.is_empty()) else {
+        return Ok(());
+    };
+    if !on_outlook(s, account)? {
+        return Ok(());
+    }
+    let known = s
+        .record_if_present(account, "calendar", &master)?
+        .unwrap_or_default();
+    if b["etag"].is_string() && b["etag"] != revision(&known) {
+        return Err(crate::i18n::tr(
+            "This event changed remotely. Refresh and reopen it before editing.",
+        )
+        .into());
+    }
+    let config = s.config(account)?;
+    let calendar = &known["calendarId"];
+    let one = occurrence_there(
+        s,
+        account,
+        &config,
+        &master,
+        calendar,
+        day,
+        &b["originalStart"],
+    )?;
+    b["id"] = one["id"].clone();
+    b["etag"] = revision(&one);
+    s.save_item(account, "calendar", one)?;
+    Ok(())
+}
+
 /// `b` names the series (`seriesMasterId`, `calendar`), the occurrence as the
 /// calendar shows it, and the `scope`: this, following or series.
 pub(super) fn remove(s: &Store, account: &str, b: &Value) -> Result<Value> {
@@ -26,7 +140,7 @@ pub(super) fn remove(s: &Store, account: &str, b: &Value) -> Result<Value> {
         return Err(crate::i18n::tr("Could not load the recurring series.").into());
     }
     let master_id = required(b, "/seriesMasterId")?;
-    let outlook = account != crate::calendar::LOCAL && s.config(account)?["provider"] == "outlook";
+    let outlook = on_outlook(s, account)?;
     let result = if outlook {
         on_graph(s, account, b, &master_id, &scope)
     } else {
@@ -45,10 +159,18 @@ pub(super) fn remove(s: &Store, account: &str, b: &Value) -> Result<Value> {
 /// Saves the rest of a series as a series of its own, then ends the old one.
 /// In this order a failure leaves both, never neither.
 pub(super) fn split(s: &Store, account: &str, b: &Value) -> Result<Value> {
+    let mut body = b["body"].clone();
+    let remote = on_outlook(s, account)? || val(&b["split"], "/seriesMasterId").starts_with("dav:");
+    if remote {
+        // Both halves are written on the server or neither is: a new series
+        // that waited for a connection would stand beside the whole old one.
+        require_connection()?;
+        body["sendNow"] = json!(true);
+    }
     let saved = execute_now(
         s,
         account,
-        json!({"op":"item","kind":"calendar","body":b["body"]}),
+        json!({"op":"item","kind":"calendar","body":body}),
     )?;
     let mut old = b["split"].clone();
     old["scope"] = json!("following");
@@ -72,20 +194,28 @@ fn done(scope: &str) -> Value {
 fn on_graph(s: &Store, account: &str, b: &Value, id: &str, scope: &str) -> Result<Value> {
     let config = s.config(account)?;
     let calendar = &b["calendar"];
-    let occurrence = &b["occurrence"];
+    let mut occurrence = b["occurrence"].clone();
     if s.calendars(account)?
         .iter()
         .any(|c| c["id"] == *calendar && c["canEdit"] == false)
     {
         return Err(read_only().into());
     }
+    let own = own_day(id, &val(&occurrence, "/id"));
+    if let Some(day) = own.filter(|_| scope == "this") {
+        occurrence =
+            occurrence_there(s, account, &config, id, calendar, day, &occurrence["start"])?;
+        if occurrence["davReadOnly"] == true {
+            return Err(read_only().into());
+        }
+    }
     let mut request = json!({"op":"organizer","kind":"calendar","calendar":calendar,"remove":true});
     if b["cancelNote"].is_string() {
         request["body"] = json!({"cancelNote":b["cancelNote"]});
     }
     if scope == "this" {
-        request["id"] = json!(required(occurrence, "/id")?);
-        request["etag"] = revision(occurrence);
+        request["id"] = json!(required(&occurrence, "/id")?);
+        request["etag"] = revision(&occurrence);
     } else {
         let master = calendar_master(s, account, id, calendar)?;
         request["id"] = json!(id);
@@ -94,7 +224,7 @@ fn on_graph(s: &Store, account: &str, b: &Value, id: &str, scope: &str) -> Resul
             if master["isOrganizer"] == false {
                 return Err(read_only().into());
             }
-            let day = recurrence::occurrence_day(&master, occurrence)
+            let day = recurrence::occurrence_day(&master, &occurrence)
                 .ok_or(crate::i18n::tr("Check the event's dates."))?;
             if let Some(rule) = recurrence::ended_before(&master["recurrence"], day) {
                 request["remove"] = json!(false);
@@ -105,8 +235,11 @@ fn on_graph(s: &Store, account: &str, b: &Value, id: &str, scope: &str) -> Resul
     organizer_queue::ask_now(s, account, &config, request)?;
     if refresh_organizer_range(s, account, "calendar", b.get("visible")).is_err() {
         // Gone on the server: what this computer shows of it goes as well.
-        if scope == "this" {
-            s.remove(account, "calendar", &val(occurrence, "/id"))?;
+        if scope == "this" && own.is_some() {
+            // Its series is here too, and would show it again.
+            s.save_item(account, "calendar", recurrence::taken_out(&occurrence))?;
+        } else if scope == "this" {
+            s.remove(account, "calendar", &val(&occurrence, "/id"))?;
         } else if scope == "series" {
             meetings::drop_occurrences(s, account, id)?;
         }
@@ -214,14 +347,10 @@ fn in_store(s: &Store, account: &str, b: &Value, id: &str, scope: &str) -> Resul
 pub(super) fn part(master: &Value, occurrence: &Value, scope: &str) -> Result<Value> {
     let bad = || crate::i18n::tr("Check the event's dates.");
     let day = recurrence::occurrence_day(master, occurrence).ok_or_else(bad)?;
-    let mut original = occurrence.clone();
-    if !occurrence["originalStart"].is_null() {
-        original["start"] = occurrence["originalStart"].clone();
-    }
+    let start = recurrence::original_start(occurrence);
     let at = crate::calendar::event_in(
         &Utc,
-        json!({"id":"at","isAllDay":master["isAllDay"],
-        "start":original["start"],"end":original["start"]}),
+        json!({"id":"at","isAllDay":master["isAllDay"],"start":start,"end":start}),
     )
     .map(|e| e.start.and_utc().to_rfc3339());
     Ok(json!({"master":master["id"],"day":day.to_string(),"at":at,"scope":scope}))

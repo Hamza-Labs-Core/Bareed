@@ -363,6 +363,9 @@ impl Workspace {
         ] {
             rest[key] = one[key].clone();
         }
+        if let Some((start, end)) = recurrence::unmoved(master, &one) {
+            (rest["start"], rest["end"]) = (start, end);
+        }
         crate::store::remove_field(&mut rest, "id");
         let split = json!({"seriesMasterId":one["seriesMasterId"],"calendar":one["calendarId"],
             "visible":self.visible_days(),"occurrence":one});

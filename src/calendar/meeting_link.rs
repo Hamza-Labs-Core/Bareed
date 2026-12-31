@@ -1,9 +1,15 @@
 //! The online meeting of an event, whichever service it is with: Teams as
 //! Microsoft names it, Google Meet as its calendar names it, or a link to a
-//! known service in the place or the text of the event.
+//! known service in the place or the text of the event. A link of any other
+//! service counts where it is the whole place, or where the text says that it
+//! is the way into the meeting.
 use super::{editor, meeting_url};
 use crate::{store::val, Result};
 use serde_json::{json, Value};
+
+/// What stands before the link in the text of an event, in each language of
+/// Bareed: the event may be read in another one than it was written in.
+const LABELS: [&str; 2] = ["Meeting link:", "رابط الاجتماع:"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Service {
@@ -67,23 +73,76 @@ impl Link {
     }
 }
 
-/// Links to known services in `text`, which may be HTML.
-fn in_text(text: &str) -> Option<Link> {
+/// The address `text` starts with, and what comes after it.
+fn first_url(text: &str) -> (String, &str) {
     // Text and HTML both end a link here. `&amp;` is part of one in HTML.
     let ends = |c: char| c.is_whitespace() || c.is_control() || "\"'<>\\()[]{}|^`".contains(c);
+    let end = text.find(ends).unwrap_or(text.len());
+    let raw = text[..end]
+        .trim_end_matches(['.', ',', ';', ':', '!', '?'])
+        .replace("&amp;", "&");
+    (raw, &text[end.max("https://".len())..])
+}
+/// Links to known services in `text`, which may be HTML.
+fn in_text(text: &str) -> Option<Link> {
     let mut rest = text;
     while let Some(at) = rest.find("https://") {
-        let from = &rest[at..];
-        let end = from.find(ends).unwrap_or(from.len());
-        let raw = from[..end]
-            .trim_end_matches(['.', ',', ';', ':', '!', '?'])
-            .replace("&amp;", "&");
+        let (raw, after) = first_url(&rest[at..]);
         if let Some(link) = Link::read(&raw).filter(|l| l.service != Service::Other) {
             return Some(link);
         }
-        rest = &from[end.max("https://".len())..];
+        rest = after;
     }
     None
+}
+/// The link `text` calls the way into the meeting, whichever service it is.
+fn labelled(text: &str) -> Option<Link> {
+    LABELS
+        .iter()
+        .flat_map(|label| {
+            text.match_indices(*label)
+                .map(move |(at, _)| &text[at + label.len()..])
+        })
+        .find_map(|mut rest| {
+            // Tags, spaces and the brackets of a link written as text.
+            loop {
+                rest = rest.trim_start_matches(|c: char| c.is_whitespace() || "[(<".contains(c));
+                rest = match rest.strip_prefix("&nbsp;") {
+                    Some(after) => after,
+                    None if rest.starts_with("https://") => break,
+                    None => {
+                        // Only inside a tag may anything come before the link.
+                        let tag = rest.starts_with(['a', 's', 'b', 'u', '/', 'f', 'i']);
+                        let (inside, after) = rest.split_once('>').filter(|_| tag)?;
+                        if inside.len() > 4096 || inside.contains('<') {
+                            return None;
+                        }
+                        after
+                    }
+                };
+            }
+            Link::read(&first_url(rest).0)
+        })
+}
+/// The link that is all there is in a place.
+fn whole(place: &str) -> Option<Link> {
+    let place = place.trim();
+    let (raw, after) = place.starts_with("https://").then(|| first_url(place))?;
+    (after.is_empty() && raw == place).then(|| Link::read(&raw))?
+}
+/// The line that keeps a link in the text of an event.
+fn line(link: &Link, html: bool) -> String {
+    let label = if link.service == Service::Other {
+        format!("{} ", crate::i18n::tr("Meeting link:"))
+    } else {
+        String::new()
+    };
+    if html {
+        let shown = crate::print::escape_html(&link.url);
+        format!("<p>{label}<a href=\"{shown}\">{shown}</a></p>")
+    } else {
+        format!("{label}{}", link.url)
+    }
 }
 
 /// The meeting to join, if the event has one.
@@ -106,14 +165,19 @@ pub fn find(event: &Value) -> Option<Link> {
     {
         return Some(link);
     }
-    [
-        "/url",
-        "/location/displayName",
-        "/location/locationUri",
-        "/body/content",
-    ]
-    .iter()
-    .find_map(|p| in_text(&val(event, p)))
+    let body = val(event, "/body/content");
+    let place = val(event, "/location/displayName");
+    let known = [
+        &val(event, "/url"),
+        &place,
+        &val(event, "/location/locationUri"),
+        &body,
+    ];
+    known
+        .iter()
+        .find_map(|text| in_text(text))
+        .or_else(|| labelled(&body))
+        .or_else(|| whole(&place))
 }
 
 /// Puts another link in place of the one `old` has, or adds it: where there is
@@ -127,6 +191,10 @@ pub fn attach(event: &mut Value, old: &Value, link: &str) -> Result<()> {
         meeting_url(link).ok_or(crate::i18n::tr(
             "Enter a meeting link that starts with https://.",
         ))?
+    };
+    let given = Link {
+        service: Service::of(&new),
+        url: new.clone(),
     };
     let before = find(old).map(|l| l.url);
     let current = |event: &Value, field: &str| {
@@ -142,7 +210,21 @@ pub fn attach(event: &mut Value, old: &Value, link: &str) -> Result<()> {
             let mut value = current(event, field);
             let text = val(&value, &format!("/{key}"));
             let html = before.replace('&', "&amp;");
-            let changed = text.replace(&html, &new).replace(&before, &new);
+            let other = Link {
+                service: Service::of(&before),
+                url: before.clone(),
+            };
+            // The whole line first: what names a link goes or stays with it.
+            let rich = html_body(&value);
+            let written = if new.is_empty() {
+                String::new()
+            } else {
+                line(&given, rich)
+            };
+            let changed = text
+                .replace(&line(&other, rich), &written)
+                .replace(&html, &new)
+                .replace(&before, &new);
             if changed != text {
                 value[key] = json!(changed.trim());
                 event[field] = value;
@@ -158,19 +240,25 @@ pub fn attach(event: &mut Value, old: &Value, link: &str) -> Result<()> {
         event["location"] = json!({"displayName":new});
         return Ok(());
     }
-    let mut body = current(event, "body");
-    let text = val(&body, "/content");
-    if text.contains(&new) {
+    let place = val(&place, "/displayName");
+    if in_text(&place).or_else(|| whole(&place)).as_ref() == Some(&given) {
         return Ok(());
     }
-    if !body.is_object() || val(&body, "/contentType").eq_ignore_ascii_case("html") {
-        let shown = crate::print::escape_html(&new);
-        body = json!({"contentType":"html","content":format!("{text}<p><a href=\"{shown}\">{shown}</a></p>")});
+    let mut body = current(event, "body");
+    let text = val(&body, "/content");
+    if in_text(&text).or_else(|| labelled(&text)).as_ref() == Some(&given) {
+        return Ok(());
+    }
+    if !body.is_object() || html_body(&body) {
+        body = json!({"contentType":"html","content":format!("{text}{}", line(&given, true))});
     } else {
-        body["content"] = json!(format!("{text}\n{new}").trim());
+        body["content"] = json!(format!("{text}\n{}", line(&given, false)).trim());
     }
     event["body"] = body;
     Ok(())
+}
+fn html_body(body: &Value) -> bool {
+    val(body, "/contentType").eq_ignore_ascii_case("html")
 }
 
 /// Keeps the way into the meeting in an agenda that was written anew:
@@ -185,6 +273,6 @@ pub fn keep(event: &mut Value, old: &Value) {
     let text = val(event, "/body/content");
     let shown = crate::print::escape_html(&link.url);
     if had && !text.contains(&link.url) && !text.contains(&shown) {
-        event["body"]["content"] = json!(format!("{text}<p><a href=\"{shown}\">{shown}</a></p>"));
+        event["body"]["content"] = json!(format!("{text}{}", line(&link, true)));
     }
 }

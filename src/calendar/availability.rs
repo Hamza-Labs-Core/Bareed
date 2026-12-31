@@ -48,6 +48,14 @@ impl Window {
     }
     /// The same, `from` five-minute steps into what was asked for.
     pub fn state_from(self, results: &[Value], address: &str, from: usize) -> &'static str {
+        match self.kind_from(results, address, from) {
+            "tentative" | "busy" | "oof" => "busy",
+            "free" => "free",
+            _ => "unknown",
+        }
+    }
+    /// What the calendar says of the time, as Microsoft tells it apart.
+    pub fn kind_from(self, results: &[Value], address: &str, from: usize) -> &'static str {
         let mut matches = results.iter().filter(|r| {
             r["scheduleId"]
                 .as_str()
@@ -66,10 +74,15 @@ impl Window {
         else {
             return "unknown";
         };
-        if bytes.iter().any(|&v| matches!(v, b'1'..=b'3')) {
-            "busy"
-        } else if bytes.iter().all(|&v| v == b'0') {
+        for (code, kind) in [(b'2', "busy"), (b'3', "oof"), (b'1', "tentative")] {
+            if bytes.contains(&code) {
+                return kind;
+            }
+        }
+        if bytes.iter().all(|&v| v == b'0') {
             "free"
+        } else if bytes.iter().all(|&v| matches!(v, b'0' | b'4')) {
+            "workingElsewhere"
         } else {
             "unknown"
         }

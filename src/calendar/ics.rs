@@ -391,7 +391,9 @@ impl File {
         for span in self.spans("VEVENT").into_iter().rev() {
             let later = self.find(span, "RECURRENCE-ID").is_some_and(|i| {
                 let row = &self.rows[i];
-                Self::dates(row).iter().any(|own| own.date() >= at.date())
+                Self::dates(row)
+                    .into_iter()
+                    .any(|own| in_form(own, &Form::of(row), &form).date() >= at.date())
             });
             if later {
                 self.drop_span(span);
@@ -459,6 +461,22 @@ impl File {
         self.rows
             .splice(place..place, rows.iter().map(|l| Row::new(l)));
     }
+}
+
+/// A time written one way as the clock of another shows it: some programs name
+/// occurrences in UTC whatever the series is in, and its date may differ.
+fn in_form(at: NaiveDateTime, from: &Form, to: &Form) -> NaiveDateTime {
+    let moment = match from {
+        Form::Utc => Some(at.and_utc()),
+        Form::Zoned(zone) => zones::instant(at, zone),
+        Form::Date | Form::Floating => None,
+    };
+    let there = moment.and_then(|moment| match to {
+        Form::Zoned(zone) => zones::wall_clock(moment, zone),
+        Form::Utc => Some(moment.naive_utc()),
+        Form::Date | Form::Floating => None,
+    });
+    there.unwrap_or(at)
 }
 
 /// Adds to a plain meeting's file what repeats: the rule of a series, or

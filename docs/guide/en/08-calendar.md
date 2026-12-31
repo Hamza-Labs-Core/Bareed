@@ -59,13 +59,13 @@ In the event form, choose **Daily**, **Weekly**, **Monthly** or **Yearly** in **
 - For **Weekly**, press each weekday in **Repeat on**, for example Monday, Wednesday and Friday.
 - For **Monthly** and **Yearly**, **Day in the month** offers the same date, or the first, second, third, fourth or last of the weekdays you pick. This is how you repeat an event on the second Tuesday or the last Friday.
 
-When you change or delete a repeating event, choose what it is for: **This occurrence**, **This and following** or **Entire series**. **This and following** ends the old series and makes a new one from that date, so only the organizer can choose it. This works the same way in Microsoft and CalDAV calendars, and for events on this computer.
+When you change or delete a repeating event, choose what it is for: **This occurrence**, **This and following** or **Entire series**. **This and following** ends the old series and makes a new one from that date, so only the organizer can choose it. This works the same way in Microsoft and CalDAV calendars, and for events on this computer. In Microsoft and CalDAV calendars, **This and following** needs a connection.
 
 ### Online meetings
 
 - To make an existing event a Teams meeting, edit it and choose **Microsoft Teams** in **Online meeting**. It appears when the Microsoft calendar offers Teams.
 - For Google Meet, Zoom or another service, paste the address of the meeting in **Meeting link**.
-- An event with a link shows the name of the service and **Join**. Changing the event keeps its link.
+- An event with a link shows **Join**, and the name of the service when Bareed knows it. Changing the event keeps its link, whichever service it is with.
 
 ## Invitations
 
@@ -114,16 +114,17 @@ With a work or school account you can keep someone else's calendar beside yours.
 - The calendar appears under **Calendars** with its own color and switch.
 - If the owner lets you edit, add, change, delete and answer events there as in your own calendar. The change goes to the owner's calendar. What you change offline waits and is sent later.
 - If you may only look, the calendar says **(read-only)**.
-- If the owner takes the access back, Bareed tells you and changes nothing.
+- Events that the owner marked private show only as **Private appointment** with their time, unless the owner lets you see private items.
+- If the owner takes the access back, Bareed tells you and removes the calendar's events and reminders from this computer. Nothing changes for its owner.
 - Its events do not remind you until you turn on the bell.
 - To rename, recolor or remove it, use **Manage calendars**. Nothing changes for its owner.
 
 ## Find a time and room
 
 1. Open a timed meeting in a Microsoft work or school calendar. Set its start and end and enter required and optional attendees.
-2. To include rooms, choose **Yes** for **Find rooms**. Enter a building name or minimum capacity to narrow the search. Bareed checks every matching room.
+2. To include rooms, choose **Yes** for **Find rooms**. Enter a building name or minimum capacity to narrow the search. Bareed compares up to 200 matching rooms, and tells you when there are more.
 3. In **Days to search**, stay close to the time you entered, or look through the same day, 3, 7 or 14 days. In **Hours to search**, keep to working hours or allow any hour.
-4. Choose **Find times**. A board shows who is free and when, and **Availability by time** lists every answer. Unknown availability never counts as free. For a repeating meeting, Bareed compares its coming dates too, and says on how many of them someone is busy.
+4. Choose **Find times**. A board shows who is free and when, and **Availability by time** lists every answer. Unknown availability never counts as free. For a repeating meeting, Bareed compares its dates for up to a year too, and says on how many of them someone is busy. If the meeting goes on after that, it tells you the last date it compared. In someone else's calendar, Bareed looks at the owner's time instead of yours.
 5. Press a free time on the board, or in **Suggested time and room** choose a time alone or a room and time. Times use the start time zone. If you change the participants or filters, run the search again.
 6. Choose **Save**. Bareed checks the selected room again before sending the invitation. If it is busy or availability is unknown, choose another slot. Check the room's reply for final acceptance.
 

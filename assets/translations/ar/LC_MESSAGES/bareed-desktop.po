@@ -11924,6 +11924,27 @@ msgstr "لم تعد هذه المهمة أو القائمة في مهام Google
 msgid "Google Tasks didn't take the request. Try again later."
 msgstr "لم تقبل مهام Google الطلب. حاول مجددًا لاحقًا."
 
+msgid "Google Tasks sent only part of a list. Try again later."
+msgstr "أرسلت مهام Google جزءًا من القائمة فقط. حاول مجددًا لاحقًا."
+
+msgid "Meeting link:"
+msgstr "رابط الاجتماع:"
+
+msgid "Private appointment"
+msgstr "موعد خاص"
+
+msgid "Recurring series saved. The room was checked for dates up to {}, not for later ones."
+msgstr "تم حفظ سلسلة الأحداث المتكررة. جرى التحقق من القاعة في المواعيد حتى {}، لا فيما بعدها."
+
+msgid "This occurrence isn't synced yet. Connect and refresh the calendar, then try again."
+msgstr "لم يُزامَن هذا التكرار بعد. اتصل بالإنترنت وحدّث التقويم، ثم حاول مجددًا."
+
+msgid "Only the first {} rooms were compared. Enter a building or a capacity to see others."
+msgstr "قورنت أول {} قاعة فقط. أدخل مبنى أو سعة لرؤية غيرها."
+
+msgid "Dates up to {} were compared, not later ones."
+msgstr "قورنت المواعيد حتى {}، لا ما بعدها."
+
 msgid "You don't have permission for this shared calendar. Ask its owner for access, then refresh."
 msgstr "ليس لديك إذن لهذا التقويم المشترك. اطلب الوصول من صاحبه ثم حدّث."
 

@@ -8,8 +8,10 @@ use serde_json::{json, Value};
 /// How far the search may reach. Microsoft answers for up to 62 days at once.
 pub const REACH: [(&str, i64); 5] = [("0", 0), ("1", 1), ("3", 3), ("7", 7), ("14", 14)];
 const MAX_DAYS: i64 = 60;
-/// The days of a repeating meeting that are compared.
-pub const MAX_REPEATS: usize = 26;
+/// How far ahead the dates of a repeating meeting are compared, and how many
+/// of them at most. What lies beyond is said, never taken for free.
+const HORIZON: i64 = 366;
+pub const MAX_REPEATS: usize = 370;
 const MAX_SLOTS: usize = 700;
 /// The candidates of a search that names no days, as before: nine half hours.
 const NEAR: usize = 9;
@@ -171,13 +173,26 @@ pub struct Answer {
     pub results: Vec<Value>,
 }
 impl Answer {
-    fn state(&self, w: Window, address: &str) -> &'static str {
+    /// How many five-minute steps into the span the window starts.
+    fn steps(&self, w: Window) -> Option<usize> {
         let offset = (w.start - self.span.start).num_minutes();
-        if offset < 0 || offset % 5 != 0 || w.end > self.span.end {
-            return "unknown";
-        }
-        w.state_from(&self.results, address, (offset / 5) as usize)
+        (offset >= 0 && offset % 5 == 0 && w.end <= self.span.end).then_some((offset / 5) as usize)
     }
+    fn state(&self, w: Window, address: &str) -> &'static str {
+        self.steps(w)
+            .map_or("unknown", |from| w.state_from(&self.results, address, from))
+    }
+}
+/// What the calendar of `address` says of the candidate's own time: free,
+/// tentative, busy, oof, workingElsewhere or unknown.
+pub fn kind(c: &Candidate, answers: &[Answer], address: &str) -> &'static str {
+    answers
+        .iter()
+        .find_map(|a| {
+            let from = a.steps(c.window)?;
+            Some(c.window.kind_from(&a.results, address, from))
+        })
+        .unwrap_or("unknown")
 }
 /// How the candidate fits `address`, and on how many days of it they are busy.
 /// A day nothing is known of makes it unknown, never free.
@@ -205,11 +220,19 @@ pub fn state(c: &Candidate, answers: &[Answer], address: &str) -> (&'static str,
 
 /// The later days of the series the form describes, for the search.
 pub fn occurrences(event: &Value) -> Vec<Value> {
+    compared(event).0
+}
+/// The last date that is compared of a series that goes on after it, or none
+/// when every date is.
+pub fn checked_until(event: &Value) -> Option<NaiveDate> {
+    compared(event).1
+}
+fn compared(event: &Value) -> (Vec<Value>, Option<NaiveDate>) {
     if !event["recurrence"].is_object() {
-        return vec![];
+        return (vec![], None);
     }
     let (Some(start), Some(end)) = (at(event, "start"), at(event, "end")) else {
-        return vec![];
+        return (vec![], None);
     };
     let utc = |t: DateTime<Utc>| json!({"dateTime":t.format("%Y-%m-%dT%H:%M:%S").to_string(),"timeZone":"UTC"});
     let mut series = json!({"id":"series","start":utc(start),"end":utc(end),"isAllDay":false,
@@ -219,15 +242,34 @@ pub fn occurrences(event: &Value) -> Vec<Value> {
         // The hour stays the same where the meeting is when the clocks change.
         *zone = event["startZone"].clone();
     }
+    let zone = val(&series, "/recurrence/range/recurrenceTimeZone");
     let Some(series) = super::event_in(&Utc, series) else {
-        return vec![];
+        return (vec![], None);
     };
     let day = start.date_naive();
-    let until = day + Duration::days(MAX_DAYS - 2);
-    super::expand_recurrence_in(&Utc, &series, day, until)
+    let until = day + Duration::days(HORIZON);
+    let mut dates: Vec<_> = super::expand_recurrence_in(&Utc, &series, day, until)
         .into_iter()
-        .filter(|e| e.start.and_utc() > start)
-        .take(MAX_REPEATS)
-        .map(|e| json!({"start":e.start.and_utc().to_rfc3339(),"end":e.end.and_utc().to_rfc3339()}))
-        .collect()
+        .map(|e| (e.start.and_utc(), e.end.and_utc()))
+        .filter(|(from, _)| *from > start)
+        .collect();
+    let range = &event["recurrence"]["range"];
+    let beyond = match val(range, "/type").as_str() {
+        "numbered" => range["numberOfOccurrences"]
+            .as_u64()
+            .is_none_or(|all| all > dates.len() as u64 + 1),
+        "endDate" => val(range, "/endDate")
+            .parse::<NaiveDate>()
+            .map_or(true, |last| last >= until),
+        _ => true,
+    };
+    let more = beyond || dates.len() > MAX_REPEATS;
+    dates.truncate(MAX_REPEATS);
+    let last = dates.last().map_or(start, |(from, _)| *from);
+    let last = zones::wall_clock(last, &zone).map_or(last.date_naive(), |wall| wall.date());
+    let dates = dates
+        .iter()
+        .map(|(from, to)| json!({"start":from.to_rfc3339(),"end":to.to_rfc3339()}))
+        .collect();
+    (dates, more.then_some(last))
 }

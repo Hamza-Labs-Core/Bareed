@@ -5,7 +5,7 @@ use super::{failed, ok, refused, status_of, text, val, xml, Home, Refused};
 use crate::calendar::ics::{File, Form, Span};
 use crate::invitation::{escape, unescape};
 use crate::store::task_steps::{self, steps_alone, write_steps, StepWrite, DAV, VTODO};
-use crate::store::Store;
+use crate::store::{tasks, Store};
 use crate::{i18n, zones, Result};
 use chrono::{NaiveDate, NaiveDateTime, Utc};
 use serde_json::{json, Value};
@@ -291,7 +291,9 @@ fn write_due(file: &mut File, span: Span, value: &Value) -> Span {
 }
 
 impl Home {
-    fn todos(&self, list: &Value) -> Result<(Vec<Read>, usize)> {
+    /// The tasks of a list, and the IDs of those that could not be read; an
+    /// ID is empty where the server did not even name the file.
+    fn todos(&self, list: &Value) -> Result<(Vec<Read>, Vec<String>)> {
         let url = self.collection(&val(list, "/id"))?;
         let (raw, _) = self.request(
             "REPORT",
@@ -300,7 +302,7 @@ impl Home {
             None,
         )?;
         let doc = xml(&raw)?;
-        let (mut out, mut unread) = (vec![], 0);
+        let (mut out, mut unread) = (vec![], vec![]);
         for n in doc
             .descendants()
             .filter(|e| e.has_tag_name(("DAV:", "response")))
@@ -308,13 +310,14 @@ impl Home {
             if n.children()
                 .any(|e| e.has_tag_name("status") && !ok(e.text().unwrap_or_default()))
             {
-                unread += 1;
+                let named = self.child(&url, &text(n, "href"));
+                unread.push(named.map_or_else(|_| String::new(), |href| format!("{DAV}{href}")));
                 continue;
             }
             let href = self.child(&url, &text(n, "href"))?;
             match read(list, &href, &text(n, "calendar-data"), &text(n, "getetag")) {
                 Some(one) => out.push(one),
-                None => unread += 1,
+                None => unread.push(format!("{DAV}{href}")),
             }
         }
         Ok((out, unread))
@@ -335,24 +338,83 @@ fn strong(tag: &str) -> Result<&str> {
         .ok_or_else(|| refused(Some(412), changed_remotely()))
 }
 
+/// Keeps what is known of files that could not be read now. A step whose own
+/// file is one of them stays with its task, and a step whose task is one of
+/// them does not become a task of its own.
+fn keep_unread(
+    s: &Store,
+    account: &str,
+    mut found: Vec<Value>,
+    unread: &[String],
+) -> Result<Vec<Value>> {
+    if unread.is_empty() {
+        return Ok(found);
+    }
+    let known = |id: &str| -> Result<Vec<Value>> {
+        let old = s
+            .record_if_present(account, "tasks", id)?
+            .unwrap_or_default();
+        Ok(tasks::on_server(&old)
+            .as_array()
+            .cloned()
+            .unwrap_or_default())
+    };
+    let mut held = HashSet::new();
+    for id in unread.iter().filter(|id| !id.is_empty()) {
+        held.extend(known(id)?.iter().map(|step| val(step, "/id")));
+    }
+    found.retain(|v| !held.contains(&val(v, "/id")));
+    let unnamed = unread.iter().any(String::is_empty);
+    let there: HashSet<String> = found
+        .iter()
+        .flat_map(|v| {
+            let steps = v["steps"].as_array().into_iter().flatten();
+            std::iter::once(val(v, "/id")).chain(steps.map(|step| val(step, "/id")))
+        })
+        .collect();
+    for v in &mut found {
+        let lost = known(&val(v, "/id"))?.into_iter().filter(|step| {
+            let id = val(step, "/id");
+            !id.is_empty() && !there.contains(&id) && (unnamed || unread.contains(&id))
+        });
+        let lost: Vec<Value> = lost.collect();
+        if let Some(steps) = v["steps"].as_array_mut() {
+            steps.extend(lost);
+        }
+    }
+    Ok(found)
+}
 /// Reads every task of the lists that hold tasks.
 pub(in crate::jobs) fn refresh(s: &Store, account: &str, settings: &Value) -> Result<()> {
     super::checkpoint()?;
     let started = std::time::Instant::now();
     let home = Home::new(settings)?;
     let version = s.organizer_version(account, "tasks")?;
-    let lists: Vec<Value> = home
-        .list()?
-        .into_iter()
-        .filter(|l| l["tasks"] == true)
-        .collect();
+    let mut lists = home.list()?;
+    // A server that names no calendar at all has not told everything.
+    let mut unread = usize::from(lists.is_empty());
+    lists.retain(|l| l["tasks"] == true);
     let mut seen = HashSet::new();
-    let mut unread = 0;
+    let mut without = HashSet::new();
     for list in &lists {
         super::checkpoint()?;
-        let (found, skipped) = home.todos(list)?;
-        unread += skipped;
-        for v in nested(found) {
+        let (found, skipped) = match home.todos(list) {
+            // It never said that it keeps tasks, and it does not.
+            Err(e)
+                if list["assumed"] == true
+                    && matches!(
+                        status_of(e.as_ref()),
+                        Some(400 | 403 | 404 | 405 | 415 | 501)
+                    ) =>
+            {
+                unread += 1;
+                without.insert(val(list, "/id"));
+                continue;
+            }
+            found => found?,
+        };
+        unread += skipped.len();
+        for v in keep_unread(s, account, nested(found), &skipped)? {
             let id = val(&v, "/id");
             s.cache_organizer(account, "tasks", &version, &id, Some(&v))?;
             seen.insert(id);
@@ -360,6 +422,7 @@ pub(in crate::jobs) fn refresh(s: &Store, account: &str, settings: &Value) -> Re
     }
     let shown: Vec<Value> = lists
         .iter()
+        .filter(|l| !without.contains(&val(l, "/id")))
         .map(|l| json!({"id":l["id"],"name":l["name"],"canEdit":l["canEdit"]}))
         .collect();
     s.set_task_lists(account, VTODO, &shown)?;
@@ -411,7 +474,9 @@ pub(in crate::jobs) fn dispatch(s: &Store, account: &str, request: &Value) -> Re
 /// written to.
 fn list_for(home: &Home, request: &Value) -> Result<Value> {
     let name = val(request, "/listName").to_lowercase();
-    let lists = home.list()?;
+    let mut lists = home.list()?;
+    // One that says it keeps tasks comes before one that says nothing.
+    lists.sort_by_key(|l| l["assumed"] == true);
     let mut able = lists
         .iter()
         .filter(|l| l["tasks"] == true && l["canEdit"] == true);
@@ -447,13 +512,21 @@ fn carry_out(s: &Store, account: &str, request: &Value) -> Result<Value> {
         home.child(&parent, id.strip_prefix(DAV).ok_or_else(failed)?)?
     };
     let whole = |raw: &str, tag: &str| -> Result<Value> {
-        let own = read(&list, &url, raw, tag).ok_or_else(failed)?;
-        let mut item = own.item.clone();
-        // Left out when they can't be told, which keeps those there are.
-        if let Ok((all, _)) = home.todos(&list) {
-            let there = nested(all).into_iter().find(|t| t["id"] == own.item["id"]);
-            item["steps"] = there.map_or_else(|| json!([]), |t| t["steps"].clone());
+        let mut item = read(&list, &url, raw, tag).ok_or_else(failed)?.item;
+        // Left out unless every file was read and the task was among them:
+        // then nothing is written twice, and those known here stay.
+        if let Ok((all, unread)) = home.todos(&list) {
+            let there = nested(all).into_iter().find(|t| t["id"] == item["id"]);
+            if let Some(mut there) = there.filter(|_| unread.is_empty()) {
+                item["steps"] = there["steps"].take();
+            }
         }
+        Ok(item)
+    };
+    // A task made just now has no steps yet.
+    let made_now = |raw: &str, tag: &str| -> Result<Value> {
+        let mut item = read(&list, &url, raw, tag).ok_or_else(failed)?.item;
+        item["steps"] = json!([]);
         Ok(item)
     };
     if request["probe"] == true {
@@ -491,7 +564,13 @@ fn carry_out(s: &Store, account: &str, request: &Value) -> Result<Value> {
         (raw, strong(&tag)?.to_owned())
     };
     if request["remove"] == true {
-        let steps = whole(&raw, &tag)?["steps"].take();
+        // Those that can be read go with it.
+        let own = format!("{DAV}{url}");
+        let steps = home.todos(&list).ok().and_then(|(all, _)| {
+            let mut there = nested(all).into_iter().find(|t| t["id"] == own.as_str())?;
+            Some(there["steps"].take())
+        });
+        let steps = steps.unwrap_or_default();
         if let Err(e) = home.request("DELETE", &url, "", Some(&tag)) {
             return conflicted(e);
         }
@@ -512,11 +591,18 @@ fn carry_out(s: &Store, account: &str, request: &Value) -> Result<Value> {
     } else {
         let data = render(&raw, &request["body"])?;
         match home.request("PUT", &url, &data, Some(&tag)) {
-            Ok((_, now)) => match home.file(&url) {
-                Ok(Some((raw, tag))) => whole(&raw, &tag)?,
-                _ if now.starts_with('"') => whole(&data, &now)?,
-                _ => return Err(refused(None, changed_remotely())),
-            },
+            Ok((_, now)) => {
+                let (raw, tag) = match home.file(&url) {
+                    Ok(Some(there)) => there,
+                    _ if now.starts_with('"') => (data, now),
+                    _ => return Err(refused(None, changed_remotely())),
+                };
+                if new {
+                    made_now(&raw, &tag)?
+                } else {
+                    whole(&raw, &tag)?
+                }
+            }
             // It is there already: an earlier try went through.
             Err(e) if new && status_of(e.as_ref()) == Some(412) => match home.file(&url)? {
                 Some((raw, tag)) => whole(&raw, &tag)?,

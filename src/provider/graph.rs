@@ -80,7 +80,7 @@ const JSON_ALLOWANCE: u64 = 64 << 10;
 const UPLOAD_CHUNK: usize = 320 * 1024 * 12;
 /// Fields Bareed keeps for each calendar and each event.
 const CALENDAR_FIELDS: &str =
-    "id,name,color,hexColor,isDefaultCalendar,canEdit,allowedOnlineMeetingProviders";
+    "id,name,color,hexColor,isDefaultCalendar,canEdit,canViewPrivateItems,allowedOnlineMeetingProviders";
 /// A new event Bareed could not place: Microsoft did not name the default calendar.
 pub const NO_DEFAULT_CALENDAR: &str =
     "Microsoft didn't say which calendar is your default, so the event wasn't created. Try again in a moment.";
@@ -2400,8 +2400,9 @@ impl Graph {
         for c in &calendars {
             let id = val(c, "/id");
             if let Some(e) = unread.remove(&id) {
+                let revoked = delegated::access_lost(&id, e.as_ref());
                 let e = delegated::explained::<()>(&id, Err(e)).unwrap_err();
-                io.emit(&json!({"calendarFailed":id,"name":c["name"],"reason":e.to_string()}))?;
+                io.emit(&json!({"calendarFailed":id,"name":c["name"],"reason":e.to_string(),"revoked":revoked}))?;
                 continue;
             }
             let color = crate::calendar::color(&val(c, "/color"), &val(c, "/hexColor"))
@@ -2415,6 +2416,7 @@ impl Graph {
             // Only a failed request is this calendar's problem; a broken
             // pipe to the desktop process ends the whole job.
             let mut written = Ok(());
+            let open = crate::calendar::shared::shows_private(c);
             let read = self.pages(
                 &format!("{}/calendarView", delegated::root(&id)),
                 &query,
@@ -2422,6 +2424,9 @@ impl Graph {
                     item["calendarId"] = json!(id);
                     item["calendarName"] = c["name"].clone();
                     item["calendarColor"] = json!(color.clone().unwrap_or_default());
+                    if !open {
+                        crate::calendar::shared::conceal(&mut item);
+                    }
                     events += 1;
                     written = io.emit(&json!({"item":item}));
                     written
@@ -2435,7 +2440,8 @@ impl Graph {
                 Ok(()) => io.emit(&json!({"calendarDone":id}))?,
                 Err(e) => {
                     failures += 1;
-                    io.emit(&json!({"calendarFailed":id,"name":c["name"],"reason":e.to_string()}))?
+                    let revoked = delegated::access_lost(&id, e.as_ref());
+                    io.emit(&json!({"calendarFailed":id,"name":c["name"],"reason":e.to_string(),"revoked":revoked}))?
                 }
             }
         }
@@ -2638,6 +2644,24 @@ impl Graph {
         }
         if kind == "calendar" && data["readMaster"] == true && !id.is_empty() {
             return self.req("GET", &path, &[("$select", EVENT_FIELDS)], None);
+        }
+        if kind == "calendar" && data["instances"] == true && !id.is_empty() {
+            // The occurrences of a series between two moments, by their own IDs.
+            let (start, end) = (val(data, "/start"), val(data, "/end"));
+            let mut instances = vec![];
+            self.pages(
+                &format!("{path}/instances"),
+                &[
+                    ("startDateTime", start.as_str()),
+                    ("endDateTime", end.as_str()),
+                    ("$select", EVENT_FIELDS),
+                ],
+                |one| {
+                    instances.push(one);
+                    Ok(())
+                },
+            )?;
+            return Ok(json!({"instances":instances}));
         }
         if kind == "calendar" && data["remove"] != true && data["roomCheck"].is_object() {
             self.check_room(&data["roomCheck"])?;
