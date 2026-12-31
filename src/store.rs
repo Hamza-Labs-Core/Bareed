@@ -11769,6 +11769,7 @@ impl Store {
     ) -> Result<crate::calendar::Month> {
         // Events in calendars switched off in the calendar list stay out of the grid.
         let hidden = self.hidden_calendars(account)?;
+        let lost = self.lost_calendars(account)?;
         let calendars = self.calendars(account)?;
         let mut held_invites = Vec::new();
         let mut visible = Vec::new();
@@ -11777,7 +11778,8 @@ impl Store {
             .take_while(|_| !cancelled())
         {
             let v = self.unpack(&row?.1)?;
-            if hidden.contains(&val(&v, "/calendarId")) {
+            let calendar = val(&v, "/calendarId");
+            if hidden.contains(&calendar) || lost.contains(&calendar) {
                 continue;
             }
             if self.is_held_unknown_invite(account, &v, &calendars) {
@@ -11814,6 +11816,7 @@ impl Store {
         cancelled: &dyn Fn() -> bool,
     ) -> Result<crate::calendar::CalendarRange> {
         let hidden = self.hidden_calendars(account)?;
+        let lost = self.lost_calendars(account)?;
         let calendars = self.calendars(account)?;
         let mut held_invites = Vec::new();
         let mut visible = Vec::new();
@@ -11822,7 +11825,8 @@ impl Store {
             .take_while(|_| !cancelled())
         {
             let v = self.unpack(&row?.1)?;
-            if hidden.contains(&val(&v, "/calendarId")) {
+            let calendar = val(&v, "/calendarId");
+            if hidden.contains(&calendar) || lost.contains(&calendar) {
                 continue;
             }
             if self.is_held_unknown_invite(account, &v, &calendars) {
@@ -14126,11 +14130,18 @@ impl Store {
             self.rows(key(&["record", a, kind]))
                 .map(move |hit| (*a, hit))
         });
+        let mut lost = std::collections::HashSet::new();
+        for account in accounts.iter().filter(|_| kind == "calendar") {
+            lost.extend(self.lost_calendars(account)?);
+        }
         for (owner, hit) in rows {
             if cancelled() {
                 break;
             }
             let v = self.unpack(&hit?.1)?;
+            if kind == "calendar" && lost.contains(&val(&v, "/calendarId")) {
+                continue;
+            }
             if kind == "drafts" {
                 // Each draft shows in one list: the Outbox, Scheduled or Drafts.
                 let outbox = v["outbox"] == true;

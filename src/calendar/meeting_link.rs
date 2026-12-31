@@ -180,6 +180,27 @@ pub fn find(event: &Value) -> Option<Link> {
         .or_else(|| whole(&place))
 }
 
+/// `text` with each of the first ones replaced by its second, in one pass: what
+/// was put in is not looked at again, though it may begin with what it replaced.
+/// Where several fit, the earlier in `pairs` counts.
+fn swapped(text: &str, pairs: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(next) = rest.chars().next() {
+        let fits = pairs
+            .iter()
+            .find(|(old, _)| !old.is_empty() && rest.starts_with(old));
+        if let Some((old, new)) = fits {
+            out.push_str(new);
+            rest = &rest[old.len()..];
+        } else {
+            out.push(next);
+            rest = &rest[next.len_utf8()..];
+        }
+    }
+    out
+}
+
 /// Puts another link in place of the one `old` has, or adds it: where there is
 /// no place the link is the place, else it goes below the agenda. An empty
 /// `link` takes the old one away.
@@ -221,10 +242,14 @@ pub fn attach(event: &mut Value, old: &Value, link: &str) -> Result<()> {
             } else {
                 line(&given, rich)
             };
-            let changed = text
-                .replace(&line(&other, rich), &written)
-                .replace(&html, &new)
-                .replace(&before, &new);
+            let changed = swapped(
+                &text,
+                &[
+                    (line(&other, rich).as_str(), written.as_str()),
+                    (html.as_str(), new.as_str()),
+                    (before.as_str(), new.as_str()),
+                ],
+            );
             if changed != text {
                 value[key] = json!(changed.trim());
                 event[field] = value;

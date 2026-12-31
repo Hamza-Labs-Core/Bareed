@@ -4750,9 +4750,8 @@ fn refresh_organizer_range(
     // The reminder clock hears once per calendar read, not once per event.
     let batch = s.calendar_batch();
     let mut listed: Option<HashSet<String>> = None;
-    // Calendars whose owner took the access back, and those whose private
-    // events may not be told.
-    let (mut revoked, mut discreet) = (HashSet::new(), HashSet::new());
+    // Calendars whose private events may not be told.
+    let mut discreet = HashSet::new();
     let mut done = HashSet::new();
     let mut failed = vec![];
     loop {
@@ -4761,7 +4760,7 @@ fn refresh_organizer_range(
             break;
         }
         if let Some(list) = event["calendars"].as_array() {
-            s.set_calendars(account, &event["calendars"])?;
+            shared_calendars::listed(s, account, &event["calendars"])?;
             listed = Some(list.iter().map(|c| val(c, "/id")).collect());
             discreet = list
                 .iter()
@@ -4772,14 +4771,15 @@ fn refresh_organizer_range(
         }
         if let Some(id) = event["calendarDone"].as_str() {
             done.insert(id.to_owned());
+            shared_calendars::note_read(s, account, id)?;
             batch.flush();
             continue;
         }
         if let Some(id) = event["calendarFailed"].as_str() {
-            batch.flush();
             if event["revoked"] == true {
-                revoked.insert(id.to_owned());
+                shared_calendars::note_access_lost(s, account, id)?;
             }
+            batch.flush();
             failed.push((
                 id.to_owned(),
                 format!(
@@ -4796,9 +4796,6 @@ fn refresh_organizer_range(
         seen.insert(id);
     }
     drop(t);
-    if !revoked.is_empty() {
-        shared_calendars::note_access_lost(s, account, &revoked)?;
-    }
     let in_window = |v: &Value| {
         crate::calendar::event_in(&Utc, v.clone()).is_some_and(|e| {
             let (start, end) = (e.start.and_utc(), e.end.and_utc());
@@ -4828,8 +4825,10 @@ fn refresh_organizer_range(
         match &listed {
             // The calendar was deleted or unshared: all its events go.
             Some(list) if !calendar.is_empty() && !list.contains(&calendar) => true,
-            // So does what may no longer be seen, whatever its date.
-            Some(_) if revoked.contains(&calendar) => true,
+            // A date taken out of a series stays out while the series here
+            // still has it, though the provider has nothing there to list.
+            Some(_) if series::is_gap(v) => !series::fills_gap(s, account, v),
+            // What may no longer be seen goes, whatever its date.
             Some(_)
                 if discreet.contains(&calendar)
                     && done.contains(&calendar)
@@ -9189,12 +9188,24 @@ pub(crate) fn run_with_clock(
                 }
             }
             if op == "remove-item" {
+                // An occurrence Microsoft named may have its series here too.
+                let gap = if outlook && kind == "calendar" {
+                    s.record_if_present(account, "calendar", &id)?
+                        .map(|one| series::gap(s, account, &one))
+                        .transpose()?
+                        .flatten()
+                } else {
+                    None
+                };
                 let own = kind == "calendar" && !outlook && !caldav_event;
                 if own {
                     meetings::drop_occurrences(s, account, &id)?;
                 }
                 if let Some(change) = deferred.take() {
                     s.queue_organizer(change, None)?;
+                    if let Some(gap) = gap {
+                        s.save_item(account, "calendar", gap)?;
+                    }
                     let note = warning.unwrap_or_else(|| {
                         crate::i18n::tr(
                             "Saved on this computer. It will sync when you're back online.",
@@ -9205,6 +9216,9 @@ pub(crate) fn run_with_clock(
                 }
                 if !(own && meetings::leave_empty(s, account, &id)?) {
                     s.remove(account, &kind, &id)?;
+                }
+                if let Some(gap) = gap {
+                    s.save_item(account, "calendar", gap)?;
                 }
             } else {
                 if kind == "people" {

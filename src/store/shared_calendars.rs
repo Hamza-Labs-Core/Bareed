@@ -71,4 +71,66 @@ impl Store {
             .collect();
         self.set_calendars(account, &json!(left))
     }
+    /// The calendars whose owner took the access back. Nothing of them is
+    /// shown or reminded of, whatever of it is still here.
+    pub fn lost_calendars(&self, account: &str) -> Result<std::collections::HashSet<String>> {
+        let list = self.calendars(account)?;
+        let lost = list.iter().filter(|c| c["accessLost"] == true);
+        Ok(lost.map(|c| val(c, "/id")).collect())
+    }
+    /// Changes the saved events of a calendar at once: what its owner no
+    /// longer lets this account see goes whatever else a refresh reads, and
+    /// whatever the user edited meanwhile. `change` gives none for an event
+    /// that goes and leaves an event as it is to keep it. Answers how many
+    /// it changed.
+    fn withdraw(
+        &self,
+        account: &str,
+        calendar: &str,
+        change: impl Fn(&Tx, &str, &Value) -> Result<Option<Value>>,
+    ) -> Result<usize> {
+        let mut changed = 0;
+        for row in self.rows(key(&["record", account, "calendar"])) {
+            let v = self.unpack(&row?.1)?;
+            if val(&v, "/calendarId") != calendar {
+                continue;
+            }
+            let id = val(&v, "/id");
+            let k = Self::record_key(account, "calendar", &id);
+            changed += self.retrying(|| {
+                let tx = self.tx();
+                let Some(now) = tx.get_for_update(&k, true)? else {
+                    return Ok(0);
+                };
+                let now = self.unpack(&now)?;
+                match change(&tx, &id, &now)? {
+                    Some(new) if new == now => return Ok(0),
+                    Some(new) => tx.put(&k, self.pack(&new))?,
+                    None => tx.delete(&k)?,
+                }
+                self.commit(tx)?;
+                Ok(1)
+            })?;
+        }
+        if changed > 0 {
+            self.changed("calendar");
+        }
+        Ok(changed)
+    }
+    /// Takes away every saved event of a calendar, except one with a change
+    /// of the user's that still waits to be sent.
+    pub fn forget_calendar_events(&self, account: &str, calendar: &str) -> Result<usize> {
+        self.withdraw(account, calendar, |tx, id, now| {
+            let waits = self.org_protected_tx(tx, account, "calendar", id)?;
+            Ok(waits.then(|| now.clone()))
+        })
+    }
+    /// Leaves of the saved private events of a calendar only when they are.
+    pub fn conceal_private_events(&self, account: &str, calendar: &str) -> Result<usize> {
+        self.withdraw(account, calendar, |_, _, now| {
+            let mut now = now.clone();
+            crate::calendar::shared::conceal(&mut now);
+            Ok(Some(now))
+        })
+    }
 }

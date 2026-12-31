@@ -146,9 +146,11 @@ impl Backend for crate::store::Store {
     }
     fn reminders(&self, account: &str) -> Result<Vec<Due>> {
         let calendars = self.calendars(account)?;
+        let lost = self.lost_calendars(account)?;
         let events: Vec<Value> = self
             .events(account)?
             .into_iter()
+            .filter(|e| !lost.contains(&val(e, "/calendarId")))
             .filter(|e| !self.is_held_unknown_invite(account, e, &calendars))
             .collect();
         let silent = self.silent_calendars(account)?;

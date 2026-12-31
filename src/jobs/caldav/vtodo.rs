@@ -392,7 +392,10 @@ pub(in crate::jobs) fn refresh(s: &Store, account: &str, settings: &Value) -> Re
     let version = s.organizer_version(account, "tasks")?;
     let mut lists = home.list()?;
     // A server that names no calendar at all has not told everything.
-    let mut unread = usize::from(lists.is_empty());
+    let named = !lists.is_empty();
+    // The lists read to the end, and how much of the others was not. Each
+    // counts on its own: one that is never read keeps none in the others.
+    let (mut complete, mut unread) = (HashSet::new(), 0);
     lists.retain(|l| l["tasks"] == true);
     let mut seen = HashSet::new();
     let mut without = HashSet::new();
@@ -414,6 +417,9 @@ pub(in crate::jobs) fn refresh(s: &Store, account: &str, settings: &Value) -> Re
             found => found?,
         };
         unread += skipped.len();
+        if skipped.is_empty() {
+            complete.insert(val(list, "/id"));
+        }
         for v in keep_unread(s, account, nested(found), &skipped)? {
             let id = val(&v, "/id");
             s.cache_organizer(account, "tasks", &version, &id, Some(&v))?;
@@ -426,16 +432,20 @@ pub(in crate::jobs) fn refresh(s: &Store, account: &str, settings: &Value) -> Re
         .map(|l| json!({"id":l["id"],"name":l["name"],"canEdit":l["canEdit"]}))
         .collect();
     s.set_task_lists(account, VTODO, &shown)?;
-    // One file that could not be read says nothing of whether it is gone.
-    if unread == 0 {
+    // One file that could not be read says nothing of whether it is gone. A
+    // list that is no longer there takes its tasks with it.
+    if named {
+        let there: HashSet<String> = lists.iter().map(|l| val(l, "/id")).collect();
         s.prune_organizer(account, "tasks", &version, &seen, &|v| {
-            val(v, "/id").starts_with(DAV)
+            let list = val(v, "/listId");
+            val(v, "/id").starts_with(DAV) && (complete.contains(&list) || !there.contains(&list))
         })?;
     }
     tracing::info!(
         event = "tasks.refreshed",
         provider = "caldav",
         lists = lists.len(),
+        complete = complete.len(),
         tasks = seen.len(),
         unread,
         elapsed_ms = started.elapsed().as_millis() as u64

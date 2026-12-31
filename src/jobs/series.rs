@@ -26,13 +26,53 @@ fn on_outlook(s: &Store, account: &str) -> Result<bool> {
 fn own_day(master: &str, id: &str) -> Option<NaiveDate> {
     id.strip_prefix(master)?.strip_prefix('@')?.parse().ok()
 }
-/// The occurrence of a series on `day` as Microsoft has it, with its own ID.
+/// Marks what stands for a date taken out of a series on the server.
+const GAP: &str = "takenOut";
+
+/// What keeps a date that was taken out on the server from showing again: a
+/// series kept here still has it, and works out its dates itself. None where
+/// no series here has that date.
+pub(super) fn gap(s: &Store, account: &str, occurrence: &Value) -> Result<Option<Value>> {
+    let master_id = val(occurrence, "/seriesMasterId");
+    if master_id.is_empty() {
+        return Ok(None);
+    }
+    let master = s.record_if_present(account, "calendar", &master_id)?;
+    let Some(master) = master.filter(crate::calendar::is_series_master) else {
+        return Ok(None);
+    };
+    let mut gone = recurrence::taken_out(occurrence);
+    let day = recurrence::occurrence_day(&master, &gone);
+    let Some(day) = day.filter(|_| crate::calendar::has_date(&master, &gone)) else {
+        return Ok(None);
+    };
+    // Under the name this computer gives the date: the server's own may still
+    // be listed there for a moment, and is pruned after that.
+    gone["id"] = json!(format!("{master_id}@{day}"));
+    gone["calendarId"] = master["calendarId"].clone();
+    gone[GAP] = json!(true);
+    Ok(Some(gone))
+}
+pub(super) fn is_gap(event: &Value) -> bool {
+    event[GAP] == true
+}
+/// Whether a series here would still show the date without `gap`.
+pub(super) fn fills_gap(s: &Store, account: &str, gap: &Value) -> bool {
+    match s.record_if_present(account, "calendar", &val(gap, "/seriesMasterId")) {
+        Ok(master) => master.is_some_and(|m| {
+            crate::calendar::is_series_master(&m) && crate::calendar::has_date(&m, gap)
+        }),
+        Err(_) => true,
+    }
+}
+
+/// The occurrence of `master` on `day` as Microsoft has it, with its own ID.
 /// `shown` is when this computer shows it, if that is known.
 fn occurrence_there(
     s: &Store,
     account: &str,
     config: &Value,
-    master_id: &str,
+    master: &Value,
     calendar: &Value,
     day: NaiveDate,
     shown: &Value,
@@ -42,13 +82,18 @@ fn occurrence_there(
             "This occurrence isn't synced yet. Connect and refresh the calendar, then try again.",
         )
     };
+    let start = |v: &Value| crate::calendar::instants(&Utc, &json!({"start":v})).map(|at| at.0);
+    let shown = start(&recurrence::moment(shown));
+    // One that was moved is listed where it is now.
+    let near = shown.map_or(day, |at| at.date_naive());
     let around = |days: i64| {
-        let date = day + chrono::Duration::days(days);
+        let date = near + chrono::Duration::days(days);
         format!("{date}T00:00:00Z")
     };
-    let master = s
-        .record_if_present(account, "calendar", master_id)?
-        .ok_or_else(unknown)?;
+    let master_id = val(master, "/id");
+    if master_id.is_empty() {
+        return Err(unknown().into());
+    }
     // Wide enough for every time zone the series may be in.
     let answer = require_connection().and_then(|()| {
         call_value(
@@ -69,12 +114,10 @@ fn occurrence_there(
         Err(e) if organizer_queue::may_wait(e.as_ref()) => return Err(unknown().into()),
         answer => answer?,
     };
-    let start = |v: &Value| crate::calendar::instants(&Utc, &json!({"start":v})).map(|at| at.0);
-    let shown = start(&recurrence::moment(shown));
     let all = answer["instances"].as_array();
     let mut found = all.into_iter().flatten().filter(|one| {
         !val(one, "/id").is_empty()
-            && recurrence::occurrence_day(&master, one) == Some(day)
+            && recurrence::occurrence_day(master, one) == Some(day)
             // One that moved there is not the one the user sees.
             && (master["isAllDay"] == true || shown.is_none() || start(&one["start"]) == shown)
     });
@@ -120,7 +163,7 @@ pub(super) fn name_occurrence(s: &Store, account: &str, b: &mut Value) -> Result
         s,
         account,
         &config,
-        &master,
+        &known,
         calendar,
         day,
         &b["originalStart"],
@@ -156,6 +199,35 @@ pub(super) fn remove(s: &Store, account: &str, b: &Value) -> Result<Value> {
     result
 }
 
+/// Makes sure that Microsoft still has the occurrence a series is split at, and
+/// that the series may be ended there, before anything is written: a new series
+/// from a date that is gone would stand for nothing.
+fn still_there(s: &Store, account: &str, split: &Value) -> Result<()> {
+    let config = s.config(account)?;
+    let master_id = required(split, "/seriesMasterId")?;
+    let (calendar, occurrence) = (&split["calendar"], &split["occurrence"]);
+    let locked = s
+        .calendars(account)?
+        .iter()
+        .any(|c| c["id"] == *calendar && c["canEdit"] == false);
+    if locked {
+        return Err(read_only().into());
+    }
+    let master = calendar_master(s, account, &master_id, calendar)?;
+    if master["isOrganizer"] == false {
+        return Err(read_only().into());
+    }
+    let day = own_day(&master_id, &val(occurrence, "/id"))
+        .or_else(|| recurrence::occurrence_day(&master, occurrence))
+        .ok_or(crate::i18n::tr("Check the event's dates."))?;
+    let shown = &occurrence["start"];
+    let one = occurrence_there(s, account, &config, &master, calendar, day, shown)?;
+    if one["davReadOnly"] == true {
+        return Err(read_only().into());
+    }
+    Ok(())
+}
+
 /// Saves the rest of a series as a series of its own, then ends the old one.
 /// In this order a failure leaves both, never neither.
 pub(super) fn split(s: &Store, account: &str, b: &Value) -> Result<Value> {
@@ -166,6 +238,9 @@ pub(super) fn split(s: &Store, account: &str, b: &Value) -> Result<Value> {
         // that waited for a connection would stand beside the whole old one.
         require_connection()?;
         body["sendNow"] = json!(true);
+    }
+    if on_outlook(s, account)? {
+        still_there(s, account, &b["split"])?;
     }
     let saved = execute_now(
         s,
@@ -203,8 +278,11 @@ fn on_graph(s: &Store, account: &str, b: &Value, id: &str, scope: &str) -> Resul
     }
     let own = own_day(id, &val(&occurrence, "/id"));
     if let Some(day) = own.filter(|_| scope == "this") {
-        occurrence =
-            occurrence_there(s, account, &config, id, calendar, day, &occurrence["start"])?;
+        let master = s
+            .record_if_present(account, "calendar", id)?
+            .unwrap_or_default();
+        let shown = &occurrence["start"];
+        occurrence = occurrence_there(s, account, &config, &master, calendar, day, shown)?;
         if occurrence["davReadOnly"] == true {
             return Err(read_only().into());
         }
@@ -233,13 +311,20 @@ fn on_graph(s: &Store, account: &str, b: &Value, id: &str, scope: &str) -> Resul
         }
     }
     organizer_queue::ask_now(s, account, &config, request)?;
+    if scope == "this" {
+        // Before the refresh: it finds nothing on that date, and a series
+        // that is here too would show it again.
+        if let Some(gap) = gap(s, account, &occurrence)? {
+            s.save_item(account, "calendar", gap)?;
+        }
+    }
     if refresh_organizer_range(s, account, "calendar", b.get("visible")).is_err() {
         // Gone on the server: what this computer shows of it goes as well.
-        if scope == "this" && own.is_some() {
-            // Its series is here too, and would show it again.
-            s.save_item(account, "calendar", recurrence::taken_out(&occurrence))?;
-        } else if scope == "this" {
-            s.remove(account, "calendar", &val(&occurrence, "/id"))?;
+        if scope == "this" {
+            let one = val(&occurrence, "/id");
+            if s.record_if_present(account, "calendar", &one)?.is_some() {
+                s.remove(account, "calendar", &one)?;
+            }
         } else if scope == "series" {
             meetings::drop_occurrences(s, account, id)?;
         }

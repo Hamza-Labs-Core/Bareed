@@ -19,22 +19,67 @@ pub(super) fn mounted(s: &Store, account: &str) -> Result<Value> {
     Ok(json!(list))
 }
 
-/// Notes that calendars may no longer be seen. Their events are gone from
-/// here already or go now; the calendar itself stays until the user removes it.
-pub(super) fn note_access_lost(s: &Store, account: &str, lost: &HashSet<String>) -> Result<()> {
-    let mut list = s.calendars(account)?;
-    for c in &mut list {
+/// Keeps the calendars as the provider lists them now. One whose access was
+/// lost stays out of view until its events were read again to the end: that
+/// it is listed doesn't say they may be seen. Where the owner says that private
+/// events may not be, those saved here stop telling at once, on every date
+/// and whether or not the events can be read now.
+pub(super) fn listed(s: &Store, account: &str, list: &Value) -> Result<()> {
+    let lost = s.lost_calendars(account)?;
+    let mut list = list.clone();
+    for c in list.as_array_mut().into_iter().flatten() {
         if lost.contains(&val(c, "/id")) {
-            c["canEdit"] = json!(false);
             c["accessLost"] = json!(true);
         }
     }
+    s.set_calendars(account, &list)?;
+    for c in list.as_array().into_iter().flatten() {
+        let id = val(c, "/id");
+        if !shared::is_shared(&id) || c["canViewPrivateItems"] != false {
+            continue;
+        }
+        let concealed = s.conceal_private_events(account, &id)?;
+        if concealed > 0 {
+            tracing::info!(
+                event = "calendar.shared.private_concealed",
+                provider = "graph",
+                events = concealed
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Notes that every event of a calendar could be read: it may be seen.
+pub(super) fn note_read(s: &Store, account: &str, id: &str) -> Result<()> {
+    if !s.lost_calendars(account)?.contains(id) {
+        return Ok(());
+    }
+    let mut list = s.calendars(account)?;
+    for c in list.iter_mut().filter(|c| c["id"] == id) {
+        crate::store::remove_field(c, "accessLost");
+    }
+    s.set_calendars(account, &json!(list))
+}
+
+/// Notes that a calendar may no longer be seen, and takes away what is here
+/// of it, also what was read a moment before the access ended. The calendar
+/// itself stays until the user removes it.
+pub(super) fn note_access_lost(s: &Store, account: &str, id: &str) -> Result<()> {
+    let mut list = s.calendars(account)?;
+    for c in list.iter_mut().filter(|c| c["id"] == id) {
+        c["canEdit"] = json!(false);
+        c["accessLost"] = json!(true);
+    }
+    // Out of view first: this holds even if taking the events away fails.
+    s.set_calendars(account, &json!(list))?;
+    let removed = s.forget_calendar_events(account, id)?;
     tracing::warn!(
         event = "calendar.shared.access_lost",
         provider = "graph",
-        calendars = lost.len()
+        events = removed
     );
-    s.set_calendars(account, &json!(list))
+    Ok(())
 }
 
 /// Hides what a private event in someone else's calendar is about, unless
