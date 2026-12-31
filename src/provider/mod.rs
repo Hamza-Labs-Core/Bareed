@@ -13,8 +13,10 @@ pub mod imap;
 pub mod mime;
 pub mod net;
 pub mod oauth;
+pub(crate) mod online;
 pub(crate) mod protection;
 pub(crate) mod proton;
+pub(crate) mod rights;
 mod server;
 #[cfg(test)]
 pub(crate) use server::{test_create_confirmed_reload_fail, test_sieve_create_refusal};
@@ -875,6 +877,27 @@ fn refresh_outlook_aliases(io: &mut Io, config: &mut Value, g: &graph::Graph) ->
             config["providerAliasesFetchedAt"] = json!(now_ts);
             io.emit(&json!({"providerAliasesAttemptedAt": now_ts}))
         }
+    }
+}
+
+/// Reads Gmail's "Send mail as" list once a day. A failure waits a day too,
+/// and never stops the sync.
+fn refresh_gmail_aliases(io: &mut Io, config: &mut Value, env: &Env) -> Result<()> {
+    let last = config["providerAliasesFetchedAt"].as_i64().unwrap_or(0);
+    let now = chrono::Utc::now().timestamp();
+    let fresh = last > 0 && last <= now && now - last < 86_400;
+    // Tests with a server of their own say so; the others have no Gmail.
+    let absent = cfg!(test) && !config["testEnv"]["gmail"].is_string();
+    if config["google"] != true || fresh || absent {
+        return Ok(());
+    }
+    match server::gmail::send_as(config, io, env) {
+        Ok((aliases, names)) => io.emit(&json!({
+            "providerAliases": aliases,
+            "aliasNames": names,
+            "providerAliasesFetchedAt": now,
+        })),
+        Err(_) => io.emit(&json!({"providerAliasesAttemptedAt": now})),
     }
 }
 
@@ -1745,6 +1768,20 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                     })?;
                     io.emit(&json!({"reported":true}))
                 }
+                "search-online" => {
+                    let only = match online::scope(&config["folders"], &data["folders"]) {
+                        Ok(only) => only,
+                        Err(why) => return io.emit(&why.answer()),
+                    };
+                    let folders = config["folders"].clone();
+                    let (hits, more) = with_graph_auth(io, &mut config, &mut g, env, None, |g| {
+                        graph::online::find(g, &data["ask"], &folders, only.as_deref())
+                    })?;
+                    let ids: Vec<String> = hits.iter().map(|h| h.0.clone()).collect();
+                    let wanted = online::missing(io, &ids)?;
+                    graph::online::read(io, &g, &hits, &wanted)?;
+                    io.emit(&json!({"ok":true,"more":more}))
+                }
                 "rsvp" => {
                     let out =
                         with_graph_auth(io, &mut config, &mut g, env, None, |g| g.respond(&data))?;
@@ -1936,6 +1973,18 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                 "message-source" => {
                     imap::source(&mut c, io, &val(&data, "/remote"), data["export"] == true)
                 }
+                "search-online" => {
+                    let ran = match online::scope(&config["folders"], &data["folders"]) {
+                        Ok(only) => {
+                            imap::online::run(io, &config, &mut c, &data["ask"], only.as_deref())?
+                        }
+                        Err(why) => Err(why),
+                    };
+                    io.emit(&match ran {
+                        Ok(ran) => json!({"ok":true,"more":ran.more,"partial":ran.partial,"unread":ran.unread}),
+                        Err(why) => why.answer(),
+                    })
+                }
                 "copy-message" => {
                     let copy = json!({"type":"copy","value":data["destination"]});
                     io.emit(&copy_each(&data, COPY_TURN, |remote| {
@@ -1995,6 +2044,7 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                 "sync" => {
                     let folders = imap::folders(&config, &mut c)?;
                     io.emit(&json!({"folders":folders}))?;
+                    refresh_gmail_aliases(io, &mut config, env)?;
                     imap::sync_with_options(
                         io,
                         &config,

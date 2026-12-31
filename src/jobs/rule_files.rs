@@ -1,0 +1,161 @@
+//! Bareed rules read from a file and written to one.
+use super::*;
+use crate::server_rules::to_local::{self, interchange};
+
+/// What a rule matches and does, whatever it is called.
+fn same(a: &Value, b: &Value) -> bool {
+    [
+        "conditions",
+        "exceptions",
+        "actions",
+        "mode",
+        "stop",
+        "folder",
+        "includeSubfolders",
+    ]
+    .iter()
+    .all(|key| {
+        let empty = |v: &Value| {
+            v.is_null() || *v == false || v.as_str().is_some_and(str::is_empty) || *v == json!([])
+        };
+        a[*key] == b[*key] || (empty(&a[*key]) && empty(&b[*key]))
+    })
+}
+/// A rule that sends or deletes mail, or that trusts a sender, waits for the
+/// reader to turn it on.
+fn needs_a_look(rule: &Value) -> bool {
+    crate::rules::rule_has_send_action(rule)
+        || crate::rules::rule_grants_trust(rule)
+        || rule["actions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|a| a["purgeAfterMove"] == true)
+}
+
+/// Adds the rules in a file to the account's own. Tells how many were added,
+/// how many of those are off, and what each rule left out.
+pub(crate) fn import(s: &Store, account: &str, bytes: &[u8], now: DateTime<Utc>) -> Result<Value> {
+    let started = std::time::Instant::now();
+    let config = s.config(account)?;
+    let folders = to_local::folders(&config);
+    let cx = to_local::Context {
+        account,
+        imap: config["provider"] == "imap",
+        folders: &folders,
+        labels: &Value::Null,
+    };
+    let (kind, brought) = match interchange::read(bytes, &val(&config, "/email"), &cx) {
+        Ok(read) => read,
+        Err(e) => {
+            tracing::info!(event = "rules.import", success = false, "Read a rules file");
+            return Err(e);
+        }
+    };
+    let mut existing = s.rules(account)?;
+    let (mut added, mut off, mut already) = (0usize, 0usize, 0usize);
+    let (mut left, mut last) = (vec![], String::new());
+    let total = brought.len();
+    for one in brought {
+        let mut rule = one.rule;
+        if !one.gaps.is_empty() {
+            left.push(json!({"label":one.name,"gaps":one.gaps}));
+        }
+        if rule.is_null() {
+            continue;
+        }
+        if val(&rule, "/name").is_empty() {
+            rule["name"] = json!(crate::i18n::tr("Rule from a file"));
+        }
+        if existing.iter().any(|e| same(e, &rule)) {
+            already += 1;
+            continue;
+        }
+        let kept = rule.clone();
+        if let Err(e) = validate_and_prepare_rule(s, account, &mut rule, now) {
+            left.push(json!({"label":one.name,"problem":e.to_string()}));
+            continue;
+        }
+        if !one.gaps.is_empty() || needs_a_look(&rule) {
+            rule["enabled"] = json!(false);
+        }
+        if !one.gaps.is_empty() {
+            rule["source"] = json!({"file":kind.name(),"gaps":one.gaps});
+        }
+        // Each is stored after the one before it, so they run in the file's
+        // order.
+        for attempt in 0.. {
+            let id = s.save_item(account, "Rules", rule.clone())?;
+            if id > last {
+                last = id;
+                break;
+            }
+            s.remove(account, "Rules", &id)?;
+            if attempt == 50 {
+                return Err(crate::i18n::tr("Couldn't save the rule in order.").into());
+            }
+        }
+        existing.push(kept);
+        added += 1;
+        off += usize::from(rule["enabled"] != true);
+    }
+    tracing::info!(
+        event = "rules.import",
+        success = true,
+        format = kind.name(),
+        rules = total,
+        added,
+        off,
+        already,
+        incomplete = left.len(),
+        milliseconds = started.elapsed().as_millis() as u64,
+        "Read a rules file"
+    );
+    Ok(json!({"added":added,"off":off,"already":already,"left":left}))
+}
+
+/// The account's rules as a file, with what a Sieve script leaves out. None
+/// when there are no rules.
+pub(crate) fn export(
+    s: &Store,
+    account: &str,
+    sieve: bool,
+) -> Result<Option<(String, Vec<Value>)>> {
+    let config = s.config(account)?;
+    let rules = s.rules(account)?;
+    if rules.is_empty() {
+        return Ok(None);
+    }
+    let folders = to_local::folders(&config);
+    let mut templates = json!({});
+    for action in rules
+        .iter()
+        .filter_map(|r| r["actions"].as_array())
+        .flatten()
+        .filter(|a| a["type"] == "reply")
+    {
+        let id = val(action, "/value");
+        if let Ok(template) = s.record(account, "Templates", &id) {
+            templates[&id] = template;
+        }
+    }
+    let (text, left) = if sieve {
+        let imap = config["provider"] == "imap";
+        interchange::to_sieve(&rules, &folders, &templates, imap)
+    } else {
+        let file = interchange::to_json(&rules, &folders, &templates);
+        (serde_json::to_string_pretty(&file)?, vec![])
+    };
+    tracing::info!(
+        event = "rules.export",
+        format = if sieve { "sieve" } else { "json" },
+        rules = rules.len(),
+        incomplete = left.len(),
+        "Wrote the rules to a file"
+    );
+    let left = left
+        .into_iter()
+        .map(|(label, gaps)| json!({"label":label,"gaps":gaps}))
+        .collect();
+    Ok(Some((text, left)))
+}

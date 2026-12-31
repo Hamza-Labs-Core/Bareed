@@ -7,6 +7,8 @@ use crate::{
 use chrono::{DateTime, Datelike, Days, NaiveDateTime, Utc};
 use serde_json::{json, Value};
 
+pub mod capability;
+
 pub fn folder(config: &Value, key: &str, name: &str) -> Option<String> {
     config["folders"].as_array()?.iter().find(|f| {
         f[key].as_str().is_some_and(|n| {

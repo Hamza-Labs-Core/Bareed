@@ -237,6 +237,10 @@ impl Graph {
                     "choices":votes::choices(&msg),"response":votes::response(&msg)}),
                 );
             }
+            "votes" => {
+                return Ok(json!({"action":action,"tally":self.vote_tally(&val(b, "/remote"))?}))
+            }
+            "recall" => return self.recall_link(config, &val(b, "/remote"), &val(b, "/messageId")),
             "schedule" if work => return self.schedule_options(b, &own),
             _ => return Err(tr("Select a Microsoft resource.").into()),
         }

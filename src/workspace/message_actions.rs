@@ -170,6 +170,9 @@ impl Workspace {
             ] {
                 menu.push(">read", command);
             }
+            if !card && row.id == self.selected_id && self.can_recall() {
+                menu.push(">read", "Recall message");
+            }
         } else {
             menu.push(">read", "Export as mbox");
         }
@@ -307,7 +310,11 @@ impl Workspace {
                     target.job(&source, json!({"type":"classify","value":tab})),
                 ));
             }
+            "Recall message" => return self.command(action, ui),
             "Export as mbox" => {
+                if !multi && row.id == self.selected_id {
+                    security::allow(&self.selected, action)?;
+                }
                 return Ok(Some(organizer::request(
                     &menu.account,
                     json!({"action": "transfer", "format": "mbox", "messages": target.messages}),

@@ -161,7 +161,7 @@ impl Client {
     }
     /// With `leaving`, the desktop is told just before the message is handed over.
     pub(super) fn submit_with(&self, users: &Value, d: &Value, send: bool, leaving: bool) -> Result<Value> {
-        let keys = self.unlock(users)?;
+        let keys = self.unlock_as(users, &val(d, "/deliveryFrom"))?;
         // Meeting mail names the address it speaks for: from another one,
         // the organizer's calendar would not know whose answer it is.
         let named = val(d, "/fromAddress");

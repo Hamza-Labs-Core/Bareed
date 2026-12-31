@@ -3,6 +3,7 @@ use super::graph::{self, Graph};
 use crate::{store::val, Result};
 use serde_json::{json, Value};
 pub(super) mod gmail;
+mod jmap;
 pub(super) mod manage;
 pub(super) trait ServerRules {
     fn capabilities(&self) -> Value;

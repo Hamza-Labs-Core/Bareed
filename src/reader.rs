@@ -9,6 +9,7 @@ use std::sync::{
     Arc, Mutex,
 };
 
+mod grouped;
 pub mod search;
 
 /// A normal refresh re-reads all visible pages. A continuation carries the
@@ -530,6 +531,11 @@ fn read_selected(
                 }
                 record["thread"] = Value::Array(cards);
             }
+            // Where no conversation is shown, this still tells of a new reply.
+            if kind == "Mail" && thread.is_empty() {
+                let (count, newest) = store.conversation_size(&account, &id)?;
+                record["conversationSize"] = serde_json::json!({"count":count,"newest":newest});
+            }
             // When, where and what clashes: read from the message each time, so
             // it is right after an answer or a change in the calendar.
             if kind == "Mail" {
@@ -818,12 +824,46 @@ fn read_selected(
             let accounts = store.accounts()?;
             let mut missing = Default::default();
             let mut rows = window.prefix;
-            let retained = rows.len();
+            // A search lists conversations too, when it is in the order of dates.
+            let grouped = kind == "Mail"
+                && conversations
+                && sort.is_default()
+                && (!query.trim().is_empty() || reach == crate::search::Reach::Inboxes)
+                && !folder.starts_with("@task-mail/")
+                && store.conversations_ready()?;
+            if grouped {
+                let ask = search::Ask {
+                    account: &account,
+                    folder: &folder,
+                    query: &query,
+                    label,
+                    reach,
+                    page,
+                    sort,
+                };
+                let wanted = grouped::Wanted {
+                    after: rows
+                        .last()
+                        .and_then(|e| e.cursor.clone())
+                        .or_else(|| after.clone()),
+                    prefix: std::mem::take(&mut rows),
+                    pages: window.pages,
+                    day: window.day,
+                    expanded: &expanded,
+                };
+                let (found, why) = grouped::mail(store, &accounts, &ask, wanted, &cancelled)?;
+                rows = found;
+                missing = search::summary(store, &accounts, &ask, why, &cancelled)?;
+            }
+            let retained = if grouped { 0 } else { rows.len() };
             let mut after = rows.last().and_then(|e| e.cursor.clone()).or(after);
             let mut page = page;
             // Re-read a coherent prefix on refresh. Never concatenate a new
             // numbered page with a stale prefix after inserts or removals.
             for depth in 1.. {
+                if grouped {
+                    break;
+                }
                 let start = match &after {
                     Some(cursor) => crate::store::Start::After(cursor),
                     None => crate::store::Start::Page(page),
@@ -847,6 +887,7 @@ fn read_selected(
                     "Mail"
                         if conversations
                             && query.trim().is_empty()
+                            && reach != crate::search::Reach::Inboxes
                             && folder != "@star"
                             && !label
                             && store.conversations_ready()? =>

@@ -6,7 +6,7 @@ use crate::Result;
 
 /// Never in a message ID. A result of another mailbox has an ID with it, which
 /// no message has: an action that reached such a row would find nothing.
-const MARK: char = '\u{1}';
+pub(super) const MARK: char = '\u{1}';
 
 pub struct Ask<'a> {
     /// The mailbox and folder shown.

@@ -1,6 +1,7 @@
 //! Parley 0.12 rich text layout, Arabic/BiDi visual caret movement,
 //! pointer hit-testing, selection geometry, and Slint paint list generation.
 
+use super::table::{self, Frame, CELL_PAD_X, CELL_PAD_Y};
 use super::{
     BlockDir, BlockKind, DocPos, DocSelection, InlineStyle, RichDocument, TextAlign,
     DEFAULT_FONT_SIZE, OBJECT_REPLACEMENT,
@@ -103,6 +104,13 @@ pub enum DecorKind {
     Strikethrough,
     ImePreedit,
     SpellWave,
+    TableCell,
+    TableHeader,
+    /// The same without lines around them: only the editor shows where they are.
+    TableCellBare,
+    TableHeaderBare,
+    /// The cell with the caret.
+    TableFocus,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -144,14 +152,31 @@ struct BlockLayout {
     cache_key: u64,
     y: f32,
     height: f32,
+    /// The height of its text alone; a cell is as tall as its row.
+    own_height: f32,
     content_x: f32,
     content_w: f32,
     rtl: bool,
     kind: BlockKind,
+    /// Set for a cell: its place in the table.
+    frame: Option<Frame>,
     marker: String,
     layout: Layout<RunBrush>,
     /// Picture spans indexed by `InlineBox.id` -> `(offset, id, alt)`.
     inline_pics: Vec<(usize, String, String)>,
+}
+
+impl BlockLayout {
+    /// Where the block below begins to be nearer than this one.
+    fn bottom(&self) -> f32 {
+        self.y
+            + self.height
+            + if self.frame.is_some() {
+                CELL_PAD_Y
+            } else {
+                BLOCK_GAP * 0.5
+            }
+    }
 }
 
 fn fnv_u64(h: &mut u64, bytes: &[u8]) {
@@ -286,19 +311,27 @@ impl EditorLayout {
         }
         let mut y = PAD_Y;
         let mut rebuilt_count = 0usize;
+        let frames = table::frames(
+            doc.blocks(),
+            self.viewport_width - 2.0 * PAD_X,
+            doc.default_rtl,
+        );
 
         for (bi, block) in doc.blocks().iter().enumerate() {
-            let rtl = block.resolved_rtl(doc.default_rtl);
+            let rtl = block.resolved_rtl(table::fallback_rtl(block, doc.default_rtl));
+            let frame = frames.get(bi).cloned().flatten();
             if block.kind == BlockKind::HorizontalRule {
                 let hr_h = 18.0;
                 self.blocks.push(BlockLayout {
                     cache_key: 0,
                     y,
                     height: hr_h,
+                    own_height: hr_h,
                     content_x: PAD_X,
                     content_w: (self.viewport_width - 2.0 * PAD_X).max(40.0),
                     rtl,
                     kind: BlockKind::HorizontalRule,
+                    frame: None,
                     marker: String::new(),
                     layout: Layout::default(),
                     inline_pics: Vec::new(),
@@ -320,8 +353,13 @@ impl EditorLayout {
             } else {
                 (PAD_X + indent_px + extra_start, PAD_X + extra_end)
             };
-            let content_w = (self.viewport_width - left_pad - right_pad).max(60.0);
-            let content_x = left_pad;
+            let (content_x, content_w) = match &frame {
+                Some(f) => (PAD_X + f.x + CELL_PAD_X, (f.w - 2.0 * CELL_PAD_X).max(12.0)),
+                None => (
+                    left_pad,
+                    (self.viewport_width - left_pad - right_pad).max(60.0),
+                ),
+            };
 
             let marker = match block.kind {
                 BlockKind::BulletItem => match block.indent % 3 {
@@ -347,10 +385,12 @@ impl EditorLayout {
             if let Some(bucket) = reusable.get_mut(&cache_key) {
                 if let Some(mut cached) = bucket.pop() {
                     cached.y = y;
+                    cached.height = cached.own_height;
                     cached.content_x = content_x;
                     cached.content_w = content_w;
-                    y += cached.height + BLOCK_GAP;
+                    cached.frame = frame;
                     self.blocks.push(cached);
+                    self.finish_block(&mut y);
                     continue;
                 }
             }
@@ -480,21 +520,64 @@ impl EditorLayout {
                 cache_key,
                 y,
                 height,
+                own_height: height,
                 content_x,
                 content_w,
                 rtl,
                 kind: block.kind,
+                frame,
                 marker,
                 layout,
                 inline_pics,
             });
-            y += height + BLOCK_GAP;
+            self.finish_block(&mut y);
         }
 
         self.last_rebuilt_blocks = rebuilt_count;
         // Compose expands the canvas to the visible viewport. A second minimum
         // here makes even an empty body scroll when the toolbars wrap.
         self.content_height = y + PAD_Y;
+    }
+
+    /// Moves `y` below the block just added. The cells of a row stand side by
+    /// side: only the last one moves it, below the tallest of them.
+    fn finish_block(&mut self, y: &mut f32) {
+        let Some(last) = self.blocks.last() else {
+            return;
+        };
+        let Some(frame) = &last.frame else {
+            *y += last.height + BLOCK_GAP;
+            return;
+        };
+        if self.blocks.len() < frame.row.end {
+            return;
+        }
+        let (row, last_row) = (frame.row.clone(), frame.last_row);
+        let cells = &mut self.blocks[row];
+        let height = cells.iter().map(|c| c.own_height).fold(0.0, f32::max);
+        for cell in cells {
+            cell.y = *y + CELL_PAD_Y;
+            cell.height = height;
+        }
+        *y += height + 2.0 * CELL_PAD_Y + if last_row { BLOCK_GAP } else { 0.0 };
+    }
+
+    /// The cell at `x` in the row of the cell at `at`.
+    fn cell_at_x(&self, at: usize, x: f32) -> usize {
+        let Some(frame) = &self.blocks[at].frame else {
+            return at;
+        };
+        let away = |i: &usize| {
+            self.blocks[*i].frame.as_ref().map_or(f32::MAX, |f| {
+                let left = PAD_X + f.x;
+                (left - x).max(x - left - f.w).max(0.0)
+            })
+        };
+        frame
+            .row
+            .clone()
+            .min_by(|a, b| away(a).total_cmp(&away(b)))
+            .unwrap_or(at)
     }
 
     // -----------------------------------------------------------------------
@@ -551,7 +634,7 @@ impl EditorLayout {
         if self.blocks.is_empty() {
             return DocPos::new(0, 0);
         }
-        let bi = self.block_index_at_y(y);
+        let bi = self.cell_at_x(self.block_index_at_y(y), x);
         let bl = &self.blocks[bi];
         if bl.kind == BlockKind::HorizontalRule || bl.layout.is_empty() {
             return DocPos::new(bi, 0);
@@ -727,9 +810,14 @@ impl EditorLayout {
         }
 
         // Cross into adjacent block at `target_x`.
+        // From a cell, the row above or below.
+        let row = bl
+            .frame
+            .as_ref()
+            .map_or(pos.block..pos.block + 1, |f| f.row.clone());
         let next_bi = if down {
-            if pos.block + 1 < self.blocks.len() {
-                pos.block + 1
+            if row.end < self.blocks.len() {
+                self.cell_at_x(row.end, target_x)
             } else {
                 // Already on the last block: jump to document end.
                 let last = doc.blocks().len() - 1;
@@ -741,8 +829,8 @@ impl EditorLayout {
                 });
                 return;
             }
-        } else if pos.block > 0 {
-            pos.block - 1
+        } else if row.start > 0 {
+            self.cell_at_x(row.start - 1, target_x)
         } else {
             let target = DocPos::new(0, 0);
             let anchor = if extend { doc.selection.anchor } else { target };
@@ -852,10 +940,10 @@ impl EditorLayout {
         let ime_comp = doc.ime_composition();
 
         for (bi, bl) in self.blocks.iter().enumerate() {
-            if bl.y + bl.height < view_top {
+            if bl.bottom() < view_top {
                 continue;
             }
-            if bl.y > view_bottom {
+            if bl.y - CELL_PAD_Y > view_bottom {
                 break;
             }
             let Some(block) = doc.blocks().get(bi) else {
@@ -874,6 +962,34 @@ impl EditorLayout {
                     rtl: bl.rtl,
                 });
                 continue;
+            }
+
+            if let Some(frame) = &bl.frame {
+                let mut edge = |kind, color| {
+                    out.decor.push(PaintDecor {
+                        kind,
+                        x: PAD_X + frame.x,
+                        y: bl.y - CELL_PAD_Y,
+                        w: frame.w,
+                        h: bl.height + 2.0 * CELL_PAD_Y,
+                        text: String::new(),
+                        color,
+                        rtl: bl.rtl,
+                    });
+                };
+                let bare = block.cell.is_some_and(|c| c.borderless);
+                edge(
+                    match (bl.kind == BlockKind::TableHeader, bare) {
+                        (true, false) => DecorKind::TableHeader,
+                        (true, true) => DecorKind::TableHeaderBare,
+                        (false, false) => DecorKind::TableCell,
+                        (false, true) => DecorKind::TableCellBare,
+                    },
+                    block.cell.and_then(|c| c.fill),
+                );
+                if doc.selection.focus.block == bi {
+                    edge(DecorKind::TableFocus, None);
+                }
             }
 
             // Block chrome: quote vertical bar, code block background, list bullet/number.
@@ -1178,7 +1294,7 @@ impl EditorLayout {
 
     fn block_index_at_y(&self, y: f32) -> usize {
         for (i, bl) in self.blocks.iter().enumerate() {
-            if y < bl.y + bl.height + BLOCK_GAP * 0.5 {
+            if y < bl.bottom() {
                 return i;
             }
         }

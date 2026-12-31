@@ -31,6 +31,8 @@ pub(crate) mod meetings;
 mod organizer;
 mod organizer_queue;
 mod rule_effects;
+mod rule_files;
+pub(crate) use rule_files::{export as export_rules, import as import_rules};
 mod series;
 mod shared_calendars;
 mod shared_mailboxes;
@@ -1443,6 +1445,102 @@ pub fn message_source(
         Source::new(bytes).with_protection(protection)
     };
     Ok(source.for_provider(&val(&config, "/provider")))
+}
+
+/// Asks the server for older mail that is not on this computer and keeps what
+/// it finds in its folder, like synced mail. `cancel` ends the mail process,
+/// and nothing is kept from then on.
+pub(crate) fn search_online(
+    s: &Store,
+    account: &str,
+    body: &Value,
+    cancel: &Cancellation,
+) -> Result<Value> {
+    require_connection()?;
+    let _scope = JobScope::enter(Some(cancel.clone()));
+    checkpoint()?;
+    let started = std::time::Instant::now();
+    let config = s.config(account)?;
+    let provider = val(&config, "/provider");
+    let (mut hits, mut added) = (0usize, 0usize);
+    let outcome = (|| -> Result<Value> {
+        let mut t = Transport::open(
+            s,
+            &config,
+            json!({"op":"search-online","ask":body["ask"],"folders":body["folders"]}),
+        )?;
+        let labels = label_folder_ids(&config["folders"]);
+        let meta = s.sync_meta(account);
+        loop {
+            let mut event = checked(t.read()?)?;
+            if let Some(found) = event["hits"].as_array() {
+                hits += found.len();
+                let mut need = vec![];
+                for remote in found.iter().filter_map(Value::as_str) {
+                    if s.remote_id(account, remote)?.is_none() {
+                        need.push(remote);
+                    }
+                }
+                t.write(&json!(need))?;
+            } else if event["message"].is_object() {
+                let msg = &mut event["message"];
+                if provider == "proton" {
+                    msg["categories"] =
+                        s.bridge_categories(account, &labels, &required(msg, "/bridgeKey")?)?;
+                }
+                let remote = required(msg, "/remote")?;
+                checkpoint()?;
+                // No rules and no alerts: this is old mail.
+                s.merge_synced(account, &remote, msg, &[], &labels, &meta)?;
+                added += 1;
+            } else if event["ok"] == true {
+                return Ok(event);
+            }
+        }
+    })();
+    tracing::info!(
+        event = "search.server",
+        provider = %provider,
+        hits,
+        added,
+        success = outcome.is_ok(),
+        cancelled = cancel.is_cancelled(),
+        unable = outcome
+            .as_ref()
+            .ok()
+            .and_then(|end| end["unable"].as_str())
+            .unwrap_or(""),
+        milliseconds = started.elapsed().as_millis() as u64,
+        "Searched mail on the server"
+    );
+    let end = outcome?;
+    Ok(json!({"hits":hits,"added":added,"more":end["more"] == true,
+        "partial":end["partial"] == true,"unread":end["unread"],"unable":end["unable"]}))
+}
+
+/// What the reading pane says about a signed or encrypted message: its whole
+/// source is read again, as only those bytes can be checked.
+pub(crate) fn message_trust(s: &Store, account: &str, id: &str) -> Result<Value> {
+    let config = s.config(account)?;
+    if !matches!(config["provider"].as_str(), Some("imap" | "outlook")) {
+        return Ok(Value::Null);
+    }
+    let message = s.record(account, "Mail", id)?;
+    let mut bytes = Vec::new();
+    if let Some(raw) = message["importedSource"].as_str() {
+        use base64::Engine as _;
+        bytes = base64::engine::general_purpose::STANDARD.decode(raw)?;
+    } else {
+        let remote = val(&message, "/remote");
+        if remote.trim().is_empty() || !read_source(s, &config, &remote, None, &mut bytes)? {
+            return Ok(Value::Null);
+        }
+    }
+    let ring = s.protection_keys(account)?;
+    Ok(
+        crate::provider::protection::trust::check(&bytes, &val(&config, "/email"), &ring.0)
+            .unwrap_or(Value::Null),
+    )
 }
 
 pub fn save_message_source(
@@ -4020,6 +4118,15 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
                 .collect();
             let fetched_at = event["providerAliasesFetchedAt"].as_i64();
             let _ = s.set_provider_aliases(account, &aliases, fetched_at);
+            if event["aliasNames"].is_object() {
+                let _ = s.set_alias_names(account, &event["aliasNames"]);
+            }
+            tracing::info!(
+                event = "aliases.found",
+                provider = %val(&config, "/provider"),
+                aliases = aliases.len(),
+                "Read the addresses this account can send from"
+            );
             meta = s.sync_meta(account);
         } else if let Some(list) = event["providerAliasesMerge"].as_array() {
             crate::diagnostics::set_job_stage("event_aliases");
@@ -5186,6 +5293,7 @@ pub(crate) fn pick_message(
 
 fn build_attached_eml(s: &Store, account: &str, source: &str) -> Result<(Vec<u8>, String)> {
     let mut original = s.record(account, "Mail", source)?;
+    crate::provider::rights::check(&original, crate::provider::rights::Act::Forward)?;
     if original["protonRefused"].is_string() || original["protonRefused"] == true {
         return Err(crate::i18n::tr("This message was refused because its encryption could not be verified and cannot be forwarded.").into());
     }
@@ -5327,6 +5435,9 @@ fn prepare_source(s: &Store, account: &str, draft: &mut Value) -> Result<Vec<Val
             .as_deref()
         {
             let mut original = s.record(account, "Mail", source)?;
+            if forward {
+                crate::provider::rights::check(&original, crate::provider::rights::Act::Forward)?;
+            }
             proton_body_locked(s, account, &mut original, None)?;
             if original["protonBody"] == true {
                 draft["protonParent"] = original["remote"].clone();
@@ -6438,9 +6549,10 @@ pub(crate) fn run_with_clock(
                 return Err(crate::i18n::tr("Select a Microsoft resource.").into());
             }
             let mut body = b.clone();
-            if b["action"] == "message" {
+            if matches!(b["action"].as_str(), Some("message" | "votes" | "recall")) {
                 let message = s.record(account, "Mail", &required(b, "/id")?)?;
                 body["remote"] = json!(required(&message, "/remote")?);
+                body["messageId"] = message["internetMessageId"].clone();
             }
             match val(b, "/action").as_str() {
                 "mount" => return shared_mailboxes::open(s, account, &config, b),
@@ -6788,6 +6900,7 @@ pub(crate) fn run_with_clock(
                 return Err(crate::i18n::tr("Only messages can be printed here.").into());
             }
             let mut record = s.record(account, &kind, &id)?;
+            crate::provider::rights::check(&record, crate::provider::rights::Act::Print)?;
             proton_body_locked(s, account, &mut record, None)?;
             let html = crate::print::render_message(&record, kind == "drafts");
             let path = crate::print::write_document(&s.root, account, &html)?;
@@ -6820,6 +6933,7 @@ pub(crate) fn run_with_clock(
                 &chrono::Local,
                 members.into_iter().map(|mid| {
                     let mut m = s.record(account, "Mail", mid)?;
+                    crate::provider::rights::check(&m, crate::provider::rights::Act::Print)?;
                     proton_body_locked(s, account, &mut m, None)?;
                     Ok(m)
                 }),
@@ -6845,6 +6959,7 @@ pub(crate) fn run_with_clock(
                         .ok_or(crate::i18n::tr("Invalid conversation message ID."))?;
                     if seen.insert(mid) {
                         let mut m = s.record(account, "Mail", mid)?;
+                        crate::provider::rights::check(&m, crate::provider::rights::Act::Export)?;
                         proton_body_locked(s, account, &mut m, None)?;
                         records.push(m);
                     }
@@ -6852,6 +6967,7 @@ pub(crate) fn run_with_clock(
                 crate::mail_files::export_thread_markdown(&records)?
             } else {
                 let mut record = s.record(account, &kind, &id)?;
+                crate::provider::rights::check(&record, crate::provider::rights::Act::Export)?;
                 proton_body_locked(s, account, &mut record, None)?;
                 let raw = if let Some(src) = record["importedSource"].as_str() {
                     use base64::Engine as _;
@@ -8407,7 +8523,9 @@ pub(crate) fn run_with_clock(
                 return Ok(json!({"ok":true,"preview":result["preview"],"change":b}));
             }
             let (request, read_at) = if op == "auto-replies" {
-                if config["google"] == true {
+                if config["provider"] == "imap" {
+                    // Gmail and JMAP need only one of the two times. A server
+                    // with Sieve needs both, and says so itself.
                     crate::autoreply::check_gmail(b)?;
                 } else {
                     crate::autoreply::to_graph(b)?;

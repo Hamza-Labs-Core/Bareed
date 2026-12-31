@@ -492,6 +492,9 @@ fn read_whole(whole: &[u8], received: DateTime<FixedOffset>) -> Value {
             record["isReadReceiptRequested"] = json!(true);
         }
     }
+    if let Some(rights) = super::rights::from_headers(m.headers_raw()) {
+        record["rights"] = rights;
+    }
     left_out(&mut record, &notes);
     if m.header_raw("List-Unsubscribe")
         .or_else(|| m.header_raw("List-Unsubscribe-Post"))

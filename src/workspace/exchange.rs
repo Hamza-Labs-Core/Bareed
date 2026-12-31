@@ -118,6 +118,13 @@ impl Workspace {
         );
     }
 
+    /// Waits for Microsoft to name the message that Outlook is to open.
+    pub(super) fn recall_page(&mut self, ui: &Desktop) {
+        self.draft_base = json!({"account":self.current().id});
+        self.resource_page(ui, "recalling", "Recall message", vec![], "");
+        ui.set_form_message(tr("Asking Microsoft for this message…").into());
+    }
+
     pub(super) fn submit_exchange(&mut self, ui: &Desktop) -> Result<Option<Value>> {
         if self.current().provider != "outlook" || self.draft_base["account"] != self.current().id {
             return Err(tr("Select a Microsoft resource.").into());
@@ -467,6 +474,24 @@ impl Workspace {
                         tr("Shared calendar added. You can change its events.")
                     } else {
                         tr("Shared calendar added. You can see its events but not change them.")
+                    }
+                    .into(),
+                );
+            }
+            "recall" => {
+                self.close_form(ui);
+                let link = val(&reply, "/link");
+                let opened = graph::exchange::outlook_link(&link) && open_outlook(&link).is_ok();
+                tracing::info!(
+                    event = "recall.opened",
+                    opened,
+                    "Handed a recall over to Outlook"
+                );
+                ui.set_status(
+                    if opened {
+                        tr("In Outlook, choose Recall Message. Outlook sends you a report about each recipient.")
+                    } else {
+                        tr("Could not open Outlook in your browser.")
                     }
                     .into(),
                 );

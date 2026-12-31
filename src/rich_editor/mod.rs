@@ -14,6 +14,8 @@ pub mod blocks;
 pub mod clipboard;
 pub mod html;
 pub mod layout;
+mod office;
+pub mod table;
 
 #[cfg(test)]
 mod tests;
@@ -176,6 +178,9 @@ pub struct Block {
     pub text: String,
     #[serde(default)]
     pub spans: Vec<TextSpan>,
+    /// Set when this block is a cell of a table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cell: Option<table::TableCell>,
     /// Monotonic per-block mutation version used by O(1) layout caching and
     /// copy-on-write undo snapshots without hashing or comparing untouched text (T7).
     #[serde(skip, default = "next_block_ver")]
@@ -191,6 +196,7 @@ impl Default for Block {
             indent: 0,
             text: String::new(),
             spans: Vec::new(),
+            cell: None,
             version: next_block_ver(),
         }
     }
@@ -204,6 +210,7 @@ impl PartialEq for Block {
             && self.indent == other.indent
             && self.text == other.text
             && self.spans == other.spans
+            && self.cell == other.cell
     }
 }
 
@@ -246,6 +253,11 @@ impl Block {
             + self.spans.len().saturating_mul(std::mem::size_of::<TextSpan>())
             + span_strings
             + std::mem::size_of::<Block>()
+    }
+
+    /// Neither a divider nor a cell: a paragraph that can be a list item, a heading or a quote.
+    fn is_plain_paragraph(&self) -> bool {
+        self.kind != BlockKind::HorizontalRule && self.cell.is_none()
     }
 
     pub fn resolved_rtl(&self, fallback_rtl: bool) -> bool {
@@ -504,6 +516,7 @@ impl Block {
             indent: self.indent,
             text,
             spans,
+            cell: self.cell,
             version: next_block_ver(),
         };
         out.normalize_spans();
@@ -644,6 +657,8 @@ pub(super) struct PostDeleteGeometry {
     pub before_len: usize,
     pub after_len: usize,
     pub next_after_del_is_hr_or_end: bool,
+    /// The caret is then in a cell of a table.
+    pub in_cell: bool,
 }
 
 /// Full rich-text document with selection, undo/redo, IME composition, and formatting APIs.
@@ -832,6 +847,9 @@ impl RichDocument {
             return (selection.focus, 0);
         }
         let (start, end) = selection.ordered();
+        if Self::keeps_cells(start, &blocks[start.block], end, &blocks[end.block]) {
+            return Self::delete_across_cells(blocks, selection, start, end);
+        }
         let removed_text_bytes = if start.block == end.block {
             let del = end.offset.saturating_sub(start.offset);
             blocks[start.block].delete_range(start.offset, end.offset);
@@ -970,6 +988,15 @@ impl RichDocument {
             let after_len = pre.blocks[end.block].text.len().saturating_sub(end.offset);
             let next_after_del_is_hr_or_end = end.block + 1 >= pre.blocks.len()
                 || pre.blocks[end.block + 1].kind == BlockKind::HorizontalRule;
+            if Self::keeps_cells(start, &pre.blocks[start.block], end, &pre.blocks[end.block]) {
+                return Self::geometry_across_cells(
+                    (start, end),
+                    (pre.blocks.len(), pre_total_bytes),
+                    sel_bytes.saturating_sub(sel_block_span),
+                    (&pre.blocks[start.block], pre.blocks[end.block].text.len()),
+                    next_after_del_is_hr_or_end,
+                );
+            }
             return PostDeleteGeometry {
                 blocks_after_del,
                 bytes_after_del,
@@ -978,6 +1005,7 @@ impl RichDocument {
                 before_len,
                 after_len,
                 next_after_del_is_hr_or_end,
+                in_cell: pre.blocks[start.block].cell.is_some(),
             };
         }
         let (start, end) = self.selection.ordered();
@@ -995,6 +1023,21 @@ impl RichDocument {
         let after_len = self.blocks[end.block].text.len().saturating_sub(end.offset);
         let next_after_del_is_hr_or_end = end.block + 1 >= self.blocks.len()
             || self.blocks[end.block + 1].kind == BlockKind::HorizontalRule;
+        if Self::keeps_cells(
+            start,
+            &self.blocks[start.block],
+            end,
+            &self.blocks[end.block],
+        ) {
+            return Self::geometry_across_cells(
+                (start, end),
+                (self.blocks.len(), self.total_bytes()),
+                self.selected_bytes()
+                    .saturating_sub(self.selected_block_span()),
+                (&self.blocks[start.block], self.blocks[end.block].text.len()),
+                next_after_del_is_hr_or_end,
+            );
+        }
         PostDeleteGeometry {
             blocks_after_del,
             bytes_after_del,
@@ -1003,6 +1046,7 @@ impl RichDocument {
             before_len,
             after_len,
             next_after_del_is_hr_or_end,
+            in_cell: self.blocks[start.block].cell.is_some(),
         }
     }
 
@@ -1532,7 +1576,12 @@ impl RichDocument {
         let lines: Vec<&str> = text.split('\n').collect();
         let geom = self.post_delete_geometry();
         let hr_extra = usize::from(geom.caret_is_hr);
-        let added_blocks = hr_extra.saturating_add(lines.len().saturating_sub(1));
+        // A line break in a cell stays in the cell.
+        let added_blocks = if geom.in_cell {
+            0
+        } else {
+            hr_extra.saturating_add(lines.len().saturating_sub(1))
+        };
         let resulting_blocks = geom.blocks_after_del.saturating_add(added_blocks);
         // `text.len()` already includes one `\n` byte per internal line break, plus `hr_extra`
         // for the new paragraph separator inserted after a HorizontalRule.
@@ -1556,49 +1605,66 @@ impl RichDocument {
         };
         let style = self.current_typing_style();
         let inserted_text_bytes: usize = lines.iter().map(|l| l.len()).sum();
-        self.commit_checked_edit(resulting_blocks, resulting_bytes, group, |blocks, selection| {
-            let (mut pos, removed_text) = Self::delete_selection_in_blocks(blocks, selection);
-            if blocks[pos.block].kind == BlockKind::HorizontalRule {
-                let next_block = pos.block + 1;
-                blocks.insert(next_block, Block::default());
-                pos = DocPos::new(next_block, 0);
-            }
-            if lines.len() == 1 {
-                blocks[pos.block].insert_styled(pos.offset, lines[0], style);
-                *selection = DocSelection::collapsed(DocPos::new(pos.block, pos.offset + lines[0].len()));
-            } else {
-                let cur_len = blocks[pos.block].text.len();
-                let tail = blocks[pos.block].slice(pos.offset, cur_len);
-                blocks[pos.block].delete_range(pos.offset, cur_len);
-                blocks[pos.block].insert_styled(pos.offset, lines[0], style.clone());
-                let mut cur_block = pos.block;
-                let template_kind = blocks[pos.block].kind;
-                let template_align = blocks[pos.block].align;
-                let template_dir = blocks[pos.block].dir;
-                let template_indent = blocks[pos.block].indent;
-                for line in &lines[1..] {
-                    cur_block += 1;
-                    let mut nb = Block {
-                        kind: match template_kind {
-                            BlockKind::Heading(_) | BlockKind::HorizontalRule => BlockKind::Paragraph,
-                            other => other,
-                        },
-                        align: template_align,
-                        dir: template_dir,
-                        indent: template_indent,
-                        text: String::new(),
-                        spans: Vec::new(),
-                        version: next_block_ver(),
-                    };
-                    nb.insert_styled(0, line, style.clone());
-                    blocks.insert(cur_block, nb);
+        self.commit_checked_edit(
+            resulting_blocks,
+            resulting_bytes,
+            group,
+            |blocks, selection| {
+                let (mut pos, removed_text) = Self::delete_selection_in_blocks(blocks, selection);
+                if blocks[pos.block].kind == BlockKind::HorizontalRule {
+                    let next_block = pos.block + 1;
+                    blocks.insert(next_block, Block::default());
+                    pos = DocPos::new(next_block, 0);
                 }
-                let caret_off = blocks[cur_block].text.len();
-                blocks[cur_block].append_block(&tail);
-                *selection = DocSelection::collapsed(DocPos::new(cur_block, caret_off));
-            }
-            ((), inserted_text_bytes as isize - removed_text as isize)
-        })
+                if blocks[pos.block].cell.is_some() {
+                    blocks[pos.block].insert_styled(pos.offset, &text, style);
+                    *selection =
+                        DocSelection::collapsed(DocPos::new(pos.block, pos.offset + text.len()));
+                    return ((), text.len() as isize - removed_text as isize);
+                }
+                if lines.len() == 1 {
+                    blocks[pos.block].insert_styled(pos.offset, lines[0], style);
+                    *selection = DocSelection::collapsed(DocPos::new(
+                        pos.block,
+                        pos.offset + lines[0].len(),
+                    ));
+                } else {
+                    let cur_len = blocks[pos.block].text.len();
+                    let tail = blocks[pos.block].slice(pos.offset, cur_len);
+                    blocks[pos.block].delete_range(pos.offset, cur_len);
+                    blocks[pos.block].insert_styled(pos.offset, lines[0], style.clone());
+                    let mut cur_block = pos.block;
+                    let template_kind = blocks[pos.block].kind;
+                    let template_align = blocks[pos.block].align;
+                    let template_dir = blocks[pos.block].dir;
+                    let template_indent = blocks[pos.block].indent;
+                    for line in &lines[1..] {
+                        cur_block += 1;
+                        let mut nb = Block {
+                            kind: match template_kind {
+                                BlockKind::Heading(_) | BlockKind::HorizontalRule => {
+                                    BlockKind::Paragraph
+                                }
+                                other => other,
+                            },
+                            align: template_align,
+                            dir: template_dir,
+                            indent: template_indent,
+                            text: String::new(),
+                            spans: Vec::new(),
+                            cell: None,
+                            version: next_block_ver(),
+                        };
+                        nb.insert_styled(0, line, style.clone());
+                        blocks.insert(cur_block, nb);
+                    }
+                    let caret_off = blocks[cur_block].text.len();
+                    blocks[cur_block].append_block(&tail);
+                    *selection = DocSelection::collapsed(DocPos::new(cur_block, caret_off));
+                }
+                ((), inserted_text_bytes as isize - removed_text as isize)
+            },
+        )
     }
 
     /// Inserts plain text (possibly multi-line) at the caret/selection.
@@ -1610,6 +1676,9 @@ impl RichDocument {
     /// Checks projected size BEFORE cancelling any active IME composition (R6 & T10).
     pub fn try_insert_newline(&mut self) -> std::result::Result<(), &'static str> {
         let geom = self.post_delete_geometry();
+        if geom.in_cell {
+            return self.try_insert_text("\n");
+        }
         let exiting_empty_list = matches!(
             geom.start_kind,
             BlockKind::BulletItem | BlockKind::NumberedItem
@@ -1643,7 +1712,6 @@ impl RichDocument {
                 let tail = blocks[pos.block].slice(pos.offset, blocks[pos.block].text.len());
                 let next_kind = match blocks[pos.block].kind {
                     BlockKind::Heading(_) => BlockKind::Paragraph,
-                    BlockKind::TableHeader => BlockKind::TableRow,
                     other => other,
                 };
                 let cur_len = blocks[pos.block].text.len();
@@ -1728,6 +1796,9 @@ impl RichDocument {
             self.revision = self.revision.wrapping_add(1);
             return;
         }
+        if self.backspace_at_table() {
+            return;
+        }
         if pos.block > 0 {
             self.push_undo(EditGroup::None);
             if self.blocks[pos.block - 1].kind == BlockKind::HorizontalRule {
@@ -1772,7 +1843,7 @@ impl RichDocument {
             self.cached_text_bytes = self.cached_text_bytes.saturating_sub(del);
             self.pending_style = None;
             self.revision = self.revision.wrapping_add(1);
-        } else if pos.block + 1 < self.blocks.len() {
+        } else if pos.block + 1 < self.blocks.len() && !self.cell_follows(pos.block) {
             self.push_undo(EditGroup::None);
             if self.blocks[pos.block + 1].kind == BlockKind::HorizontalRule {
                 self.blocks.remove(pos.block + 1);
@@ -1940,6 +2011,9 @@ impl RichDocument {
     /// Computes exact projected block and separator-byte counts BEFORE cancelling IME (R4, R6, T10).
     pub fn try_insert_horizontal_rule(&mut self) -> std::result::Result<(), &'static str> {
         let geom = self.post_delete_geometry();
+        if geom.in_cell {
+            return Err("Place the cursor outside the table to add a line.");
+        }
         let added_blocks = if geom.before_len == 0
             && geom.after_len == 0
             && geom.start_kind == BlockKind::Paragraph
@@ -2208,10 +2282,10 @@ impl RichDocument {
         let range = self.selected_block_range();
         let all_same = range
             .clone()
-            .all(|i| self.blocks[i].kind == kind || self.blocks[i].kind == BlockKind::HorizontalRule);
+            .all(|i| self.blocks[i].kind == kind || !self.blocks[i].is_plain_paragraph());
         let target = if all_same { BlockKind::Paragraph } else { kind };
         for i in range {
-            if self.blocks[i].kind != BlockKind::HorizontalRule {
+            if self.blocks[i].is_plain_paragraph() {
                 self.blocks[i].kind = target;
                 self.blocks[i].touch();
             }
@@ -2223,10 +2297,14 @@ impl RichDocument {
         if self.plain_text_mode || kind == BlockKind::HorizontalRule {
             return;
         }
+        if table::is_table_kind(kind) {
+            let _ = self.set_row_kind(kind);
+            return;
+        }
         self.push_undo(EditGroup::None);
         let range = self.selected_block_range();
         for i in range {
-            if self.blocks[i].kind != BlockKind::HorizontalRule {
+            if self.blocks[i].is_plain_paragraph() {
                 self.blocks[i].kind = kind;
                 self.blocks[i].touch();
             }
@@ -2241,7 +2319,7 @@ impl RichDocument {
         self.push_undo(EditGroup::None);
         let range = self.selected_block_range();
         for i in range {
-            if self.blocks[i].kind != BlockKind::HorizontalRule {
+            if self.blocks[i].is_plain_paragraph() {
                 self.blocks[i].indent = (self.blocks[i].indent + 1).min(MAX_INDENT);
                 self.blocks[i].touch();
             }
@@ -2256,7 +2334,7 @@ impl RichDocument {
         self.push_undo(EditGroup::None);
         let range = self.selected_block_range();
         for i in range {
-            if self.blocks[i].kind != BlockKind::HorizontalRule {
+            if self.blocks[i].is_plain_paragraph() {
                 self.blocks[i].indent = self.blocks[i].indent.saturating_sub(1);
                 self.blocks[i].touch();
             }
@@ -2311,7 +2389,9 @@ impl RichDocument {
                     self.blocks[bi].map_style(a..b, |s| *s = plain.clone());
                 }
             }
-            self.blocks[bi].kind = BlockKind::Paragraph;
+            if self.blocks[bi].cell.is_none() {
+                self.blocks[bi].kind = BlockKind::Paragraph;
+            }
             self.blocks[bi].align = TextAlign::Start;
             self.blocks[bi].indent = 0;
             self.blocks[bi].touch();

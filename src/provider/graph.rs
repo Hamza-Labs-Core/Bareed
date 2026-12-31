@@ -13,11 +13,13 @@ pub(crate) mod exchange;
 mod exchange_tests;
 pub(crate) mod mailbox;
 mod offline;
+pub(super) mod online;
 use offline::{mark_created, normalize, unmark};
 pub(crate) mod drive;
 mod notes;
 mod sizes;
 mod steps;
+pub(crate) mod tally;
 pub(crate) mod votes;
 
 pub(crate) fn check_protected_size(encoded: &str) -> Result<()> {
@@ -173,7 +175,7 @@ impl std::fmt::Display for Status {
 }
 impl std::error::Error for Status {}
 /// The length of a value as JSON, without building the text.
-fn json_size(v: &Value) -> u64 {
+pub(crate) fn json_size(v: &Value) -> u64 {
     struct Count(u64);
     impl std::io::Write for Count {
         fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
@@ -1389,6 +1391,15 @@ impl Graph {
     pub fn policy_headers(&self, remote: &str) -> Result<Value> {
         let msg = self.header_properties(remote, "singleValueExtendedProperties($filter=id eq 'String 0x007D' or id eq 'Integer 0x4076')")?;
         let mut patch = json!({});
+        let headers = msg["internetMessageHeaders"]
+            .as_array()
+            .into_iter()
+            .flatten();
+        if let Some(rights) = super::rights::from_headers(
+            headers.filter_map(|h| Some((h["name"].as_str()?, h["value"].as_str()?))),
+        ) {
+            patch["rights"] = rights;
+        }
         if !extract_policy_headers(&msg, &mut patch) {
             // Graph returned HTTP 200 with no policy headers (e.g. intra-tenant/draft);
             // cache the negative result so opening this message does not re-fetch every time.
@@ -1739,7 +1750,7 @@ impl Graph {
             && draft["mimeSender"].is_object()
             && !draft["sendAt"].is_number()
             // What only the JSON form carries, or has its own form.
-            && ["voting", "voteResponse", "receiptOriginal", "internetMessageHeaders"].iter().all(|f| draft[*f].is_null())
+            && ["voting", "voteResponse", "receiptOriginal", "internetMessageHeaders", "rightsPolicy", "doNotForward", "microsoftProtection", "sensitivityLabel"].iter().all(|f| super::rights::unset(&draft[*f]))
             && val(draft, "/bareedAuto").trim().is_empty())
     }
     fn whole_mime(draft: &Value) -> Result<String> {
@@ -2931,6 +2942,53 @@ pub fn sync(io: &mut Io, g: &Graph, folders: &[Value], cursors: &Value) -> Resul
     })
 }
 
+/// Names where a message Graph sent is kept, without fields only Bareed sets.
+fn tidy_synced(m: &mut Value, folder: &str) {
+    m["remote"] = m["id"].clone();
+    m["folder"] = json!(folder);
+    if let Some(obj) = m.as_object_mut() {
+        // Local-only Bareed fields must never be accepted from remote Graph JSON.
+        obj.remove("notJunkOverride");
+        obj.remove("localCategories");
+        obj.remove("localEdit");
+        obj.remove("pendingPurge");
+    }
+}
+fn take_policy_headers(m: &mut Value) -> Value {
+    let mut headers = json!({});
+    for field in ["internetMessageHeaders", "singleValueExtendedProperties"] {
+        if let Some(found) = m.as_object_mut().and_then(|o| o.remove(field)) {
+            headers[field] = found;
+        }
+    }
+    headers
+}
+/// Puts the body, the headers and the marks of a message as Bareed keeps them.
+fn finish_synced(m: &mut Value, headers: &Value) {
+    html_body(m);
+    extract_policy_headers(headers, m);
+    if let Some(flagged) = m.get("flag").and_then(parse_flag) {
+        m["flagged"] = json!(flagged);
+    }
+    match m.get("inferenceClassification") {
+        None => {}
+        Some(Value::Null) => {
+            m["inferenceClassification"] = json!(crate::focused::FOCUSED);
+        }
+        Some(Value::String(raw)) => {
+            if let Some(tab) = crate::focused::normalize(raw) {
+                m["inferenceClassification"] = json!(tab);
+            } else if let Some(fields) = m.as_object_mut() {
+                fields.remove("inferenceClassification");
+            }
+        }
+        Some(_) => {
+            if let Some(fields) = m.as_object_mut() {
+                fields.remove("inferenceClassification");
+            }
+        }
+    }
+}
 pub fn sync_pages(
     io: &mut Io,
     g: &mut Graph,
@@ -2998,28 +3056,8 @@ pub fn sync_pages(
                     io.emit(&json!({"removed":m["id"],"folder":fid}))?;
                     continue;
                 }
-                m["remote"] = m["id"].clone();
-                m["folder"] = json!(fid);
-                if let Some(obj) = m.as_object_mut() {
-                    // Local-only Bareed fields must never be accepted from remote Graph JSON.
-                    obj.remove("notJunkOverride");
-                    obj.remove("localCategories");
-                    obj.remove("localEdit");
-                    obj.remove("pendingPurge");
-                }
-                let mut raw_msg_headers = json!({});
-                if let Some(h) = m
-                    .as_object_mut()
-                    .and_then(|o| o.remove("internetMessageHeaders"))
-                {
-                    raw_msg_headers["internetMessageHeaders"] = h;
-                }
-                if let Some(p) = m
-                    .as_object_mut()
-                    .and_then(|o| o.remove("singleValueExtendedProperties"))
-                {
-                    raw_msg_headers["singleValueExtendedProperties"] = p;
-                }
+                tidy_synced(&mut m, &fid);
+                let mut raw_msg_headers = take_policy_headers(&mut m);
                 // As for IMAP: a message that stopped the process is kept
                 // without its body, then also without its headers.
                 io.emit(&json!({"reading":m["id"]}))?;
@@ -3036,29 +3074,7 @@ pub fn sync_pages(
                 if attempt > 1 {
                     raw_msg_headers = json!({});
                 }
-                html_body(&mut m);
-                extract_policy_headers(&raw_msg_headers, &mut m);
-                if let Some(flagged) = m.get("flag").and_then(parse_flag) {
-                    m["flagged"] = json!(flagged);
-                }
-                match m.get("inferenceClassification") {
-                    None => {}
-                    Some(Value::Null) => {
-                        m["inferenceClassification"] = json!(crate::focused::FOCUSED);
-                    }
-                    Some(Value::String(raw)) => {
-                        if let Some(tab) = crate::focused::normalize(raw) {
-                            m["inferenceClassification"] = json!(tab);
-                        } else if let Some(fields) = m.as_object_mut() {
-                            fields.remove("inferenceClassification");
-                        }
-                    }
-                    Some(_) => {
-                        if let Some(fields) = m.as_object_mut() {
-                            fields.remove("inferenceClassification");
-                        }
-                    }
-                }
+                finish_synced(&mut m, &raw_msg_headers);
                 io.emit(
                     &json!({"message":m,"incoming":folder["role"] == "inbox" && g.scope.is_none()}),
                 )?;

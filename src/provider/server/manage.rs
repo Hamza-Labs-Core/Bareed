@@ -90,7 +90,14 @@ pub(in crate::provider) fn run(
     env: &super::super::Env,
 ) -> Result<Value> {
     let kind = val(change, "/kind");
-    let mut s = match open_session(c, io, env) {
+    let opened = open_session(c, io, env);
+    if no_service(&opened) {
+        // The same scripts may be offered over JMAP.
+        if let Ok(Some(mut scripts)) = jmap::Jmap::open(c, env).map(|j| j.and_then(|j| j.rules())) {
+            return execute(&mut scripts, change);
+        }
+    }
+    let mut s = match opened {
         Ok(Some(s)) => s,
         Ok(None) => return Ok(json!({"unsupported":true})),
         Err(e) if matches!(kind.as_str(), "toggle" | "deactivate-and-delete") => {
@@ -103,6 +110,13 @@ pub(in crate::provider) fn run(
         Err(e) => return Err(e),
     };
     execute(&mut s, change)
+}
+/// Nothing answers where ManageSieve would be. A failed sign-in is not that.
+fn no_service(opened: &Result<Option<Session>>) -> bool {
+    match opened {
+        Ok(s) => s.is_none(),
+        Err(e) => e.is::<crate::provider::net::Unreachable>(),
+    }
 }
 const VACATION_NAME: &str = "Bareed-vacation";
 const MARKER: &str = "# Bareed vacation v1 ";
@@ -165,9 +179,13 @@ pub(in crate::provider) fn vacation(
 ) -> Result<Value> {
     use crate::{autoreply, i18n::tr};
     let unavailable = tr(autoreply::NOT_AVAILABLE);
-    let mut session = open_session(c, io, env)
-        .map_err(|_| unavailable)?
-        .ok_or(unavailable)?;
+    let opened = open_session(c, io, env);
+    if no_service(&opened) {
+        if let Some(setting) = jmap::vacation(c, change, env)? {
+            return Ok(setting);
+        }
+    }
+    let mut session = opened.map_err(|_| unavailable)?.ok_or(unavailable)?;
     let supports = |ext: &str| session.extensions.split_whitespace().any(|e| e == ext);
     if !supports("vacation") {
         return Err(unavailable.into());

@@ -2,6 +2,7 @@ import { PickerAnchor, SearchableCombo, HeaderPicker, PickerOverlay } from "pick
 import { LineEdit, TextEdit, ListView, Palette, AboutSlint } from "std-widgets.slint";
 import { MeetingInfo, MeetingCard } from "meeting_card.slint";
 import { CalGutter, ScheduleSlot, ScheduleRow, DirectoryRow, Tints, CalendarSwitch, GutterHeads, GutterHours, DropGhost, SlotRing, ChoicePills, ScheduleBoard, DirectoryPanel, JoinCard } from "calendar.slint";
+import { ServerSearchRow, MessageTrust, MessageRights, VoteTally, VoteOption, VoteRow, RightsBanner, TrustCard, VoteCard } from "security_parts.slint";
 import { Colors, Modal, Dir, Label, Toolbar, Tips, Action, IconAction, ToolbarToggle, InfoLink, InfoBar, StatusChip, KeyChangeRow, RecipientChip, AutocompleteItem, Avatar, ChipRemoveButton, RecipientChipBar, Words } from "widgets.slint";
 import { AccountItem, AccountBadge, AccountSwitcher } from "account_switcher.slint";
 import { SyncConflict, OfflineSyncPanel } from "offline_sync.slint";
@@ -25,8 +26,10 @@ export { FilterChip, SearchHint } from "search_parts.slint";
 export { Keys } from "keys.slint";
 export { DropDownLook, DropDownKeys } from "dropdown.slint";
 export { ComposeTab, ComposeRun, ComposeDecor, ComposeRect, ComposePicture, ComposeFileRow, ComposeFormatState, ComposeView, ComposeWindow } from "compose.slint";
+export { ComposePart, ComposeMerge, ComposeMergeRow } from "compose_drawers.slint";
 export { MeetingInfo } from "meeting_card.slint";
 export { CalGutter, ScheduleSlot, ScheduleRow, DirectoryRow } from "calendar.slint";
+export { MessageTrust, MessageRights, VoteTally, VoteOption, VoteRow } from "security_parts.slint";
 
 export struct AuthChip { outcome: string, green: bool }
 export struct MailHop { origin: string, receiver: string, at: string, delay: string }
@@ -37,7 +40,7 @@ export struct Row {
     title: string, subtitle: string, meta: string, unread: bool, preview: string,
     flagged: bool, pinned: bool, has-attachments: bool, importance: int,
     mentioned: bool, group-heading: string, source-folder: string, badge-preview: string,
-    count: int, child: bool, expanded: bool, chips: [CategoryChip],
+    count: int, unread-count: int, child: bool, expanded: bool, chips: [CategoryChip],
     initials: string, avatar-hue: int, logo: image, has-logo: bool, verified: bool, verified-org: string,
     show-avatar: bool, avatar-photo: image, has-avatar-photo: bool,
     avatar-initials: string, avatar-name: string, avatar-bg: color, avatar-fg: color,
@@ -1632,6 +1635,9 @@ export component Desktop inherits Window {
     in property <int> picked: -1;
     in property <bool> has-prev; in property <bool> has-next;
     in property <MeetingInfo> meeting;
+    in property <MessageTrust> message-trust;
+    in property <MessageRights> message-rights;
+    in property <VoteTally> vote-tally;
     in property <string> subject; in property <string> sender; in property <string> info; in property <string> body;
     // Rules: the state the reading pane's icon draws, and the rule's When
     // and Do lists.
@@ -2345,6 +2351,8 @@ export component Desktop inherits Window {
         if (name == "Compose" || name == "Rules" || name == "Undo") { return true; }
         if (nothing-picked) { return false; }
         if (ribbon-multi && (name == "Reply" || name == "Reply all")) { return false; }
+        if (!ribbon-multi && name == "Forward" && root.message-rights.no-forward) { return false; }
+        if (!ribbon-multi && name == "Print" && root.message-rights.no-print) { return false; }
         if (name == "Snooze") { return ribbon-snooze == "Snooze"; }
         if (name == "Sweep") { return !ribbon-virtual; }
         return true;
@@ -2659,6 +2667,8 @@ export component Desktop inherits Window {
         if (name == "Print") { return @tr("Print"); }
         if (name == "View message source") { return @tr("View message source"); }
         if (name == "Message details") { return @tr("Message details"); }
+        if (name == "Recall message") { return @tr("Recall message"); }
+        if (name == "Encryption keys") { return @tr("Encryption keys"); }
         if (name == "New folder") { return @tr("New folder"); }
         if (name == "Microsoft resources") { return @tr("Microsoft resources"); }
         if (name == "New event") { return @tr("New event"); }
@@ -3177,6 +3187,13 @@ export component Desktop inherits Window {
     in property <bool> search-indexing;
     in property <bool> search-incomplete;
     in property <bool> search-partial;
+    // What a pin or a snooze does on other devices, until it is closed.
+    in-out property <string> place-note;
+    in-out property <string> place-note-name;
+    // What a search on the server said, and the query it was about.
+    in property <bool> server-search-busy;
+    in property <string> server-search-query;
+    in property <string> server-search-note;
     in property <[string]> search-people;
     in property <[string]> search-addresses;
     // Mail left out of a search by size or file name because that is not known yet.
@@ -3274,6 +3291,8 @@ export component Desktop inherits Window {
         if (action == "Toggle") { return Icons.toggle; }
         if (action == "Duplicate") { return Icons.copy; }
         if (action == "Copy to Bareed rules" || action == "Copy all to Bareed rules") { return Icons.rules; }
+        if (action == "Import rules") { return Icons.open; }
+        if (action == "Export rules") { return Icons.save; }
         if (action == "Test rule") { return Icons.run; }
         if (action == "Resume") { return Icons.run; }
         if (action == "Run on folder") { return Icons.inbox; }
@@ -3289,6 +3308,8 @@ export component Desktop inherits Window {
         if (action == "Resume") { return @tr("Resume"); }
         if (action == "Copy to Bareed rules") { return @tr("Copy to Bareed rules"); }
         if (action == "Copy all to Bareed rules") { return @tr("Copy all to Bareed rules"); }
+        if (action == "Import rules") { return @tr("Import rules"); }
+        if (action == "Export rules") { return @tr("Export rules"); }
         if (action == "Move up") { return @tr("Move up") + (Toolbar.mac ? " (Option+Up)" : " (Alt+Up)"); }
         if (action == "Move down") { return @tr("Move down") + (Toolbar.mac ? " (Option+Down)" : " (Alt+Down)"); }
         if (action == "First rules page") { return @tr("First page"); }
@@ -3456,6 +3477,8 @@ export component Desktop inherits Window {
         if (id == "Copy") { return @tr("Copy"); }
         if (id == "Copy to Bareed rules") { return @tr("Copy to Bareed rules"); }
         if (id == "Copy all to Bareed rules") { return @tr("Copy all to Bareed rules"); }
+        if (id == "Import rules") { return @tr("Import rules"); }
+        if (id == "Export rules") { return @tr("Export rules"); }
         if (id == "Open server rule") { return @tr("Open server rule"); }
         if (id == "Open copy") { return @tr("Open copy"); }
         if (id == "Unlink") { return @tr("Unlink"); }
@@ -4656,6 +4679,15 @@ export component Desktop inherits Window {
                             trigger => { root.cmd("Refresh"); }
                         }
                     }
+                    if root.mode == "Mail" && root.place-note != "": InfoBar {
+                        message: root.place-note; wrap: true; stack: true; rtl: root.rtl; preserve-focus: true;
+                        action1-text: @tr("Close"); action1 => { root.cmd("Close notice"); }
+                    }
+                    if root.mode == "Mail" && root.has-account && root.search != "" && !root.work-offline && !root.connection-lost: ServerSearchRow {
+                        busy: root.server-search-busy;
+                        note: root.server-search-query == root.search ? root.server-search-note : "";
+                        search => { if (!Modal.open) { root.cmd("Search on server"); } }
+                    }
                     if (root.search-indexing || root.search-incomplete) && root.mode == "Mail" && root.has-account && (root.filters-open || root.search != ""): VerticalLayout { padding-left:12px; padding-right:12px; padding-top:4px; padding-bottom:4px; vertical-stretch:0;
                         Label { text: root.search-incomplete ? @tr("Results may be incomplete while indexing") : @tr("Indexing for search…"); font-size:11.5px; color:Colors.muted; wrap:word-wrap; }
                     }
@@ -4939,6 +4971,11 @@ export component Desktop inherits Window {
                                             if !r.marked: Label{text:root.mode=="Rules" ? r.title : r.subtitle;font-size:12px;color: root.mode == "Mail" ? (r.unread ? Colors.ink : Colors.muted) : Colors.ink;font-weight: root.mode == "Mail" ? (r.unread ? 700 : 400) : 600;horizontal-stretch:1;horizontal-alignment:root.mode=="Rules" ? (root.rtl ? right : left) : Dir.start;}
                                             if r.count > 1 && root.mode != "Rules": Rectangle {width:count.preferred-width + 10px;height:16px;border-radius:8px;background:Colors.chip;
                                                 count := Text {text:r.count;font-size:10px;color:Colors.chip-ink;horizontal-alignment:center;vertical-alignment:center;}
+                                            }
+                                            if r.count > 1 && r.unread-count > 0 && root.mode == "Mail": Rectangle {width:unread-count.preferred-width + 10px;height:16px;border-radius:8px;background:Colors.high-contrast ? transparent : Colors.accent;
+                                                border-width: Colors.high-contrast ? 1px : 0px; border-color: Colors.ink;
+                                                accessible-role: text; accessible-label: @tr("{} unread", r.unread-count);
+                                                unread-count := Text {text:r.unread-count;font-size:10px;font-weight:700;color:Colors.high-contrast ? Colors.ink : Colors.paper;horizontal-alignment:center;vertical-alignment:center;accessible-role:none;}
                                             }
                                             if root.mode == "Mail" && root.account-names.length > 1: Rectangle {
                                                 property <int> acct-idx: r.mailbox >= 0 ? r.mailbox : root.active-account;
@@ -6515,6 +6552,13 @@ export component Desktop inherits Window {
                             if root.mode == "Mail" && root.focus-open && root.meeting.shown: MeetingCard {
                                 meeting: root.meeting; act(action) => { root.cmd(action); }
                             }
+                            if root.mode == "Mail" && root.focus-open && root.message-rights.shown: RightsBanner {
+                                rights: root.message-rights; microsoft: root.microsoft-account; act(action) => { root.cmd(action); }
+                            }
+                            if root.mode == "Mail" && root.focus-open && root.message-trust.state != "": TrustCard {
+                                trust: root.message-trust; act(action) => { root.cmd(action); }
+                            }
+                            if root.mode == "Mail" && root.focus-open && root.vote-tally.shown: VoteCard { tally: root.vote-tally; }
                             if root.focus-open && (root.attachments.length > 0 || root.attachment-download || root.attachment-note != ""): VerticalLayout {spacing:6px;
                                 for a[i] in root.attachments: Rectangle {height:44px;border-radius:6px;border-width:1px;border-color:Colors.edge;background:a.viewable && filehit.has-hover ? Colors.hover : Colors.list;
                                     // As in Outlook: a click shows the file here, a double click opens it in its app.
@@ -6917,6 +6961,8 @@ export component Desktop inherits Window {
                                     Text { text:name; color:Colors.ink; wrap:char-wrap; horizontal-alignment:Dir.start;
                                         accessible-role:text; accessible-label:name; }
                                     FlexboxLayout { flex-direction:Dir.row; flex-wrap:wrap; alignment:start; spacing:6px;
+                                        Action { text:@tr("Encryption keys"); accessible-label:@tr("Encryption keys for {}", name); height:30px;
+                                            trigger=>{root.account-setting("Encryption keys", i);} }
                                         Action { text:@tr("Rename mailbox"); accessible-label:@tr("Rename {}", name); height:30px;
                                             trigger=>{root.account-setting("Rename mailbox", i);} }
                                         Action { text:@tr("Move up"); accessible-label:@tr("Move {} up", name); enabled:i > 0; height:30px;

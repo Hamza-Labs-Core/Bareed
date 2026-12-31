@@ -570,7 +570,9 @@ mod contacts;
 pub mod finding;
 mod message_actions;
 mod saved_searches;
+mod security;
 mod server;
+mod server_search;
 pub(crate) use saved_searches::show_missing;
 mod availability;
 mod calendar_grid;
@@ -584,6 +586,7 @@ pub(crate) mod long_lists;
 mod meetings;
 mod offline_sync;
 mod organizer;
+mod rules_files;
 mod rules_import;
 mod rules_link;
 mod rules_view;
@@ -1469,6 +1472,8 @@ impl Workspace {
                             .filter(|v| {
                                 !v.eq_ignore_ascii_case(&a.email)
                                     && crate::provider::delivery::single(v).as_ref() == Some(*v)
+                                    // Proton names just those that may send.
+                                    && (a.provider != "proton-native" || a.alias_names.contains_key(*v))
                             })
                             .cloned(),
                     )
@@ -1477,6 +1482,8 @@ impl Workspace {
                 provider: a.provider.clone(),
                 signature: a.signature.clone(),
                 shared: a.shared.clone(),
+                alias_names: a.alias_names.clone(),
+                work: crate::avatar::is_microsoft_work_account(&json!({"provider":a.provider,"homeId":a.home_id})),
             })
             .collect()
     }
@@ -4468,6 +4475,8 @@ impl Workspace {
         if self.section == "Mail" {
             self.take_folder_sort(ui);
         }
+        // Every part of Bareed ends it, the calendar too.
+        self.leave_server_search(ui);
         let acc = self.current();
         if self.section == "Settings" {
             crate::alerts::show(ui, acc);
@@ -4680,7 +4689,10 @@ impl Workspace {
             label,
             // Proton's All Mail and Starred are secondary views of the same
             // message, so they share the single-message indexes.
-            conversations: self.conversations && mail && !proton_view && !combined,
+            // A search and the combined inbox group their results themselves.
+            conversations: self.conversations
+                && mail
+                && (!proton_view || combined || !query.trim().is_empty()),
             expanded: self.expanded.clone(),
             tab,
             inbox_folder: (in_inbox && self.focused_enabled).then(|| self.folder.clone()),
@@ -5852,7 +5864,7 @@ impl Workspace {
         }
         if !entries
             .iter()
-            .any(|e| !e.child && e.conversation == self.expanded)
+            .any(|e| !e.child && e.group_key() == self.expanded)
         {
             self.expanded.clear();
         }
@@ -6073,8 +6085,9 @@ impl Workspace {
                         },
                         preview: preview.into(),
                         count: e.count.min(i32::MAX as usize) as i32,
+                        unread_count: e.unread_count.min(i32::MAX as usize) as i32,
                         child: e.child,
-                        expanded: !e.child && e.count > 1 && e.conversation == self.expanded,
+                        expanded: !e.child && e.count > 1 && e.group_key() == self.expanded,
                         chips: row_chips(&e.categories, &master),
                         initials: initials.into(),
                         avatar_hue: crate::bimi::avatar_hue(hue_key),
@@ -6946,6 +6959,9 @@ impl Workspace {
         ui.set_mail_active(false);
         self.clear_extra_rows(ui);
         if self.elsewhere(i) {
+            if self.open_elsewhere_group(i, ui)? {
+                return Ok(());
+            }
             return self.open_elsewhere(i, ui);
         }
         let Some(row) = self.entries.get(i).cloned() else {
@@ -6965,10 +6981,10 @@ impl Workspace {
         self.row_id = row.id.clone();
         self.row_child = row.child;
         if self.section == "Mail" && !row.child && row.count > 1 {
-            if self.expanded == row.conversation && again {
+            if self.expanded == row.group_key() && again {
                 self.expanded.clear();
             } else {
-                self.expanded = row.conversation.clone();
+                self.expanded = row.group_key().to_owned();
             }
             // The list reads again with the messages under the row, then
             // opens it. Until then nothing acts on the message shown before:
@@ -7324,6 +7340,7 @@ impl Workspace {
         ui.set_flyout(ModelRc::default());
         ui.set_reading_chips(model(vec![]));
         ui.set_meeting(Default::default());
+        security::clear(ui);
         ui.set_cat_menu_open(false);
         self.selected = Value::Null;
         self.selected_id.clear();
@@ -7836,6 +7853,7 @@ impl Workspace {
                         );
                         ui.set_junk_message(is_junk);
                         ui.set_meeting(meetings::card(&v, is_junk));
+                        self.show_security(&v, ui);
                         ui.set_multiple_from_banner(!is_junk && v["multipleFrom"] == true);
                         let mut lookalike_note = crate::LookalikeNote::default();
                         if !is_junk {
@@ -8356,7 +8374,7 @@ impl Workspace {
                     "Restore backup…",
                 ],
                 ("Rules", true) => rule_tools.as_slice(),
-                ("Rules", false) => &["New"],
+                ("Rules", false) => &["New", rules_files::IMPORT, rules_files::EXPORT],
                 ("Drafts", true) if self.folder == "@scheduled" => {
                     &["Edit time", "Cancel & edit", "Send now", "Cancel send"]
                 }
@@ -9610,6 +9628,21 @@ impl Workspace {
         Ok(())
     }
 
+    /// Says once what a pin or a snooze does on other devices.
+    fn show_place_note(&self, action: &str, ui: &Desktop) {
+        let store = crate::DB.with(|c| c.borrow().clone());
+        let acc = self.current();
+        let folder = self
+            .picked_row()
+            .and_then(|i| self.entries.get(i))
+            .map_or(self.folder.as_str(), |row| self.row_folder(row));
+        if let Some((name, text)) =
+            crate::timed::capability::due(store.as_deref(), &acc.id, &acc.provider, folder, action)
+        {
+            ui.set_place_note_name(name.into());
+            ui.set_place_note(crate::i18n::tr(text).into());
+        }
+    }
     pub fn command(&mut self, action: &str, ui: &Desktop) -> Result<Option<Value>> {
         if action == "Cancel sync" {
             let root = crate::DB.with(|db| db.borrow().as_ref().map(|s| s.root.clone()));
@@ -9620,9 +9653,27 @@ impl Workspace {
             }
             return Ok(None);
         }
+        if action == server_search::COMMAND {
+            self.search_on_server(ui)?;
+            return Ok(None);
+        }
         if action == exchange::FORM && self.current().provider == "outlook" {
             self.microsoft_resources(ui);
             return Ok(None);
+        }
+        if action == "Close notice" {
+            let name = ui.get_place_note_name();
+            if let Some(store) = crate::DB.with(|c| c.borrow().clone()) {
+                store.close_notice(&name)?;
+            }
+            ui.set_place_note("".into());
+            return Ok(None);
+        }
+        if let Some(done) = self.security_command(action, ui) {
+            return done;
+        }
+        if self.section == "Mail" && self.extra_rows.is_empty() {
+            security::allow(&self.selected, action)?;
         }
         if self.section == "People"
             && matches!(
@@ -9658,6 +9709,9 @@ impl Workspace {
             return self.rule_from_message(None, ui);
         }
         if let Some(done) = self.rules_import_command(action, ui) {
+            return done;
+        }
+        if let Some(done) = self.rules_files_command(action, ui) {
             return done;
         }
         if let Some(done) = self.rules_link_command(action, ui) {
@@ -10473,11 +10527,13 @@ impl Workspace {
                 return Ok(Some(json!({"op":"undo-mail"})));
             }
             "Tomorrow 08:00" | "Monday 08:00" => {
+                self.show_place_note(action, ui);
                 return Ok(Some(self.timed_job("snooze", json!(chosen_time(action, "")?))?));
             }
             "Pin" | "Unpin" | "Archive" | "Trash" | "Toggle read" | "Toggle star" | "Mark read" | "Mark unread" => {
                 // Reconcile multi-selection against the current model before dispatching.
                 self.reconcile_extra_rows(ui);
+                self.show_place_note(action, ui);
                 // The picked list row, whichever message the reading pane shows.
                 let target = self.list_target().ok_or(crate::i18n::tr("Select an item first."))?;
                 let all_folders_search =
@@ -10538,6 +10594,7 @@ impl Workspace {
             }
             "Edit time" | "Snooze" => {
                 if action == "Snooze" {
+                    self.show_place_note(action, ui);
                     self.reconcile_extra_rows(ui);
                     let job = self.timed_job("snooze", Value::Null)?;
                     self.dialog(ui, action, time_fields(&v["sendAt"]), None, &["Cancel", "Confirm"]);
@@ -10642,7 +10699,9 @@ impl Workspace {
                 let folder = self.destinations("Move").into_iter().find(|f| f.0 == id && f.0 != self.folder)
                     .ok_or(crate::i18n::tr("Folder is no longer available."))?;
                 let row = self.list_target().ok_or(crate::i18n::tr("Select an item first."))?;
-                return Ok(Some(row.job(&self.folder, json!({"type":"move","value":folder.0}))));
+                // A conversation found by a search is moved out of its own folder.
+                let source = self.target_source(&row);
+                return Ok(Some(row.job(&source, json!({"type":"move","value":folder.0}))));
             }
             "Copy to" | "Move" | "Run on folder" => {
                 if let Some(copied) = (action == "Copy to").then(|| self.copied_messages(ui)).flatten() {
@@ -11159,6 +11218,9 @@ impl Workspace {
         if form == exchange::FORM {
             return self.submit_exchange(ui);
         }
+        if form == security::FORM {
+            return self.submit_security(ui);
+        }
         if form == "Event" && action == "Find times" {
             return self.find_times().map(Some);
         }
@@ -11320,9 +11382,8 @@ impl Workspace {
                     let row = self
                         .list_target()
                         .ok_or(crate::i18n::tr("Select an item first."))?;
-                    return Ok(Some(
-                        row.job(&self.folder, move_action(self.current(), &target)),
-                    ));
+                    let source = self.target_source(&row);
+                    return Ok(Some(row.job(&source, move_action(self.current(), &target))));
                 }
                 return Ok(Some(
                     json!({"op":"run","body":{"folder":target,"apply":true}}),
@@ -13311,6 +13372,10 @@ impl Workspace {
             );
             return Ok(Some(json!({"op":"auto-replies-read","account":acc.id})));
         }
+        if action == security::FORM {
+            self.key_manager(id, ui)?;
+            return Ok(None);
+        }
         if action == "Sender name" {
             if acc.provider == "proton-native" {
                 return Err(crate::i18n::tr(
@@ -13650,9 +13715,10 @@ impl Workspace {
         .find(|z| !z.trim().is_empty())
         .unwrap_or_else(|| "UTC".into());
         let tomorrow = Local::now().date_naive() + chrono::Duration::days(1);
-        // Gmail takes a schedule without a start or without an end: one it
-        // doesn't have stays empty.
-        let open = acc.google && status == "scheduled";
+        // Gmail and JMAP take a schedule without a start or without an end:
+        // one it doesn't have stays empty.
+        let optional = acc.google || setting["openEnded"] == true;
+        let open = optional && status == "scheduled";
         // Both times show in that one zone, each converted from its own.
         let time = |key: &str, default: String| {
             let shown = shown_in(&setting[key], &zone);
@@ -13746,7 +13812,9 @@ impl Workspace {
         };
         self.draft_base = json!({"internal":internal,"external":external,
             "start":pair("scheduledStartDateTime"),"end":pair("scheduledEndDateTime"),
-            "shownStart":start,"shownEnd":end,"shownZone":zone,"optionalBounds":acc.google});
+            "shownStart":start,"shownEnd":end,"shownZone":zone,"optionalBounds":optional,
+            // These servers replace the whole reply, its text too.
+            "wholeReply":acc.provider == "imap" && !acc.google});
         ui.set_form_title(
             crate::i18n::tr1(
                 "Automatic replies for {}",
@@ -16919,8 +16987,7 @@ impl Workspace {
                 if let Some(i) = self.picked_row() {
                     let row = &self.entries[i];
                     let expand = command == "Expand conversation";
-                    if !row.child && row.count > 1 && (self.expanded == row.conversation) != expand
-                    {
+                    if !row.child && row.count > 1 && (self.expanded == row.group_key()) != expand {
                         self.pick(i, ui)?;
                         ui.set_status(
                             if expand {
@@ -17175,6 +17242,7 @@ impl Workspace {
         let Some(action) = intent.action.as_deref() else {
             return Ok(None);
         };
+        security::allow(record, action)?;
         if action == "Print" {
             if !intent.child
                 && intent.captured_ids.len() > 1
@@ -18360,7 +18428,8 @@ const AUTO_EXTERNAL: &str = "Reply outside your organization (leave empty to sen
 /// to the form's zone, so editing it never moves it to another zone); a time
 /// left as shown (zone included) goes back exactly as Microsoft had it, so a
 /// start and end kept in different zones never move. A reply message is sent only
-/// when it was edited, so formatting set in Outlook survives other changes.
+/// when it was edited, so formatting set in Outlook survives other changes, or
+/// where the server needs the whole reply each time.
 fn auto_reply_change(fields: &[Field], internal: &str, original: &Value) -> Result<Value> {
     use crate::autoreply::*;
     let get = |key: &str| {
@@ -18397,7 +18466,7 @@ fn auto_reply_change(fields: &[Field], internal: &str, original: &Value) -> Resu
         if zone.is_empty() {
             return Err(crate::i18n::tr("Enter the time zone of the start and end times.").into());
         }
-        // Gmail needs only one of the two.
+        // Gmail and JMAP need only one of the two.
         let optional = original["optionalBounds"] == true;
         if optional && get(AUTO_START).is_empty() && get(AUTO_END).is_empty() {
             return Err(crate::i18n::tr("Enter when automatic replies start or end.").into());
@@ -18442,7 +18511,9 @@ fn auto_reply_change(fields: &[Field], internal: &str, original: &Value) -> Resu
         interval(&change)?;
         change["calendar"] = json!({"block":block,"decline":decline,"cancel":cancel});
     }
-    if internal != val(original, "/internal") {
+    if internal != val(original, "/internal")
+        || original["wholeReply"] == true && status != "disabled"
+    {
         change["internalReplyMessage"] = json!(internal);
     }
     if external != val(original, "/external") {

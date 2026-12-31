@@ -54,6 +54,19 @@ To make a rule from a message you received, open its menu and choose **Create ru
 
 Hold <kbd>Ctrl</kbd> or <kbd>Shift</kbd> and click rules, or press <kbd>Ctrl+A</kbd> to pick every rule listed. Then turn them on or off, **Duplicate** them or **Delete** them with one confirmation. **Clear selection** lets them go. If some cannot be changed, Bareed says which ones and why.
 
+## Import and export rules
+
+With no rule picked, choose **Export rules** to save the Bareed rules of the account in a file:
+
+- **Bareed rules** (`.json`) keeps everything. Use it to move rules to another account or computer.
+- **Sieve script** (`.sieve`) is for mail servers and other mail apps. A rule that Sieve cannot express is left out of the script, and Bareed says why. Bareed can still read all your rules back from the file, as long as nobody changed it.
+
+Choose **Import rules** to add rules from a Bareed rules file, a Sieve script, or a rules file (`.rwz`) from Outlook 2002 or later. Bareed cannot write Outlook files.
+
+- A rule you already have is not added twice.
+- A rule that did not fit completely is turned off, and listed under **With problems** with what was left out.
+- A rule that sends mail, deletes for good or trusts a sender is also turned off. Check it before you turn it on.
+
 ## Rules that send mail
 
 - Rules do not forward, redirect or reply to junk, suspicious mail or mail from blocked senders. Other actions can still run on that mail.

@@ -27,7 +27,9 @@ mod unsaved_copy;
 pub use unsaved_copy::{copy_changes, question_opens, remove_left_copies};
 
 mod library;
+mod mail_merge;
 mod mail_tools;
+mod quick_parts;
 use crate::attachments::{self, Picked};
 use crate::avatar::{self, ResolvedAvatar};
 use crate::compose_recipients::{
@@ -542,6 +544,10 @@ pub struct ComposeAccountChoice {
     pub signature: Signature,
     /// Shared mailboxes open beside it, which it may send for.
     pub shared: Vec<crate::store::mailboxes::SharedMailbox>,
+    /// The provider's names for its senders, by address.
+    pub alias_names: std::collections::BTreeMap<String, String>,
+    /// A Microsoft work or school account.
+    pub work: bool,
 }
 
 /// One attachment or inline picture held by a compose session.
@@ -598,6 +604,11 @@ pub(crate) struct PendingKeyChange {
 /// One open draft session (either inline in the reading pane or popped out to its own window).
 pub struct DraftSession {
     library: library::Library,
+    merge: mail_merge::Merge,
+    /// Whether the saved keys cover the recipients of a protected message.
+    protection_note: String,
+    /// The recipients and the saved keys that the note is about.
+    protection_seen: Option<(u64, u64)>,
     file_link: Option<mail_tools::Review>,
     pub id: u64,
     pub account: String,
@@ -792,6 +803,9 @@ impl DraftSession {
             show_cc_bcc,
             has_quote: init.has_quote,
             library: Default::default(),
+            merge: Default::default(),
+            protection_note: String::new(),
+            protection_seen: None,
             quote_summary: init.quote_summary,
             delivery_note: init.delivery_note,
             doc,
@@ -1485,6 +1499,17 @@ impl DraftSession {
             self.status = i18n::tr("Turn off message protection before switching to this account.").into();
             return false;
         }
+        // Neither goes with the message to another account, and it must not
+        // lose them without a word.
+        if crate::provider::rights::asks(&self.draft_base) {
+            self.status = i18n::tr("Remove the Microsoft protection and the sensitivity label before you change the account.").into();
+            return false;
+        }
+        if self.merge.busy() {
+            self.status =
+                i18n::tr("Wait until the mail merge is in the Outbox, then try again.").into();
+            return false;
+        }
         if is_account_removing(&next.id) {
             self.status = i18n::tr(
                 "This account is being removed, so the message stays with the one it had.",
@@ -1535,6 +1560,8 @@ impl DraftSession {
         }
         self.account = next.id;
         self.library = Default::default();
+        self.merge.stop();
+        self.merge = Default::default();
         self.account_gen = self.account_gen.wrapping_add(1);
         self.account_label = next.label;
         self.provider = next.provider;
@@ -2920,6 +2947,10 @@ pub fn close_given_up() {
 pub fn close_all_at_the_end() {
     REMOVING_ACCOUNTS.with(|r| r.borrow_mut().clear());
     let sessions = SESSIONS.with(|s| std::mem::take(&mut *s.borrow_mut()));
+    // First of all: nothing being prepared may still get into the Outbox.
+    for s in &sessions {
+        s.merge.stop();
+    }
     HOST.with(|h| {
         if let Some(host) = h.borrow().as_ref() {
             for s in &sessions {
@@ -3520,6 +3551,8 @@ fn remove_session(id: u64) {
         Some(list.remove(idx))
     });
     if let Some(mut s) = removed {
+        // A mail merge still being prepared ends with its message.
+        s.merge.stop();
         s.drop_copies();
         if let Some(win) = s.window.take() {
             close_compose_window(win);
@@ -3817,8 +3850,15 @@ fn handle_action(id: u64, name: &str, arg: &str) {
         return;
     }
     match name {
-        "templates" | "save-template" | "delete-template" | "insert-template" | "find-message"
-        | "next-message" | "previous-message" | "attach-message" | "edit-quote" => {
+        "merge-open" | "merge-source" | "merge-csv" | "merge-filter" | "merge-all"
+        | "merge-toggle" | "merge-show" | "merge-field" | "merge-send" | "merge-status"
+        | "merge-cancel" => {
+            mail_merge::action(id, name, arg);
+            return;
+        }
+        "templates" | "filter-templates" | "save-template" | "delete-template"
+        | "insert-template" | "find-message" | "next-message" | "previous-message"
+        | "attach-message" | "edit-quote" => {
             library::action(id, name, arg);
             return;
         }
@@ -4225,7 +4265,7 @@ fn handle_action(id: u64, name: &str, arg: &str) {
                 s.link_url.clear();
                 s.mark_dirty();
             }
-            "style" | "copy-format" | "apply-format" | "insert-table" | "grammar"
+            "style" | "copy-format" | "apply-format" | "insert-table" | "table" | "grammar"
             | "grammar-ignore" | "check-access" | "review-fix" | "edit-alt" | "save-alt" => {
                 let revision = s.doc.revision();
                 s.review_action(name, arg);
@@ -4317,6 +4357,12 @@ fn handle_field_edited(id: u64, field: &str, value: &str) {
         if s.is_locked() {
             return;
         }
+        // Its messages are being made for the sender chosen before.
+        if s.merge.busy() && matches!(field, "deliveryFrom" | "delegate" | "delegateMode") {
+            s.status =
+                i18n::tr("Wait until the mail merge is in the Outbox, then try again.").into();
+            return;
+        }
         match field {
             "to" | "cc" | "bcc" => {
                 let fi = match field {
@@ -4347,6 +4393,40 @@ fn handle_field_edited(id: u64, field: &str, value: &str) {
                 s.mark_dirty();
                 tracing::debug!("Edited Outlook voting choices");
             }
+            "rightsPolicy" => {
+                let Some(policy) = value
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|i| crate::provider::rights::POLICIES.get(i))
+                else {
+                    return;
+                };
+                if !s.draft_base.is_object() {
+                    s.draft_base = json!({});
+                }
+                if let Some(fields) = s.draft_base.as_object_mut() {
+                    fields.remove("doNotForward");
+                    fields.remove("microsoftProtection");
+                    fields.remove("rightsPolicy");
+                }
+                if !policy.is_empty() {
+                    s.draft_base["rightsPolicy"] = json!(policy);
+                }
+                s.mark_dirty();
+                tracing::debug!("Message rights changed");
+            }
+            "sensitivityLabel" => {
+                if !s.draft_base.is_object() {
+                    s.draft_base = json!({});
+                }
+                let label = value.trim();
+                if !label.is_empty() {
+                    s.draft_base["sensitivityLabel"] = json!(label);
+                } else if let Some(fields) = s.draft_base.as_object_mut() {
+                    fields.remove("sensitivityLabel");
+                }
+                s.mark_dirty();
+            }
             "mailProtection" | "messageReplyTo" | "deliveryFrom" | "messageImportance" | "messageSensitivity" | "isReadReceiptRequested" | "isDeliveryReceiptRequested" => {
                 let index = value.parse::<usize>().unwrap_or_default();
                 let selected = match field {
@@ -4366,6 +4446,9 @@ fn handle_field_edited(id: u64, field: &str, value: &str) {
                 };
                 if !s.draft_base.is_object() {s.draft_base=json!({});}
                 s.draft_base[field] = selected;
+                if field == "mailProtection" {
+                    s.note_protection();
+                }
                 s.mark_dirty();
                 tracing::debug!("Message delivery option changed");
             }
@@ -5033,6 +5116,18 @@ fn handle_key_pressed(id: u64, text: &str, ctrl: bool, shift: bool, alt: bool) -
                 s.doc.move_doc_end(shift);
             } else {
                 s.layout.move_line_edge(&mut s.doc, true, shift);
+            }
+            return true;
+        }
+        if is_key(Key::Tab) && !ctrl && !alt && s.doc.in_table() && !s.is_frozen() {
+            let revision = s.doc.revision();
+            if let Err(e) = s.doc.go_to_cell(shift) {
+                s.status = i18n::tr(e).to_owned();
+            }
+            // Tab in the last cell adds a row.
+            if revision != s.doc.revision() {
+                s.mark_dirty();
+                edited = true;
             }
             return true;
         }
@@ -6285,6 +6380,8 @@ fn refresh_session_with(id: u64, workspace: Option<&crate::workspace::Workspace>
     let inline_visible = INLINE_VISIBLE.with(Cell::get);
 
     let built = with_session(id, |s| {
+        s.follow_protection();
+        s.follow_merge_sender();
         let w = s.layout.viewport_width();
         s.ensure_layout(w);
         // N14: paint only blocks intersecting the visible viewport (+400px overscan).
@@ -6439,7 +6536,20 @@ fn refresh_session_with(id: u64, workspace: Option<&crate::workspace::Workspace>
             file_uploading: s.file_link.as_ref().is_some_and(|r|r.uploading),
             file_sharing: s.file_link.as_ref().is_some_and(|r|r.sharing),
             delivery_supported: matches!(s.provider.as_str(), "imap" | "outlook"),
-            senders: ModelRc::new(VecModel::from(senders.iter().map(|a| SharedString::from(crate::bidi::safe_address(a))).collect::<Vec<_>>())),
+            senders: ModelRc::new(VecModel::from(
+                senders
+                    .iter()
+                    .map(|a| s.sender_label(a))
+                    .collect::<Vec<_>>(),
+            )),
+            sender_choice: matches!(s.provider.as_str(), "imap" | "outlook" | "proton-native"),
+            rights_supported: s.accounts.iter().any(|a| a.id == s.account && a.work),
+            rights_index: crate::provider::rights::POLICIES
+                .iter()
+                .position(|p| Some(*p) == crate::provider::rights::requested(d))
+                .unwrap_or(0) as i32,
+            sensitivity_label: d["sensitivityLabel"].as_str().unwrap_or_default().into(),
+            protection_note: s.protection_note.as_str().into(),
             sender_index,
             message_reply_to: d["messageReplyTo"].as_str().unwrap_or_default().into(),
             importance_index: match d["messageImportance"].as_str(){Some("high")=>1,Some("low")=>2,_=>0},
@@ -6463,7 +6573,10 @@ fn refresh_session_with(id: u64, workspace: Option<&crate::workspace::Workspace>
             autocomplete_stale: s.recipients.autocomplete_stale,
             has_quote: s.has_quote,
             library_busy: s.library.busy,
-            templates: s.library.names.clone(),
+            parts: s.library.parts.clone(),
+            part_categories: s.library.categories.clone(),
+            part_category: s.library.category as i32,
+            merge: s.merge.view(&s.subject, &s.doc),
             messages: s.library.messages.clone(),
             next_messages: s.library.more,
             previous_messages: s.library.page > 0,
@@ -6511,6 +6624,7 @@ fn refresh_session_with(id: u64, workspace: Option<&crate::workspace::Workspace>
                 BlockKind::TableRow => 6,
                 _ => 0,
             },
+            in_table: s.doc.in_table() && !fmt.plain_text_mode,
             link_open: s.link_open,
             link_url: s.link_url.as_str().into(),
             spell_word: spell_word.into(),
@@ -6605,6 +6719,11 @@ fn refresh_session_with(id: u64, workspace: Option<&crate::workspace::Workspace>
                     DecorKind::Strikethrough => 6,
                     DecorKind::ImePreedit => 7,
                     DecorKind::SpellWave => 8,
+                    DecorKind::TableCell => 9,
+                    DecorKind::TableHeader => 10,
+                    DecorKind::TableFocus => 11,
+                    DecorKind::TableCellBare => 12,
+                    DecorKind::TableHeaderBare => 13,
                 },
                 x: d.x,
                 y: d.y,

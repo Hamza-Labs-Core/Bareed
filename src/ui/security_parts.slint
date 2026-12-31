@@ -1,0 +1,196 @@
+// What stands above a message about its signature, its rights and its votes.
+import { Colors, Dir, Action, Words } from "widgets.slint";
+
+export struct MessageTrust {
+    // "", "checking", "valid", "encrypted", "untrusted", "expired", "revoked",
+    // "mismatch" or "locked".
+    state: string,
+    title: string,
+    detail: string,
+    signer: string,
+    scheme: string,
+    algorithm: string,
+    fingerprint: string,
+    expires: string,
+    can-pin: bool,
+    // The words of a message that Bareed decrypted.
+    text: string,
+}
+
+export struct MessageRights {
+    shown: bool,
+    // Nothing here may be forwarded, printed or exported.
+    no-forward: bool,
+    no-print: bool,
+    title: string,
+    text: string,
+    label: string,
+    // Only Outlook can open it.
+    in-outlook: bool,
+}
+
+export struct VoteOption { name: string, count: int, share: float, slot: int }
+export struct VoteRow { name: string, choice: string, slot: int }
+export struct VoteTally {
+    shown: bool,
+    options: [VoteOption],
+    voters: [VoteRow],
+    more: int,
+    note: string,
+}
+
+global Votes {
+    public pure function dot(slot: int) -> color {
+        let i = mod(slot, 5);
+        return i == 0 ? #4cb782 : i == 1 ? #f0b429 : i == 2 ? #5aa9e4 : i == 3 ? #b062de : #e05252;
+    }
+}
+
+component Card inherits Rectangle {
+    border-radius: 12px; border-width: 1px; border-color: Colors.edge;
+    background: Colors.high-contrast ? transparent : Colors.list;
+    accessible-role: groupbox;
+}
+
+component Body inherits Text {
+    color: Colors.body; font-size: 11.5px; wrap: word-wrap; horizontal-alignment: Dir.start;
+    accessible-role: text; accessible-label: self.text;
+}
+
+export component RightsBanner inherits Card {
+    in property <MessageRights> rights;
+    in property <bool> microsoft;
+    callback act(string);
+    property <bool> strict: root.rights.no-forward || root.rights.no-print;
+    border-color: Colors.high-contrast || !root.strict ? Colors.edge : Colors.danger.with-alpha(0.35);
+    background: Colors.high-contrast ? transparent : root.strict ? Colors.danger.with-alpha(0.05) : Colors.list;
+    clip: true;
+    accessible-label: root.rights.title;
+    VerticalLayout {
+        Rectangle {
+            height: 24px;
+            background: Colors.high-contrast ? transparent : root.strict ? Colors.danger : Colors.toolbar;
+            Words {
+                x: 10px; width: parent.width - 20px; height: 100%; text: root.rights.title; font-size: 11px; font-weight: 700;
+                color: Colors.high-contrast || !root.strict ? Colors.ink : Colors.paper;
+            }
+        }
+        if root.rights.text != "" || root.rights.label != "" || root.rights.in-outlook: VerticalLayout {
+            padding: 10px; spacing: 6px;
+            if root.rights.label != "": Body { text: @tr("Sensitivity label: {}", root.rights.label); font-weight: 600; }
+            if root.rights.text != "": Body { text: root.rights.text; }
+            if root.rights.in-outlook && root.microsoft: HorizontalLayout {
+                alignment: start;
+                Action { text: @tr("Open in Outlook"); height: 26px; trigger => { root.act("Open protected message"); } }
+            }
+        }
+    }
+}
+
+export component TrustCard inherits Card {
+    in property <MessageTrust> trust;
+    callback act(string);
+    property <bool> good: root.trust.state == "valid";
+    property <bool> bad: root.trust.state == "mismatch" || root.trust.state == "expired" || root.trust.state == "revoked";
+    property <color> tint: Colors.high-contrast ? Colors.ink : root.good ? Colors.success : root.bad ? Colors.danger
+        : root.trust.state == "untrusted" || root.trust.state == "locked" ? Colors.warning : Colors.accent;
+    accessible-label: root.trust.title;
+    VerticalLayout {
+        padding: 12px; spacing: 9px;
+        FlexboxLayout {
+            flex-direction: Dir.row; flex-wrap: no-wrap; cross-axis-alignment: center; spacing: 8px;
+            Rectangle {
+                width: 18px; height: 18px; border-radius: 9px; border-width: 1.5px; border-color: root.tint;
+                Text { text: root.good ? "✓" : root.bad ? "×" : "?"; font-size: 11px; font-weight: 700; color: root.tint; accessible-role: none; }
+            }
+            Words { horizontal-stretch: 1; height: 18px; text: root.trust.title; font-size: 12.5px; font-weight: 700; color: root.tint; accessible-role: none; }
+            if root.trust.scheme != "": Rectangle {
+                width: scheme.preferred-width + 12px; height: 18px; border-radius: 5px; background: Colors.high-contrast ? transparent : Colors.chip;
+                border-width: Colors.high-contrast ? 1px : 0px; border-color: Colors.ink;
+                scheme := Words { x: 6px; height: 100%; text: root.trust.scheme; font-size: 10.5px; font-weight: 600; color: Colors.high-contrast ? Colors.ink : Colors.chip-ink; accessible-role: none; }
+            }
+        }
+        if root.trust.detail != "": Body { text: root.trust.detail; color: Colors.muted; accessible-live-region: polite; }
+        if root.trust.signer != "": Body { text: @tr("Signer: {}", root.trust.signer); }
+        if root.trust.fingerprint != "": Rectangle {
+            height: 1px; background: Colors.edge;
+        }
+        if root.trust.fingerprint != "": Text {
+            text: root.trust.fingerprint; font-family: "Consolas"; font-size: 10.5px; color: Colors.muted; wrap: word-wrap;
+            horizontal-alignment: Dir.start; accessible-role: text; accessible-label: @tr("Fingerprint: {}", self.text);
+        }
+        if root.trust.algorithm != "": Body {
+            text: root.trust.expires == "" ? root.trust.algorithm : @tr("{} · valid until {}", root.trust.algorithm, root.trust.expires);
+            color: Colors.muted;
+        }
+        if root.trust.text != "": Body { text: root.trust.text; font-size: 13px; color: Colors.ink; }
+        if root.trust.state != "checking": FlexboxLayout {
+            flex-direction: Dir.row; alignment: start; spacing: 6px;
+            if root.trust.fingerprint != "": Action { text: @tr("Copy fingerprint"); height: 26px; trigger => { root.act("Copy fingerprint"); } }
+            if root.trust.can-pin: Action { text: @tr("Trust this signer…"); height: 26px; trigger => { root.act("Trust signer"); } }
+            Action { text: @tr("Manage keys"); height: 26px; trigger => { root.act("Encryption keys"); } }
+        }
+    }
+}
+
+export component VoteCard inherits Card {
+    in property <VoteTally> tally;
+    accessible-label: @tr("Voting summary");
+    VerticalLayout {
+        padding: 12px; spacing: 8px;
+        Words { height: 18px; text: @tr("Voting summary"); font-size: 12.5px; font-weight: 700; }
+        for one in root.tally.options: VerticalLayout {
+            spacing: 3px;
+            HorizontalLayout {
+                spacing: 7px; height: 17px;
+                Words { layout-order: Dir.rtl ? 1 : 0; horizontal-stretch: 1; text: one.name; font-size: 12px; color: Colors.body; accessible-role: none; }
+                Words { layout-order: Dir.rtl ? 0 : 1; text: "" + one.count; font-size: 12px; font-weight: 700; accessible-role: none; }
+            }
+            Rectangle {
+                height: 7px; border-radius: 3.5px; background: Colors.hover;
+                border-width: Colors.high-contrast ? 1px : 0px; border-color: Colors.ink;
+                accessible-role: text; accessible-label: one.name + ": " + one.count;
+                Rectangle {
+                    x: Dir.rtl ? parent.width - self.width : 0px; width: parent.width * one.share; height: 100%; border-radius: 3.5px;
+                    background: Colors.high-contrast ? Colors.ink : Votes.dot(one.slot);
+                }
+            }
+        }
+        if root.tally.voters.length > 0: Rectangle { height: 1px; background: Colors.edge; }
+        for one in root.tally.voters: HorizontalLayout {
+            spacing: 7px; height: 18px;
+            accessible-role: text; accessible-label: one.name + ": " + one.choice;
+            Words { layout-order: Dir.rtl ? 2 : 0; horizontal-stretch: 1; text: one.name; font-size: 11px; color: Colors.body; accessible-role: none; }
+            VerticalLayout { layout-order: 1; alignment: center; Rectangle { width: 7px; height: 7px; border-radius: 3.5px; background: Colors.high-contrast ? Colors.ink : Votes.dot(one.slot); } }
+            Words { layout-order: Dir.rtl ? 0 : 2; text: one.choice; font-size: 11px; color: Colors.muted; accessible-role: none; }
+        }
+        if root.tally.more > 0: Body { text: @tr("And {} more", root.tally.more); color: Colors.muted; }
+        Body { text: root.tally.note; color: Colors.muted; font-size: 11px; }
+    }
+}
+
+// Under the results of a search: older mail may be only on the server.
+export component ServerSearchRow inherits VerticalLayout {
+    in property <bool> busy;
+    in property <string> note;
+    callback search();
+    padding-left: 12px; padding-right: 12px; padding-top: 4px; padding-bottom: 4px; vertical-stretch: 0;
+    Rectangle {
+        border-radius: 6px; border-width: 1px; border-color: Colors.edge;
+        VerticalLayout {
+            padding: 8px; spacing: 6px;
+            Body {
+                text: root.note != "" ? root.note : @tr("Older mail may be only on the server."); color: Colors.muted;
+                accessible-live-region: polite;
+            }
+            HorizontalLayout {
+                alignment: start;
+                Action {
+                    text: @tr("Search on server"); height: 26px; enabled: !root.busy;
+                    hint: @tr("Sends the words you typed to your mail provider.");
+                    trigger => { root.search(); }
+                }
+            }
+        }
+    }
+}

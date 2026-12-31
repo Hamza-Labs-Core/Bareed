@@ -28,6 +28,8 @@ fn main() {
     println!("cargo:rerun-if-changed=src/ui/account_switcher.slint");
     println!("cargo:rerun-if-changed=src/ui/offline_sync.slint");
     println!("cargo:rerun-if-changed=src/ui/compose_identity.slint");
+    println!("cargo:rerun-if-changed=src/ui/compose_drawers.slint");
+    println!("cargo:rerun-if-changed=src/ui/security_parts.slint");
     println!("cargo:rerun-if-changed=assets/translations/ar/LC_MESSAGES/bareed-desktop.po");
     println!("cargo:rerun-if-changed=assets/fonts/NotoSansArabic-Variable.ttf");
 

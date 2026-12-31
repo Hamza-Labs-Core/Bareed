@@ -216,6 +216,8 @@ pub struct ImapState {
     pub list_replies: std::collections::VecDeque<Vec<String>>,
     /// EXAMINE and SELECT of these folders answer NO.
     pub refuse_open: Vec<String>,
+    /// FETCH of whole messages answers with nothing in them for these UIDs.
+    pub empty_bodies: Vec<u32>,
     /// FETCH of headers answers without the headers.
     pub headerless: bool,
     /// FETCH of headers answers without INTERNALDATE for these UIDs.
@@ -763,6 +765,11 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                             c.send(&raw[..end]);
                             c.say(")");
                         } else if upper.contains("BODY.PEEK[]") {
+                            let raw = if s.empty_bodies.contains(&uid) {
+                                vec![]
+                            } else {
+                                raw
+                            };
                             c.say(&format!("* {n} FETCH (UID {uid} FLAGS ({flags}) INTERNALDATE \"{date}\" BODY[] {{{}}}", raw.len()));
                             c.send(&raw);
                             c.say(")");

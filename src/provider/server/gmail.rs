@@ -167,6 +167,42 @@ fn vacation_once(gmail: &GmailRules, change: Option<&Value>) -> Result<Value> {
     Ok(crate::autoreply::from_gmail(&saved))
 }
 
+/// The addresses Gmail lets this account send from, and their names. Only
+/// those whose owner has confirmed them; the account's own has just a name.
+/// The permission to read and send mail covers this list.
+pub(in crate::provider) fn send_as(
+    c: &mut Value,
+    io: &mut Io,
+    env: &Env,
+) -> Result<(Vec<String>, Value)> {
+    if !oauth::usable(&c["oauth"]) {
+        io.refresh(c, false, |cfg| google::refresh(cfg, env))?;
+    }
+    const PATH: &str = "/settings/sendAs";
+    let list = match GmailRules::new(c, env).call("GET", PATH, None) {
+        Err(e) if status_of(e.as_ref()) == Some(401) => {
+            io.refresh(c, false, |cfg| google::refresh(cfg, env))?;
+            GmailRules::new(c, env).call("GET", PATH, None)?
+        }
+        reply => reply?,
+    };
+    let (mut aliases, mut names) = (vec![], json!({}));
+    for one in list["sendAs"].as_array().into_iter().flatten() {
+        let own = one["isPrimary"] == true;
+        if !own && one["verificationStatus"] != "accepted" {
+            continue;
+        }
+        let Some(address) = crate::junk::normalize_address(&val(one, "/sendAsEmail")) else {
+            continue;
+        };
+        names[&address] = json!(val(one, "/displayName"));
+        if !own && !aliases.contains(&address) {
+            aliases.push(address);
+        }
+    }
+    Ok((aliases, names))
+}
+
 pub(super) struct GmailRules {
     agent: ureq::Agent,
     base: String,
