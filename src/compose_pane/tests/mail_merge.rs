@@ -1,4 +1,4 @@
-use super::super::mail_merge::{csv, queue, sources, Person, MAX_BATCH_BYTES, MAX_PEOPLE};
+use super::super::mail_merge::{csv, queue, sources, Merge, Person, MAX_BATCH_BYTES, MAX_PEOPLE};
 use super::*;
 
 fn now() -> chrono::DateTime<chrono::Utc> {
@@ -389,4 +389,118 @@ fn a_merge_being_prepared_keeps_its_sender_and_ends_with_its_message() {
     assert!(!running.is_cancelled());
     remove_session(id);
     assert!(running.is_cancelled());
+}
+
+#[test]
+fn closing_every_message_stops_the_merges_being_prepared() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let (_tmp, store) = store();
+    let ui = Desktop::new().unwrap();
+    let forgotten = || drop(SESSIONS.with(|s| std::mem::take(&mut *s.borrow_mut())));
+    // The last one is no way to close them: nothing else tells the merge.
+    let ways: [&dyn Fn(); 3] = [&close_all, &close_all_at_the_end, &forgotten];
+    for (way, close) in ways.into_iter().enumerate() {
+        let (_guard, _jobs, _statuses) = install_controlled_host(&ui);
+        let begin = |account: &str| {
+            let id = open_draft(sample_init(account, "imap"), None);
+            with_session(id, |s| s.begin_merge()).unwrap()
+        };
+        let (first, second) = (begin("a1"), begin("a2"));
+        // They are closed while the second of three messages is made.
+        let asked = std::cell::Cell::new(0);
+        let wanted = || {
+            asked.set(asked.get() + 1);
+            if asked.get() == 2 {
+                close();
+            }
+            !first.is_cancelled()
+        };
+        assert!(queue(&store, "a", &message(), &people(3), now(), &wanted).is_err());
+        assert_eq!(asked.get(), 2, "way {way}");
+        assert!(second.is_cancelled(), "way {way}");
+        assert_eq!(store.outbox_count("a"), 0, "way {way}");
+        assert_eq!(store.open_merge("a").unwrap(), None, "way {way}");
+    }
+}
+
+#[test]
+fn a_message_sent_while_the_merge_is_counted_is_never_missing() {
+    let _lock = lock_ui_test();
+    let (_tmp, store) = store();
+    let batch = queue(&store, "a", &message(), &people(40), now(), &|| true).unwrap();
+    let ids: Vec<String> = queued(&store)
+        .into_iter()
+        .map(|draft| {
+            let id = draft["id"].as_str().unwrap().to_owned();
+            store.store_item("a", "drafts", draft, true).unwrap();
+            id
+        })
+        .collect();
+    std::thread::scope(|scope| {
+        let sending = scope.spawn(|| {
+            for id in &ids {
+                store.finish_send("a", id, "ok", json!({})).unwrap();
+            }
+        });
+        loop {
+            let done = sending.is_finished();
+            let state = store.merge_batch("a", &batch).unwrap();
+            assert_eq!(state.sending + state.sent, 40, "{state:?}");
+            if done {
+                assert_eq!(state.sent, 40);
+                break;
+            }
+        }
+    });
+}
+
+#[test]
+fn a_message_found_in_sent_later_is_counted_and_shown_as_sent() {
+    let _lock = lock_ui_test();
+    let (_tmp, store) = store();
+    store
+        .save_config(
+            "a",
+            &json!({"id":"a","email":"me@example.test","provider":"imap",
+                "folders":[{"id":"S","name":"Sent","role":"sent"}]}),
+        )
+        .unwrap();
+    let batch = queue(&store, "a", &message(), &people(1), now(), &|| true).unwrap();
+    let draft = queued(&store).remove(0);
+    let id = draft["id"].as_str().unwrap();
+    let mut merge = Merge::default();
+    // How long until the counts on the screen are read again.
+    let mut recount = || {
+        let state = store.merge_batch("a", &batch).unwrap();
+        merge.watch(Some((batch.clone(), state)));
+        (state, merge.recount())
+    };
+    let (_, waiting) = recount();
+    assert!(waiting > 0);
+
+    store
+        .store_item("a", "drafts", draft.clone(), true)
+        .unwrap();
+    store
+        .finish_send("a", id, "uncertain", json!({"outbox":true,"error":""}))
+        .unwrap();
+    let (state, unsure) = recount();
+    assert_eq!((state.waiting, state.uncertain, state.sent), (0, 1, 0));
+    assert!(unsure > waiting, "still followed, but not as often");
+
+    store
+        .ingest(
+            "a",
+            "copy",
+            json!({"folder":"S","subject":"Hello Pat","isRead":true,"categories":[],
+                "internetMessageId":draft["messageId"],"body":{"content":"Dear"},
+                "receivedDateTime":chrono::Utc::now().to_rfc3339()}),
+            &[],
+        )
+        .unwrap();
+    store.settle_uncertain("a").unwrap();
+    let (state, settled) = recount();
+    assert_eq!((state.uncertain, state.sent), (0, 1));
+    assert_eq!(settled, 0, "nothing can change any more");
 }

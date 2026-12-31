@@ -691,3 +691,31 @@ fn a_search_on_the_server_ends_when_mail_is_left() {
         assert!(!v.ui.get_server_search_busy(), "{section}");
     }
 }
+
+#[test]
+fn an_incomplete_search_on_the_server_does_not_say_that_there_is_no_more() {
+    use crate::provider::online::Found;
+    for lang in [crate::i18n::Lang::En, crate::i18n::Lang::Ar] {
+        let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+        let v = two_mailboxes();
+        let none = crate::i18n::tr("The server has no more mail that matches.");
+        let shown = |partial: bool| {
+            v.w.begin_server_search(&v.ui);
+            let mut found = Found {
+                asked: 1,
+                ..Default::default()
+            };
+            found.count(&json!({"hits":0,"added":0,"partial":partial}), false);
+            super::super::server_search::end(&found, &v.ui);
+            assert!(!v.ui.get_server_search_busy());
+            v.ui.get_server_search_note().to_string()
+        };
+        assert_eq!(shown(false), none);
+        let partial = shown(true);
+        assert!(!partial.contains(none), "{partial}");
+        assert!(
+            partial.contains(crate::i18n::tr("Some folders could not be searched.")),
+            "{partial}"
+        );
+    }
+}

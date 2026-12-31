@@ -294,3 +294,59 @@ fn a_first_answer_of_known_mail_does_not_say_that_there_is_no_more() {
     assert!(!note(0, 0, true).contains("already on this computer"));
     assert!(note(60, 3, true).contains("Messages added from the server: 3"));
 }
+
+#[test]
+fn imap_says_which_answers_are_not_of_every_folder() {
+    let cert = cert();
+    let state = Arc::new(Mutex::new(ImapState::default()));
+    let mut config = proton(&cert, imap(cert.server.clone(), state.clone()), 1);
+    config["folders"] = json!([{"id":"Archive","role":"archive"},{"id":"INBOX","role":"inbox"}]);
+    let search = |refused: &[&str]| {
+        state.lock().unwrap().refuse_open = refused.iter().map(|f| f.to_string()).collect();
+        let request = json!({"op":"search-online","config":config,
+            "ask":{"words":["invoice-07@example.test"]}});
+        let (events, result) = run_with(request, &[json!([])]);
+        result.map(|_| events.last().unwrap().clone())
+    };
+    assert_eq!(search(&[]).unwrap()["partial"], false);
+    let some = search(&["Archive"]).unwrap();
+    assert_eq!(
+        (&some["ok"], &some["partial"]),
+        (&json!(true), &json!(true))
+    );
+    // Where nothing was searched there is no answer at all.
+    assert!(search(&["Archive", "INBOX"]).is_err());
+}
+
+#[test]
+fn only_a_whole_answer_says_that_there_is_no_more_mail() {
+    let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let whole = json!({"hits":2,"added":0,"more":false,"partial":false,"unable":null});
+    let note = |other: Option<&Value>, failed| {
+        let mut found = online::Found {
+            asked: 2,
+            failed,
+            ..Default::default()
+        };
+        found.count(&whole, false);
+        if let Some(other) = other {
+            found.count(other, false);
+        }
+        found.note()
+    };
+    assert!(note(Some(&whole), 0).contains("no more mail"));
+    let partial = json!({"hits":0,"added":0,"more":false,"partial":true,"unable":null});
+    let unable = json!({"hits":0,"added":0,"more":false,"partial":false,"unable":"attachment"});
+    for (note, why) in [
+        (
+            note(Some(&partial), 0),
+            "Some folders could not be searched",
+        ),
+        (note(Some(&unable), 0), "attachments alone"),
+        (note(None, 1), "Some mailboxes could not be searched"),
+    ] {
+        assert!(!note.contains("no more mail"), "{note}");
+        assert!(note.contains("already on this computer"), "{note}");
+        assert!(note.contains(why), "{note}");
+    }
+}
