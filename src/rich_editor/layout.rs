@@ -106,6 +106,9 @@ pub enum DecorKind {
     SpellWave,
     TableCell,
     TableHeader,
+    /// The same without lines around them: only the editor shows where they are.
+    TableCellBare,
+    TableHeaderBare,
     /// The cell with the caret.
     TableFocus,
 }
@@ -315,7 +318,7 @@ impl EditorLayout {
         );
 
         for (bi, block) in doc.blocks().iter().enumerate() {
-            let rtl = block.resolved_rtl(doc.default_rtl);
+            let rtl = block.resolved_rtl(table::fallback_rtl(block, doc.default_rtl));
             let frame = frames.get(bi).cloned().flatten();
             if block.kind == BlockKind::HorizontalRule {
                 let hr_h = 18.0;
@@ -974,11 +977,13 @@ impl EditorLayout {
                         rtl: bl.rtl,
                     });
                 };
+                let bare = block.cell.is_some_and(|c| c.borderless);
                 edge(
-                    if bl.kind == BlockKind::TableHeader {
-                        DecorKind::TableHeader
-                    } else {
-                        DecorKind::TableCell
+                    match (bl.kind == BlockKind::TableHeader, bare) {
+                        (true, false) => DecorKind::TableHeader,
+                        (true, true) => DecorKind::TableHeaderBare,
+                        (false, false) => DecorKind::TableCell,
+                        (false, true) => DecorKind::TableCellBare,
                     },
                     block.cell.and_then(|c| c.fill),
                 );

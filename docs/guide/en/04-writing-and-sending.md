@@ -35,7 +35,7 @@ Choose **Plain** to send without formatting. The message then goes out without f
 
 While the cursor is in a table, a bar shows **Rows**, **Columns**, **Align column** and **Delete table**. Use it to add or delete rows and columns, make a column wider or narrower, and align it. Text in a cell takes the same formatting as other text.
 
-You can paste tables from Word, Excel and web pages. They keep their cells, header row, alignment and text formatting. Merged cells become separate cells.
+You can paste tables from Word, Excel and web pages. They keep their cells, header row, alignment, direction and text formatting. A table without lines stays without them, and faint lines show its cells while you write. Merged cells become separate cells.
 
 ### Quick Parts
 
@@ -103,6 +103,8 @@ Mail merge sends each person their own message, with their own name in it. It ta
 
 The messages wait in the **Outbox** and go out one after the other. Keep Bareed open until they are sent. Your mail provider may limit how many messages you send in a day.
 
+Below the list, Bareed shows how many messages wait, were sent, failed or were canceled. Choose **Cancel unsent** to take back those that have not started to go out. You see the same count when you open **Mail merge** again later.
+
 ## Sign and encrypt mail
 
 In an IMAP, Gmail or Microsoft draft, press <kbd>Ctrl+Shift+D</kbd> for **Delivery options**. Use <kbd>Tab</kbd> to reach **Import trusted keys**. Verify each certificate or key fingerprint with its owner before importing it. A new import replaces the saved file for that address. When you encrypt, Bareed picks the key of each recipient by address, and says for whom it has none.
@@ -127,7 +129,7 @@ Choose **Settings**, then **More** beside the account, then **Encryption keys**.
 
 With a Microsoft 365 work or school account, **Delivery options** also has **Microsoft protection**: **Encrypt-Only** or **Do Not Forward**. You can also type a **Sensitivity label ID** that your administrator gave you.
 
-Bareed asks Microsoft 365 to protect the message. Your organization must have a mail flow rule or a label policy that does it. Without one, the message goes out without protection and people can forward it. Ask your administrator before you rely on it. You cannot use it together with S/MIME or OpenPGP.
+Bareed asks Microsoft 365 to protect the message. Your organization must have a mail flow rule or a label policy that does it. Without one, the message goes out without protection and people can forward it. Ask your administrator before you rely on it. You cannot use it together with S/MIME or OpenPGP. Before you change the account of the message, turn the protection off and clear the label.
 
 ## Send now
 

@@ -254,6 +254,18 @@ fn one(written: &Value, file: &Value, cx: &Context) -> Brought {
     for key in OWN {
         o.remove(key);
     }
+    // Without exceptions that can't be read, the rule would take more mail.
+    let broken = ["conditions", "exceptions"]
+        .iter()
+        .any(|part| o.get(*part).is_some_and(|v| !v.is_null() && !v.is_array()));
+    if broken {
+        gaps.push(gap("damaged", "", "", ""));
+        return Brought {
+            name,
+            rule: Value::Null,
+            gaps,
+        };
+    }
     for part in ["conditions", "exceptions"] {
         let (kept, left): (Vec<Value>, Vec<Value>) = o
             .get(part)
@@ -478,8 +490,8 @@ fn commands(
     marks
 }
 /// The rules as one Sieve script, with what each leaves out. A rule that is
-/// off, or with a condition Sieve can't say, is in the comments alone: without
-/// the condition it would take more mail.
+/// off, or with a condition or an action Sieve can't say, is in the comments
+/// alone: a part of it would take more mail, or do something else to it.
 pub fn to_sieve(
     rules: &[Value],
     folders: &[Folder],
@@ -512,9 +524,10 @@ pub fn to_sieve(
             out
         };
         let (mut when, unless) = (tests("conditions"), tests("exceptions"));
-        let whole = gaps.is_empty() && !when.is_empty();
         let then = commands(&rule, folders, imap, &mut wanted, &mut gaps);
-        if whole && !then.is_empty() {
+        // Nothing runs of a rule that a script can say only in part.
+        let whole = gaps.is_empty() && !when.is_empty() && !then.is_empty();
+        if whole {
             needs = wanted;
             if rule["mode"] == "any" && when.len() > 1 {
                 when = vec![format!("anyof (\r\n    {}\r\n  )", when.join(",\r\n    "))];
@@ -533,6 +546,7 @@ pub fn to_sieve(
             ));
         }
         if !gaps.is_empty() {
+            code.push_str(&format!("\r\n# Not in this script: {}\r\n", line(&name)));
             left.push((name, gaps));
         }
     }

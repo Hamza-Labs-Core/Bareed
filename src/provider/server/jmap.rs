@@ -60,6 +60,8 @@ pub(super) fn from_vacation(reply: &Value) -> Value {
         "status": "disabled",
         "mailboxTimeZone": "UTC",
         "canSchedule": true,
+        // One of the two times is enough.
+        "openEnded": true,
         "internalReplyMessage": text,
     });
     if reply["isEnabled"] != true {
@@ -68,10 +70,13 @@ pub(super) fn from_vacation(reply: &Value) -> Value {
     out["status"] = json!("alwaysEnabled");
     if from.is_some() || to.is_some() {
         out["status"] = json!("scheduled");
-        let pair = |t: Option<String>, open: &str| json!({"dateTime":t.unwrap_or_else(|| open.to_owned()),"timeZone":"UTC"});
-        // A side the server leaves open is as far away as it can be.
-        out["scheduledStartDateTime"] = pair(from, "1970-01-01T00:00:00");
-        out["scheduledEndDateTime"] = pair(to, "2099-12-31T00:00:00");
+        // A side the server leaves open is null, as from Gmail.
+        let pair = |at: Option<String>| match at {
+            Some(at) => json!({"dateTime":at,"timeZone":"UTC"}),
+            None => Value::Null,
+        };
+        out["scheduledStartDateTime"] = pair(from);
+        out["scheduledEndDateTime"] = pair(to);
     }
     out
 }
@@ -84,14 +89,35 @@ pub(super) fn to_vacation(setting: &Value) -> Result<Value> {
     if message.trim().is_empty() {
         return Err(crate::i18n::tr("Write the automatic reply.").into());
     }
-    let (from, to) = if setting["status"] == "scheduled" {
-        let (start, end) = crate::autoreply::interval(setting)?;
-        let utc =
-            |t: chrono::DateTime<chrono::Utc>| json!(t.format("%Y-%m-%dT%H:%M:%SZ").to_string());
-        (utc(start), utc(end))
-    } else {
-        (Value::Null, Value::Null)
-    };
+    let (mut from, mut to) = (Value::Null, Value::Null);
+    if setting["status"] == "scheduled" {
+        // One of the times is enough, as for Gmail.
+        crate::autoreply::check_gmail(setting)?;
+        let at = |key: &str| crate::autoreply::pair_instant(&setting[key]);
+        let (start, end) = (at("scheduledStartDateTime"), at("scheduledEndDateTime"));
+        if let (Some(start), Some(end)) = (start, end) {
+            if end <= start {
+                return Err(crate::i18n::tr("Automatic replies must end after they start.").into());
+            }
+        }
+        for (key, found) in [
+            ("scheduledStartDateTime", start),
+            ("scheduledEndDateTime", end),
+        ] {
+            if found.is_none() && !setting[key].is_null() {
+                return Err(crate::i18n::tr(
+                    "Enter when automatic replies start and end, with a time zone.",
+                )
+                .into());
+            }
+        }
+        let utc = |t: Option<chrono::DateTime<chrono::Utc>>| {
+            t.map_or(Value::Null, |t| {
+                json!(t.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+            })
+        };
+        (from, to) = (utc(start), utc(end));
+    }
     Ok(json!({
         "isEnabled": true,
         "fromDate": from,
@@ -178,6 +204,7 @@ impl Jmap {
             jmap: self,
             account,
             state: None,
+            seen: None,
         })
     }
     /// The address the session names under `key`, with its `{}` parts put in.
@@ -260,6 +287,8 @@ fn root(c: &Value, env: &Env) -> Option<Url> {
 fn same_server(root: &Url, url: &Url) -> bool {
     root.scheme() == url.scheme()
         && root.host_str() == url.host_str()
+        // Another port is another service.
+        && root.port_or_known_default() == url.port_or_known_default()
         && url.username().is_empty()
         && url.password().is_none()
 }
@@ -281,6 +310,8 @@ pub(super) struct Scripts {
     capabilities: Value,
     /// What the list was when last read: a change is made only to that.
     state: Option<Value>,
+    /// The script that was last read by its name, and the state it had then.
+    seen: Option<(Value, Option<Value>)>,
 }
 impl Scripts {
     fn all(&mut self) -> Result<Vec<Value>> {
@@ -299,6 +330,18 @@ impl Scripts {
         all.into_iter()
             .find(|s| s["name"] == name)
             .ok_or_else(|| Changed.into())
+    }
+    /// The script a change is for. One that was compared with what the reader
+    /// changed is not read again: the server then refuses the change if
+    /// anything was changed since.
+    fn target(&mut self, name: &str) -> Result<Value> {
+        match self.seen.take() {
+            Some((script, state)) if script["name"] == name => {
+                self.state = state;
+                Ok(script)
+            }
+            _ => self.found(name),
+        }
     }
     fn read(&self, script: &Value) -> Result<Value> {
         let (blob, name) = (val(script, "/blobId"), val(script, "/name"));
@@ -351,6 +394,7 @@ impl Scripts {
                 return Err(refused(why).into());
             }
         }
+        self.state = Some(reply["newState"].clone()).filter(Value::is_string);
         Ok(())
     }
 }
@@ -375,8 +419,11 @@ impl ServerRules for Scripts {
         Ok(out)
     }
     fn get(&mut self, id: &str) -> Result<Value> {
+        self.seen = None;
         let script = self.found(id)?;
-        self.read(&script)
+        let read = self.read(&script)?;
+        self.seen = Some((script, self.state.clone()));
+        Ok(read)
     }
     fn check(&mut self, script: &str) -> Result<()> {
         self.checked(script).map(|_| ())
@@ -402,27 +449,33 @@ impl ServerRules for Scripts {
         let script = patch["script"]
             .as_str()
             .ok_or_else(|| PreWriteError("Missing script".into()))?;
-        let id = val(&self.found(identity(old)).map_err(before_write)?, "/id");
+        let id = val(&self.target(identity(old)).map_err(before_write)?, "/id");
         let blob = self.checked(script).map_err(before_write)?;
         self.set(json!({"update":{id:{"blobId":blob}}}))
     }
     fn delete(&mut self, id: &str) -> Result<()> {
-        let id = val(&self.found(id).map_err(before_write)?, "/id");
+        let id = val(&self.target(id).map_err(before_write)?, "/id");
         self.set(json!({"destroy":[id]}))
     }
     fn reorder(&mut self, _: &str, _: u64) -> Result<()> {
         Err("Only one Sieve script can be active.".into())
     }
     fn set_enabled(&mut self, id: &str, on: bool) -> Result<()> {
-        let script = self.found(id).map_err(before_write)?;
-        if on {
-            return self.set(json!({"onSuccessActivateScript":script["id"]}));
-        }
+        let mut script = self.target(id).map_err(before_write)?;
         // Never turns off a script that is not the one that is on.
-        if script["isActive"] != true {
-            return Ok(());
+        if on || script["isActive"] == true {
+            self.set(if on {
+                json!({"onSuccessActivateScript":script["id"]})
+            } else {
+                json!({"onSuccessDeactivateScript":true})
+            })?;
+            script["isActive"] = json!(on);
         }
-        self.set(json!({"onSuccessDeactivateScript":true}))
+        // A delete that comes next is of this script, as it is now.
+        if self.state.is_some() {
+            self.seen = Some((script, self.state.clone()));
+        }
+        Ok(())
     }
     fn active_id(&mut self) -> Result<Option<String>> {
         Ok(self

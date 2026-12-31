@@ -171,7 +171,7 @@ impl std::fmt::Display for Status {
 }
 impl std::error::Error for Status {}
 /// The length of a value as JSON, without building the text.
-fn json_size(v: &Value) -> u64 {
+pub(crate) fn json_size(v: &Value) -> u64 {
     struct Count(u64);
     impl std::io::Write for Count {
         fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
@@ -1746,7 +1746,7 @@ impl Graph {
             && draft["mimeSender"].is_object()
             && !draft["sendAt"].is_number()
             // What only the JSON form carries, or has its own form.
-            && ["voting", "voteResponse", "receiptOriginal", "internetMessageHeaders", "rightsPolicy", "doNotForward", "microsoftProtection", "sensitivityLabel"].iter().all(|f| draft[*f].is_null())
+            && ["voting", "voteResponse", "receiptOriginal", "internetMessageHeaders", "rightsPolicy", "doNotForward", "microsoftProtection", "sensitivityLabel"].iter().all(|f| super::rights::unset(&draft[*f]))
             && val(draft, "/bareedAuto").trim().is_empty())
     }
     fn whole_mime(draft: &Value) -> Result<String> {

@@ -13,7 +13,7 @@ pub struct Wanted<'a> {
     pub pages: usize,
     /// Read on until a row is as old as this day.
     pub day: Option<chrono::NaiveDate>,
-    /// The conversation whose messages are listed too.
+    /// The conversation whose messages are listed too, by its `group`.
     pub expanded: &'a str,
 }
 
@@ -22,6 +22,24 @@ fn owner_and_id<'a>(row: &'a Entry, account: &'a str) -> (&'a str, &'a str) {
         (account, row.id.as_str())
     } else {
         (row.mailbox.as_str(), search::message_id(&row.id))
+    }
+}
+
+/// Names a conversation in one folder of one mailbox. The same conversation
+/// in another folder, or in another mailbox, is another row.
+pub fn group(account: &str, folder: &str, tag: &str) -> String {
+    format!("{account}\u{1}{folder}\u{1}{tag}")
+}
+
+impl Entry {
+    /// What tells this row's conversation from the others of its list, and
+    /// what says that it is expanded.
+    pub fn group_key(&self) -> &str {
+        if self.group.is_empty() {
+            &self.conversation
+        } else {
+            &self.group
+        }
     }
 }
 
@@ -66,19 +84,14 @@ fn merge(row: &mut Entry, more: &Entry) {
 
 /// Puts `m` under its conversation's row. False when it starts a row.
 fn joins(rows: &mut Vec<Entry>, m: &Entry, expanded: &str) -> bool {
-    let Some(at) = rows.iter().position(|r| {
-        !r.child
-            && r.conversation == m.conversation
-            && r.folder == m.folder
-            && r.mailbox == m.mailbox
-    }) else {
+    let Some(at) = rows.iter().position(|r| !r.child && r.group == m.group) else {
         return false;
     };
     // Read again after mail moved between two pages.
     if rows[at].members.contains(&m.id) {
         return true;
     }
-    if m.conversation == expanded && !expanded.is_empty() {
+    if m.group == expanded {
         let child = |e: &Entry| Entry {
             child: true,
             count: 1,
@@ -125,7 +138,8 @@ pub fn mail(
             read += 1;
             let cursor = m.cursor.clone();
             let (owner, id) = owner_and_id(&m, ask.account);
-            let tag = store.conversation_tag(owner, id)?;
+            let (tag, folder) = store.conversation_place(owner, id)?;
+            m.group = group(owner, &folder, &tag);
             m.conversation = tag;
             m.count = 1;
             m.unread_count = usize::from(m.unread);

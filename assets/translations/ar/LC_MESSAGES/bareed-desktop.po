@@ -11840,8 +11840,8 @@ msgstr "يحتاج ملف CSV إلى عمود باسم Email."
 msgid "Mail merge takes up to {} recipients at a time."
 msgstr "يقبل دمج المراسلات حتى {} مستلم في المرة الواحدة."
 
-msgid "The files are too large to send to this many recipients. Remove files or choose fewer recipients."
-msgstr "الملفات أكبر من أن تُرسل إلى هذا العدد من المستلمين. أزل بعض الملفات أو اختر مستلمين أقل."
+msgid "These messages are too large to send together. Remove files or choose fewer recipients."
+msgstr "هذه الرسائل أكبر من أن تُرسل معًا. أزل بعض الملفات أو اختر مستلمين أقل."
 
 msgid "A recipient has missing fields. Nothing was sent."
 msgstr "تنقص أحد المستلمين بعض الحقول. لم يُرسل شيء."
@@ -12164,8 +12164,8 @@ msgstr "تعذّر البحث في بعض صناديق البريد."
 msgid "There may be more. Add words or dates to narrow the search."
 msgstr "قد يوجد المزيد. أضف كلمات أو تواريخ لتضييق البحث."
 
-msgid "Proton can't search inside messages on its server."
-msgstr "لا يستطيع Proton البحث داخل الرسائل على خادمه."
+msgid "Proton can't search inside encrypted messages on its server. Add a sender, a subject or a date."
+msgstr "لا يستطيع Proton البحث داخل الرسائل المشفّرة على خادمه. أضف مرسلًا أو موضوعًا أو تاريخًا."
 
 msgid "Type words, a sender or a date to search on the server."
 msgstr "اكتب كلمات أو مرسلًا أو تاريخًا للبحث على الخادم."
@@ -12472,3 +12472,36 @@ msgstr "طلب اجتماع"
 
 msgid "Reference"
 msgstr "رسالة سابقة في المحادثة"
+
+msgid "Remove the Microsoft protection and the sensitivity label before you change the account."
+msgstr "أزل حماية Microsoft وتسمية الحساسية قبل تغيير الحساب."
+
+msgid "Wait until the mail merge is in the Outbox, then try again."
+msgstr "انتظر حتى تصل رسائل دمج المراسلات إلى صندوق الصادر، ثم أعد المحاولة."
+
+msgid "The account changed. Nothing was sent."
+msgstr "تغيّر الحساب. لم يُرسل شيء."
+
+msgid "Waiting: {} · Sent: {} · Failed: {} · Canceled: {}"
+msgstr "قيد الانتظار: {} · أُرسل: {} · فشل: {} · أُلغي: {}"
+
+msgid "Messages canceled: {}"
+msgstr "الرسائل الملغاة: {}"
+
+msgid "Could not cancel the messages. Try again."
+msgstr "تعذّر إلغاء الرسائل. أعد المحاولة."
+
+msgid "Cancel unsent"
+msgstr "إلغاء ما لم يُرسل"
+
+msgid "This mail server can't search for attachments alone. Add words, a sender or a date."
+msgstr "لا يستطيع خادم البريد هذا البحث عن المرفقات وحدها. أضف كلمات أو مرسلًا أو تاريخًا."
+
+msgid "This folder can't be searched on the server. Choose another folder or All folders."
+msgstr "لا يمكن البحث في هذا المجلد على الخادم. اختر مجلدًا آخر أو كل المجلدات."
+
+msgid "Proton searches only senders, recipients, subjects and dates on its server, not the encrypted message text."
+msgstr "يبحث Proton على خادمه في المرسلين والمستلمين والمواضيع والتواريخ فقط، لا في نص الرسائل المشفّر."
+
+msgid "Bareed couldn't read its conditions or exceptions"
+msgstr "تعذّر على بريد قراءة شروطها أو استثناءاتها"

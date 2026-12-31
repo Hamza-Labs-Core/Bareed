@@ -3,7 +3,12 @@
 //! have yet is read like synced mail and stored, and its own search then
 //! decides what to list.
 use super::Io;
-use crate::{search::Filter, store::val, Result};
+use crate::{
+    i18n::{tr, tr1},
+    search::{Filter, Reach},
+    store::val,
+    Result,
+};
 use serde_json::{json, Value};
 
 /// The newest hits looked at in one search.
@@ -154,8 +159,9 @@ pub(super) fn criteria(ask: &Value) -> Vec<(String, Option<String>)> {
     out
 }
 
-/// Proton's fields: it cannot look inside bodies, which it only has encrypted.
-pub(super) fn proton(ask: &Value) -> Value {
+/// Proton's fields: it cannot look inside bodies, which it only has encrypted,
+/// so what is asked of them is left out. `None` when nothing else limits it.
+pub(super) fn proton(ask: &Value) -> Option<Value> {
     let join = |keys: &[&str]| {
         keys.iter()
             .flat_map(|k| terms(ask, k))
@@ -164,7 +170,7 @@ pub(super) fn proton(ask: &Value) -> Value {
     };
     let mut out = json!({});
     for (name, text) in [
-        ("Keyword", join(&["words", "body"])),
+        ("Keyword", join(&["words"])),
         ("From", join(&["from"])),
         ("To", join(&["to"])),
         ("Subject", join(&["subject"])),
@@ -185,10 +191,158 @@ pub(super) fn proton(ask: &Value) -> Value {
     if ask["attachment"] == true {
         out["Attachments"] = json!(1);
     }
+    if out.as_object().is_none_or(serde_json::Map::is_empty) {
+        return None;
+    }
     if let Some(read) = ask["read"].as_bool() {
         out["Unread"] = json!(i32::from(!read));
     }
-    out
+    Some(out)
+}
+
+/// Why a server was not asked at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unable {
+    /// IMAP has no search for attachments alone.
+    Attachment,
+    /// Proton can't read message text.
+    Body,
+    /// The folder is not one the server has.
+    Folder,
+}
+impl Unable {
+    const ALL: [Self; 3] = [Self::Attachment, Self::Body, Self::Folder];
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Attachment => "attachment",
+            Self::Body => "body",
+            Self::Folder => "folder",
+        }
+    }
+    pub(crate) fn named(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|u| u.name() == name)
+    }
+    fn text(self) -> &'static str {
+        tr(match self {
+            Self::Attachment => "This mail server can't search for attachments alone. Add words, a sender or a date.",
+            Self::Body => "Proton can't search inside encrypted messages on its server. Add a sender, a subject or a date.",
+            Self::Folder => "This folder can't be searched on the server. Choose another folder or All folders.",
+        })
+    }
+    /// What the mail process answers instead of results.
+    pub(super) fn answer(self) -> Value {
+        json!({"ok":true,"more":false,"unable":self.name()})
+    }
+}
+
+/// The folders to search: those of `only`, or `None` for the whole mailbox.
+/// One that the account does not list is never replaced by a wider search.
+pub(super) fn scope(
+    folders: &Value,
+    only: &Value,
+) -> std::result::Result<Option<Vec<String>>, Unable> {
+    let Some(only) = only.as_array() else {
+        return Ok(None);
+    };
+    let known: Vec<String> = folders
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|f| searched(f) && only.contains(&f["id"]))
+        .map(|f| val(f, "/id"))
+        .collect();
+    if known.is_empty() || known.len() != only.len() {
+        return Err(Unable::Folder);
+    }
+    Ok(Some(known))
+}
+
+/// The folders of the desktop's search, for [`scope`]: null for the whole
+/// mailbox. `named` is a folder that the query itself asks for.
+pub(crate) fn places(
+    config: &Value,
+    shown: &str,
+    named: Option<&str>,
+    reach: Reach,
+) -> std::result::Result<Value, Unable> {
+    let folders: Vec<&Value> = config["folders"].as_array().into_iter().flatten().collect();
+    let ids: Vec<String> = match (named, reach) {
+        (Some(name), _) => {
+            let all: Vec<(String, String, String, bool)> = folders
+                .iter()
+                .map(|f| {
+                    let text = |key: &str| val(f, &format!("/{key}"));
+                    (text("id"), text("name"), text("role"), f["virtual"] == true)
+                })
+                .collect();
+            crate::search::folder_named(&all, name)
+                .map(str::to_owned)
+                .into_iter()
+                .collect()
+        }
+        (None, Reach::Mailbox | Reach::Everywhere) => return Ok(Value::Null),
+        (None, Reach::Inboxes) => folders
+            .iter()
+            .filter(|f| f["role"] == "inbox")
+            .map(|f| val(f, "/id"))
+            .collect(),
+        (None, Reach::Folder) => vec![shown.to_owned()],
+        (None, Reach::Below) => crate::rules::folder_and_below(config, shown),
+    };
+    let real = |id: &String| {
+        folders
+            .iter()
+            .any(|f| f["id"] == id.as_str() && searched(f))
+    };
+    // The folder itself has to be there; views below it hold no mail.
+    if !ids.first().is_some_and(real) {
+        return Err(Unable::Folder);
+    }
+    Ok(json!(ids.into_iter().filter(real).collect::<Vec<_>>()))
+}
+
+/// What the searches of one or more mailboxes came to.
+#[derive(Default)]
+pub(crate) struct Found {
+    pub added: u64,
+    pub more: bool,
+    pub asked: usize,
+    pub failed: usize,
+    pub unable: Vec<Unable>,
+    /// A Proton mailbox was searched.
+    pub proton: bool,
+}
+impl Found {
+    pub(crate) fn note(&self) -> String {
+        let answered = self.asked.saturating_sub(self.failed + self.unable.len());
+        let mut parts: Vec<String> = vec![];
+        if answered > 0 && self.added == 0 {
+            parts.push(tr("The server has no more mail that matches.").into());
+        } else if answered > 0 {
+            parts.push(tr1("Messages added from the server: {}.", &self.added));
+        } else if self.failed > 0 {
+            parts.push(
+                tr("Could not search on the server. Check your connection, then try again.").into(),
+            );
+        }
+        if answered > 0 && self.failed > 0 {
+            parts.push(tr("Some mailboxes could not be searched.").into());
+        }
+        for why in Unable::ALL {
+            if self.unable.contains(&why) {
+                parts.push(why.text().into());
+            }
+        }
+        if self.more {
+            parts.push(tr("There may be more. Add words or dates to narrow the search.").into());
+        }
+        if answered > 0 && self.proton {
+            parts.push(
+                tr("Proton searches only senders, recipients, subjects and dates on its server, not the encrypted message text.").into(),
+            );
+        }
+        parts.join(" ")
+    }
 }
 
 /// Names the hits and hears which of them the desktop does not have.

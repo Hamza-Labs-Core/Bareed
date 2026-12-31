@@ -110,7 +110,7 @@ fn decode(raw: &str) -> Option<Vec<String>> {
     Some(options)
 }
 
-fn property<'a>(message: &'a Value, id: &str) -> &'a str {
+pub(super) fn property<'a>(message: &'a Value, id: &str) -> &'a str {
     message["singleValueExtendedProperties"]
         .as_array()
         .into_iter()

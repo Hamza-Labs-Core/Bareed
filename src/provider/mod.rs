@@ -1767,8 +1767,13 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                     io.emit(&json!({"reported":true}))
                 }
                 "search-online" => {
+                    let only = match online::scope(&config["folders"], &data["folders"]) {
+                        Ok(only) => only,
+                        Err(why) => return io.emit(&why.answer()),
+                    };
+                    let folders = config["folders"].clone();
                     let (hits, more) = with_graph_auth(io, &mut config, &mut g, env, None, |g| {
-                        graph::online::find(g, &data["ask"], &data["config"]["folders"])
+                        graph::online::find(g, &data["ask"], &folders, only.as_deref())
                     })?;
                     let ids: Vec<String> = hits.iter().map(|h| h.0.clone()).collect();
                     let wanted = online::missing(io, &ids)?;
@@ -1961,14 +1966,16 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                     imap::source(&mut c, io, &val(&data, "/remote"), data["export"] == true)
                 }
                 "search-online" => {
-                    let only: Vec<String> = data["folders"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|f| f.as_str().map(str::to_owned))
-                        .collect();
-                    let more = imap::online::run(io, &config, &mut c, &data["ask"], &only)?;
-                    io.emit(&json!({"ok":true,"more":more}))
+                    let ran = match online::scope(&config["folders"], &data["folders"]) {
+                        Ok(only) => {
+                            imap::online::run(io, &config, &mut c, &data["ask"], only.as_deref())?
+                        }
+                        Err(why) => Err(why),
+                    };
+                    io.emit(&match ran {
+                        Ok(more) => json!({"ok":true,"more":more}),
+                        Err(why) => why.answer(),
+                    })
                 }
                 "copy-message" => {
                     let copy = json!({"type":"copy","value":data["destination"]});

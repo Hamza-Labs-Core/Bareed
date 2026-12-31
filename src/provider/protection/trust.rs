@@ -2,6 +2,20 @@
 //! that decide it. Nothing here is logged but the state and the scheme.
 use super::*;
 use pgp::types::KeyDetails;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Counts the changes of saved keys, of any account. What was checked with
+/// the keys of an earlier count says nothing about the keys of now.
+static GENERATION: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn generation() -> u64 {
+    GENERATION.load(Ordering::SeqCst)
+}
+
+/// Saved keys changed: call it once the new ones can be read.
+pub(crate) fn keys_changed() {
+    GENERATION.fetch_add(1, Ordering::SeqCst);
+}
 
 #[derive(Default)]
 pub(super) struct Facts {

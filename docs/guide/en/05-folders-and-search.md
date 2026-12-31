@@ -56,7 +56,9 @@ At the end of the results, choose **Search on server** to look for older mail. B
 - If there may be more, add words or dates and search again.
 - Open a message to download it in full.
 - Mail found this way does not run your rules or show an alert.
-- Proton cannot search inside messages on its server. It finds words in the subject and addresses.
+- Proton cannot search inside encrypted messages on its server. It finds words in the subject and addresses.
+- Some mail servers cannot search for attachments alone. Add words, a sender or a date.
+- When the folder you search is not on the server, Bareed says so and does not search other folders instead.
 - Some filters work only on this computer.
 
 ### Conversations in results

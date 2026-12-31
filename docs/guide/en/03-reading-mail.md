@@ -123,7 +123,7 @@ For an eligible work or school message, open **Microsoft message options**. Choo
 
 For a voting message, choose a vote under **Microsoft message options**, review the reply and select **Send**. Open the same options on a response to see the vote.
 
-The **Voting summary** above a voting message or a reply shows how many people chose each option, and who chose what. Bareed counts the replies that are in this mailbox. When someone votes twice, the latest vote counts.
+The **Voting summary** above a voting message or a reply shows how many people chose each option, and who chose what. Bareed counts the replies that are in this mailbox. When someone votes twice, the latest vote counts. Each vote counts only for the message it answers, and the count is brought up to date when a new reply arrives.
 
 ### Recall a message
 

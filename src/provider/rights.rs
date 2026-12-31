@@ -150,12 +150,32 @@ fn label_id(draft: &Value) -> Option<String> {
         .map(|id| id.hyphenated().to_string())
 }
 
+/// Whether an option of a draft asks for nothing: it isn't there, is off, or
+/// is only spaces.
+pub(crate) fn unset(option: &Value) -> bool {
+    match option {
+        Value::Null | Value::Bool(false) => true,
+        Value::String(text) => text.trim().is_empty(),
+        _ => false,
+    }
+}
+
+/// Whether a draft asks for a Microsoft protection or a sensitivity label,
+/// which only its own account can give it.
+pub(crate) fn asks(draft: &Value) -> bool {
+    [
+        "rightsPolicy",
+        "doNotForward",
+        "microsoftProtection",
+        "sensitivityLabel",
+    ]
+    .iter()
+    .any(|key| !unset(&draft[*key]))
+}
+
 /// Whether the draft can be sent with what it asks for.
 pub(crate) fn validate(config: &Value, draft: &Value) -> Result<()> {
-    let set = |key: &str| {
-        let v = &draft[key];
-        !v.is_null() && v.as_bool() != Some(false) && v != ""
-    };
+    let set = |key: &str| !unset(&draft[key]);
     let policy = ["doNotForward", "microsoftProtection", "rightsPolicy"]
         .iter()
         .any(|k| set(k));

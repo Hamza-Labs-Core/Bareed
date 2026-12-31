@@ -27,12 +27,20 @@ export struct ComposeMerge {
     preview-body: string,
     ready: int,
     skipped: int,
+    // Where the messages sent before stand; empty when there are none.
+    progress: string,
+    // Some of them still wait or are being sent.
+    pending: bool,
+    // Some of them can still be canceled.
+    stoppable: bool,
 }
 
 // A cell of a table in the message.
 export component TableCellFrame inherits Rectangle {
     in property <bool> header;
     in property <bool> current;
+    // Sent without lines; the faint ones here only show where the cells are.
+    in property <bool> bare;
     in property <bool> filled;
     in property <color> fill;
     background: Colors.high-contrast ? transparent
@@ -40,7 +48,7 @@ export component TableCellFrame inherits Rectangle {
         : root.filled ? root.fill
         : root.header ? Colors.toolbar : transparent;
     border-width: root.current ? 2px : 1px;
-    border-color: root.current ? Colors.accent : Colors.edge;
+    border-color: root.current ? Colors.accent : root.bare ? Colors.edge.with-alpha(0.35) : Colors.edge;
     accessible-role: none;
 }
 
@@ -313,6 +321,18 @@ export component MailMerge inherits VerticalLayout {
             text: @tr("Send {} messages", root.merge.ready); height: 26px; primary: true;
             enabled: root.ready && root.merge.ready > 0;
             trigger => { root.action("merge-send", ""); }
+        }
+    }
+    if root.merge.progress != "": FlexboxLayout {
+        flex-direction: Dir.row; cross-axis-alignment: center; spacing: 6px;
+        Timer {
+            interval: 5s; running: root.merge.pending;
+            triggered => { root.action("merge-status", ""); }
+        }
+        Words { horizontal-stretch: 1; height: 26px; font-size: 11.5px; color: Colors.muted; text: root.merge.progress; }
+        Action {
+            text: @tr("Cancel unsent"); height: 26px; enabled: root.merge.stoppable;
+            trigger => { root.action("merge-cancel", ""); }
         }
     }
 }

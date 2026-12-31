@@ -1445,14 +1445,22 @@ pub fn message_source(
 }
 
 /// Asks the server for older mail that is not on this computer and keeps what
-/// it finds in its folder, like synced mail.
-pub(crate) fn search_online(s: &Store, account: &str, body: &Value) -> Result<Value> {
+/// it finds in its folder, like synced mail. `cancel` ends the mail process,
+/// and nothing is kept from then on.
+pub(crate) fn search_online(
+    s: &Store,
+    account: &str,
+    body: &Value,
+    cancel: &Cancellation,
+) -> Result<Value> {
     require_connection()?;
+    let _scope = JobScope::enter(Some(cancel.clone()));
+    checkpoint()?;
     let started = std::time::Instant::now();
     let config = s.config(account)?;
     let provider = val(&config, "/provider");
     let (mut hits, mut added) = (0usize, 0usize);
-    let outcome = (|| -> Result<bool> {
+    let outcome = (|| -> Result<Value> {
         let mut t = Transport::open(
             s,
             &config,
@@ -1478,11 +1486,12 @@ pub(crate) fn search_online(s: &Store, account: &str, body: &Value) -> Result<Va
                         s.bridge_categories(account, &labels, &required(msg, "/bridgeKey")?)?;
                 }
                 let remote = required(msg, "/remote")?;
+                checkpoint()?;
                 // No rules and no alerts: this is old mail.
                 s.merge_synced(account, &remote, msg, &[], &labels, &meta)?;
                 added += 1;
             } else if event["ok"] == true {
-                return Ok(event["more"] == true);
+                return Ok(event);
             }
         }
     })();
@@ -1492,10 +1501,17 @@ pub(crate) fn search_online(s: &Store, account: &str, body: &Value) -> Result<Va
         hits,
         added,
         success = outcome.is_ok(),
+        cancelled = cancel.is_cancelled(),
+        unable = outcome
+            .as_ref()
+            .ok()
+            .and_then(|end| end["unable"].as_str())
+            .unwrap_or(""),
         milliseconds = started.elapsed().as_millis() as u64,
         "Searched mail on the server"
     );
-    Ok(json!({"hits":hits,"added":added,"more":outcome?}))
+    let end = outcome?;
+    Ok(json!({"hits":hits,"added":added,"more":end["more"] == true,"unable":end["unable"]}))
 }
 
 /// What the reading pane says about a signed or encrypted message: its whole

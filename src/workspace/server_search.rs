@@ -1,43 +1,30 @@
 //! "Search on server": looks for mail that is not on this computer yet, then
 //! lists the same search again.
 use super::*;
-use crate::i18n::{tr, tr1};
+use crate::i18n::tr;
+use crate::message_view::Cancellation;
+use crate::provider::online::{self, Found, Unable};
 use crate::search::Reach;
-use std::cell::Cell;
+use std::cell::RefCell;
 
 pub(super) const COMMAND: &str = "Search on server";
 
+/// The search that runs now, and the view it was asked for.
+struct Running {
+    view: String,
+    cancel: Cancellation,
+}
 thread_local! {
-    /// The newest search asked for; an older one's answer changes nothing.
-    static ASKED: Cell<u64> = const { Cell::new(0) };
+    static RUNNING: RefCell<Option<Running>> = const { RefCell::new(None) };
 }
 
-#[derive(Default)]
-struct Found {
-    added: u64,
-    more: bool,
-    asked: usize,
-    failed: usize,
-}
-
-fn note(found: &Found, proton: bool) -> String {
-    let mut parts = vec![if found.failed == found.asked {
-        tr("Could not search on the server. Check your connection, then try again.").to_owned()
-    } else if found.added == 0 {
-        tr("The server has no more mail that matches.").to_owned()
-    } else {
-        tr1("Messages added from the server: {}.", &found.added)
-    }];
-    if found.failed > 0 && found.failed < found.asked {
-        parts.push(tr("Some mailboxes could not be searched.").into());
+/// Ends the running search: its mail process stops, and it keeps no more mail.
+fn stop() -> bool {
+    let running = RUNNING.take();
+    if let Some(running) = &running {
+        running.cancel.cancel();
     }
-    if found.more {
-        parts.push(tr("There may be more. Add words or dates to narrow the search.").into());
-    }
-    if proton {
-        parts.push(tr("Proton can't search inside messages on its server.").into());
-    }
-    parts.join(" ")
+    running.is_some()
 }
 
 impl Workspace {
@@ -48,40 +35,27 @@ impl Workspace {
             return Ok(());
         }
         let filter = crate::search::parse(&query)?;
-        let ask = crate::provider::online::ask(&filter).ok_or(tr(
+        let ask = online::ask(&filter).ok_or(tr(
             "Type words, a sender or a date to search on the server.",
         ))?;
         let reach = crate::search::reach(&ui.get_search_scope(), &query);
         let store = crate::DB
             .with(|c| c.borrow().clone())
             .ok_or(tr("Account not found"))?;
-        let mailboxes: Vec<(String, Vec<String>, bool)> = self
+        let mailboxes: Vec<(String, bool)> = self
             .accounts
             .iter()
             .filter(|a| reach == Reach::Everywhere || a.id == self.current().id)
-            .map(|a| {
-                let named = filter
-                    .folder
-                    .as_deref()
-                    .and_then(|name| crate::search::folder_named(&a.folders, name));
-                let only = match (named, reach) {
-                    (Some(id), _) => vec![id.to_owned()],
-                    (None, Reach::Folder)
-                        if a.folders
-                            .iter()
-                            .any(|f| f.0 == self.folder && !f.3 && f.2 != "label") =>
-                    {
-                        vec![self.folder.clone()]
-                    }
-                    _ => vec![],
-                };
-                (a.id.clone(), only, a.provider == "proton-native")
-            })
+            .map(|a| (a.id.clone(), a.provider == "proton-native"))
             .collect();
-        let turn = ASKED.with(|c| {
-            c.set(c.get() + 1);
-            c.get()
-        });
+        let (shown, named) = (self.folder.clone(), filter.folder.clone());
+        stop();
+        let cancel = Cancellation::default();
+        let running = Running {
+            view: self.server_search_view(ui),
+            cancel: cancel.clone(),
+        };
+        RUNNING.set(Some(running));
         ui.set_server_search_busy(true);
         ui.set_server_search_query(query.as_str().into());
         ui.set_server_search_note(tr("Searching on the server…").into());
@@ -91,23 +65,45 @@ impl Workspace {
                 asked: mailboxes.len(),
                 ..Default::default()
             };
-            let proton = mailboxes.iter().any(|m| m.2);
-            for (account, folders, _) in mailboxes {
-                let body = json!({"ask":ask,"folders":folders});
-                match crate::jobs::search_online(&store, &account, &body) {
+            for (account, proton) in mailboxes {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                let places = match store.config(&account) {
+                    Ok(config) => online::places(&config, &shown, named.as_deref(), reach),
+                    Err(_) => {
+                        found.failed += 1;
+                        continue;
+                    }
+                };
+                let places = match places {
+                    Ok(places) => places,
+                    Err(why) => {
+                        found.unable.push(why);
+                        continue;
+                    }
+                };
+                let body = json!({"ask":ask,"folders":places});
+                match crate::jobs::search_online(&store, &account, &body, &cancel) {
                     Ok(v) => {
                         found.added += v["added"].as_u64().unwrap_or(0);
                         found.more |= v["more"] == true;
+                        match v["unable"].as_str().and_then(Unable::named) {
+                            Some(why) => found.unable.push(why),
+                            None => found.proton |= proton,
+                        }
                     }
                     Err(_) => found.failed += 1,
                 }
             }
-            let note = note(&found, proton);
+            let note = found.note();
             let added = found.added > 0;
             let _ = weak.upgrade_in_event_loop(move |ui| {
-                if ASKED.with(Cell::get) != turn {
+                // Cancelled: another search, or none, is shown now.
+                if cancel.is_cancelled() {
                     return;
                 }
+                RUNNING.set(None);
                 ui.set_server_search_busy(false);
                 ui.set_server_search_note(note.into());
                 if added {
@@ -116,5 +112,33 @@ impl Workspace {
             });
         });
         Ok(())
+    }
+
+    /// What a search on the server is of. Opening a result of all mailboxes
+    /// changes the mailbox shown, not the search.
+    fn server_search_view(&self, ui: &Desktop) -> String {
+        let query = ui.get_search();
+        let scope = ui.get_search_scope();
+        if crate::search::reach(&scope, &query) == Reach::Everywhere {
+            return format!("{scope}\u{1}{query}");
+        }
+        format!(
+            "{scope}\u{1}{query}\u{1}{}\u{1}{}",
+            self.current().id,
+            self.folder
+        )
+    }
+
+    /// Ends a search on the server that the view was changed from.
+    pub(super) fn leave_server_search(&self, ui: &Desktop) {
+        let left = RUNNING.with_borrow(|r| {
+            r.as_ref()
+                .is_some_and(|running| running.view != self.server_search_view(ui))
+        });
+        if left && stop() {
+            ui.set_server_search_busy(false);
+            ui.set_server_search_note(Default::default());
+            tracing::debug!(event = "search.server_left", "Ended a search on the server");
+        }
     }
 }

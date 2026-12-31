@@ -4578,6 +4578,7 @@ impl Workspace {
             self.loading.list_asked(token, view);
             return Ok(());
         }
+        self.leave_server_search(ui);
         // Without a mailbox, still read the account list: it supersedes any
         // outstanding read and notices a mailbox connected from this view.
         let disconnected = self.needs_mailbox() && !self.connected();
@@ -5838,7 +5839,7 @@ impl Workspace {
         }
         if !entries
             .iter()
-            .any(|e| !e.child && e.conversation == self.expanded)
+            .any(|e| !e.child && e.group_key() == self.expanded)
         {
             self.expanded.clear();
         }
@@ -6061,7 +6062,7 @@ impl Workspace {
                         count: e.count.min(i32::MAX as usize) as i32,
                         unread_count: e.unread_count.min(i32::MAX as usize) as i32,
                         child: e.child,
-                        expanded: !e.child && e.count > 1 && e.conversation == self.expanded,
+                        expanded: !e.child && e.count > 1 && e.group_key() == self.expanded,
                         chips: row_chips(&e.categories, &master),
                         initials: initials.into(),
                         avatar_hue: crate::bimi::avatar_hue(hue_key),
@@ -6955,10 +6956,10 @@ impl Workspace {
         self.row_id = row.id.clone();
         self.row_child = row.child;
         if self.section == "Mail" && !row.child && row.count > 1 {
-            if self.expanded == row.conversation && again {
+            if self.expanded == row.group_key() && again {
                 self.expanded.clear();
             } else {
-                self.expanded = row.conversation.clone();
+                self.expanded = row.group_key().to_owned();
             }
             // The list reads again with the messages under the row, then
             // opens it. Until then nothing acts on the message shown before:
@@ -13759,7 +13760,7 @@ impl Workspace {
         };
         self.draft_base = json!({"internal":internal,"external":external,
             "start":pair("scheduledStartDateTime"),"end":pair("scheduledEndDateTime"),
-            "shownStart":start,"shownEnd":end,"shownZone":zone,"optionalBounds":acc.google});
+            "shownStart":start,"shownEnd":end,"shownZone":zone,"optionalBounds":acc.google || setting["openEnded"] == true});
         ui.set_form_title(
             crate::i18n::tr1(
                 "Automatic replies for {}",
@@ -16928,8 +16929,7 @@ impl Workspace {
                 if let Some(i) = self.picked_row() {
                     let row = &self.entries[i];
                     let expand = command == "Expand conversation";
-                    if !row.child && row.count > 1 && (self.expanded == row.conversation) != expand
-                    {
+                    if !row.child && row.count > 1 && (self.expanded == row.group_key()) != expand {
                         self.pick(i, ui)?;
                         ui.set_status(
                             if expand {

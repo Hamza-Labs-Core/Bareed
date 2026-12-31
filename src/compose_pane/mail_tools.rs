@@ -208,6 +208,20 @@ pub(super) fn upload(id: u64) {
 }
 
 impl DraftSession {
+    /// Looks for the keys again when the recipients or the saved keys changed.
+    pub(super) fn follow_protection(&mut self) {
+        let mode = self.draft_base["mailProtection"].as_str();
+        if !mode.is_some_and(|m| m.ends_with("encrypt")) {
+            self.protection_seen = None;
+            return;
+        }
+        let now = (self.chips_rev, protection::trust::generation());
+        if self.protection_seen != Some(now) {
+            self.note_protection();
+            self.protection_seen = Some(now);
+        }
+    }
+
     /// Says which recipients of an encrypted message have no key saved. The
     /// right keys are found by address when the message is sent.
     pub(super) fn note_protection(&mut self) {

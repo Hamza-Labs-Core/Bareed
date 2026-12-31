@@ -2,16 +2,18 @@
 //! it. All messages are written to the Outbox in one step, so closing Bareed
 //! or losing the connection halfway loses none and sends none twice.
 use super::*;
-use crate::provider::{delivery, protection};
-use crate::store::{val, Store};
+use crate::message_view::Cancellation;
+use crate::provider::{delivery, graph::json_size, protection};
+use crate::store::{val, MergeBatch, Store};
 use crate::{ComposeMerge, ComposeMergeRow};
 use chrono::{DateTime, Utc};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 pub(crate) const MAX_PEOPLE: usize = 500;
-/// The most that the files of all messages together may take in the Outbox.
-const MAX_FILE_BYTES: u64 = 250 << 20;
+/// The most that all messages of one merge may take together: they are made
+/// in memory and written to the Outbox in one step.
+pub(crate) const MAX_BATCH_BYTES: u64 = 64 << 20;
 const MAX_CSV_BYTES: u64 = 10 << 20;
 const MAX_VALUE: usize = 1000;
 /// The list shows this many at once; the filter finds the others.
@@ -306,14 +308,23 @@ pub(crate) fn sources(store: &Store, account: &str) -> crate::Result<Sources> {
     Ok((once_each(everyone), lists))
 }
 
-/// Writes one Outbox message for each person, all of them or none.
+fn too_large() -> &'static str {
+    i18n::tr(
+        "These messages are too large to send together. Remove files or choose fewer recipients.",
+    )
+}
+
+/// Writes one Outbox message for each person, all of them or none: none too
+/// when the account changes, or `wanted` no longer holds, before they are
+/// written. Gives the ID of the batch, which each message carries.
 pub(crate) fn queue(
     store: &Store,
     account: &str,
     body: &Value,
     people: &[Person],
     now: DateTime<Utc>,
-) -> crate::Result<usize> {
+    wanted: &dyn Fn() -> bool,
+) -> crate::Result<String> {
     if people.is_empty() || people.len() > MAX_PEOPLE {
         return Err(too_many().into());
     }
@@ -335,11 +346,9 @@ pub(crate) fn queue(
         .iter()
         .map(|f| f["contentBytes"].as_str().map_or(0, |b| b.len() as u64))
         .sum();
-    if size.saturating_mul(people.len() as u64) > MAX_FILE_BYTES {
-        return Err(i18n::tr(
-            "The files are too large to send to this many recipients. Remove files or choose fewer recipients.",
-        )
-        .into());
+    // Known before a single message is made.
+    if size.saturating_mul(people.len() as u64) > MAX_BATCH_BYTES {
+        return Err(too_large().into());
     }
     timed::clear_schedule(&mut model);
     if let Some(fields) = model.as_object_mut() {
@@ -372,9 +381,14 @@ pub(crate) fn queue(
         .map(|(_, d)| d)
         .filter(|d| !d.is_empty() && !d.contains(['<', '>', '\r', '\n', ' ']))
         .unwrap_or("bareed.localhost");
+    let batch = crate::store::uid();
+    let mut bytes = 0u64;
     let start = now.timestamp() + i64::from(store.undo_send_seconds());
     let mut drafts = Vec::with_capacity(people.len());
     for (i, person) in people.iter().enumerate() {
+        if !wanted() {
+            return Err(i18n::tr("The account changed. Nothing was sent.").into());
+        }
         let address = person
             .address()
             .filter(|_| missing(person, &used).is_empty())
@@ -397,19 +411,25 @@ pub(crate) fn queue(
             protection::protect(&config, &draft, &ring.0)?;
         }
         draft["messageId"] = json!(format!("<{}@{domain}>", crate::store::uid()));
+        draft["mergeBatchId"] = json!(batch);
         draft["outbox"] = json!(true);
         draft["retryAt"] = json!(start + i as i64 * PACE_SECONDS);
+        bytes = bytes.saturating_add(json_size(&draft));
+        if bytes > MAX_BATCH_BYTES {
+            return Err(too_large().into());
+        }
         drafts.push(draft);
     }
-    store.queue_drafts(account, &drafts)?;
+    store.queue_drafts(account, &config, &batch, &drafts, wanted)?;
     tracing::info!(
         event = "merge.queued",
         messages = drafts.len(),
         fields = used.len(),
         files = files.len(),
+        bytes,
         "Queued a mail merge"
     );
-    Ok(drafts.len())
+    Ok(batch)
 }
 
 /// Mail merge in one message form.
@@ -425,9 +445,24 @@ pub(super) struct Merge {
     columns: Vec<String>,
     filter: String,
     shown: usize,
+    /// Stops the messages being made now from getting into the Outbox.
+    cancel: Cancellation,
+    /// The merge whose messages are followed, and where they stand.
+    batch: Option<(String, MergeBatch)>,
+    /// They are being counted; the next count waits for this one.
+    counting: bool,
 }
 
 impl Merge {
+    pub(super) fn busy(&self) -> bool {
+        self.busy
+    }
+
+    /// The message is another account's now, or gone.
+    pub(super) fn stop(&self) {
+        self.cancel.cancel();
+    }
+
     fn take(&mut self, people: Vec<Person>, columns: Vec<String>, chosen: bool) {
         self.people = people.into_iter().map(|p| (p, chosen)).collect();
         self.columns = columns;
@@ -500,6 +535,16 @@ impl Merge {
             skipped,
             ..Default::default()
         };
+        if let Some((_, state)) = &self.batch {
+            let waiting = state.waiting + state.sending;
+            view.progress = i18n::tr_fmt(
+                "Waiting: {} · Sent: {} · Failed: {} · Canceled: {}",
+                &[&waiting, &state.sent, &state.failed, &state.cancelled],
+            )
+            .into();
+            view.pending = waiting > 0;
+            view.stoppable = state.waiting > 0;
+        }
         if let Some((person, _)) = self.people.get(self.shown) {
             view.shown = self.shown as i32;
             view.preview_to = crate::bidi::safe_address(person.get("email")).into();
@@ -549,6 +594,8 @@ pub(super) fn action(id: u64, name: &str, arg: &str) {
         "merge-open" => return open(id, arg == "yes"),
         "merge-csv" => return pick_csv(id),
         "merge-send" => return send(id),
+        "merge-status" => return follow(id, false),
+        "merge-cancel" => return follow(id, true),
         _ => {}
     }
     with_session(id, |s| {
@@ -599,6 +646,72 @@ pub(super) fn action(id: u64, name: &str, arg: &str) {
     refresh_session(id);
 }
 
+/// Counts the messages of the merge again, after canceling the unsent ones if
+/// asked to.
+fn follow(id: u64, cancel: bool) {
+    let Some(db) = crate::DB.with(|c| c.borrow().clone()) else {
+        return;
+    };
+    let work = with_session(id, |s| {
+        if s.merge.counting && !cancel {
+            return None;
+        }
+        let batch = s.merge.batch.as_ref()?.0.clone();
+        s.merge.counting = true;
+        Some((s.account.clone(), s.account_gen, batch))
+    })
+    .flatten();
+    let Some((account, generation, batch)) = work else {
+        return;
+    };
+    std::thread::spawn(move || {
+        let _hold = db.holders.hold(crate::holders::Holder::BackgroundTask);
+        let cancelled = cancel.then(|| db.cancel_merge(&account, &batch).ok());
+        let state = db.merge_batch(&account, &batch).ok();
+        if let (Some(done), Some(state)) = (cancelled, state) {
+            tracing::info!(
+                event = "merge.cancelled",
+                success = done.is_some(),
+                messages = done.unwrap_or(0),
+                sent = state.sent,
+                failed = state.failed,
+                sending = state.sending,
+                "Canceled the unsent messages of a mail merge"
+            );
+        }
+        let _ = slint::invoke_from_event_loop(move || {
+            let changed = with_session(id, |s| {
+                s.merge.counting = false;
+                if s.account_gen != generation {
+                    return false;
+                }
+                match cancelled {
+                    Some(Some(count)) => {
+                        s.status = i18n::tr1("Messages canceled: {}", &count);
+                    }
+                    Some(None) => {
+                        s.status = i18n::tr("Could not cancel the messages. Try again.").into();
+                    }
+                    None => {}
+                }
+                let Some((shown, kept)) = &mut s.merge.batch else {
+                    return cancel;
+                };
+                match state {
+                    Some(state) if *shown == batch && *kept != state => {
+                        *kept = state;
+                        true
+                    }
+                    _ => cancel,
+                }
+            });
+            if changed == Some(true) {
+                refresh_session(id);
+            }
+        });
+    });
+}
+
 fn open(id: u64, wanted: bool) {
     let Some(db) = crate::DB.with(|c| c.borrow().clone()) else {
         return;
@@ -621,6 +734,7 @@ fn open(id: u64, wanted: bool) {
     };
     std::thread::spawn(move || {
         let found = sources(&db, &account).map_err(|e| e.to_string());
+        let batch = db.open_merge(&account).unwrap_or_default();
         if let Ok((everyone, lists)) = &found {
             tracing::info!(
                 contacts = everyone.len(),
@@ -634,6 +748,7 @@ fn open(id: u64, wanted: bool) {
                     return;
                 }
                 s.merge.busy = false;
+                s.merge.batch = batch;
                 match found {
                     Ok((everyone, lists)) => {
                         s.merge.everyone = everyone;
@@ -745,18 +860,30 @@ fn send(id: u64) {
             req["body"].clone(),
             people,
             s.held_files(),
+            s.merge.cancel.clone(),
         ))
     })
     .flatten();
     refresh_session(id);
-    let Some((account, generation, body, people, files)) = work else {
+    let Some((account, generation, body, people, files, cancel)) = work else {
         return;
     };
     std::thread::spawn(move || {
         let _hold = db.holders.hold(crate::holders::Holder::BackgroundTask);
         // The plan names these files; they have to stay until it is resolved.
         let _files = files;
-        let result = queue(&db, &account, &body, &people, Utc::now()).map_err(|e| e.to_string());
+        let wanted = || !cancel.is_cancelled();
+        let result = queue(&db, &account, &body, &people, Utc::now(), &wanted)
+            .map(|batch| {
+                // They are in the Outbox, whether they can be counted or not.
+                let all = MergeBatch {
+                    total: people.len(),
+                    waiting: people.len(),
+                    ..Default::default()
+                };
+                (db.merge_batch(&account, &batch).unwrap_or(all), batch)
+            })
+            .map_err(|e| e.to_string());
         if result.is_err() {
             tracing::warn!(
                 event = "merge.refused",
@@ -771,10 +898,11 @@ fn send(id: u64) {
                 }
                 s.merge.busy = false;
                 match result {
-                    Ok(count) => {
+                    Ok((state, batch)) => {
                         // The same people are not chosen for a second time.
                         s.merge.people.iter_mut().for_each(|p| p.1 = false);
-                        s.status = i18n::tr1("Messages waiting in the Outbox: {}", &count);
+                        s.status = i18n::tr1("Messages waiting in the Outbox: {}", &state.total);
+                        s.merge.batch = Some((batch, state));
                     }
                     Err(e) => s.status = e,
                 }

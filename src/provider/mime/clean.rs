@@ -390,7 +390,11 @@ fn clean_outgoing_style(style: &str) -> Option<String> {
                 .filter(|&n| n <= 320)
                 .map(|n| format!("{n}px")),
             // What tables written in Bareed need, and nothing that hides or moves text.
-            "border" => (lower == "1px solid #dddddd").then(|| lower.clone()),
+            "border" => match lower.as_str() {
+                "none" | "0" | "0px" => Some("none".to_owned()),
+                "1px solid #dddddd" => Some(lower.clone()),
+                _ => None,
+            },
             "border-collapse" => (lower == "collapse").then(|| lower.clone()),
             "padding" => lower
                 .strip_suffix("px")

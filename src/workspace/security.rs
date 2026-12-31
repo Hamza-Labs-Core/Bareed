@@ -17,15 +17,75 @@ const KEPT: usize = 64;
 /// The card names this many voters; the counts are of all.
 const VOTERS: usize = 8;
 
-type Key = (String, String);
+pub(super) type Key = (String, String);
+/// How much of a conversation this computer has: its messages, and the date
+/// of the newest. A vote that arrives changes it.
+pub(super) type Stamp = (usize, String);
+
+/// The answers about messages opened before, and what was asked about the one
+/// that is open now.
 #[derive(Default)]
-struct Shown {
-    now: Key,
-    trust: HashMap<Key, Value>,
-    votes: HashMap<Key, Value>,
+pub(super) struct Shown {
+    pub(super) now: Key,
+    /// With the keys (`trust::generation`) that each was checked with.
+    trust: HashMap<Key, (u64, Value)>,
+    votes: HashMap<Key, (Stamp, Value)>,
+    /// What the open message was asked with, so that a question that got no
+    /// answer isn't asked over and over, but is once more is known.
+    pub(super) trust_asked: Option<(u64, usize)>,
+    votes_asked: Option<Stamp>,
+}
+impl Shown {
+    /// Makes `key` the open message.
+    pub(super) fn open(&mut self, key: &Key) {
+        if self.now != *key {
+            self.now = key.clone();
+            self.trust_asked = None;
+            self.votes_asked = None;
+        }
+    }
+    /// What the saved keys of now say about a message.
+    pub(super) fn trusted(&self, key: &Key, keys: u64) -> Option<Value> {
+        let (then, value) = self.trust.get(key)?;
+        (*then == keys).then(|| value.clone())
+    }
+    /// Keeps an answer, unless the keys changed since it was asked for.
+    pub(super) fn keep_trust(&mut self, key: Key, asked: u64, keys: u64, value: &Value) -> bool {
+        if asked != keys {
+            return false;
+        }
+        // A message that couldn't be read says nothing about the next time.
+        if !value.is_null() {
+            if self.trust.len() >= KEPT {
+                self.trust.clear();
+            }
+            self.trust.insert(key, (asked, value.clone()));
+        }
+        true
+    }
 }
 thread_local! {
     static SHOWN: RefCell<Shown> = RefCell::default();
+}
+
+/// What is stored of the files of a message: more of them, or their bytes,
+/// may arrive while it is open.
+pub(super) fn evidence(v: &Value) -> usize {
+    let files = ["attachments", "attachmentList"]
+        .iter()
+        .map(|list| v[*list].as_array().map_or(0, Vec::len))
+        .sum::<usize>();
+    let readable = [&v["remote"], &v["importedSource"]]
+        .into_iter()
+        .filter(|s| s.as_str().is_some_and(|s| !s.is_empty()))
+        .count();
+    files * 4 + readable
+}
+
+pub(super) fn stamp(v: &Value) -> Stamp {
+    let messages: Vec<&Value> = v["thread"].as_array().into_iter().flatten().collect();
+    let latest = messages.iter().map(|m| val(m, "/date")).max();
+    (messages.len(), latest.unwrap_or_default())
 }
 
 /// What the rights of a message are asked for before a command runs.
@@ -176,13 +236,12 @@ pub(super) fn vote_card(tally: &Value) -> VoteTally {
     }
 }
 
-/// Runs `ask` off the UI thread and shows its answer if the same message is
-/// still open.
+/// Runs `ask` off the UI thread and gives its answer to `done`, back on it.
 fn ask(
     ui: &Desktop,
-    key: Key,
     votes: bool,
     ask: impl FnOnce(&std::sync::Arc<crate::store::Store>) -> Result<Value> + Send + 'static,
+    done: impl FnOnce(&Desktop, Option<Value>) + Send + 'static,
 ) {
     let Some(store) = crate::DB.with(|c| c.borrow().clone()) else {
         return;
@@ -199,34 +258,85 @@ fn ask(
             milliseconds = started.elapsed().as_millis() as u64,
             "Checked an open message"
         );
-        let _ = weak.upgrade_in_event_loop(move |ui| {
-            SHOWN.with(|s| {
-                let mut s = s.borrow_mut();
-                let open = s.now == key;
-                let kept = if votes { &mut s.votes } else { &mut s.trust };
-                if kept.len() >= KEPT {
-                    kept.clear();
-                }
-                // One that could not be asked is asked again next time.
-                let value = match answer {
-                    Some(value) => {
-                        kept.insert(key, value.clone());
-                        value
-                    }
-                    None => Value::Null,
-                };
-                if open && votes {
-                    ui.set_vote_tally(vote_card(&value));
-                } else if open {
-                    ui.set_message_trust(trust_card(&value));
-                }
-            });
-        });
+        let _ = weak.upgrade_in_event_loop(move |ui| done(&ui, answer));
     });
 }
 
+/// Checks the open message with the keys saved now. Keys that change while it
+/// is read make it be read again: the first answer is about the old ones.
+fn check_trust(ui: &Desktop, key: Key) {
+    let asked = trust::generation();
+    let (account, id) = key.clone();
+    ask(
+        ui,
+        false,
+        move |s| crate::jobs::message_trust(s, &account, &id),
+        move |ui, answer| {
+            let value = answer.unwrap_or_default();
+            let (open, current) = SHOWN.with(|s| {
+                let mut s = s.borrow_mut();
+                let current = s.keep_trust(key.clone(), asked, trust::generation(), &value);
+                (s.now == key, current)
+            });
+            if open && current {
+                ui.set_message_trust(trust_card(&value));
+            } else if open {
+                check_trust(ui, key);
+            }
+        },
+    );
+}
+
+/// Checks the open message again, if it was checked, with the keys saved now.
+fn recheck(ui: &Desktop) {
+    let asked = SHOWN.with(|s| {
+        let mut s = s.borrow_mut();
+        let now = trust::generation();
+        let (_, files) = s.trust_asked?;
+        s.trust_asked = Some((now, files));
+        Some(s.now.clone())
+    });
+    if let Some(key) = asked {
+        ui.set_message_trust(trust_card(&json!({"state":"checking"})));
+        check_trust(ui, key);
+    }
+}
+
+fn count_votes(ui: &Desktop, key: Key, stamp: Stamp) {
+    let (account, id) = key.clone();
+    ask(
+        ui,
+        true,
+        move |s| {
+            let request =
+                json!({"op":"exchange","body":{"action":"votes","account":account,"id":id}});
+            Ok(crate::jobs::execute(s, &account, request)?["tally"].clone())
+        },
+        move |ui, answer| {
+            let open = SHOWN.with(|s| {
+                let mut s = s.borrow_mut();
+                // More replies came meanwhile: their count is on its way.
+                let open = s.now == key && s.votes_asked.as_ref() == Some(&stamp);
+                if let Some(value) = &answer {
+                    if s.votes.len() >= KEPT {
+                        s.votes.clear();
+                    }
+                    if open || !s.votes.contains_key(&key) {
+                        s.votes.insert(key, (stamp, value.clone()));
+                    }
+                }
+                open
+            });
+            // The count shown before stays when a new one can't be had.
+            if let Some(value) = answer.filter(|_| open) {
+                ui.set_vote_tally(vote_card(&value));
+            }
+        },
+    );
+}
+
 pub(super) fn clear(ui: &Desktop) {
-    SHOWN.with(|s| s.borrow_mut().now = Default::default());
+    SHOWN.with(|s| s.borrow_mut().open(&Key::default()));
     ui.set_message_trust(Default::default());
     ui.set_message_rights(Default::default());
     ui.set_vote_tally(Default::default());
@@ -243,45 +353,39 @@ impl Workspace {
     /// The cards of the message that the reading pane now shows.
     pub(super) fn show_security(&mut self, v: &Value, ui: &Desktop) {
         let key: Key = (self.current().id.clone(), self.selected_id.clone());
-        let same = SHOWN.with(|s| std::mem::replace(&mut s.borrow_mut().now, key.clone()) == key);
+        SHOWN.with(|s| s.borrow_mut().open(&key));
         ui.set_message_rights(rights_card(rights::of(v)));
-        let kept = |votes: bool| {
-            SHOWN.with(|s| {
-                let s = s.borrow();
-                let kept = if votes { &s.votes } else { &s.trust };
-                kept.get(&key).cloned()
-            })
-        };
-        let (account, id) = key.clone();
+        // The files of a message can arrive after its text, while it is open:
+        // each is looked at anew, not only the message's first showing.
+        let asked = (trust::generation(), evidence(v));
+        let before = SHOWN.with(|s| s.borrow_mut().trust_asked.replace(asked));
         if !matches!(self.current().provider.as_str(), "imap" | "outlook") || !trust::hinted(v) {
             ui.set_message_trust(Default::default());
-        } else if let Some(found) = kept(false) {
+        } else if let Some(found) = SHOWN.with(|s| s.borrow().trusted(&key, asked.0)) {
             ui.set_message_trust(trust_card(&found));
-        } else if !same {
+        } else if before != Some(asked) {
             ui.set_message_trust(trust_card(&json!({"state":"checking"})));
-            let (account, id) = (account.clone(), id.clone());
-            ask(ui, key.clone(), false, move |s| {
-                crate::jobs::message_trust(s, &account, &id)
-            });
+            check_trust(ui, key.clone());
         }
         if !self.microsoft_work() || v["remote"].as_str().is_none_or(str::is_empty) {
             ui.set_vote_tally(Default::default());
-        } else if let Some(found) = kept(true) {
-            ui.set_vote_tally(vote_card(&found));
-        } else if !same {
-            ui.set_vote_tally(Default::default());
-            ask(ui, key, true, move |s| {
-                let request =
-                    json!({"op":"exchange","body":{"action":"votes","account":account,"id":id}});
-                Ok(crate::jobs::execute(s, &account, request)?["tally"].clone())
-            });
+            return;
+        }
+        let stamp = stamp(v);
+        let kept = SHOWN.with(|s| s.borrow().votes.get(&key).cloned());
+        let fresh = kept.as_ref().is_some_and(|(then, _)| *then == stamp);
+        // An earlier count stays in view while a new reply is counted.
+        ui.set_vote_tally(kept.map_or_else(Default::default, |(_, found)| vote_card(&found)));
+        let before = SHOWN.with(|s| s.borrow_mut().votes_asked.replace(stamp.clone()));
+        if !fresh && before.as_ref() != Some(&stamp) {
+            count_votes(ui, key, stamp);
         }
     }
 
     fn open_trust(&self) -> Value {
         SHOWN.with(|s| {
             let s = s.borrow();
-            s.trust.get(&s.now).cloned().unwrap_or_default()
+            s.trusted(&s.now, trust::generation()).unwrap_or_default()
         })
     }
 
@@ -519,11 +623,6 @@ impl Workspace {
 
     /// Messages checked with the old keys are checked again.
     fn keys_changed(&mut self, ui: &Desktop) {
-        SHOWN.with(|s| {
-            let mut s = s.borrow_mut();
-            s.trust.clear();
-            s.now = Default::default();
-        });
         let shown = self.selected.clone();
         if self.section == "Mail" && shown.is_object() {
             self.show_security(&shown, ui);
@@ -548,7 +647,9 @@ impl Workspace {
             let paths = files.iter().map(|f| f.path().to_owned()).collect();
             let saved = store.import_protection(&account, paths).is_ok();
             let _ = weak.upgrade_in_event_loop(move |ui| {
-                SHOWN.with(|s| s.borrow_mut().trust.clear());
+                if saved {
+                    recheck(&ui);
+                }
                 ui.set_status(
                     tr(if saved {
                         "Protection files saved for this account."

@@ -37,7 +37,7 @@ export struct ComposeRun {
 
 // kind: 0 ListMarker, 1 QuoteBar, 2 CodeBg, 3 HorizontalRule, 4 TextHighlight,
 //       5 Underline, 6 Strikethrough, 7 ImePreedit, 8 SpellWave,
-//       9 TableCell, 10 TableHeader, 11 TableFocus
+//       9 TableCell, 10 TableHeader, 11 TableFocus, 12 and 13 the first two without lines
 export struct ComposeDecor {
     kind: int,
     x: length,
@@ -1412,7 +1412,7 @@ export component ComposePane inherits Rectangle {
                     pick(id) => { root.field-edited("delegate", id); }
                     mode(way) => { root.field-edited("delegateMode", way); }
                 }
-                if !root.view.signature && (root.view.delivery-supported || root.view.sender-choice && (root.view.senders.length > 1 || root.view.sender-index < 0)): FlexboxLayout {
+                if !root.view.signature && (root.view.delivery-supported || (root.view.sender-choice && (root.view.senders.length > 1 || root.view.sender-index < 0))): FlexboxLayout {
                     flex-direction: Dir.row; spacing: 6px; height: 30px;
                     if (root.view.senders.length > 1 || root.view.sender-index < 0) && root.view.sender-preview == "": DropDown {
                         label: @tr("From"); model: root.view.senders; index: root.view.sender-index;
@@ -2233,7 +2233,7 @@ export component ComposePane inherits Rectangle {
                     for d in root.decor: TableCellFrame {
                         visible: d.kind >= 9;
                         x: d.x; y: d.y; width: d.w; height: d.h;
-                        header: d.kind == 10; current: d.kind == 11;
+                        header: d.kind == 10 || d.kind == 13; current: d.kind == 11; bare: d.kind >= 12;
                         filled: d.has-color; fill: d.color;
                     }
 

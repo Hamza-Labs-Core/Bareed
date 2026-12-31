@@ -607,6 +607,8 @@ pub struct DraftSession {
     merge: mail_merge::Merge,
     /// Whether the saved keys cover the recipients of a protected message.
     protection_note: String,
+    /// The recipients and the saved keys that the note is about.
+    protection_seen: Option<(u64, u64)>,
     file_link: Option<mail_tools::Review>,
     pub id: u64,
     pub account: String,
@@ -803,6 +805,7 @@ impl DraftSession {
             library: Default::default(),
             merge: Default::default(),
             protection_note: String::new(),
+            protection_seen: None,
             quote_summary: init.quote_summary,
             delivery_note: init.delivery_note,
             doc,
@@ -1496,6 +1499,17 @@ impl DraftSession {
             self.status = i18n::tr("Turn off message protection before switching to this account.").into();
             return false;
         }
+        // Neither goes with the message to another account, and it must not
+        // lose them without a word.
+        if crate::provider::rights::asks(&self.draft_base) {
+            self.status = i18n::tr("Remove the Microsoft protection and the sensitivity label before you change the account.").into();
+            return false;
+        }
+        if self.merge.busy() {
+            self.status =
+                i18n::tr("Wait until the mail merge is in the Outbox, then try again.").into();
+            return false;
+        }
         if is_account_removing(&next.id) {
             self.status = i18n::tr(
                 "This account is being removed, so the message stays with the one it had.",
@@ -1530,8 +1544,6 @@ impl DraftSession {
         self.drop_copies();
         if let Some(fields) = self.draft_base.as_object_mut() {
             fields.remove("deliveryFrom");
-            fields.remove("rightsPolicy");
-            fields.remove("sensitivityLabel");
             fields.remove("voting");
             fields.remove("voteResponse");
             fields.remove("mentionRecipients");
@@ -1548,6 +1560,7 @@ impl DraftSession {
         }
         self.account = next.id;
         self.library = Default::default();
+        self.merge.stop();
         self.merge = Default::default();
         self.account_gen = self.account_gen.wrapping_add(1);
         self.account_label = next.label;
@@ -3832,7 +3845,8 @@ fn handle_action(id: u64, name: &str, arg: &str) {
     }
     match name {
         "merge-open" | "merge-source" | "merge-csv" | "merge-filter" | "merge-all"
-        | "merge-toggle" | "merge-show" | "merge-field" | "merge-send" => {
+        | "merge-toggle" | "merge-show" | "merge-field" | "merge-send" | "merge-status"
+        | "merge-cancel" => {
             mail_merge::action(id, name, arg);
             return;
         }
@@ -4381,8 +4395,11 @@ fn handle_field_edited(id: u64, field: &str, value: &str) {
                 if let Some(fields) = s.draft_base.as_object_mut() {
                     fields.remove("doNotForward");
                     fields.remove("microsoftProtection");
+                    fields.remove("rightsPolicy");
                 }
-                s.draft_base["rightsPolicy"] = json!(policy);
+                if !policy.is_empty() {
+                    s.draft_base["rightsPolicy"] = json!(policy);
+                }
                 s.mark_dirty();
                 tracing::debug!("Message rights changed");
             }
@@ -4390,7 +4407,12 @@ fn handle_field_edited(id: u64, field: &str, value: &str) {
                 if !s.draft_base.is_object() {
                     s.draft_base = json!({});
                 }
-                s.draft_base["sensitivityLabel"] = json!(value.trim());
+                let label = value.trim();
+                if !label.is_empty() {
+                    s.draft_base["sensitivityLabel"] = json!(label);
+                } else if let Some(fields) = s.draft_base.as_object_mut() {
+                    fields.remove("sensitivityLabel");
+                }
                 s.mark_dirty();
             }
             "mailProtection" | "messageReplyTo" | "deliveryFrom" | "messageImportance" | "messageSensitivity" | "isReadReceiptRequested" | "isDeliveryReceiptRequested" => {
@@ -6346,6 +6368,7 @@ fn refresh_session_with(id: u64, workspace: Option<&crate::workspace::Workspace>
     let inline_visible = INLINE_VISIBLE.with(Cell::get);
 
     let built = with_session(id, |s| {
+        s.follow_protection();
         let w = s.layout.viewport_width();
         s.ensure_layout(w);
         // N14: paint only blocks intersecting the visible viewport (+400px overscan).
@@ -6686,6 +6709,8 @@ fn refresh_session_with(id: u64, workspace: Option<&crate::workspace::Workspace>
                     DecorKind::TableCell => 9,
                     DecorKind::TableHeader => 10,
                     DecorKind::TableFocus => 11,
+                    DecorKind::TableCellBare => 12,
+                    DecorKind::TableHeaderBare => 13,
                 },
                 x: d.x,
                 y: d.y,

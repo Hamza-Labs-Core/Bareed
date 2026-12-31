@@ -528,7 +528,12 @@ fn block_style_attr(block: &Block, in_list: bool) -> String {
 fn render_table(blocks: &[Block], range: std::ops::Range<usize>, out: &mut String) -> Result<()> {
     let rows = table::rows(blocks, range.clone());
     let widths = table::percents(blocks, &rows);
-    let dir = block_dir_attr(&blocks[range.start]);
+    let own = table::dir_at(blocks, range.start);
+    let dir = match own {
+        BlockDir::Ltr => " dir=\"ltr\"",
+        BlockDir::Rtl => " dir=\"rtl\"",
+        BlockDir::Auto => block_dir_attr(&blocks[range.start]),
+    };
     out.push_str(&format!(
         "<table{dir} style=\"border-collapse:collapse;width:100%\">"
     ));
@@ -536,7 +541,12 @@ fn render_table(blocks: &[Block], range: std::ops::Range<usize>, out: &mut Strin
         out.push_str("<tr>");
         for (column, block) in blocks[row.clone()].iter().enumerate() {
             let header = block.kind == BlockKind::TableHeader;
-            let mut css = String::from("border:1px solid #dddddd;padding:6px");
+            let border = if block.cell.is_some_and(|c| c.borderless) {
+                "none"
+            } else {
+                "1px solid #dddddd"
+            };
+            let mut css = format!("border:{border};padding:6px");
             match block.align {
                 TextAlign::Start if header => css.push_str(";text-align:start"),
                 TextAlign::Start => {}
@@ -553,7 +563,11 @@ fn render_table(blocks: &[Block], range: std::ops::Range<usize>, out: &mut Strin
                 css.push_str(&format!(";width:{width}%"));
             }
             let tag = if header { "th" } else { "td" };
-            let dir = block_dir_attr(block);
+            // Text without a direction of its own would take the table's.
+            let dir = match (own, block_dir_attr(block)) {
+                (BlockDir::Ltr | BlockDir::Rtl, "") => " dir=\"auto\"",
+                (_, dir) => dir,
+            };
             out.push_str(&format!("<{tag}{dir} style=\"{css}\">"));
             let mut start = 0;
             for (i, line) in block.text.split('\n').enumerate() {
@@ -877,7 +891,8 @@ pub fn try_parse_sanitized_external_html(
     raw_html: &str,
 ) -> std::result::Result<Vec<Block>, &'static str> {
     let sheet = office::styles(raw_html);
-    let fragment = office::inline(extract_clipboard_html_fragment(raw_html), &sheet);
+    let copied = office::with_table(raw_html, extract_clipboard_html_fragment(raw_html));
+    let fragment = office::inline(&copied, &sheet);
     parse_sanitized_html_inner(&fragment, false)
 }
 
@@ -937,6 +952,9 @@ fn parse_sanitized_html_inner(
         pending_kind: BlockKind,
         /// The length of the style stack outside the cell.
         styles: usize,
+        dir: BlockDir,
+        /// What the table says about the lines of its cells.
+        borderless: bool,
     }
 
     impl Sink {
@@ -993,6 +1011,8 @@ fn parse_sanitized_html_inner(
             let flags = |table: &mut OpenTable| table::TableCell {
                 table_start: std::mem::take(&mut table.first),
                 row_start: std::mem::take(&mut table.row_first),
+                dir: table.dir,
+                borderless: table.borderless,
                 ..Default::default()
             };
             while table.covered.get(table.column).is_some_and(|n| *n > 0) {
@@ -1009,6 +1029,7 @@ fn parse_sanitized_html_inner(
             block.cell = Some(table::TableCell {
                 width: style.width.map(|w| w / across as u16),
                 fill: style.fill,
+                borderless: style.borderless,
                 ..flags(table)
             });
             let kind = block.kind;
@@ -1038,7 +1059,12 @@ fn parse_sanitized_html_inner(
                 return;
             }
             for _ in 0..std::mem::take(&mut table.pending) {
-                self.push_cell(table::empty_cell(table.pending_kind));
+                let mut empty = table::empty_cell(table.pending_kind);
+                if let Some(cell) = &mut empty.cell {
+                    cell.dir = table.dir;
+                    cell.borderless = table.borderless;
+                }
+                self.push_cell(empty);
             }
             let mut stack = self.style_stack.borrow_mut();
             stack.truncate(table.styles);
@@ -1089,9 +1115,12 @@ fn parse_sanitized_html_inner(
             }
             match (name, start) {
                 ("table", true) => {
+                    let css = attr("style");
                     self.tables.borrow_mut().push(OpenTable {
                         first: true,
                         row_first: true,
+                        dir: parse_dir(attr("dir").as_deref()),
+                        borderless: css.as_deref().and_then(css_borderless) == Some(true),
                         ..Default::default()
                     });
                 }
@@ -1120,6 +1149,11 @@ fn parse_sanitized_html_inner(
                         table.styles = self.style_stack.borrow().len();
                     }
                     apply_inline_css(&mut style, css.as_deref());
+                    let (table_dir, table_bare) = self
+                        .tables
+                        .borrow()
+                        .last()
+                        .map_or((BlockDir::Auto, false), |t| (t.dir, t.borderless));
                     // The fill of a cell is not a highlight behind its text.
                     let fill = style.highlight.take();
                     let head = name == "th" || self.tables.borrow().last().is_some_and(|t| t.head);
@@ -1135,9 +1169,17 @@ fn parse_sanitized_html_inner(
                             BlockKind::TableRow
                         },
                         align: parse_block_css(css.as_deref()).0,
-                        dir: parse_dir(attr("dir").as_deref()),
+                        // A cell that says nothing reads as its table does.
+                        dir: match attr("dir") {
+                            Some(dir) => parse_dir(Some(&dir)),
+                            None => table_dir,
+                        },
                         cell: Some(table::TableCell {
                             width: css.as_deref().and_then(css_width),
+                            borderless: css
+                                .as_deref()
+                                .and_then(css_borderless)
+                                .unwrap_or(table_bare),
                             fill: fill.filter(|c| *c != 0x00FF_FFFF),
                             ..Default::default()
                         }),
@@ -1534,6 +1576,16 @@ fn css_width(style: &str) -> Option<u16> {
         };
         let weight = number.trim().parse::<f32>().ok()? * scale;
         (weight >= 1.0).then(|| weight.min(10_000.0) as u16)
+    })
+}
+
+/// Whether a style says that there are no lines, or that there are.
+fn css_borderless(style: &str) -> Option<bool> {
+    style.split(';').find_map(|decl| {
+        let (key, value) = decl.split_once(':')?;
+        key.trim()
+            .eq_ignore_ascii_case("border")
+            .then(|| value.trim().eq_ignore_ascii_case("none"))
     })
 }
 

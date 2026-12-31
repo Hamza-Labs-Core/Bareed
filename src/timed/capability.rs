@@ -49,7 +49,7 @@ pub fn due(
     folder: &str,
     action: &str,
 ) -> Option<(&'static str, &'static str)> {
-    let marks = store.is_none_or(|s| s.keeps_marks(account, folder));
+    let marks = store.is_some_and(|s| s.keeps_marks(account, folder));
     notice(action, provider, marks)
         .filter(|(name, _)| !store.is_some_and(|s| s.notice_closed(name)))
 }

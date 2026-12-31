@@ -6,25 +6,28 @@ use crate::{
 };
 use serde_json::{json, Value};
 
-/// Looks for the newest hits: each one's ID and folder. Microsoft sorts them
-/// by date itself; `$search` allows no order of its own.
+/// Looks for the newest hits in the folders of `only`, or in the whole
+/// mailbox: each one's ID and folder. Microsoft sorts them by date itself;
+/// `$search` allows no order of its own.
 pub(in crate::provider) fn find(
     g: &Graph,
     ask: &Value,
     folders: &Value,
+    only: Option<&[String]>,
 ) -> Result<(Vec<(String, String)>, bool)> {
     let query = format!("\"{}\"", online::keywords(ask).replace('"', "\\\""));
-    let top = online::HITS.to_string();
-    let page = g.req(
-        "GET",
-        "/me/messages",
-        &[
-            ("$search", query.as_str()),
-            ("$select", "id,parentFolderId"),
-            ("$top", top.as_str()),
-        ],
-        None,
-    )?;
+    let places: Vec<String> = match only {
+        None => vec!["/me/messages".into()],
+        Some(ids) => ids
+            .iter()
+            .take(online::FOLDERS)
+            .map(|id| format!("/me/mailFolders/{}/messages", quote(id)))
+            .collect(),
+    };
+    let mut more = only.is_some_and(|ids| ids.len() > online::FOLDERS);
+    // Every folder gets its share, so a full one does not hide the others.
+    let share = (online::HITS / places.len().max(1)).max(5);
+    let top = share.to_string();
     let known: Vec<&str> = folders
         .as_array()
         .into_iter()
@@ -32,14 +35,29 @@ pub(in crate::provider) fn find(
         .filter(|f| online::searched(f))
         .filter_map(|f| f["id"].as_str())
         .collect();
-    let hits = Graph::items(&page)?
-        .iter()
-        .map(|m| (val(m, "/id"), val(m, "/parentFolderId")))
-        // Mail in folders that are not listed here has no place to be shown.
-        .filter(|(id, folder)| !id.is_empty() && known.contains(&folder.as_str()))
-        .take(online::HITS)
-        .collect();
-    Ok((hits, page["@odata.nextLink"].is_string()))
+    let mut hits = vec![];
+    for place in &places {
+        let page = g.req(
+            "GET",
+            place,
+            &[
+                ("$search", query.as_str()),
+                ("$select", "id,parentFolderId"),
+                ("$top", top.as_str()),
+            ],
+            None,
+        )?;
+        more |= page["@odata.nextLink"].is_string();
+        hits.extend(
+            Graph::items(&page)?
+                .iter()
+                .map(|m| (val(m, "/id"), val(m, "/parentFolderId")))
+                // Mail in folders that are not listed here has no place to be shown.
+                .filter(|(id, folder)| !id.is_empty() && known.contains(&folder.as_str()))
+                .take(share),
+        );
+    }
+    Ok((hits, more))
 }
 
 /// Reads the messages the desktop asked for, like synced mail.

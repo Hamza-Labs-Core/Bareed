@@ -23,6 +23,75 @@ static ATTR: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?is)([a-z][\w:-]*)\s*=\s*("[^"]*"|'[^']*'|[^\s"'>]+)"#).unwrap()
 });
 
+static TABLE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?is)<table\b((?:[^>"']|"[^"]*"|'[^']*')*)>"#).unwrap());
+
+/// How cells with lines are written; every other look of a line becomes this.
+const LINES: &str = "1px solid #dddddd";
+
+/// The direction and the lines a table gives its cells, in the one form the
+/// editor reads. The rest of what is on the tag says nothing about them.
+fn table_tag(attributes: &str) -> String {
+    let (mut dir, mut attribute, mut style) = (None, None, None);
+    for attr in ATTR.captures_iter(attributes) {
+        let value = attr[2]
+            .trim_matches(['"', '\''])
+            .trim()
+            .to_ascii_lowercase();
+        match attr[1].to_ascii_lowercase().as_str() {
+            "dir" => dir = crate::bidi::parse_html_dir(&value).or(dir),
+            "border" => attribute = Some(value != "0" && value != "0px"),
+            "style" => {
+                for (key, value) in value.split(';').filter_map(|d| d.split_once(':')) {
+                    match (key.trim(), value.trim()) {
+                        // The attribute is what tells a table's own direction.
+                        ("direction", side @ ("ltr" | "rtl")) if dir.is_none() => {
+                            dir = crate::bidi::parse_html_dir(side);
+                        }
+                        ("border", value) => style = lines(value),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut tag = String::from("<table");
+    if let Some(dir) = dir {
+        tag.push_str(&format!(" dir=\"{dir}\""));
+    }
+    // Word writes `border:none` on tables whose cells have lines, and says so
+    // in the attribute.
+    match attribute.or(style) {
+        Some(true) => tag.push_str(&format!(" style=\"border:{LINES}\"")),
+        Some(false) => tag.push_str(" style=\"border:none\""),
+        None => {}
+    }
+    tag.push('>');
+    tag
+}
+
+/// Whether a border has lines; `None` when it doesn't say.
+fn lines(value: &str) -> Option<bool> {
+    let words = || value.split_whitespace();
+    let zero = |w: &str| {
+        w.trim_end_matches(|c: char| c.is_ascii_alphabetic())
+            .parse::<f32>()
+            .is_ok_and(|n| n == 0.0)
+    };
+    if words().any(|w| matches!(w, "none" | "hidden") || zero(w)) {
+        return Some(false);
+    }
+    words()
+        .any(|w| {
+            matches!(
+                w,
+                "solid" | "double" | "dashed" | "dotted" | "groove" | "ridge" | "inset" | "outset"
+            )
+        })
+        .then_some(true)
+}
+
 fn is_table(html: &str) -> bool {
     let lower = html.to_ascii_lowercase();
     lower.contains("<td") || lower.contains("<th")
@@ -103,9 +172,32 @@ pub(super) fn inline(fragment: &str, sheet: &Sheet) -> String {
     .into_owned()
 }
 
+/// Rows copied from Excel with the tag of the table they are from: it stands
+/// before the copied part and holds the table's direction and its lines.
+pub(super) fn with_table<'a>(raw: &str, fragment: &'a str) -> Cow<'a, str> {
+    let start = fragment.trim_start().to_ascii_lowercase();
+    // The columns can come before the rows.
+    if !["<tr", "<td", "<col"].iter().any(|t| start.starts_with(t)) {
+        return Cow::Borrowed(fragment);
+    }
+    let before = raw.find("<!--StartFragment-->").unwrap_or(0);
+    match TABLE.find_iter(&raw[..before]).last() {
+        Some(tag) => Cow::Owned(format!("{}{fragment}</table>", tag.as_str())),
+        None => Cow::Borrowed(fragment),
+    }
+}
+
 /// Excel marks the rows as the copied part and leaves the `<table>` around them
 /// out. Rows without a table are no HTML, so they get one.
 pub(super) fn prepare(html: &str) -> Cow<'_, str> {
+    if TABLE.is_match(html) {
+        let tags = TABLE.replace_all(html, |tag: &Captures<'_>| table_tag(&tag[1]));
+        return Cow::Owned(rows_in_table(&tags).into_owned());
+    }
+    rows_in_table(html)
+}
+
+fn rows_in_table(html: &str) -> Cow<'_, str> {
     let lower = html.to_ascii_lowercase();
     let row = [lower.find("<tr"), lower.find("<td")]
         .into_iter()
@@ -142,6 +234,11 @@ fn declarations(css: &str) -> Option<String> {
             "font-size" => length(&value).map(|px| ("font-size", format!("{px}px"))),
             "width" if value.ends_with('%') => Some(("width", value)),
             "width" => length(&value).map(|px| ("width", format!("{px}px"))),
+            "border" => lines(&value).map(|on| ("border", drawn(on))),
+            // Excel writes each side by itself: a cell with one line has lines.
+            "border-top" | "border-right" | "border-bottom" | "border-left" => lines(&value)
+                .filter(|on| *on)
+                .map(|on| ("border", drawn(on))),
             "text-align" => matches!(value.as_str(), "left" | "right" | "center" | "justify")
                 .then_some(("text-align", value)),
             "text-decoration" => {
@@ -156,6 +253,10 @@ fn declarations(css: &str) -> Option<String> {
         out.extend(kept.map(|(key, value)| format!("{key}:{value}")));
     }
     (!out.is_empty()).then(|| out.join(";"))
+}
+
+fn drawn(on: bool) -> String {
+    if on { LINES } else { "none" }.to_owned()
 }
 
 /// A property written twice counts as it was written last.

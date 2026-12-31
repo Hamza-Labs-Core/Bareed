@@ -2,27 +2,37 @@
 use super::*;
 use crate::provider::{online, Io};
 
-/// The newest matching messages of the folders asked for.
+/// The newest matching messages of the folders asked for, all of them without
+/// `only`. Answers whether there may be more.
 pub(in crate::provider) fn run(
     io: &mut Io,
     config: &Value,
     c: &mut Imap,
     ask: &Value,
-    only: &[String],
-) -> Result<bool> {
+    only: Option<&[String]>,
+) -> Result<std::result::Result<bool, online::Unable>> {
     let gmail = c.has("X-GM-EXT-1");
+    let keys = online::criteria(ask);
+    let raw = online::gmail(ask);
+    // `UID SEARCH` without a key is no command.
+    let nothing = if gmail {
+        raw.is_empty()
+    } else {
+        keys.is_empty()
+    };
+    if nothing {
+        return Ok(Err(online::Unable::Attachment));
+    }
     let mut folders: Vec<&Value> = config["folders"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|f| online::searched(f))
-        .filter(|f| only.is_empty() || only.iter().any(|id| f["id"] == id.as_str()))
+        .filter(|f| only.is_none_or(|ids| ids.iter().any(|id| f["id"] == id.as_str())))
         .collect();
     folders.sort_by_key(|f| f["role"] != "inbox");
     let mut more = folders.len() > online::FOLDERS;
     folders.truncate(online::FOLDERS);
-    let keys = online::criteria(ask);
-    let raw = online::gmail(ask);
     let ascii = if gmail {
         raw.is_ascii()
     } else {
@@ -122,5 +132,5 @@ pub(in crate::provider) fn run(
             }
         }
     }
-    Ok(more)
+    Ok(Ok(more))
 }

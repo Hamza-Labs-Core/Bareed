@@ -72,16 +72,32 @@ impl Client {
     }
     /// The newest messages the server finds. It has bodies only encrypted, so
     /// it looks at senders, recipients and subjects.
-    pub(super) fn search_online(&self, io: &mut Io, ask: &Value) -> Result<()> {
+    pub(super) fn search_online(&self, io: &mut Io, data: &Value) -> Result<()> {
         use crate::provider::online;
-        let mut query = online::proton(ask);
-        query["LabelID"] = json!("5");
+        let only = match online::scope(&data["config"]["folders"], &data["folders"]) {
+            Ok(only) => only,
+            Err(why) => return io.emit(&why.answer()),
+        };
+        let Some(mut query) = online::proton(&data["ask"]) else {
+            return io.emit(&online::Unable::Body.answer());
+        };
+        // All Mail, when every folder was asked for.
+        let mut places = only.unwrap_or_else(|| vec!["5".into()]);
+        let mut more = places.len() > online::FOLDERS;
+        places.truncate(online::FOLDERS);
+        let share = (online::HITS / places.len().max(1)).max(5);
         query["Sort"] = json!("Time");
         query["Desc"] = json!(1);
         query["Page"] = json!(0);
-        query["PageSize"] = json!(online::HITS);
-        let page = self.request("LIST", "/mail/v4/messages", query)?;
-        let items = list(&page, "Messages")?;
+        query["PageSize"] = json!(share);
+        let mut items: Vec<Value> = vec![];
+        for place in places {
+            query["LabelID"] = json!(place);
+            let page = self.request("LIST", "/mail/v4/messages", query.clone())?;
+            let found = list(&page, "Messages")?;
+            more |= page["Total"].as_u64().unwrap_or(0) > found.len() as u64;
+            items.extend(found.iter().cloned());
+        }
         let ids: Vec<String> = items.iter().map(|m| val(m, "/ID")).collect();
         let wanted = online::missing(io, &ids)?;
         let mut catalogue = self.labels()?;
@@ -89,7 +105,6 @@ impl Client {
             let msg = self.describe(io, item, &mut catalogue)?;
             io.emit(&json!({"message": msg}))?;
         }
-        let more = page["Total"].as_u64().unwrap_or(0) > items.len() as u64;
         io.emit(&json!({"ok":true,"more":more}))
     }
     // Restrict permanent deletion to messages still in Spam or Trash on the

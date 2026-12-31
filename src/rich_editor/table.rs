@@ -28,6 +28,44 @@ pub struct TableCell {
     pub width: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fill: Option<u32>,
+    /// The side the columns of the whole table start on, the same in each of
+    /// its cells. `Auto` leaves it to the text.
+    #[serde(default, skip_serializing_if = "is_auto")]
+    pub dir: BlockDir,
+    /// The cell has no lines around it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub borderless: bool,
+}
+
+fn is_auto(dir: &BlockDir) -> bool {
+    *dir == BlockDir::Auto
+}
+
+impl TableCell {
+    /// A cell in the same table and column as this one.
+    fn like(&self) -> Self {
+        Self {
+            width: self.width,
+            dir: self.dir,
+            borderless: self.borderless,
+            ..Default::default()
+        }
+    }
+}
+
+/// The direction chosen for the table that starts at `start`.
+pub fn dir_at(blocks: &[Block], start: usize) -> BlockDir {
+    blocks[start].cell.map_or(BlockDir::Auto, |c| c.dir)
+}
+
+/// Whether neutral text of a block starts on the right: in a table with a
+/// direction of its own, that decides.
+pub fn fallback_rtl(block: &Block, default_rtl: bool) -> bool {
+    match block.cell.map(|c| c.dir) {
+        Some(BlockDir::Rtl) => true,
+        Some(BlockDir::Ltr) => false,
+        _ => default_rtl,
+    }
 }
 
 pub fn is_table_kind(kind: BlockKind) -> bool {
@@ -90,11 +128,19 @@ pub fn position(blocks: &[Block], at: usize) -> Option<(Range<usize>, usize, usi
 /// The cells of `rows` in order, each marked with where it stands.
 fn flatten(rows: Vec<Vec<Block>>) -> Vec<Block> {
     let mut out = Vec::new();
+    // Added cells take the direction of the others.
+    let dir = rows
+        .iter()
+        .flatten()
+        .filter_map(|b| b.cell.map(|c| c.dir))
+        .find(|dir| *dir != BlockDir::Auto)
+        .unwrap_or_default();
     for (r, row) in rows.into_iter().enumerate() {
         for (c, mut block) in row.into_iter().enumerate() {
             let cell = block.cell.get_or_insert_with(TableCell::default);
             cell.row_start = c == 0;
             cell.table_start = r == 0 && c == 0;
+            cell.dir = dir;
             if !is_table_kind(block.kind) {
                 block.kind = BlockKind::TableRow;
             }
@@ -148,7 +194,16 @@ pub fn normalize(blocks: Vec<Block>) -> Vec<Block> {
             *room -= missing;
             for row in &mut rows {
                 let kind = row.first().map_or(BlockKind::TableRow, |b| b.kind);
-                row.resize_with(columns, || empty_cell(kind));
+                let borderless = row
+                    .last()
+                    .is_some_and(|b| b.cell.is_some_and(|c| c.borderless));
+                row.resize_with(columns, || {
+                    let mut empty = empty_cell(kind);
+                    if let Some(cell) = &mut empty.cell {
+                        cell.borderless = borderless;
+                    }
+                    empty
+                });
             }
         }
         out.extend(flatten(rows));
@@ -227,7 +282,11 @@ pub fn frames(blocks: &[Block], width: f32, default_rtl: bool) -> Vec<Option<Fra
             continue;
         };
         at = table.end;
-        let rtl = blocks[table.start].resolved_rtl(default_rtl);
+        let rtl = match dir_at(blocks, table.start) {
+            BlockDir::Rtl => true,
+            BlockDir::Ltr => false,
+            BlockDir::Auto => blocks[table.start].resolved_rtl(default_rtl),
+        };
         let rows = rows(blocks, table);
         let widths = column_widths(blocks, &rows, width);
         for (r, row) in rows.iter().enumerate() {
@@ -560,8 +619,8 @@ impl RichDocument {
                     let mut cell = empty_cell(BlockKind::TableRow);
                     cell.align = model.align;
                     cell.dir = model.dir;
-                    if let (Some(new), Some(old)) = (&mut cell.cell, model.cell) {
-                        new.width = old.width;
+                    if let Some(old) = model.cell {
+                        cell.cell = Some(old.like());
                     }
                     cell
                 })
@@ -583,11 +642,8 @@ impl RichDocument {
             let at = column + usize::from(after);
             for cells in rows.iter_mut() {
                 let mut cell = empty_cell(cells.first().map_or(BlockKind::TableRow, |b| b.kind));
-                if let (Some(new), Some(old)) = (
-                    &mut cell.cell,
-                    cells.get(column).and_then(|model| model.cell),
-                ) {
-                    new.width = old.width;
+                if let Some(old) = cells.get(column).and_then(|model| model.cell) {
+                    cell.cell = Some(old.like());
                 }
                 cell.dir = cells.first().map_or(BlockDir::Auto, |b| b.dir);
                 cells.insert(at.min(cells.len()), cell);

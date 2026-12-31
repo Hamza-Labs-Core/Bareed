@@ -232,6 +232,7 @@ pub fn gap_template(kind: &str, named: bool) -> &'static str {
         ("always", _) => "It runs on every message, and Bareed rules need a condition",
         ("nothing", _) => "Nothing it does is available in Bareed rules",
         ("unread", _) => "Bareed couldn't read this script",
+        ("damaged", _) => "Bareed couldn't read its conditions or exceptions",
         ("file", _) => "Bareed couldn't read the rest of this file",
         ("off", _) => "It is turned off, and a Sieve script has no rules that are off",
         ("sieve", _) => "{} isn't available in a Sieve script",

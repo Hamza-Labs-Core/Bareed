@@ -257,7 +257,7 @@ impl Workspace {
             .entries
             .get(i)
             .filter(|e| !e.child && e.count > 1)
-            .map(|e| e.conversation.clone())
+            .map(|e| e.group_key().to_owned())
         else {
             return Ok(false);
         };
@@ -287,10 +287,14 @@ impl Workspace {
         self.focus_open = true;
         self.thread_open.clear();
         // Its conversation stays open, so that the row is there to be picked.
-        self.expanded = if row.child {
+        // The results of a search stay grouped by mailbox and folder, and the
+        // list of one inbox by conversation alone.
+        self.expanded = if !row.child {
+            String::new()
+        } else if ui.get_search().trim().is_empty() {
             row.conversation.clone()
         } else {
-            String::new()
+            row.group_key().to_owned()
         };
         self.row_id = id.clone();
         self.row_child = row.child;

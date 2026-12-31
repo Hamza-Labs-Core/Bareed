@@ -927,6 +927,9 @@ pub struct Entry {
     pub preview: String,
     /// The conversation's tag in a grouped mail list; empty otherwise.
     pub conversation: String,
+    /// Which mailbox and folder this conversation's row stands for, where one
+    /// list shows several (see `reader::grouped`); empty in a folder's list.
+    pub group: String,
     /// Messages of the conversation in this folder (0 in an ungrouped list).
     pub count: usize,
     /// One message listed under its expanded conversation.
@@ -3844,7 +3847,9 @@ impl Store {
         }
         let plain = Zeroizing::new(serde_json::to_vec(&ring.0)?);
         tx.put(k, self.cipher.encrypt(&plain).into_bytes())?;
-        self.commit(tx)
+        self.commit(tx)?;
+        crate::provider::protection::trust::keys_changed();
+        Ok(())
     }
 
     pub(crate) fn change_mailbox(&self, account: &str, body: &Value) -> Result<Mailboxes> {
@@ -5301,12 +5306,13 @@ impl Store {
         self.rows(key(&["record", account, kind]))
             .map(move |hit| -> Result<Option<Value>> { Ok(self.unpack(&hit?.1).ok()) })
     }
-    /// The conversation a stored message is in, as its folder's list groups it.
-    pub fn conversation_tag(&self, account: &str, id: &str) -> Result<String> {
-        Ok(self
-            .record_if_present(account, "Mail", id)?
-            .map(|m| conversation_of(&m, id))
-            .unwrap_or_else(|| format!("m:{id}")))
+    /// The conversation a stored message is in, as its folder's list groups
+    /// it, and that folder.
+    pub fn conversation_place(&self, account: &str, id: &str) -> Result<(String, String)> {
+        Ok(match self.record_if_present(account, "Mail", id)? {
+            Some(m) => (conversation_of(&m, id), val(&m, "/folder")),
+            None => (format!("m:{id}"), String::new()),
+        })
     }
     pub fn record_if_present(&self, account: &str, kind: &str, id: &str) -> Result<Option<Value>> {
         self.db
@@ -21105,6 +21111,7 @@ impl Store {
             tx.put(&settled_key, b"1")?;
             tx.delete(Self::record_key(account, "uncertain", id))?;
             tx.delete(k)?;
+            self.count_merged(&tx, account, &d, "sent", 1)?;
             self.drop_copies(&tx, account, id)?;
             tx.delete(Self::record_key(account, "outbox", id))?;
             Self::mark_outbox(&tx, account, id, None)?;
@@ -21331,6 +21338,7 @@ impl Store {
         match result {
             "ok" => {
                 tx.delete(k)?;
+                self.count_merged(&tx, account, &draft, "sent", 1)?;
                 self.drop_copies(&tx, account, id)?;
                 if account == "sample" || sent["folder"] == "Sent" {
                     sent["id"] = json!(id);
