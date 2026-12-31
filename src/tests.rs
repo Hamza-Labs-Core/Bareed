@@ -23078,8 +23078,8 @@ fn slow_changes(hangs: Arc<std::sync::atomic::AtomicBool>) -> (String, mpsc::Rec
     });
     (url, asked)
 }
-/// Its messages are `a` and `b`, and `effect` waits for each of them.
-fn mailbox_with_effects(s: &Store, url: &str, effect: Value) -> String {
+/// Its messages are the bills `a` and `b`.
+fn mailbox_with_bills(s: &Store, url: &str) -> String {
     let account = s
         .connect_account(json!({
             "provider":"outlook","email":"me@example.test","homeId":"u.t",
@@ -23096,6 +23096,13 @@ fn mailbox_with_effects(s: &Store, url: &str, effect: Value) -> String {
             "hasAttachments":false,"loopHeaders":rules::LOOP_HEADERS_VERSION,
             "policyEvidenceVersion":pictures::POLICY_EVIDENCE_VERSION});
         s.ingest(&account, id, mail, &[]).unwrap();
+    }
+    account
+}
+/// That mailbox, where `effect` waits for each message.
+fn mailbox_with_effects(s: &Store, url: &str, effect: Value) -> String {
+    let account = mailbox_with_bills(s, url);
+    for id in ["a", "b"] {
         let request = json!({"op":"rule-effect","id":id,"body":effect});
         s.enqueue_pending_action(&account, &request).unwrap();
     }
@@ -23189,7 +23196,7 @@ fn rule_effects_wait_for_the_connection() {
         forwards_bills(&s, &account, &["one@work.test"]);
         let alert = json!({"op":"rule-effect","id":"local","body":{"type":"show alert"}});
         s.enqueue_pending_action(&account, &alert).unwrap();
-        let folder = json!({"op":"mark-folder-read","body":{"folder":"in"}});
+        let folder = json!({"op":"folder","body":{"name":"Later"}});
         s.enqueue_pending_action(&account, &folder).unwrap();
 
         let offline = Arc::new(AtomicBool::new(true));
@@ -23208,6 +23215,119 @@ fn rule_effects_wait_for_the_connection() {
         let _ = jobs::execute(&s, &account, json!({"op":"due"}));
         assert!(waiting_for(&s, &account).is_empty(), "{effect}");
     }
+}
+
+/// Only what the server alone can do waits for a connection. The rest is kept on this
+/// computer, and sent later.
+#[test]
+fn what_can_be_done_offline_does_not_wait_for_a_connection() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    for provider in ["outlook", "imap", "sample"] {
+        let config =
+            json!({"id":provider,"provider":provider,"email":"me@example.test","folders":[]});
+        s.save_config(provider, &config).unwrap();
+    }
+    let draft = |fields: Value| {
+        let stored = s.store_item("outlook", "drafts", fields, false).unwrap();
+        json!({"op":"schedule-change","id":stored["id"]})
+    };
+    let on_server = draft(json!({"subject":"One","sendAt":4_000_000_000_i64,"serverSchedule":"r"}));
+    let kept_here = draft(json!({"subject":"Two","sendAt":4_000_000_000_i64}));
+    let waits =
+        |account: &str, request: &Value| jobs::needs_connection(&s, account, request).unwrap();
+    assert!(waits("outlook", &on_server) && !waits("outlook", &kept_here));
+
+    let rsvp = json!({"op":"rsvp","body":{"response":"accept"}});
+    assert!(waits("outlook", &rsvp) && !waits("imap", &rsvp));
+    let effect = |kind: &str| json!({"op":"rule-effect","id":"m","body":{"type":kind}});
+    let op = |op: &str| json!({"op":op,"id":"m","kind":"calendar","body":{}});
+    let server = [
+        "folder",
+        "folder-rename",
+        "folder-move",
+        "folder-delete",
+        "copy-message",
+    ]
+    .map(op);
+    for request in server.iter().chain(&["copy", "purge", "send"].map(effect)) {
+        assert!(
+            waits("outlook", request) && waits("imap", request),
+            "{request}"
+        );
+        assert!(!waits("sample", request), "{request}");
+        assert!(!waits(crate::calendar::LOCAL, request), "{request}");
+    }
+    let here = ["item", "remove-item", "mark-folder-read", "outbox-retry"].map(op);
+    for request in here.iter().chain(&["show alert", "play sound"].map(effect)) {
+        assert!(
+            !waits("outlook", request) && !waits("imap", request),
+            "{request}"
+        );
+    }
+}
+
+/// The user works offline before a worker gets to a change that only the server can make. It
+/// keeps its place on the list, and is made once the connection is back.
+#[test]
+fn a_change_overtaken_by_work_offline_waits_for_the_connection() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let folder = json!({"op":"folder","body":{"name":"Later"}});
+    let copy = json!({"op":"copy-message","id":"a","body":{"value":"p"}});
+    for (request, copies) in [(folder, 0), (copy, 1)] {
+        let (url, asked) = slow_changes(Arc::default());
+        let tmp = tempfile::tempdir().unwrap();
+        let s = Store::open(tmp.path()).unwrap();
+        let account = mailbox_with_bills(&s, &url);
+        let offline = Arc::new(AtomicBool::new(false));
+        connectivity::offline_on_this_thread(offline.clone());
+        let id = list_durable(&s, &account, &request).unwrap();
+        let mut work = request.clone();
+        work["_durableId"] = json!(id.expect("it is listed while online"));
+
+        offline.store(true, SeqCst);
+        let end = jobs::execute(&s, &account, work.clone()).unwrap_err();
+        assert!(end.is::<jobs::Offline>(), "{request}: {end}");
+        let _ = jobs::execute(&s, &account, json!({"op":"due"}));
+        assert_eq!(waiting_for(&s, &account).len(), 1, "{request}");
+        assert!(asked.try_recv().is_err(), "{request}");
+
+        offline.store(false, SeqCst);
+        let _ = jobs::execute(&s, &account, json!({"op":"due"}));
+        assert!(waiting_for(&s, &account).is_empty(), "{request}");
+        let again = jobs::execute(&s, &account, work).unwrap();
+        assert_eq!(again["alreadyRan"], true, "{request}");
+        assert_eq!(asked.try_iter().count(), copies, "{request}: once");
+    }
+}
+
+/// What only the server can do fails at once when the user works offline already, and does not
+/// come back later. A change of the calendar is kept, and sent later.
+#[test]
+fn nothing_is_replayed_that_failed_offline() {
+    use std::sync::atomic::AtomicBool;
+    let (url, _asked) = slow_changes(Arc::default());
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let account = mailbox_with_bills(&s, &url);
+    connectivity::offline_on_this_thread(Arc::new(AtomicBool::new(true)));
+    for request in [
+        json!({"op":"folder","body":{"name":"Later"}}),
+        json!({"op":"copy-message","id":"a","body":{"value":"p"}}),
+    ] {
+        assert_eq!(list_durable(&s, &account, &request).unwrap(), None);
+        let end = jobs::execute(&s, &account, request).unwrap_err();
+        assert!(end.is::<jobs::Offline>(), "{end}");
+        assert!(waiting_for(&s, &account).is_empty());
+    }
+
+    let mut event = json!({"op":"item","kind":"calendar","body":{"title":"Design",
+        "start":"2027-03-01T09:00:00Z","end":"2027-03-01T10:00:00Z"}});
+    let id = list_durable(&s, &account, &event).unwrap();
+    event["_durableId"] = json!(id.expect("it is listed"));
+    jobs::execute(&s, &account, event).unwrap();
+    assert_eq!(s.organizer_queue(&account).unwrap().len(), 1);
+    assert!(waiting_for(&s, &account).is_empty());
 }
 
 /// Mail that a rule sends is marked as sent before it goes. While Bareed closes, none is.
@@ -23262,11 +23382,18 @@ fn closing_bareed_starts_no_automatic_mail() {
 }
 
 /// A sync that ends early has stored new mail that never counts as new again. What rules
-/// send for it goes with the next sync.
+/// send for it goes with the next sync. Bareed does not end before that is saved.
 #[test]
 fn a_sync_that_ends_early_leaves_its_automatic_mail_for_the_next() {
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-    for way in ["closing", "cancel", "offline"] {
+    // It hangs in the next folder, or when it looks up whether a rule may send.
+    let (folder, lookup) = ("/v1.0/cursor/other-id", "/v1.0/me/messages/m1");
+    for (way, stuck) in [
+        ("closing", folder),
+        ("cancel", folder),
+        ("offline", folder),
+        ("cancel", lookup),
+    ] {
         let arrived = Arc::new(AtomicBool::new(false));
         let hangs = Arc::new(AtomicBool::new(false));
         let (new, hanging) = (arrived.clone(), hangs.clone());
@@ -23278,6 +23405,10 @@ fn a_sync_that_ends_early_leaves_its_automatic_mail_for_the_next() {
                     json!({"value":mail,"@odata.deltaLink":format!("{base}/v1.0/cursor/{next}")}),
                 )
             };
+            let until = Instant::now() + Duration::from_secs(60);
+            while path == stuck && hanging.load(SeqCst) && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
             match (method, path) {
                 ("GET", "/v1.0/me/mailFolders/inbox") => (200, json!({"id":"inbox-id"})),
                 ("GET", "/v1.0/me/mailFolders") => (
@@ -23296,13 +23427,6 @@ fn a_sync_that_ends_early_leaves_its_automatic_mail_for_the_next() {
                             "toRecipients":[{"emailAddress":{"address":"me@outlook.com"}}]})
                     };
                     page(vec![mail("m1"), mail("m2")], "inbox-later")
-                }
-                ("GET", "/v1.0/cursor/other-id") => {
-                    let until = Instant::now() + Duration::from_secs(60);
-                    while hanging.load(SeqCst) && Instant::now() < until {
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                    page(vec![], "other-id")
                 }
                 ("GET", p) if p.starts_with("/v1.0/cursor/") => {
                     page(vec![], p.rsplit('/').next().unwrap())
@@ -23328,6 +23452,7 @@ fn a_sync_that_ends_early_leaves_its_automatic_mail_for_the_next() {
         forwards_bills(&s, &account, &["acct@work.test"]);
         jobs::execute(&s, &account, json!({"op":"sync"})).unwrap();
 
+        log.lock().unwrap().clear();
         arrived.store(true, SeqCst);
         hangs.store(true, SeqCst);
         let now = Arc::new(AtomicBool::new(false));
@@ -23346,20 +23471,32 @@ fn a_sync_that_ends_early_leaves_its_automatic_mail_for_the_next() {
             let (s, account) = (s.clone(), account.clone());
             move || jobs::execute(&s, &account, json!({"op":"sync"}))
         });
-        // The Inbox is done, with its cursor, and the next folder hangs.
+        // The Inbox is done, with its cursor, and what comes after it hangs.
+        let hangs_there = || log.lock().unwrap().iter().any(|r| call_of(r).1 == stuck);
         let until = Instant::now() + Duration::from_secs(20);
-        while !val(&s.cursors(&account).unwrap(), "/inbox-id").ends_with("/inbox-later") {
+        while !hangs_there()
+            || !val(&s.cursors(&account).unwrap(), "/inbox-id").ends_with("/inbox-later")
+        {
             assert!(Instant::now() < until, "{way}: the Inbox is not done");
             std::thread::sleep(Duration::from_millis(10));
         }
+        assert!(jobs::must_finish(), "{way}: Bareed waits for its new mail");
         if way == "cancel" {
             assert_eq!(jobs::cancel_sync(&s.root, &account), 1);
         }
         now.store(true, SeqCst);
+        // Bareed ends as soon as nothing has to be finished. By then the mail is listed.
+        background_ends(
+            || Arc::strong_count(&s) == 1,
+            jobs::must_finish,
+            Duration::ZERO,
+            Duration::from_secs(20),
+        );
+        assert_eq!(waiting_for(&s, &account).len(), 2, "{way} {stuck}");
         let end = ended.recv_timeout(Duration::from_secs(20)).unwrap();
-        assert!(end.is_err(), "{way}: {end:?}");
-        assert_eq!(sent(), 0, "{way}");
-        assert_eq!(waiting_for(&s, &account).len(), 2, "{way}");
+        let (cancelled, text) = end.unwrap_err();
+        assert_eq!(cancelled, way != "offline", "{way} {stuck}: {text}");
+        assert_eq!(sent(), 0, "{way} {stuck}");
 
         hangs.store(false, SeqCst);
         drop(s);
