@@ -32261,6 +32261,42 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
     }
 
     #[test]
+    fn automatic_replies_ask_gmail_for_their_permission_first() {
+        for lang in [crate::i18n::Lang::En, crate::i18n::Lang::Ar] {
+            let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+            let mut v = View::new(false, &[]);
+            let config = |scope: &str| json!({"id":"g","email":"g@gmail.com","provider":"imap","google":true,"oauth":{"scope":scope}});
+            v.store.save_config("g", &config("https://mail.google.com/ openid email")).unwrap();
+            v.command("Accounts").unwrap();
+            v.run(Lane::List);
+            let i = v.w.entries.iter().position(|e| e.id == "g").unwrap();
+            v.w.pick(i, &v.ui).unwrap();
+            // Said why, and asked only once the user agrees.
+            assert_eq!(v.command("Automatic replies").unwrap(), None);
+            assert_eq!(v.ui.get_form(), "Reconnect account");
+            assert!(!v.ui.get_form_message().is_empty());
+            let job = v.w.submit("Reconnect", &v.ui).unwrap().unwrap();
+            assert_eq!(job["op"], "account");
+            assert_eq!(job["body"]["gmailFiltersConsent"], true);
+            assert_eq!(job["body"]["expectedAccount"], "g");
+            v.w.submit("Cancel", &v.ui).unwrap();
+            // Once allowed, the setting is read right away.
+            v.store
+                .save_config("g", &config("https://mail.google.com/ https://www.googleapis.com/auth/gmail.settings.basic openid email"))
+                .unwrap();
+            v.w.accounts = v.store.accounts().unwrap();
+            let job = v.command("Automatic replies").unwrap().unwrap();
+            assert_eq!(job, json!({"op":"auto-replies-read","account":"g"}));
+            // Who gets replies is set in Gmail. The form leaves it alone.
+            let setting = json!({"status":"disabled","internalReplyMessage":"Away.","externalAudience":"contactsOnly","canSchedule":true,"mailboxTimeZone":"UTC"});
+            v.w.auto_replies_form("g", &setting, &v.ui);
+            let job = v.w.submit("Save", &v.ui).unwrap().unwrap();
+            assert_eq!(job["body"]["status"], "disabled");
+            assert!(job["body"].get("externalAudience").is_none(), "{job}");
+        }
+    }
+
+    #[test]
     fn rules_reconnect_asks_gmail_for_filter_access() {
         let mut v = View::new(false, &[]);
         v.store.save_config("g", &json!({"id":"g","email":"g@gmail.com","provider":"imap","google":true})).unwrap();

@@ -1474,7 +1474,7 @@ fn outlook_tasks_sync_create_complete_and_edit_keep_the_due_date_right() {
             ("GET", p) if p == list => {
                 assert_eq!(
                     query,
-                    "$select=id,title,status,dueDateTime,reminderDateTime,isReminderOn,importance,body,categories,recurrence"
+                    "$select=id,title,status,dueDateTime,reminderDateTime,isReminderOn,importance,body,categories,recurrence&$expand=checklistItems"
                 );
                 (200, json!({"value":tasks.values().cloned().collect::<Vec<_>>()}))
             }
@@ -3072,6 +3072,53 @@ fn a_background_automatic_replies_read_overtaken_by_a_save_never_brings_back_the
     let fresh = jobs::execute(&s, &id, json!({"op":"auto-replies-read"})).unwrap();
     assert_eq!((fresh["stale"].clone(), fresh["autoReplies"]["status"].clone()), (json!(false), json!("alwaysEnabled")));
     assert_eq!(fresh["version"], saved["version"]);
+}
+
+#[test]
+fn gmail_automatic_replies_are_read_and_saved_with_a_google_sign_in() {
+    let setting = std::sync::Arc::new(std::sync::Mutex::new(json!({"enableAutoReply":false,"responseBodyPlainText":"Away."})));
+    let held = setting.clone();
+    let (url, log) = graph_fixture(move |method, path, _query, body, _base| {
+        let mut held = held.lock().unwrap();
+        match (method, path) {
+            ("GET", "/me/settings/vacation") => (200, held.clone()),
+            ("PUT", "/me/settings/vacation") => {
+                *held = body.clone();
+                (200, held.clone())
+            }
+            _ => graph_error(404, "NOT_FOUND"),
+        }
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let account = |id: &str, scope: &str| {
+        let config = json!({"id":id,"provider":"imap","google":true,"email":"me@gmail.com","username":"me@gmail.com",
+            "imapHost":"imap.gmail.com","folders":[],
+            "oauth":{"accessToken":"live","refreshToken":"r1","expiresAt":chrono::Utc::now().timestamp() + 3600,"scope":scope},
+            "testEnv":{"gmail":format!("{url}/me"),"authority":url}});
+        s.save_config(id, &config).unwrap();
+    };
+    account("g", "https://mail.google.com/ https://www.googleapis.com/auth/gmail.settings.basic openid email");
+    account("mail-only", "https://mail.google.com/ openid email");
+
+    let read = jobs::execute(&s, "g", json!({"op":"auto-replies-read"})).unwrap();
+    assert_eq!(read["autoReplies"]["status"], "disabled");
+    assert_eq!(read["autoReplies"]["internalReplyMessage"], "Away.");
+    let change = json!({"status":"alwaysEnabled","internalReplyMessage":"Back Monday."});
+    let saved = jobs::execute(&s, "g", json!({"op":"auto-replies","body":change})).unwrap();
+    assert_eq!(saved["autoReplies"]["status"], "alwaysEnabled");
+    assert_eq!(setting.lock().unwrap()["enableAutoReply"], true);
+    // The banner in the mail view follows.
+    let stored = s.auto_replies("g").unwrap();
+    assert_eq!(stored["internalReplyMessage"], "Back Monday.");
+    assert!(crate::autoreply::banner("me@gmail.com", &stored, chrono::Utc::now()).contains("are on"));
+
+    // A sign-in from before asks for the permission; nothing is sent or stored.
+    log.lock().unwrap().clear();
+    let error = jobs::execute(&s, "mail-only", json!({"op":"auto-replies-read"})).unwrap_err().to_string();
+    assert!(error.contains("Reconnect"), "{error}");
+    assert!(log.lock().unwrap().is_empty());
+    assert_eq!(s.auto_replies("mail-only").unwrap(), Value::Null);
 }
 
 #[test]

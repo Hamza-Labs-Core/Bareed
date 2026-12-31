@@ -21,6 +21,8 @@ pub mod smtp;
 #[cfg(test)]
 pub mod fixtures;
 #[cfg(test)]
+pub mod todo_fixture;
+#[cfg(test)]
 mod tests;
 
 use crate::{store::val, Result};

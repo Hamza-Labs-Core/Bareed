@@ -5654,3 +5654,40 @@ fn sync_failure_preserves_sync_state_and_exposes_translated_sync_error() {
     assert!(ui.get_sync_state().starts_with("Synced "));
     assert_eq!(ui.get_sync_error().as_str(), "");
 }
+
+/// The guide's page of what is missing says the same in both languages, and
+/// no longer names what Bareed does by now.
+#[test]
+fn the_not_supported_page_is_current_and_alike_in_both_languages() {
+    let guide = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/guide");
+    let page = |lang: &str, name: &str| std::fs::read_to_string(guide.join(lang).join(name)).unwrap();
+    let missing = "12-not-supported-yet.md";
+    let outline = |lang: &str| -> Vec<usize> {
+        let text = page(lang, missing);
+        text.split("\n## ")
+            .map(|part| part.lines().filter(|line| line.starts_with("- ")).count())
+            .collect()
+    };
+    assert_eq!(outline("en"), outline("ar"));
+    let (en, ar) = (page("en", missing), page("ar", missing));
+    for (old, arabic) in [
+        ("One inbox for all accounts", "صندوق وارد واحد لكل الحسابات"),
+        ("Opening an `.eml` file", "فتح ملف `.eml`"),
+        ("Making or changing repeating events", "إنشاء الأحداث المتكررة أو تغييرها"),
+        ("Importing calendar files", "استيراد ملفات التقويم"),
+    ] {
+        assert!(!en.contains(old), "{old}");
+        assert!(!ar.contains(arabic), "{arabic}");
+    }
+    // Still true, with the reason Exchange gives.
+    assert!(en.contains("Message Recall"));
+    // Automatic replies are no longer for Microsoft accounts alone.
+    for lang in ["en", "ar"] {
+        let accounts = page(lang, "02-accounts.md");
+        let line = accounts
+            .lines()
+            .find(|line| line.contains("**Automatic replies**") || line.contains("**الردود التلقائية**"))
+            .unwrap();
+        assert!(line.contains("Gmail"), "{line}");
+    }
+}

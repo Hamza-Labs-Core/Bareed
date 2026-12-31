@@ -1586,3 +1586,195 @@ fn a_refused_deletion_is_never_taken_for_done() {
         assert!(queue(&s).is_empty(), "{refused} {status}");
     }
 }
+
+use crate::provider::todo_fixture::{step, task, told, Todo};
+type SharedTodo = std::sync::Arc<std::sync::Mutex<Todo>>;
+/// The account with this Microsoft To Do list, read once.
+fn with_todo(todo: Todo) -> (tempfile::TempDir, Store, Log, SharedTodo) {
+    let there = SharedTodo::new(std::sync::Mutex::new(todo));
+    let server = there.clone();
+    let (dir, s, log) = online(move |method, path, body| {
+        let (path, query) = path.split_once('?').unwrap_or((path, ""));
+        let path = path.strip_prefix("/v1.0").unwrap_or(path);
+        server.lock().unwrap().answer(method, path, query, body)
+    });
+    refresh_organizer(&s, "a", "tasks").unwrap();
+    (dir, s, log, there)
+}
+/// Runs `work` while the account's server can't be reached.
+fn unplugged(s: &Store, work: impl FnOnce()) {
+    let config = s.config("a").unwrap();
+    let closed = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let url = format!("http://{}", closed.local_addr().unwrap());
+    drop(closed);
+    let mut cut = config.clone();
+    cut["testEnv"] = json!({"graph":format!("{url}/v1.0"),"authority":url});
+    s.save_config("a", &cut).unwrap();
+    work();
+    s.save_config("a", &config).unwrap();
+}
+/// The task form saved with these steps, "x " before those done.
+fn task_form(id: &str, title: &str, steps: &[&str]) -> Value {
+    let steps: Vec<_> = steps
+        .iter()
+        .map(|s| json!({"title":s.strip_prefix("x ").unwrap_or(s),"done":s.starts_with("x ")}))
+        .collect();
+    let mut body = json!({"title":title,"due":"",
+        "details":{"steps":steps,"repeat":"None","listName":"Tasks"}});
+    if !id.is_empty() {
+        body["id"] = json!(id);
+    }
+    json!({"op":"item","kind":"tasks","body":body})
+}
+/// Sends what is due at `now` to the account's own server.
+fn sync_at(s: &Store, now: i64) {
+    drain_with(s, "a", &[OrganizerKind::Tasks], now, &mut |request| {
+        call_value(s, &s.config("a")?, request)
+    })
+    .unwrap();
+}
+fn steps_of(s: &Store, id: &str) -> Vec<String> {
+    told(&s.record("a", "tasks", id).unwrap()["steps"])
+}
+/// Requests that write, as "METHOD last-part-of-the-path".
+fn sent(log: &Log) -> Vec<String> {
+    log.lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.method != "GET")
+        .map(|r| format!("{} {}", r.method, r.path.rsplit('/').next().unwrap()))
+        .collect()
+}
+fn trip() -> Todo {
+    Todo::with(vec![task(
+        "t",
+        "Trip",
+        vec![step("a", "Book", false, 1), step("b", "Pack", false, 2)],
+    )])
+}
+
+#[test]
+fn a_saved_task_sends_only_the_steps_that_changed() {
+    let (_dir, s, log, there) = with_todo(trip());
+    assert_eq!(steps_of(&s, "t"), ["Book", "Pack"]);
+    // The same steps: none is sent.
+    execute(&s, "a", task_form("t", "Voyage", &["Book", "Pack"])).unwrap();
+    assert_eq!(sent(&log), ["PATCH t"]);
+    assert_eq!(steps_of(&s, "t"), ["Book", "Pack"]);
+    // Ticked, renamed in its place, and one more.
+    log.lock().unwrap().clear();
+    execute(&s, "a", task_form("t", "Voyage", &["x Book", "Pack bags", "Pay"])).unwrap();
+    assert_eq!(
+        sent(&log),
+        ["PATCH t", "PATCH a", "PATCH b", "POST checklistItems"]
+    );
+    assert_eq!(there.lock().unwrap().steps("t"), ["x Book", "Pack bags", "Pay"]);
+    assert_eq!(steps_of(&s, "t"), ["x Book", "Pack bags", "Pay"]);
+    // Completing it keeps them, here and there.
+    let done = json!({"op":"item","kind":"tasks","body":{"id":"t","title":"Voyage","keepDue":true,"done":true}});
+    execute(&s, "a", done).unwrap();
+    assert_eq!(steps_of(&s, "t"), ["x Book", "Pack bags", "Pay"]);
+    assert_eq!(there.lock().unwrap().steps("t"), ["x Book", "Pack bags", "Pay"]);
+    assert!(queue(&s).is_empty());
+}
+
+#[test]
+fn steps_edited_offline_join_those_added_elsewhere() {
+    let (_dir, s, _, there) = with_todo(trip());
+    unplugged(&s, || {
+        let answer = execute(&s, "a", task_form("t", "Trip", &["x Book", "Pack", "Pay"])).unwrap();
+        assert_eq!(answer["queued"], true, "{answer}");
+        // A second edit before the connection is back.
+        execute(&s, "a", task_form("t", "Trip", &["x Book", "Pay"])).unwrap();
+        execute(&s, "a", task_form("", "New", &["First", "x Second"])).unwrap();
+    });
+    assert_eq!(steps_of(&s, "t"), ["x Book", "Pay"]);
+    {
+        // A phone added a step meanwhile, which makes a new version of the task.
+        let mut there = there.lock().unwrap();
+        let steps = there.tasks[0]["checklistItems"].as_array_mut().unwrap();
+        steps.push(step("phone", "Call", false, 3));
+        there.tasks[0]["@odata.etag"] = json!("W/\"9\"");
+    }
+    sync_at(&s, Utc::now().timestamp());
+    assert!(queue(&s).is_empty(), "{:?}", queue(&s));
+    let there = there.lock().unwrap();
+    assert_eq!(there.steps("t"), ["x Book", "Call", "Pay"]);
+    let mut here = steps_of(&s, "t");
+    here.sort();
+    assert_eq!(here, ["Call", "Pay", "x Book"]);
+    assert_eq!(there.tasks.len(), 2);
+    let made = val(&there.tasks[1], "/id");
+    assert_eq!(there.steps(&made), ["First", "x Second"]);
+    assert_eq!(steps_of(&s, &made), ["First", "x Second"]);
+}
+
+#[test]
+fn steps_a_busy_server_did_not_take_go_later_and_once() {
+    let mut busy = Todo::default();
+    busy.refuse_steps = 503;
+    let (_dir, s, log, there) = with_todo(busy);
+    execute(&s, "a", task_form("", "Trip", &["Book", "x Pay"])).unwrap();
+    let id = val(&there.lock().unwrap().tasks[0], "/id");
+    assert_eq!(steps_of(&s, &id), ["Book", "x Pay"], "nothing typed is lost");
+    let [waits] = queue(&s).try_into().unwrap();
+    assert_eq!((waits.operation, waits.local_id.as_str()), (MutationKind::Update, id.as_str()));
+    assert!(waits.retry_after.is_some());
+    there.lock().unwrap().refuse_steps = 0;
+    let later = Utc::now().timestamp() + 7200;
+    sync_at(&s, later);
+    sync_at(&s, later + 7200);
+    assert!(queue(&s).is_empty(), "{:?}", queue(&s));
+    assert_eq!(there.lock().unwrap().tasks.len(), 1, "the task is made once");
+    assert_eq!(there.lock().unwrap().steps(&id), ["Book", "x Pay"]);
+    let posts = sent(&log).iter().filter(|r| *r == "POST tasks").count();
+    assert_eq!(posts, 1);
+    assert!(s.record("a", "tasks", &id).unwrap()["steps"][0]["id"].is_string());
+}
+
+#[test]
+fn steps_microsoft_refuses_stay_here_and_do_not_hold_up_the_task() {
+    let (_dir, s, _, there) = with_todo(trip());
+    there.lock().unwrap().refuse_steps = 403;
+    let answer = execute(&s, "a", task_form("t", "Voyage", &["Book", "Pack", "Pay"])).unwrap();
+    assert!(answer["note"].is_string(), "the user is told: {answer}");
+    assert_eq!(there.lock().unwrap().tasks[0]["title"], "Voyage");
+    assert!(queue(&s).is_empty(), "{:?}", queue(&s));
+    assert_eq!(steps_of(&s, "t"), ["Book", "Pack", "Pay"]);
+    refresh_organizer(&s, "a", "tasks").unwrap();
+    assert_eq!(steps_of(&s, "t"), ["Book", "Pack", "Pay"]);
+}
+
+#[test]
+fn a_lost_answer_to_an_edit_with_steps_is_no_conflict() {
+    let (_dir, s, _, there) = with_todo(trip());
+    there.lock().unwrap().lose_edit = true;
+    execute(&s, "a", task_form("t", "Voyage", &["x Book", "Pack"])).unwrap();
+    sync_at(&s, Utc::now().timestamp() + 7200);
+    assert!(queue(&s).is_empty(), "{:?}", queue(&s));
+    let there = there.lock().unwrap();
+    assert_eq!(there.tasks[0]["title"], "Voyage");
+    assert_eq!(there.steps("t"), ["x Book", "Pack"]);
+    assert_eq!(steps_of(&s, "t"), ["x Book", "Pack"]);
+}
+
+#[test]
+fn a_refresh_brings_steps_from_the_server_and_keeps_those_only_here() {
+    let (_dir, s, _, there) = with_todo(Todo::with(vec![task(
+        "t",
+        "Trip",
+        vec![step("a", "Book", false, 1), step("b", "Pack", true, 2)],
+    )]));
+    let mut kept = s.record("a", "tasks", "t").unwrap();
+    // From before steps were synced, in an order of their own, one of them
+    // since deleted on another device.
+    kept["steps"] = json!([{"title":"Old note","done":true},{"id":"b","title":"Pack","done":false},
+        {"id":"gone","title":"Gone","done":false}]);
+    s.save_item("a", "tasks", kept).unwrap();
+    refresh_organizer(&s, "a", "tasks").unwrap();
+    assert_eq!(steps_of(&s, "t"), ["x Old note", "x Pack", "Book"]);
+    // A mailbox that can't tell its steps takes none away.
+    there.lock().unwrap().old_tenant = true;
+    refresh_organizer(&s, "a", "tasks").unwrap();
+    assert_eq!(steps_of(&s, "t"), ["x Old note", "x Pack", "Book"]);
+}
