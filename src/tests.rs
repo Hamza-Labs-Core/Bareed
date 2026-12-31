@@ -23063,7 +23063,11 @@ fn slow_changes(hangs: Arc<std::sync::atomic::AtomicBool>) -> (String, mpsc::Rec
             let headers = json!([{"name":"Subject","value":"bill"}]);
             return (200, json!({"internetMessageHeaders":headers}).to_string());
         }
-        if !copies && !r.path.ends_with("/me/sendMail") {
+        // A message with a time is made as a draft first, and sent from there.
+        if r.method == "POST" && r.path == "/v1.0/me/messages" {
+            return (201, json!({"id":"sched"}).to_string());
+        }
+        if !copies && !sends_mail(&r.path) {
             let error = json!({"error":{"code":"ErrorInternalServerError"}});
             return (500, error.to_string());
         }
@@ -23079,6 +23083,9 @@ fn slow_changes(hangs: Arc<std::sync::atomic::AtomicBool>) -> (String, mpsc::Rec
         }
     });
     (url, asked)
+}
+fn sends_mail(path: &str) -> bool {
+    path.ends_with("/me/sendMail") || path.ends_with("/send")
 }
 /// Its messages are the bills `a` and `b`.
 fn mailbox_with_bills(s: &Store, url: &str) -> String {
@@ -23475,64 +23482,76 @@ fn listed_changes_of_timed_mail_wait_for_a_worker_that_sends() {
     assert_eq!(sent(), 2, "once");
 }
 
-/// The user cancels a scheduled message while another worker sends. That one ends while the
-/// timer pass is busy with what is listed next. The message is due by now, and is not sent.
+/// The user cancels a scheduled message that is due by now. The timer pass does not get to it
+/// at first: another worker sends until the pass is busy with what is listed next, or the user
+/// cancels only then. The message is not sent.
 #[test]
 fn a_timer_pass_never_sends_what_a_listed_change_cancels() {
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-    let hangs = Arc::new(AtomicBool::new(true));
-    let (url, asked) = slow_changes(hangs.clone());
-    let tmp = tempfile::tempdir().unwrap();
-    let s = Arc::new(Store::open(tmp.path()).unwrap());
-    let account = mailbox_with_bills(&s, &url);
-    let scheduled = |subject: &str| {
-        let fields = json!({"to":"friend@example.test","subject":subject,"body":"Hello",
-            "sendAt":chrono::Utc::now().timestamp() - 60});
-        s.store_item(&account, "drafts", fields, false).unwrap()
-    };
-    let (cancelled, wanted) = (scheduled("Cancelled"), scheduled("Wanted"));
-    for request in [
-        json!({"op":"schedule-change","id":cancelled["id"],"revision":cancelled["revision"],"cancel":true}),
-        json!({"op":"copy-message","id":"a","body":{"value":"p"}}),
-    ] {
-        list_durable(&s, &account, &request)
+    for cancels_late in [false, true] {
+        let hangs = Arc::new(AtomicBool::new(true));
+        let (url, asked) = slow_changes(hangs.clone());
+        let tmp = tempfile::tempdir().unwrap();
+        let s = Arc::new(Store::open(tmp.path()).unwrap());
+        let account = mailbox_with_bills(&s, &url);
+        let scheduled = |subject: &str| {
+            let fields = json!({"to":"friend@example.test","subject":subject,"body":"Hello",
+                "sendAt":chrono::Utc::now().timestamp() - 60});
+            s.store_item(&account, "drafts", fields, false).unwrap()
+        };
+        let (cancelled, wanted) = (scheduled("Cancelled"), scheduled("Wanted"));
+        let cancel = {
+            let (s, account) = (s.clone(), account.clone());
+            let request = json!({"op":"schedule-change","id":cancelled["id"],
+                "revision":cancelled["revision"],"cancel":true});
+            move || {
+                list_durable(&s, &account, &request)
+                    .unwrap()
+                    .expect("it is listed");
+            }
+        };
+        if !cancels_late {
+            cancel();
+        }
+        let copy = json!({"op":"copy-message","id":"a","body":{"value":"p"}});
+        list_durable(&s, &account, &copy)
             .unwrap()
             .expect("it is listed");
+
+        let (ready, is_ready) = mpsc::channel();
+        let worker = std::thread::spawn({
+            let (s, timed) = (s.clone(), format!("timed/{account}"));
+            move || {
+                let sends = (!cancels_late).then(|| jobs::AccountSync::claim(&s, &timed).unwrap());
+                ready.send(()).unwrap();
+                let copy = asked
+                    .recv_timeout(Duration::from_secs(20))
+                    .expect("the copy starts");
+                assert!(copy.ends_with("/copy"), "{copy}");
+                if cancels_late {
+                    cancel();
+                }
+                drop(sends);
+                hangs.store(false, SeqCst);
+                asked
+            }
+        });
+        is_ready.recv_timeout(Duration::from_secs(20)).unwrap();
+        jobs::execute(&s, &account, json!({"op":"due"})).unwrap();
+        let asked = worker.join().unwrap();
+
+        assert!(waiting_for(&s, &account).is_empty(), "{cancels_late}");
+        let kept = s
+            .record(&account, "drafts", &val(&cancelled, "/id"))
+            .unwrap();
+        assert!(kept["sendAt"].is_null(), "{cancels_late}: {kept}");
+        let sent = asked.try_iter().filter(|path| sends_mail(path)).count();
+        assert_eq!(sent, 1, "{cancels_late}: only the other one is sent");
+        let gone = s
+            .record_if_present(&account, "drafts", &val(&wanted, "/id"))
+            .unwrap();
+        assert!(gone.is_none(), "{cancels_late}: {gone:?}");
     }
-
-    let (holds, held) = mpsc::channel();
-    let worker = std::thread::spawn({
-        let (s, timed) = (s.clone(), format!("timed/{account}"));
-        move || {
-            let sends = jobs::AccountSync::claim(&s, &timed).unwrap();
-            holds.send(()).unwrap();
-            let copy = asked
-                .recv_timeout(Duration::from_secs(20))
-                .expect("the copy starts");
-            assert!(copy.ends_with("/copy"), "{copy}");
-            drop(sends);
-            hangs.store(false, SeqCst);
-            asked
-        }
-    });
-    held.recv_timeout(Duration::from_secs(20)).unwrap();
-    jobs::execute(&s, &account, json!({"op":"due"})).unwrap();
-    let asked = worker.join().unwrap();
-
-    assert!(waiting_for(&s, &account).is_empty());
-    let kept = s
-        .record(&account, "drafts", &val(&cancelled, "/id"))
-        .unwrap();
-    assert!(kept["sendAt"].is_null(), "{kept}");
-    let sent = asked
-        .try_iter()
-        .filter(|path| path.ends_with("/me/sendMail"))
-        .count();
-    assert_eq!(sent, 1, "only the other one is sent");
-    let gone = s
-        .record_if_present(&account, "drafts", &val(&wanted, "/id"))
-        .unwrap();
-    assert!(gone.is_none(), "{gone:?}");
 }
 
 /// A pass that does not get to a listed cancellation sends nothing either: another pass has the
