@@ -2,6 +2,8 @@
 //! layout, visual caret navigation, undo/redo, IME, clipboard, accessibility,
 //! outgoing HTML sanitization, and legacy/quote/picture/signature preservation.
 
+mod table;
+
 use super::clipboard::ClipboardPayload;
 use super::html::parse_sanitized_html;
 use super::layout::{BlockMisspelling, DecorKind, EditorLayout};

@@ -274,3 +274,127 @@ fn message_options_follow_remote_headers_and_a_vote_replies_in_thread() {
     let sent: Value = serde_json::from_str(&reply.body).unwrap();
     assert_eq!(votes::response(&sent["message"]), "Approve");
 }
+
+#[test]
+fn the_last_answer_of_each_voter_counts() {
+    use super::tally::{count, Vote};
+    let vote = |address: &str, choice: &str, at: &str| Vote {
+        address: address.into(),
+        name: address.split('@').next().unwrap().into(),
+        choice: choice.into(),
+        at: at.into(),
+    };
+    let options = ["Yes".to_owned(), "No".to_owned()];
+    let found = count(
+        &options,
+        vec![
+            vote("Omar@example.test", "yes", "2026-05-02T10:00:00Z"),
+            vote("omar@example.test", "No", "2026-05-01T10:00:00Z"),
+            vote("nadia@example.test", "Maybe", "2026-05-03T10:00:00Z"),
+        ],
+        5,
+    );
+    assert_eq!(
+        found["options"],
+        json!([{"name":"Yes","count":1},{"name":"No","count":0},{"name":"Maybe","count":1}])
+    );
+    // The newest answer is first, and an answer that was not offered is shown.
+    assert_eq!(found["voters"][0]["choice"], "Maybe");
+    assert_eq!(found["voters"][0]["slot"], 2);
+    assert_eq!(found["voters"][1]["name"], "Omar");
+    assert_eq!(found["asked"], 5);
+    let nobody = count(&options, vec![], 0);
+    assert_eq!(nobody["voters"], json!([]));
+    assert_eq!(nobody["options"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn votes_are_read_from_the_whole_conversation() {
+    let message = |draft: Value, from: &str, at: &str| {
+        let mut m = json!({"conversationId":"it's one","isDraft":false,"receivedDateTime":at,
+            "from":{"emailAddress":{"address":format!("{from}@example.test"),"name":from}},
+            "toRecipients":[{},{}],"ccRecipients":[{}]});
+        votes::apply(&draft, &mut m).unwrap();
+        m
+    };
+    let asked = message(json!({"voting":"Yes;No"}), "me", "2026-05-01T08:00:00Z");
+    let mut unsent = message(json!({"voteResponse":"No"}), "me", "2026-05-01T09:00:00Z");
+    unsent["isDraft"] = json!(true);
+    let all = json!([
+        asked,
+        message(
+            json!({"voteResponse":"Yes"}),
+            "nadia",
+            "2026-05-01T09:00:00Z"
+        ),
+        message(json!({"voteResponse":"No"}), "omar", "2026-05-01T09:30:00Z"),
+        message(json!({}), "sam", "2026-05-01T10:00:00Z"),
+        unsent,
+    ]);
+    let (base, seen) = http(move |r| {
+        if r.path.starts_with("/me/messages/plain?") {
+            return (200, json!({"id":"plain","conversationId":"x"}).to_string());
+        }
+        if r.path.starts_with("/me/messages/") {
+            return (200, asked.to_string());
+        }
+        (200, json!({"value":all}).to_string())
+    });
+    let g = client(base);
+    let reply = g
+        .exchange(&work(), &json!({"action":"votes","remote":"m1"}))
+        .unwrap();
+    let tally = &reply["tally"];
+    assert_eq!(
+        tally["options"],
+        json!([{"name":"Yes","count":1},{"name":"No","count":1}])
+    );
+    assert_eq!(tally["asked"], 3);
+    let reply = g
+        .exchange(&work(), &json!({"action":"votes","remote":"plain"}))
+        .unwrap();
+    assert!(reply["tally"].is_null());
+    let requests = seen.lock().unwrap();
+    assert_eq!(requests.len(), 3, "a message without a vote asks once");
+    assert!(requests.iter().all(|r| r.method == "GET"));
+}
+
+#[test]
+fn recall_only_opens_the_own_sent_message_in_outlook() {
+    let (base, seen) = http(|r| {
+        let mut m = json!({"webLink":"https://outlook.office365.com/owa/?ItemID=1","isDraft":false,
+            "internetMessageId":"<one@example.test>",
+            "from":{"emailAddress":{"address":"ME@example.test"}}});
+        if r.path.contains("/other?") {
+            m["from"]["emailAddress"]["address"] = json!("boss@example.test");
+        }
+        if r.path.contains("/draft?") {
+            m["isDraft"] = json!(true);
+        }
+        if r.path.contains("/link?") {
+            m["webLink"] = json!("https://outlook.example.test/owa/?ItemID=1");
+        }
+        (200, m.to_string())
+    });
+    let g = client(base);
+    let ask = |remote: &str, id: &str| json!({"action":"recall","remote":remote,"messageId":id});
+    let found = g
+        .exchange(&work(), &ask("mine", "<one@example.test>"))
+        .unwrap();
+    assert_eq!(found["link"], "https://outlook.office365.com/owa/?ItemID=1");
+    for refused in [
+        ask("other", "<one@example.test>"),
+        ask("draft", "<one@example.test>"),
+        ask("link", "<one@example.test>"),
+        ask("mine", "<two@example.test>"),
+    ] {
+        assert!(g.exchange(&work(), &refused).is_err(), "{refused}");
+    }
+    let personal = json!({"provider":"outlook","email":"me@example.test"});
+    let before = seen.lock().unwrap().len();
+    assert!(g.exchange(&personal, &ask("mine", "")).is_err());
+    let requests = seen.lock().unwrap();
+    assert_eq!(requests.len(), before);
+    // Nothing is changed on the server, and nothing claims a recall.
+    assert!(requests.iter().all(|r| r.method == "GET"));
+}

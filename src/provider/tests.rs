@@ -1,9 +1,12 @@
 //! Provider behaviour against loopback fixtures: real sockets, real TLS.
+mod aliases;
 mod bridge;
 mod delegated;
 mod folders;
 mod gmail_vacation;
+mod jmap;
 mod offline;
+mod online;
 mod server_rules;
 mod shared_mailboxes;
 mod todo_steps;

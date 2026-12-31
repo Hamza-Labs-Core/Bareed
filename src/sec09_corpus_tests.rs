@@ -183,6 +183,40 @@ fn check_outgoing_style_independently(payload: &str, out: &str, style: &str) {
                     "[outgoing] out-of-bounds spacing {prop_l}:{val_t:?} in {style:?} for {payload:?}"
                 );
             }
+            // What the editor writes on the tables it sends.
+            "border" => assert_eq!(val_l, "1px solid #dddddd", "[outgoing] {payload:?}"),
+            "border-collapse" => assert_eq!(val_l, "collapse", "[outgoing] {payload:?}"),
+            "padding" => {
+                let ok = val_l
+                    .strip_suffix("px")
+                    .and_then(|n| n.parse::<u16>().ok())
+                    .is_some_and(|n| n <= 40);
+                assert!(
+                    ok,
+                    "[outgoing] padding {val_t:?} in {style:?} for {payload:?}"
+                );
+            }
+            "width" => {
+                let within = |suffix: &str, most: u16| {
+                    val_l
+                        .strip_suffix(suffix)
+                        .and_then(|n| n.parse::<u16>().ok())
+                        .is_some_and(|n| (1..=most).contains(&n))
+                };
+                assert!(
+                    within("%", 100) || within("px", 2000),
+                    "[outgoing] width {val_t:?} in {style:?} for {payload:?}"
+                );
+            }
+            "font-weight" => assert!(
+                matches!(val_l.as_str(), "bold" | "normal")
+                    || val_l.parse::<u16>().is_ok_and(|n| (100..=900).contains(&n)),
+                "[outgoing] font-weight {val_t:?} in {style:?} for {payload:?}"
+            ),
+            "font-style" => assert!(
+                matches!(val_l.as_str(), "italic" | "normal"),
+                "[outgoing] font-style {val_t:?} in {style:?} for {payload:?}"
+            ),
             "text-decoration" => {
                 assert!(
                     matches!(

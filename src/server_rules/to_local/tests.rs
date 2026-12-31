@@ -1,3 +1,5 @@
+mod interchange;
+
 use super::*;
 use crate::i18n::{test_support::ScopedLang, Lang};
 

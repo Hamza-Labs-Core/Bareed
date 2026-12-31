@@ -40,10 +40,16 @@ fn review_jumps_to_subject_contrast_and_unlabelled_rows() {
     s.subject = "Report".into();
     s.review_action("check-access", "");
     s.review_action("review-fix", "");
-    assert_eq!(s.doc.blocks()[0].kind, BlockKind::TableHeader);
-    s.review_action("check-access", "");
-    s.review_action("review-fix", "");
-    assert_eq!(s.doc.blocks()[0].spans[0].style.color, Some(0));
+    // Each part between bars is a cell of its own now.
+    for (i, text) in ["Name", "Value"].iter().enumerate() {
+        assert_eq!(s.doc.blocks()[i].kind, BlockKind::TableHeader);
+        assert_eq!(s.doc.blocks()[i].text, *text);
+    }
+    for i in 0..2 {
+        s.review_action("check-access", "");
+        s.review_action("review-fix", "");
+        assert_eq!(s.doc.blocks()[i].spans[0].style.color, Some(0));
+    }
     s.review_action("check-access", "");
     assert_eq!(s.status, i18n::tr("No accessibility issues found."));
 }
@@ -59,21 +65,21 @@ fn table_format_painter_and_alt_survive_draft_and_send_export() {
     s.doc.toggle_bold();
     s.review_action("copy-format", "");
     s.review_action("insert-table", "");
-    for (i, value) in [(1, "الاسم | العدد"), (2, "Item | 123")] {
-        s.doc.try_replace_range_in_block(i, 0, 3, value).unwrap();
+    for (i, value) in [(1, "الاسم"), (2, "العدد"), (3, "Item"), (4, "123")] {
+        s.doc.try_replace_range_in_block(i, 0, 0, value).unwrap();
     }
     s.doc.set_selection(DocSelection {
-        anchor: DocPos::new(2, 0),
-        focus: DocPos::new(2, 4),
+        anchor: DocPos::new(3, 0),
+        focus: DocPos::new(3, 4),
     });
     s.review_action("apply-format", "");
-    assert!(s.doc.blocks()[2].style_at(1).bold);
+    assert!(s.doc.blocks()[3].style_at(1).bold);
     s.doc
-        .set_selection(DocSelection::collapsed(DocPos::new(3, 0)));
+        .set_selection(DocSelection::collapsed(DocPos::new(5, 0)));
     s.doc.try_insert_picture("pic1", "", None, None).unwrap();
     s.review_action("check-access", "");
     assert_eq!(s.review.alt.as_deref(), Some(""));
-    assert_eq!(s.doc.selection.anchor.block, 3);
+    assert_eq!(s.doc.selection.anchor.block, 5);
     s.review_action("save-alt", "صورة 123");
     let mut draft = serde_json::json!({"attachments":[{"fileId":"pic1"}]});
     s.doc.save_to_draft(&mut draft);
