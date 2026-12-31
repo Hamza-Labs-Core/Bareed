@@ -367,7 +367,7 @@ fn imap_says_when_a_match_could_not_be_read() {
         assert!(read.is_empty(), "{read:?}");
         assert_eq!(
             (&end["ok"], &end["more"], &end["partial"], &end["unread"]),
-            (&json!(true), &json!(false), &json!(true), &json!(1))
+            (&json!(true), &json!(false), &json!(false), &json!(1))
         );
         let mut found = online::Found {
             asked: 1,
@@ -390,17 +390,53 @@ fn imap_says_when_a_match_could_not_be_read() {
     };
     let (read, end) = search(some, "INBOX", &[inbox(7), inbox(8)]);
     assert_eq!(read, [inbox(7)]);
-    assert_eq!((&end["partial"], &end["unread"]), (&json!(true), &json!(1)));
+    assert_eq!(end["unread"], 1);
     // One that is here already is not asked for, so it is not missed.
     let known = ImapState {
         empty_bodies: vec![7],
         ..Default::default()
     };
     let (_, end) = search(known, "INBOX", &[]);
-    assert_eq!(
-        (&end["partial"], &end["unread"]),
-        (&json!(false), &json!(0))
-    );
+    assert_eq!(end["unread"], 0);
+}
+
+#[test]
+fn a_refused_folder_and_an_unread_match_are_both_told() {
+    let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let cert = cert();
+    let state = Arc::new(Mutex::new(ImapState {
+        refuse_open: vec!["Archive".into()],
+        empty_bodies: vec![7],
+        ..Default::default()
+    }));
+    let mut config = proton(&cert, imap(cert.server.clone(), state), 1);
+    config["folders"] = json!([{"id":"Archive","role":"archive"},{"id":"INBOX","role":"inbox"}]);
+    let request = json!({"op":"search-online","config":config,
+        "ask":{"words":["invoice-07@example.test"]}});
+    let (events, result) = run_with(request, &[json!([imap::remote_key("INBOX", 42, 7)])]);
+    result.unwrap();
+    let mut answer = events.last().unwrap().clone();
+    assert_eq!(answer["partial"], true);
+    assert_eq!(answer["unread"], 1);
+    answer["hits"] = json!(1);
+    // Whether or not other matches were added.
+    for added in [0, 2] {
+        answer["added"] = json!(added);
+        let mut found = online::Found {
+            asked: 1,
+            ..Default::default()
+        };
+        found.count(&answer, false);
+        let note = found.note();
+        for told in [
+            "Some folders could not be searched.",
+            "Some matching messages could not be read from the server.",
+        ] {
+            assert!(note.contains(told), "{note}");
+        }
+        assert!(!note.contains("no more mail"), "{note}");
+        assert!(!note.contains("already on this computer"), "{note}");
+    }
 }
 
 #[test]
