@@ -23475,6 +23475,108 @@ fn listed_changes_of_timed_mail_wait_for_a_worker_that_sends() {
     assert_eq!(sent(), 2, "once");
 }
 
+/// The user cancels a scheduled message while another worker sends. That one ends while the
+/// timer pass is busy with what is listed next. The message is due by now, and is not sent.
+#[test]
+fn a_timer_pass_never_sends_what_a_listed_change_cancels() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let hangs = Arc::new(AtomicBool::new(true));
+    let (url, asked) = slow_changes(hangs.clone());
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Arc::new(Store::open(tmp.path()).unwrap());
+    let account = mailbox_with_bills(&s, &url);
+    let scheduled = |subject: &str| {
+        let fields = json!({"to":"friend@example.test","subject":subject,"body":"Hello",
+            "sendAt":chrono::Utc::now().timestamp() - 60});
+        s.store_item(&account, "drafts", fields, false).unwrap()
+    };
+    let (cancelled, wanted) = (scheduled("Cancelled"), scheduled("Wanted"));
+    for request in [
+        json!({"op":"schedule-change","id":cancelled["id"],"revision":cancelled["revision"],"cancel":true}),
+        json!({"op":"copy-message","id":"a","body":{"value":"p"}}),
+    ] {
+        list_durable(&s, &account, &request)
+            .unwrap()
+            .expect("it is listed");
+    }
+
+    let (holds, held) = mpsc::channel();
+    let worker = std::thread::spawn({
+        let (s, timed) = (s.clone(), format!("timed/{account}"));
+        move || {
+            let sends = jobs::AccountSync::claim(&s, &timed).unwrap();
+            holds.send(()).unwrap();
+            let copy = asked
+                .recv_timeout(Duration::from_secs(20))
+                .expect("the copy starts");
+            assert!(copy.ends_with("/copy"), "{copy}");
+            drop(sends);
+            hangs.store(false, SeqCst);
+            asked
+        }
+    });
+    held.recv_timeout(Duration::from_secs(20)).unwrap();
+    jobs::execute(&s, &account, json!({"op":"due"})).unwrap();
+    let asked = worker.join().unwrap();
+
+    assert!(waiting_for(&s, &account).is_empty());
+    let kept = s
+        .record(&account, "drafts", &val(&cancelled, "/id"))
+        .unwrap();
+    assert!(kept["sendAt"].is_null(), "{kept}");
+    let sent = asked
+        .try_iter()
+        .filter(|path| path.ends_with("/me/sendMail"))
+        .count();
+    assert_eq!(sent, 1, "only the other one is sent");
+    let gone = s
+        .record_if_present(&account, "drafts", &val(&wanted, "/id"))
+        .unwrap();
+    assert!(gone.is_none(), "{gone:?}");
+}
+
+/// A pass that does not get to a listed cancellation sends nothing either: another pass has the
+/// list, or Bareed closes.
+#[test]
+fn a_timer_pass_that_leaves_a_listed_cancellation_sends_nothing() {
+    for closes in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = Store::open(tmp.path()).unwrap();
+        s.seed().unwrap();
+        let body =
+            json!({"sendAt":at(100).timestamp(),"to":"a@example.test","subject":"overtaken"});
+        let draft = jobs::run_at(&s, "sample", json!({"op":"send","body":body}), at(0)).unwrap();
+        let id = val(&draft, "/id");
+        let change =
+            json!({"op":"schedule-change","id":id,"revision":draft["revision"],"cancel":true});
+        list_durable(&s, "sample", &change)
+            .unwrap()
+            .expect("it is listed");
+        let due = || jobs::run_at(&s, "sample", json!({"op":"due"}), at(101)).unwrap();
+        let sent = || {
+            s.mail("sample", "Sent", "overtaken", 0, false, false, &|| false)
+                .unwrap()
+                .len()
+        };
+
+        let other = (!closes).then(|| jobs::AccountSync::claim(&s, "pending/sample").unwrap());
+        set_closing(closes);
+        due();
+        set_closing(false);
+        assert_eq!(sent(), 0, "{closes}");
+        assert_eq!(waiting_for(&s, "sample"), [id.as_str()], "{closes}");
+
+        drop(other);
+        due();
+        assert!(waiting_for(&s, "sample").is_empty(), "{closes}");
+        assert!(
+            s.record("sample", "drafts", &id).unwrap()["sendAt"].is_null(),
+            "{closes}"
+        );
+        assert_eq!(sent(), 0, "{closes}");
+    }
+}
+
 /// What only the server can do fails at once when the user works offline already, and does not
 /// come back later. A change of the calendar is kept, and sent later.
 #[test]
