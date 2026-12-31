@@ -528,7 +528,12 @@ fn collect_string_consts(files: &[PathBuf]) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for file in files {
         let name = file.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if name == "i18n_tests.rs" || name == "tests.rs" || name == "search_tests.rs" || name == "avatar_tests.rs" || name == "fixtures.rs" {
+        if name == "i18n_tests.rs"
+            || name == "tests.rs"
+            || name == "search_tests.rs"
+            || name == "avatar_tests.rs"
+            || name == "fixtures.rs"
+        {
             continue;
         }
         let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("");
@@ -543,8 +548,8 @@ fn collect_string_consts_from_src(src: &str, stem: &str, out: &mut BTreeMap<Stri
     let mut pos = 0usize;
     while let Some(rel) = src[pos..].find("const ") {
         let before = pos + rel;
-        let prev_is_ident = before > 0
-            && (bytes[before - 1].is_ascii_alphanumeric() || bytes[before - 1] == b'_');
+        let prev_is_ident =
+            before > 0 && (bytes[before - 1].is_ascii_alphanumeric() || bytes[before - 1] == b'_');
         pos = before + "const ".len();
         if prev_is_ident {
             continue;
@@ -568,7 +573,9 @@ fn collect_string_consts_from_src(src: &str, stem: &str, out: &mut BTreeMap<Stri
         if !src[ty_start..].starts_with("&str") && !src[ty_start..].starts_with("&'static str") {
             continue;
         }
-        let Some(eq_rel) = src[ty_start..].find('=') else { continue };
+        let Some(eq_rel) = src[ty_start..].find('=') else {
+            continue;
+        };
         let val_start = skip_ws(src, ty_start + eq_rel + 1);
         if let Some((val, end)) = parse_code_string(src, val_start) {
             out.insert(ident.to_owned(), val.clone());
@@ -631,7 +638,9 @@ fn extract_branch_string_literals(expr: &str, consts: &BTreeMap<String, String>)
                 let mut end = val_start;
                 let bytes = trimmed.as_bytes();
                 while end < bytes.len()
-                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_' || bytes[end] == b':')
+                    && (bytes[end].is_ascii_alphanumeric()
+                        || bytes[end] == b'_'
+                        || bytes[end] == b':')
                 {
                     end += 1;
                 }
@@ -657,7 +666,10 @@ fn resolve_const_expr(expr: &str, consts: &BTreeMap<String, String>) -> Option<S
         return None;
     }
     let last = trimmed.rsplit("::").next()?;
-    if !last.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_') {
+    if !last
+        .bytes()
+        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    {
         return None;
     }
     if let Some(v) = consts.get(trimmed) {
@@ -899,7 +911,9 @@ fn scan_untranslated_user_strings(rel: &str, src: &str, allowlist: &[&str]) -> V
             return;
         }
         if body.starts_with('"') || body.starts_with("format!(") {
-            violations.push(format!("{rel}: {pat}...) untranslated literal/format: {body:?}"));
+            violations.push(format!(
+                "{rel}: {pat}...) untranslated literal/format: {body:?}"
+            ));
             return;
         }
         if body.starts_with("if ") {
@@ -907,11 +921,15 @@ fn scan_untranslated_user_strings(rel: &str, src: &str, allowlist: &[&str]) -> V
             for branch in extract_branch_string_literals(body, &empty) {
                 let quoted = format!("\"{branch}\"");
                 if !branch.is_empty() && !is_allowed(&quoted) {
-                    violations.push(format!("{rel}: {pat}if ...) untranslated branch literal: {branch:?}"));
+                    violations.push(format!(
+                        "{rel}: {pat}if ...) untranslated branch literal: {branch:?}"
+                    ));
                 }
             }
             if body.contains("format!(") && !body.contains("i18n::tr") {
-                violations.push(format!("{rel}: {pat}if ...) untranslated format!: {body:?}"));
+                violations.push(format!(
+                    "{rel}: {pat}if ...) untranslated format!: {body:?}"
+                ));
             }
         }
     };
@@ -946,10 +964,7 @@ fn scan_untranslated_user_strings(rel: &str, src: &str, allowlist: &[&str]) -> V
             // Trace intermediate variable bindings for `set_status(var)` and `Err(var.into())`.
             if matches!(pat, "set_status(" | "Err(") {
                 let trimmed = arg.trim();
-                let var = trimmed
-                    .strip_suffix(".into()")
-                    .unwrap_or(trimmed)
-                    .trim();
+                let var = trimmed.strip_suffix(".into()").unwrap_or(trimmed).trim();
                 let var = var.strip_suffix(".as_str()").unwrap_or(var).trim();
                 if !var.is_empty()
                     && var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
@@ -986,14 +1001,18 @@ fn scan_untranslated_user_strings(rel: &str, src: &str, allowlist: &[&str]) -> V
             if let Some((lit, _)) = parse_code_string(trimmed, 0) {
                 let quoted = format!("\"{lit}\"");
                 if looks_like_user_sentence(&lit) && !is_allowed(&quoted) {
-                    violations.push(format!("{rel}: .unwrap_or(...) untranslated literal: {lit:?}"));
+                    violations.push(format!(
+                        "{rel}: .unwrap_or(...) untranslated literal: {lit:?}"
+                    ));
                 }
             } else if trimmed.starts_with("if ") {
                 let empty = BTreeMap::new();
                 for branch in extract_branch_string_literals(trimmed, &empty) {
                     let quoted = format!("\"{branch}\"");
                     if looks_like_user_sentence(&branch) && !is_allowed(&quoted) {
-                        violations.push(format!("{rel}: .unwrap_or(if ...) untranslated branch: {branch:?}"));
+                        violations.push(format!(
+                            "{rel}: .unwrap_or(if ...) untranslated branch: {branch:?}"
+                        ));
                     }
                 }
             }
@@ -1061,7 +1080,9 @@ fn scan_untranslated_user_strings(rel: &str, src: &str, allowlist: &[&str]) -> V
             pos = arg_start;
             let arg = extract_call_arg(src, arg_start);
             if (arg.starts_with('"') || arg.starts_with("format!(")) && !is_allowed(&arg) {
-                violations.push(format!("{rel}: {pat}...) must route through i18n::tr*: {arg:?}"));
+                violations.push(format!(
+                    "{rel}: {pat}...) must route through i18n::tr*: {arg:?}"
+                ));
             }
         }
     }
@@ -1156,7 +1177,13 @@ fn po_covers_all_slint_and_rust_keys_with_valid_placeholders() {
     // rather than a bare non-empty string literal.
     {
         let mut slint_literal_violations = Vec::new();
-        for prop in ["message:", "action1-text:", "action1-hint:", "action2-text:", "action2-hint:"] {
+        for prop in [
+            "message:",
+            "action1-text:",
+            "action1-hint:",
+            "action2-text:",
+            "action2-hint:",
+        ] {
             let mut pos = 0usize;
             while let Some(rel_pos) = slint_src[pos..].find(prop) {
                 let before = pos + rel_pos;
@@ -1202,10 +1229,8 @@ fn po_covers_all_slint_and_rust_keys_with_valid_placeholders() {
                 let got = extract_placeholders(s);
                 for ph in &got {
                     if !allowed.contains(ph) {
-                        bad_placeholders.push(format!(
-                            "plural[{form}] {:?}: unexpected {ph}",
-                            k.msgid
-                        ));
+                        bad_placeholders
+                            .push(format!("plural[{form}] {:?}: unexpected {ph}", k.msgid));
                     }
                 }
                 if *form >= 3 && !allowed.is_empty() && got != allowed {
@@ -1217,7 +1242,10 @@ fn po_covers_all_slint_and_rust_keys_with_valid_placeholders() {
             }
         } else {
             if entry.msgstr.trim().is_empty() {
-                missing.push(format!("slint empty msgstr for {:?} => {:?}", k.ctx, k.msgid));
+                missing.push(format!(
+                    "slint empty msgstr for {:?} => {:?}",
+                    k.ctx, k.msgid
+                ));
             }
             let expected = extract_placeholders(&k.msgid);
             let got = extract_placeholders(&entry.msgstr);
@@ -1241,7 +1269,11 @@ fn po_covers_all_slint_and_rust_keys_with_valid_placeholders() {
     let mut jobs_keys_count = 0usize;
     for file in &rs_files {
         let name = file.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if name == "i18n_tests.rs" || name == "tests.rs" || name == "search_tests.rs" || name == "avatar_tests.rs" {
+        if name == "i18n_tests.rs"
+            || name == "tests.rs"
+            || name == "search_tests.rs"
+            || name == "avatar_tests.rs"
+        {
             continue;
         }
         let src = std::fs::read_to_string(file).unwrap();
@@ -1326,8 +1358,9 @@ fn po_covers_all_slint_and_rust_keys_with_valid_placeholders() {
         );
     }
     {
-        let oauth_src =
-            strip_cfg_test_items(&std::fs::read_to_string(root.join("src/provider/oauth.rs")).unwrap());
+        let oauth_src = strip_cfg_test_items(
+            &std::fs::read_to_string(root.join("src/provider/oauth.rs")).unwrap(),
+        );
         let mut pos = 0usize;
         while let Some(rel_pos) = oauth_src[pos..].find("Err(") {
             let arg_start = pos + rel_pos + "Err(".len();
@@ -1350,9 +1383,7 @@ fn po_covers_all_slint_and_rust_keys_with_valid_placeholders() {
         "\"Cannot initialize display\"",
         "\"Profile directory is required\"",
     ];
-    let internal_err_allowlist = [
-        "\"Expected an absolute file path.\"",
-    ];
+    let internal_err_allowlist = ["\"Expected an absolute file path.\""];
     let store_internal_err_allowlist = [
         "\"Cannot open search key\"",
         "\"Invalid credentials\"",
@@ -1470,10 +1501,19 @@ fn po_covers_all_slint_and_rust_keys_with_valid_placeholders() {
     // UI fallbacks (such as "(No title)") and user-facing `format!` notices/errors.
     for file in &rs_files {
         let name = file.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if name == "i18n_tests.rs" || name == "tests.rs" || name == "search_tests.rs" || name == "avatar_tests.rs" || name == "fixtures.rs" {
+        if name == "i18n_tests.rs"
+            || name == "tests.rs"
+            || name == "search_tests.rs"
+            || name == "avatar_tests.rs"
+            || name == "fixtures.rs"
+        {
             continue;
         }
-        let rel = file.strip_prefix(root).unwrap_or(file).display().to_string();
+        let rel = file
+            .strip_prefix(root)
+            .unwrap_or(file)
+            .display()
+            .to_string();
         let src = strip_cfg_test_items(&std::fs::read_to_string(file).unwrap());
         for pat in [
             "notices.push(format!(",
@@ -1538,7 +1578,15 @@ fn po_covers_all_slint_and_rust_keys_with_valid_placeholders() {
             );
         }
         // Roleless custom user folders named like system folders MUST stay verbatim.
-        for custom in ["Archive", "Sent", "Scheduled", "Inbox", "Snoozed", "Trash", "Drafts"] {
+        for custom in [
+            "Archive",
+            "Sent",
+            "Scheduled",
+            "Inbox",
+            "Snoozed",
+            "Trash",
+            "Drafts",
+        ] {
             assert_eq!(
                 i18n::format_folder_name("custom-folder-id", custom, ""),
                 custom,
@@ -1561,7 +1609,10 @@ fn po_covers_all_slint_and_rust_keys_with_valid_placeholders() {
             "Subject",
         ] {
             let ar = i18n::tr(choice);
-            assert_ne!(ar, choice, "search choice {choice:?} missing Arabic translation");
+            assert_ne!(
+                ar, choice,
+                "search choice {choice:?} missing Arabic translation"
+            );
         }
         assert_ne!(
             timed::schedule_label(&json!({"recovering": true})),
@@ -1569,7 +1620,11 @@ fn po_covers_all_slint_and_rust_keys_with_valid_placeholders() {
         );
     }
 
-    assert!(missing.is_empty(), "Missing Arabic translations:\n{}", missing.join("\n"));
+    assert!(
+        missing.is_empty(),
+        "Missing Arabic translations:\n{}",
+        missing.join("\n")
+    );
     assert!(
         bad_placeholders.is_empty(),
         "Placeholder mismatches:\n{}",
@@ -1729,7 +1784,8 @@ fn headless_rtl_mirrors_shell_titlebar_and_calendar_and_preserves_english_settin
     let ui = Desktop::new().unwrap();
     ui.set_profile_loaded(true);
     ui.set_show_folders(true);
-    ui.global::<crate::Toolbar>().set_mac(cfg!(target_os = "macos"));
+    ui.global::<crate::Toolbar>()
+        .set_mac(cfg!(target_os = "macos"));
     i18n::apply_ui_lang(&ui);
     ui.set_mode("Mail".into());
     ui.set_theme_mode("Light".into());
@@ -1764,7 +1820,10 @@ fn headless_rtl_mirrors_shell_titlebar_and_calendar_and_preserves_english_settin
             .next()
             .unwrap_or_else(|| {
                 let seen: Vec<String> = ElementHandle::find_by_element_id(&ui, "Action::root")
-                    .filter_map(|e| e.accessible_label().map(|s| format!("{s}@{:?}", e.absolute_position())))
+                    .filter_map(|e| {
+                        e.accessible_label()
+                            .map(|s| format!("{s}@{:?}", e.absolute_position()))
+                    })
                     .collect();
                 panic!("expected accessible element {label:?}; actions={seen:?}")
             })
@@ -1835,7 +1894,9 @@ fn headless_rtl_mirrors_shell_titlebar_and_calendar_and_preserves_english_settin
     // Check English Settings → Appearance → Dark button keeps native test coordinate (272, 362):
     ui.set_mode("Settings".into());
     ui.set_show_folders(false);
-    ui.set_account_names(workspace::model(vec![slint::SharedString::from("fixture@example.test")]));
+    ui.set_account_names(workspace::model(vec![slint::SharedString::from(
+        "fixture@example.test",
+    )]));
     let en_dark = find_one("Dark");
     let dp = en_dark.absolute_position();
     let ds = en_dark.size();
@@ -1907,9 +1968,9 @@ fn headless_rtl_mirrors_shell_titlebar_and_calendar_and_preserves_english_settin
     );
 
     // Long account switcher button in the 216px folder pane must stay clipped inside the pane width.
-    ui.set_account_names(workspace::model(vec![
-        slint::SharedString::from("very.long.arabic.account.email.address@bareed.example"),
-    ]));
+    ui.set_account_names(workspace::model(vec![slint::SharedString::from(
+        "very.long.arabic.account.email.address@bareed.example",
+    )]));
     let acct_btn = find_one("التبديل إلى very.long.arabic.account.email.address@bareed.example");
     assert!(
         acct_btn.size().width <= 204.0,
@@ -2017,11 +2078,20 @@ fn bidi_mixed_subjects_addresses_paragraphs_html_compose_and_print() {
     // Sender + address isolation: always strips untrusted bidi controls and
     // isolates display name (FSI..PDI) and email address (LRI..PDI) separately.
     let ltr_in_en = bidi::format_person("Alice Smith", "alice@example.com", false);
-    assert_eq!(ltr_in_en, "\u{2068}Alice Smith\u{2069} <\u{2066}alice@example.com\u{2069}>");
+    assert_eq!(
+        ltr_in_en,
+        "\u{2068}Alice Smith\u{2069} <\u{2066}alice@example.com\u{2069}>"
+    );
     let ar_in_en = bidi::format_person("أحمد المنصور", "ahmed@example.com", false);
-    assert_eq!(ar_in_en, "\u{2068}أحمد المنصور\u{2069} <\u{2066}ahmed@example.com\u{2069}>");
+    assert_eq!(
+        ar_in_en,
+        "\u{2068}أحمد المنصور\u{2069} <\u{2066}ahmed@example.com\u{2069}>"
+    );
     let en_in_ar = bidi::format_person("Alice Smith", "alice@example.com", true);
-    assert_eq!(en_in_ar, "\u{2068}Alice Smith\u{2069} <\u{2066}alice@example.com\u{2069}>");
+    assert_eq!(
+        en_in_ar,
+        "\u{2068}Alice Smith\u{2069} <\u{2066}alice@example.com\u{2069}>"
+    );
 
     // Spoofing attacks: RLO, unmatched PDI, and nested overrides are stripped in both UI languages.
     for ui_rtl in [false, true] {
@@ -2034,18 +2104,37 @@ fn bidi_mixed_subjects_addresses_paragraphs_html_compose_and_print() {
             assert!(!formatted.contains('\u{202E}'), "RLO leaked: {formatted:?}");
             assert!(!formatted.contains('\u{202B}'), "RLE leaked: {formatted:?}");
             assert!(!formatted.contains('\u{202C}'), "PDF leaked: {formatted:?}");
-            assert_eq!(formatted.matches('\u{2069}').count(), 2, "must have exactly 2 PDIs: {formatted:?}");
-            assert!(formatted.ends_with("<\u{2066}victim@example.com\u{2069}>"), "{formatted:?}");
+            assert_eq!(
+                formatted.matches('\u{2069}').count(),
+                2,
+                "must have exactly 2 PDIs: {formatted:?}"
+            );
+            assert!(
+                formatted.ends_with("<\u{2066}victim@example.com\u{2069}>"),
+                "{formatted:?}"
+            );
         }
     }
 
     // Multi-script paragraph splitting: Arabic, English, Hebrew, Persian, Urdu, CJK, emoji
     assert_eq!(bidi::first_strong_dir("مرحباً بالفريق،"), bidi::TextDir::Rtl);
     assert_eq!(bidi::first_strong_dir("שלום לכולם"), bidi::TextDir::Rtl);
-    assert_eq!(bidi::first_strong_dir("گزارش فارسی آماده است"), bidi::TextDir::Rtl);
-    assert_eq!(bidi::first_strong_dir("یہ اردو پیغام ہے"), bidi::TextDir::Rtl);
-    assert_eq!(bidi::first_strong_dir("Please review Q4"), bidi::TextDir::Ltr);
-    assert_eq!(bidi::first_strong_dir("日本語のテスト 🚀"), bidi::TextDir::Ltr);
+    assert_eq!(
+        bidi::first_strong_dir("گزارش فارسی آماده است"),
+        bidi::TextDir::Rtl
+    );
+    assert_eq!(
+        bidi::first_strong_dir("یہ اردو پیغام ہے"),
+        bidi::TextDir::Rtl
+    );
+    assert_eq!(
+        bidi::first_strong_dir("Please review Q4"),
+        bidi::TextDir::Ltr
+    );
+    assert_eq!(
+        bidi::first_strong_dir("日本語のテスト 🚀"),
+        bidi::TextDir::Ltr
+    );
 
     let mixed = "مرحباً بالفريق،\n\nPlease review the Q4 numbers.\n\nשלום לכולם\n\nگزارش فارسی آماده است\n\nیہ اردو پیغام ہے\n\n日本語のテスト 🚀";
     let chunks = bidi::split_paragraphs_by_dir(mixed, false);
@@ -2086,18 +2175,32 @@ fn bidi_mixed_subjects_addresses_paragraphs_html_compose_and_print() {
     assert!(!mixed_p[0].is_rtl());
     assert!(mixed_p[1].is_rtl());
 
-    let inherited = pictures::bidi_blocks(r#"<div dir="rtl"><p>Hello</p><p dir="ltr">World</p></div>"#).unwrap();
+    let inherited =
+        pictures::bidi_blocks(r#"<div dir="rtl"><p>Hello</p><p dir="ltr">World</p></div>"#)
+            .unwrap();
     assert_eq!(inherited.len(), 2);
-    assert!(inherited[0].is_rtl(), "first <p> inherits dir=rtl from ancestor <div>");
-    assert!(!inherited[1].is_rtl(), "second <p dir=ltr> overrides ancestor dir=rtl");
+    assert!(
+        inherited[0].is_rtl(),
+        "first <p> inherits dir=rtl from ancestor <div>"
+    );
+    assert!(
+        !inherited[1].is_rtl(),
+        "second <p dir=ltr> overrides ancestor dir=rtl"
+    );
 
     let single_rtl_en = pictures::bidi_blocks(r#"<p dir="rtl">Hello</p>"#).unwrap();
     assert_eq!(single_rtl_en.len(), 1);
-    assert!(single_rtl_en[0].is_rtl(), "explicit dir=rtl overrides Latin text detection");
+    assert!(
+        single_rtl_en[0].is_rtl(),
+        "explicit dir=rtl overrides Latin text detection"
+    );
 
     let single_ltr_ar = pictures::bidi_blocks(r#"<p dir="ltr">مرحبا</p>"#).unwrap();
     assert_eq!(single_ltr_ar.len(), 1);
-    assert!(!single_ltr_ar[0].is_rtl(), "explicit dir=ltr overrides Arabic text detection");
+    assert!(
+        !single_ltr_ar[0].is_rtl(),
+        "explicit dir=ltr overrides Arabic text detection"
+    );
 
     // Compose outgoing HTML: dir="auto" for Arabic/mixed, unchanged for pure English
     let mut en_ed = compose::Editor::open("Hello world", &Value::Null);
@@ -2112,8 +2215,14 @@ fn bidi_mixed_subjects_addresses_paragraphs_html_compose_and_print() {
     ar_ed.save(&mut ar_draft);
     compose::finish(&mut ar_draft).unwrap();
     let ar_html = ar_draft["html"].as_str().unwrap();
-    assert!(ar_html.contains(r#"<div dir="auto">مرحبا بالفريق</div>"#), "{ar_html}");
-    assert!(ar_html.contains(r#"<div dir="auto">See you tomorrow</div>"#), "{ar_html}");
+    assert!(
+        ar_html.contains(r#"<div dir="auto">مرحبا بالفريق</div>"#),
+        "{ar_html}"
+    );
+    assert!(
+        ar_html.contains(r#"<div dir="auto">See you tomorrow</div>"#),
+        "{ar_html}"
+    );
 
     // Print HTML under Arabic RTL and English LTR
     let msg = json!({
@@ -2149,10 +2258,19 @@ fn bidi_mixed_subjects_addresses_paragraphs_html_compose_and_print() {
 #[test]
 fn arabic_search_normalization_and_store_queries() {
     // Unit-level normalization invariants
-    assert_eq!(search::normalize("أَحْمَدُ إِبْرَاهِيم آمن ٱلله"), "احمد ابراهيم امن الله");
+    assert_eq!(
+        search::normalize("أَحْمَدُ إِبْرَاهِيم آمن ٱلله"),
+        "احمد ابراهيم امن الله"
+    );
     assert_eq!(search::normalize("مـــدرســـة عَلىٰ"), "مدرسه علي");
-    assert_eq!(search::normalize("کتاب فارسی مؤتمر بئر"), "كتاب فارسي موتمر بير");
-    assert_eq!(search::normalize("فاتورة ٢٠٢٦-٠٣-١٥ و ۱۴۰۵"), "فاتوره 2026-03-15 و 1405");
+    assert_eq!(
+        search::normalize("کتاب فارسی مؤتمر بئر"),
+        "كتاب فارسي موتمر بير"
+    );
+    assert_eq!(
+        search::normalize("فاتورة ٢٠٢٦-٠٣-١٥ و ۱۴۰۵"),
+        "فاتوره 2026-03-15 و 1405"
+    );
 
     // Date filters accept Arabic-Indic and Persian digits
     let f_ascii = search::parse("after:2026-03-01 before:2026-03-20").unwrap();
@@ -2196,11 +2314,17 @@ fn arabic_search_normalization_and_store_queries() {
     }
 
     let run = |q: &str| -> Vec<String> {
-        s.search_mail("a", &store::Scope::All, &search::parse(q).unwrap(), 0, &|| false)
-            .unwrap()
-            .into_iter()
-            .map(|e| e.id)
-            .collect()
+        s.search_mail(
+            "a",
+            &store::Scope::All,
+            &search::parse(q).unwrap(),
+            0,
+            &|| false,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|e| e.id)
+        .collect()
     };
 
     // Unvocalized & normalized queries match vocalized stored messages
@@ -2265,11 +2389,17 @@ fn search_v2_upgrade_migrates_mixed_ascii_arabic_and_cleans_v1_postings() {
 
     // Category normalization: Arabic variants and Unicode case-folding both match.
     let run = |q: &str| -> Vec<String> {
-        s.search_mail("a", &store::Scope::All, &search::parse(q).unwrap(), 0, &|| false)
-            .unwrap()
-            .into_iter()
-            .map(|e| e.id)
-            .collect()
+        s.search_mail(
+            "a",
+            &store::Scope::All,
+            &search::parse(q).unwrap(),
+            0,
+            &|| false,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|e| e.id)
+        .collect()
     };
     assert_eq!(run("category:مدرسة"), vec!["m1"]);
     assert_eq!(run("category:مدرسه"), vec!["m1"]);
@@ -2278,8 +2408,15 @@ fn search_v2_upgrade_migrates_mixed_ascii_arabic_and_cleans_v1_postings() {
 
     // Downgrade index to real v1 postings (`"search"` only, no `"search2"`, no v2 marker).
     s.simulate_v1_search_index().unwrap();
-    assert!(s.count_search_postings("search").unwrap() > 0, "v1 postings must exist before migration");
-    assert_eq!(s.count_search_postings("search2").unwrap(), 0, "v2 postings must be empty before migration");
+    assert!(
+        s.count_search_postings("search").unwrap() > 0,
+        "v1 postings must exist before migration"
+    );
+    assert_eq!(
+        s.count_search_postings("search2").unwrap(),
+        0,
+        "v2 postings must be empty before migration"
+    );
 
     // Delete m2 BEFORE backfill: erase_mail -> unlist_inner must clean up its legacy v1 postings too.
     let v1_before = s.count_search_postings("search").unwrap();
@@ -2291,11 +2428,25 @@ fn search_v2_upgrade_migrates_mixed_ascii_arabic_and_cleans_v1_postings() {
 
     // Run v2 backfill: must migrate m1 ("Report أحمد") AND sweep all remaining v1 postings.
     assert!(s.index_search(&|| false).unwrap());
-    assert_eq!(s.count_search_postings("search").unwrap(), 0, "all v1 postings must be removed after v2 migration");
-    assert!(s.count_search_postings("search2").unwrap() > 0, "v2 postings must be populated");
-    assert_eq!(run("احمد"), vec!["m1"], "normalized Arabic query must find 'Report أحمد' after v2 upgrade");
+    assert_eq!(
+        s.count_search_postings("search").unwrap(),
+        0,
+        "all v1 postings must be removed after v2 migration"
+    );
+    assert!(
+        s.count_search_postings("search2").unwrap() > 0,
+        "v2 postings must be populated"
+    );
+    assert_eq!(
+        run("احمد"),
+        vec!["m1"],
+        "normalized Arabic query must find 'Report أحمد' after v2 upgrade"
+    );
     assert_eq!(run("report"), vec!["m1"]);
-    assert!(!s.index_search(&|| false).unwrap(), "second run is a no-op once v2 marker is set");
+    assert!(
+        !s.index_search(&|| false).unwrap(),
+        "second run is a no-op once v2 marker is set"
+    );
 
     // Deleting m1 must leave zero postings in both namespaces.
     s.erase_mail_for_test("a", "m1").unwrap();
@@ -2311,45 +2462,93 @@ fn rtl_calendar_arrow_keys_week_start_and_settings_persistence() {
     let d = |y, m, day| NaiveDate::from_ymd_opt(y, m, day).unwrap();
     let left = char::from(Key::LeftArrow).to_string();
     let right = char::from(Key::RightArrow).to_string();
-    let cal_ctx = crate::shortcuts::Context { mode: "Calendar", ..Default::default() };
+    let cal_ctx = crate::shortcuts::Context {
+        mode: "Calendar",
+        ..Default::default()
+    };
 
     // English LTR: Left = Previous day, Right = Next day; Mon–Sun week, Mon–Fri work week.
     {
         let _en = i18n::test_support::ScopedLang::new(i18n::Lang::En);
         assert_eq!(
-            crate::shortcuts::command(crate::shortcuts::Press { text: &left, ctrl: false, shift: false, alt: false }, &cal_ctx),
+            crate::shortcuts::command(
+                crate::shortcuts::Press {
+                    text: &left,
+                    ctrl: false,
+                    shift: false,
+                    alt: false
+                },
+                &cal_ctx
+            ),
             Some("Previous day")
         );
         assert_eq!(
-            crate::shortcuts::command(crate::shortcuts::Press { text: &right, ctrl: false, shift: false, alt: false }, &cal_ctx),
+            crate::shortcuts::command(
+                crate::shortcuts::Press {
+                    text: &right,
+                    ctrl: false,
+                    shift: false,
+                    alt: false
+                },
+                &cal_ctx
+            ),
             Some("Next day")
         );
-        assert_eq!(crate::calendar::week_start(d(2026, 12, 15)), d(2026, 12, 14)); // Mon
+        assert_eq!(
+            crate::calendar::week_start(d(2026, 12, 15)),
+            d(2026, 12, 14)
+        ); // Mon
         assert_eq!(
             crate::calendar::CalendarView::WorkWeek.visible_range(d(2026, 12, 15), 30),
             (d(2026, 12, 14), d(2026, 12, 19)) // Mon..Fri
         );
-        assert_eq!(crate::calendar::snap_work_week(d(2026, 12, 19)), d(2026, 12, 18)); // Sat -> Fri
-        assert_eq!(crate::calendar::snap_work_week(d(2026, 12, 20)), d(2026, 12, 18)); // Sun -> Fri
+        assert_eq!(
+            crate::calendar::snap_work_week(d(2026, 12, 19)),
+            d(2026, 12, 18)
+        ); // Sat -> Fri
+        assert_eq!(
+            crate::calendar::snap_work_week(d(2026, 12, 20)),
+            d(2026, 12, 18)
+        ); // Sun -> Fri
     }
 
     // Arabic RTL: Left = Next day, Right = Previous day; Sun–Sat week, Sun–Thu work week.
     {
         let _ar = i18n::test_support::ScopedLang::new(i18n::Lang::Ar);
         assert_eq!(
-            crate::shortcuts::command(crate::shortcuts::Press { text: &left, ctrl: false, shift: false, alt: false }, &cal_ctx),
+            crate::shortcuts::command(
+                crate::shortcuts::Press {
+                    text: &left,
+                    ctrl: false,
+                    shift: false,
+                    alt: false
+                },
+                &cal_ctx
+            ),
             Some("Next day")
         );
         assert_eq!(
-            crate::shortcuts::command(crate::shortcuts::Press { text: &right, ctrl: false, shift: false, alt: false }, &cal_ctx),
+            crate::shortcuts::command(
+                crate::shortcuts::Press {
+                    text: &right,
+                    ctrl: false,
+                    shift: false,
+                    alt: false
+                },
+                &cal_ctx
+            ),
             Some("Previous day")
         );
         let help = crate::shortcuts::help(false);
         assert!(
-            help.iter().any(|(k, a)| k.starts_with("→ ←") && a.contains("اليوم السابق")),
+            help.iter()
+                .any(|(k, a)| k.starts_with("→ ←") && a.contains("اليوم السابق")),
             "RTL shortcut help should document swapped calendar arrows: {help:?}"
         );
-        assert_eq!(crate::calendar::week_start(d(2026, 12, 15)), d(2026, 12, 13)); // Sun
+        assert_eq!(
+            crate::calendar::week_start(d(2026, 12, 15)),
+            d(2026, 12, 13)
+        ); // Sun
         assert_eq!(crate::print::week_start(d(2026, 12, 15)), d(2026, 12, 13)); // Sun
         assert_eq!(
             crate::calendar::CalendarView::Week.visible_range(d(2026, 12, 15), 30),
@@ -2359,10 +2558,22 @@ fn rtl_calendar_arrow_keys_week_start_and_settings_persistence() {
             crate::calendar::CalendarView::WorkWeek.visible_range(d(2026, 12, 15), 30),
             (d(2026, 12, 13), d(2026, 12, 18)) // Sun..Thu
         );
-        assert_eq!(crate::calendar::snap_work_week(d(2026, 12, 18)), d(2026, 12, 17)); // Fri -> Thu
-        assert_eq!(crate::calendar::snap_work_week(d(2026, 12, 19)), d(2026, 12, 17)); // Sat -> Thu
-        assert_eq!(crate::calendar::CalendarView::WorkWeek.step_day(d(2026, 12, 17), 1), d(2026, 12, 20)); // Thu + 1 -> Sun
-        assert_eq!(crate::calendar::CalendarView::WorkWeek.step_day(d(2026, 12, 13), -1), d(2026, 12, 10)); // Sun - 1 -> Thu
+        assert_eq!(
+            crate::calendar::snap_work_week(d(2026, 12, 18)),
+            d(2026, 12, 17)
+        ); // Fri -> Thu
+        assert_eq!(
+            crate::calendar::snap_work_week(d(2026, 12, 19)),
+            d(2026, 12, 17)
+        ); // Sat -> Thu
+        assert_eq!(
+            crate::calendar::CalendarView::WorkWeek.step_day(d(2026, 12, 17), 1),
+            d(2026, 12, 20)
+        ); // Thu + 1 -> Sun
+        assert_eq!(
+            crate::calendar::CalendarView::WorkWeek.step_day(d(2026, 12, 13), -1),
+            d(2026, 12, 10)
+        ); // Sun - 1 -> Thu
     }
 
     // Settings persistence for language and Hijri dates + CLI precedence.
@@ -2375,8 +2586,16 @@ fn rtl_calendar_arrow_keys_week_start_and_settings_persistence() {
     assert_eq!(s.language().unwrap(), "ar");
     assert!(s.hijri_dates().unwrap());
     assert_eq!(i18n::resolve_lang_with_pref(None, "ar"), i18n::Lang::Ar);
-    assert_eq!(i18n::resolve_lang_with_pref(Some("en"), "ar"), i18n::Lang::En, "--lang overrides saved preference");
-    assert_eq!(i18n::resolve_lang_with_pref(Some("ar"), "en"), i18n::Lang::Ar, "--lang overrides saved preference");
+    assert_eq!(
+        i18n::resolve_lang_with_pref(Some("en"), "ar"),
+        i18n::Lang::En,
+        "--lang overrides saved preference"
+    );
+    assert_eq!(
+        i18n::resolve_lang_with_pref(Some("ar"), "en"),
+        i18n::Lang::Ar,
+        "--lang overrides saved preference"
+    );
 }
 
 #[test]
@@ -2394,7 +2613,10 @@ fn identity_display_builders_strip_and_isolate_everywhere() {
             s.contains('\u{2068}') || s.contains('\u{2066}'),
             "{ctx}: missing isolate wrapper in {s:?}"
         );
-        assert!(s.contains('\u{2069}'), "{ctx}: missing closing PDI in {s:?}");
+        assert!(
+            s.contains('\u{2069}'),
+            "{ctx}: missing closing PDI in {s:?}"
+        );
     };
 
     for lang in [i18n::Lang::En, i18n::Lang::Ar] {
@@ -2403,7 +2625,9 @@ fn identity_display_builders_strip_and_isolate_everywhere() {
         // 1. Conversation sender list, single identity, address, recipient list
         let senders = bidi::safe_sender_list(&format!("{evil_name}; Bob\u{202E}"));
         assert_clean_isolated(&senders, "safe_sender_list");
-        let recips = bidi::safe_recipient_list(&format!("{evil_name} <{evil_addr}>, Carol <carol@example.test>"));
+        let recips = bidi::safe_recipient_list(&format!(
+            "{evil_name} <{evil_addr}>, Carol <carol@example.test>"
+        ));
         assert_clean_isolated(&recips, "safe_recipient_list");
 
         // 2. Reminders & notification text (in-app banner + OS notifications)
@@ -2434,7 +2658,10 @@ fn identity_display_builders_strip_and_isolate_everywhere() {
         let cal_details = crate::calendar::details(&ev);
         assert_clean_isolated(&cal_details, "calendar::details");
         let attendee_line = crate::calendar::attendee_group(&ev, false);
-        assert!(!attendee_line.contains('\u{202E}') && !attendee_line.contains('\u{2069}'), "{attendee_line:?}");
+        assert!(
+            !attendee_line.contains('\u{202E}') && !attendee_line.contains('\u{2069}'),
+            "{attendee_line:?}"
+        );
 
         // 4. Print HTML for both Mail and Drafts (From/To/Cc/Bcc/Subject) + Calendar event location/calendarName
         let mail_msg = json!({
@@ -2446,8 +2673,14 @@ fn identity_display_builders_strip_and_isolate_everywhere() {
             "body": {"content": "Hello"}
         });
         let mail_html = print::render_message(&mail_msg, false);
-        assert!(!mail_html.contains('\u{202E}') && !mail_html.contains('\u{202B}'), "{mail_html}");
-        assert!(mail_html.contains('\u{2068}') && mail_html.contains('\u{2066}'), "{mail_html}");
+        assert!(
+            !mail_html.contains('\u{202E}') && !mail_html.contains('\u{202B}'),
+            "{mail_html}"
+        );
+        assert!(
+            mail_html.contains('\u{2068}') && mail_html.contains('\u{2066}'),
+            "{mail_html}"
+        );
 
         let draft_msg = json!({
             "subject": format!("Draft\u{202E}"),
@@ -2458,11 +2691,18 @@ fn identity_display_builders_strip_and_isolate_everywhere() {
             "body": "Body"
         });
         let draft_html = print::render_message(&draft_msg, true);
-        assert!(!draft_html.contains('\u{202E}') && !draft_html.contains('\u{202B}'), "{draft_html}");
-        assert!(draft_html.contains('\u{2068}') && draft_html.contains('\u{2066}'), "{draft_html}");
+        assert!(
+            !draft_html.contains('\u{202E}') && !draft_html.contains('\u{202B}'),
+            "{draft_html}"
+        );
+        assert!(
+            draft_html.contains('\u{2068}') && draft_html.contains('\u{2066}'),
+            "{draft_html}"
+        );
 
         // Autoreply banner strips RLO/PDI and isolates email in both UI languages
-        let ar_banner = crate::autoreply::banner(evil_addr, &json!({"status":"alwaysEnabled"}), Utc::now());
+        let ar_banner =
+            crate::autoreply::banner(evil_addr, &json!({"status":"alwaysEnabled"}), Utc::now());
         assert_clean_isolated(&ar_banner, "autoreply::banner");
 
         // Print calendar strips bidi controls from event subject, location, and calendarName
@@ -2470,8 +2710,14 @@ fn identity_display_builders_strip_and_isolate_everywhere() {
             id: "ev1".into(),
             subject: format!("Meeting\u{202E}"),
             location: format!("Room\u{202E} 4\u{2069}"),
-            start: chrono::NaiveDate::from_ymd_opt(2026, 12, 16).unwrap().and_hms_opt(10, 0, 0).unwrap(),
-            end: chrono::NaiveDate::from_ymd_opt(2026, 12, 16).unwrap().and_hms_opt(11, 0, 0).unwrap(),
+            start: chrono::NaiveDate::from_ymd_opt(2026, 12, 16)
+                .unwrap()
+                .and_hms_opt(10, 0, 0)
+                .unwrap(),
+            end: chrono::NaiveDate::from_ymd_opt(2026, 12, 16)
+                .unwrap()
+                .and_hms_opt(11, 0, 0)
+                .unwrap(),
             calendar: "cal1".into(),
             categories: vec![],
             raw: json!({
@@ -2485,7 +2731,10 @@ fn identity_display_builders_strip_and_isolate_everywhere() {
             evil_addr,
             &[cal_ev],
         );
-        assert!(!cal_html.contains('\u{202E}') && !cal_html.contains('\u{202B}'), "{cal_html}");
+        assert!(
+            !cal_html.contains('\u{202E}') && !cal_html.contains('\u{202B}'),
+            "{cal_html}"
+        );
     }
 
     // 5. Headless Workspace list rows, reading header, conversation headers, and contacts
@@ -2560,17 +2809,26 @@ fn identity_display_builders_strip_and_isolate_everywhere() {
     let prow = ui.get_rows().row_data(0).unwrap();
     assert_clean_isolated(prow.title.as_str(), "People list row name");
     assert_clean_isolated(prow.subtitle.as_str(), "People list row email");
-    w.show_detail(0, json!({"id": "p1", "companyName": "Acme\u{202E}"}), &ui).unwrap();
+    w.show_detail(0, json!({"id": "p1", "companyName": "Acme\u{202E}"}), &ui)
+        .unwrap();
     assert_clean_isolated(ui.get_subject().as_str(), "People reading pane name");
     assert_clean_isolated(ui.get_sender().as_str(), "People reading pane email");
     assert!(!ui.get_body().contains('\u{202E}'));
 
     // Sync state re-translates live on language switch + mini_pick_month accepts Arabic-Indic digits
     w.sync_finished("a", Some(true), &ui);
-    assert!(ui.get_sync_state().starts_with("Synced "), "EN sync state: {}", ui.get_sync_state());
+    assert!(
+        ui.get_sync_state().starts_with("Synced "),
+        "EN sync state: {}",
+        ui.get_sync_state()
+    );
     i18n::set_lang(i18n::Lang::Ar);
     w.retranslate(&ui).unwrap();
-    assert!(ui.get_sync_state().starts_with("تمت المزامنة "), "AR sync state: {}", ui.get_sync_state());
+    assert!(
+        ui.get_sync_state().starts_with("تمت المزامنة "),
+        "AR sync state: {}",
+        ui.get_sync_state()
+    );
     w.sync_offline("a", &ui);
     assert_eq!(ui.get_sync_state().as_str(), "غير متصل");
     assert!(ui.get_connection_lost());
@@ -2632,25 +2890,56 @@ fn search_v2_deferred_reindex_preserves_v1_and_remains_searchable() {
     *s.fail_index_id.lock().unwrap() = Some("m1".into());
 
     let _ = s.index_search(&|| false).unwrap();
-    assert!(!s.search_v2_ready(), "v2 must NOT be marked complete while deferred reindex items remain");
-    assert!(s.count_search_postings("search").unwrap() > 0, "v1 postings must NOT be swept while deferred items remain");
+    assert!(
+        !s.search_v2_ready(),
+        "v2 must NOT be marked complete while deferred reindex items remain"
+    );
+    assert!(
+        s.count_search_postings("search").unwrap() > 0,
+        "v1 postings must NOT be swept while deferred items remain"
+    );
 
     let run = |q: &str| -> Vec<String> {
-        s.search_mail("a", &store::Scope::All, &search::parse(q).unwrap(), 0, &|| false)
-            .unwrap()
-            .into_iter()
-            .map(|e| e.id)
-            .collect()
+        s.search_mail(
+            "a",
+            &store::Scope::All,
+            &search::parse(q).unwrap(),
+            0,
+            &|| false,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|e| e.id)
+        .collect()
     };
-    assert_eq!(run("احمد"), vec!["m1"], "deferred message must stay searchable even for normalized Arabic queries");
-    assert_eq!(run("report"), vec!["m1"], "deferred message must stay searchable for ASCII queries");
-    assert_eq!(run("quarterly"), vec!["m2"], "already-migrated message remains searchable");
+    assert_eq!(
+        run("احمد"),
+        vec!["m1"],
+        "deferred message must stay searchable even for normalized Arabic queries"
+    );
+    assert_eq!(
+        run("report"),
+        vec!["m1"],
+        "deferred message must stay searchable for ASCII queries"
+    );
+    assert_eq!(
+        run("quarterly"),
+        vec!["m2"],
+        "already-migrated message remains searchable"
+    );
 
     // Once the lock conflict clears, the next backfill indexes m1, sweeps v1, and marks v2 ready.
     *s.fail_index_id.lock().unwrap() = None;
     assert!(s.index_search(&|| false).unwrap());
-    assert!(s.search_v2_ready(), "v2 must be marked complete once all deferred items are indexed");
-    assert_eq!(s.count_search_postings("search").unwrap(), 0, "all v1 postings swept once v2 completes");
+    assert!(
+        s.search_v2_ready(),
+        "v2 must be marked complete once all deferred items are indexed"
+    );
+    assert_eq!(
+        s.count_search_postings("search").unwrap(),
+        0,
+        "all v1 postings swept once v2 completes"
+    );
     assert_eq!(run("احمد"), vec!["m1"]);
     assert_eq!(run("quarterly"), vec!["m2"]);
 }
@@ -2677,7 +2966,10 @@ fn settings_language_override_precedence_and_update_status_refresh() {
     // Update status re-translates cleanly across live language switches.
     {
         let _en = i18n::test_support::ScopedLang::new(i18n::Lang::En);
-        assert_eq!(crate::update::format_status(&crate::update::StatusState::Latest), "You have the latest version.");
+        assert_eq!(
+            crate::update::format_status(&crate::update::StatusState::Latest),
+            "You have the latest version."
+        );
         assert_eq!(
             crate::update::format_status(&crate::update::StatusState::Available("0.6.18".into())),
             "Bareed 0.6.18 is available."
@@ -2685,9 +2977,13 @@ fn settings_language_override_precedence_and_update_status_refresh() {
     }
     {
         let _ar = i18n::test_support::ScopedLang::new(i18n::Lang::Ar);
-        assert_eq!(crate::update::format_status(&crate::update::StatusState::Latest), "لديك أحدث إصدار.");
+        assert_eq!(
+            crate::update::format_status(&crate::update::StatusState::Latest),
+            "لديك أحدث إصدار."
+        );
         assert!(
-            crate::update::format_status(&crate::update::StatusState::Available("0.6.18".into())).contains("0.6.18")
+            crate::update::format_status(&crate::update::StatusState::Available("0.6.18".into()))
+                .contains("0.6.18")
         );
     }
 }
@@ -2695,16 +2991,27 @@ fn settings_language_override_precedence_and_update_status_refresh() {
 #[test]
 fn mime_preserves_html_and_body_dir_and_pictures_bounds_split_allocation() {
     // <body dir="rtl"> and <html dir="rtl"> survive sanitization as inherited wrapper dir.
-    let from_body = mime::safe_html(r#"<html dir="ltr"><body dir="rtl"><p>Hello</p><p dir="ltr">World</p></body></html>"#);
+    let from_body = mime::safe_html(
+        r#"<html dir="ltr"><body dir="rtl"><p>Hello</p><p dir="ltr">World</p></body></html>"#,
+    );
     let blocks = pictures::bidi_blocks(&from_body).unwrap();
     assert_eq!(blocks.len(), 2);
-    assert!(blocks[0].is_rtl(), "<body dir=rtl> must override <html dir=ltr> and inherit to <p>Hello</p>");
-    assert!(!blocks[1].is_rtl(), "explicit <p dir=ltr> overrides inherited body dir");
+    assert!(
+        blocks[0].is_rtl(),
+        "<body dir=rtl> must override <html dir=ltr> and inherit to <p>Hello</p>"
+    );
+    assert!(
+        !blocks[1].is_rtl(),
+        "explicit <p dir=ltr> overrides inherited body dir"
+    );
 
     let from_html = mime::safe_html(r#"<html dir="rtl"><body><p>Hello</p></body></html>"#);
     let blocks = pictures::bidi_blocks(&from_html).unwrap();
     assert_eq!(blocks.len(), 1);
-    assert!(blocks[0].is_rtl(), "<html dir=rtl> must survive sanitization");
+    assert!(
+        blocks[0].is_rtl(),
+        "<html dir=rtl> must survive sanitization"
+    );
 
     // Ordinary HTML without document dir is not wrapped in an extra <div>.
     let plain_html = mime::safe_html(r#"<html><body><p>Plain</p></body></html>"#);
@@ -2718,21 +3025,48 @@ fn mime_preserves_html_and_body_dir_and_pictures_bounds_split_allocation() {
         hostile.push_str("<p>x</p>");
     }
     hostile.push_str("</a>");
-    assert!(hostile.len() < pictures::HTML_LIMIT, "input fits well under 512 KiB");
+    assert!(
+        hostile.len() < pictures::HTML_LIMIT,
+        "input fits well under 512 KiB"
+    );
     assert!(
         pictures::bidi_blocks(&hostile).is_none(),
         "split_blocks must abort when fragment copies exceed allocation bound"
     );
     let preview = pictures::preview(&hostile, &json!([]));
-    assert_eq!(preview.len(), 1, "preview must fall back to a single block when split bound is exceeded");
+    assert_eq!(
+        preview.len(),
+        1,
+        "preview must fall back to a single block when split bound is exceeded"
+    );
 
     // Mixed-direction ordered lists preserve continuous numbering via `<ol start="N">`.
-    let ol_html = mime::safe_html(r#"<ol><li dir="ltr">First</li><li dir="rtl">الثاني</li><li dir="ltr">Third</li></ol>"#);
+    let ol_html = mime::safe_html(
+        r#"<ol><li dir="ltr">First</li><li dir="rtl">الثاني</li><li dir="ltr">Third</li></ol>"#,
+    );
     let ol_blocks = pictures::bidi_blocks(&ol_html).unwrap();
     assert_eq!(ol_blocks.len(), 3, "3 alternating-direction list items");
-    assert!(!ol_blocks[0].is_rtl() && ol_blocks[0].to_json()["text"].as_str().unwrap().contains("1. First"));
-    assert!(ol_blocks[1].is_rtl() && ol_blocks[1].to_json()["text"].as_str().unwrap().contains("2. الثاني"));
-    assert!(!ol_blocks[2].is_rtl() && ol_blocks[2].to_json()["text"].as_str().unwrap().contains("3. Third"));
+    assert!(
+        !ol_blocks[0].is_rtl()
+            && ol_blocks[0].to_json()["text"]
+                .as_str()
+                .unwrap()
+                .contains("1. First")
+    );
+    assert!(
+        ol_blocks[1].is_rtl()
+            && ol_blocks[1].to_json()["text"]
+                .as_str()
+                .unwrap()
+                .contains("2. الثاني")
+    );
+    assert!(
+        !ol_blocks[2].is_rtl()
+            && ol_blocks[2].to_json()["text"]
+                .as_str()
+                .unwrap()
+                .contains("3. Third")
+    );
 
     // `<head><script>` and `<head><noscript>` containing misleading `<body dir="ltr">` strings
     // must not hide `<body dir="rtl">`.
@@ -2743,36 +3077,88 @@ fn mime_preserves_html_and_body_dir_and_pictures_bounds_split_allocation() {
         "body dir must survive <head><script>: {cleaned_script_head}"
     );
     let script_blocks = pictures::bidi_blocks(&cleaned_script_head).unwrap();
-    assert!(script_blocks[0].is_rtl(), "inherited rtl dir must reach block after <head><script>");
+    assert!(
+        script_blocks[0].is_rtl(),
+        "inherited rtl dir must reach block after <head><script>"
+    );
 
     // Valid 0 and negative `<ol start>` values survive sanitization, split_blocks (even crossing 1), and rich rendering.
-    let zero_ol = mime::safe_html(r#"<ol start="0"><li dir="ltr">Zero</li><li dir="rtl">واحد</li><li dir="ltr">Two</li></ol>"#);
-    assert!(zero_ol.contains(r#"start="0""#), "start=0 must be preserved: {zero_ol}");
+    let zero_ol = mime::safe_html(
+        r#"<ol start="0"><li dir="ltr">Zero</li><li dir="rtl">واحد</li><li dir="ltr">Two</li></ol>"#,
+    );
+    assert!(
+        zero_ol.contains(r#"start="0""#),
+        "start=0 must be preserved: {zero_ol}"
+    );
     let zero_blocks = pictures::bidi_blocks(&zero_ol).unwrap();
     assert_eq!(zero_blocks.len(), 3);
-    assert!(zero_blocks[0].to_json()["text"].as_str().unwrap().contains("0. Zero"));
-    assert!(zero_blocks[1].to_json()["text"].as_str().unwrap().contains("1. واحد"));
-    assert!(zero_blocks[2].to_json()["text"].as_str().unwrap().contains("2. Two"));
+    assert!(zero_blocks[0].to_json()["text"]
+        .as_str()
+        .unwrap()
+        .contains("0. Zero"));
+    assert!(zero_blocks[1].to_json()["text"]
+        .as_str()
+        .unwrap()
+        .contains("1. واحد"));
+    assert!(zero_blocks[2].to_json()["text"]
+        .as_str()
+        .unwrap()
+        .contains("2. Two"));
 
-    let neg_ol = mime::safe_html(r#"<ol start="-2"><li dir="ltr">A</li><li dir="rtl">ب</li><li dir="ltr">C</li><li dir="rtl">د</li><li dir="ltr">E</li></ol>"#);
-    assert!(neg_ol.contains(r#"start="-2""#), "negative start must be preserved: {neg_ol}");
+    let neg_ol = mime::safe_html(
+        r#"<ol start="-2"><li dir="ltr">A</li><li dir="rtl">ب</li><li dir="ltr">C</li><li dir="rtl">د</li><li dir="ltr">E</li></ol>"#,
+    );
+    assert!(
+        neg_ol.contains(r#"start="-2""#),
+        "negative start must be preserved: {neg_ol}"
+    );
     let neg_blocks = pictures::bidi_blocks(&neg_ol).unwrap();
     assert_eq!(neg_blocks.len(), 5);
-    assert!(neg_blocks[0].to_json()["text"].as_str().unwrap().contains("-2. A"));
-    assert!(neg_blocks[1].to_json()["text"].as_str().unwrap().contains("-1. ب"));
-    assert!(neg_blocks[2].to_json()["text"].as_str().unwrap().contains("0. C"));
-    assert!(neg_blocks[3].to_json()["text"].as_str().unwrap().contains("1. د"));
-    assert!(neg_blocks[4].to_json()["text"].as_str().unwrap().contains("2. E"));
+    assert!(neg_blocks[0].to_json()["text"]
+        .as_str()
+        .unwrap()
+        .contains("-2. A"));
+    assert!(neg_blocks[1].to_json()["text"]
+        .as_str()
+        .unwrap()
+        .contains("-1. ب"));
+    assert!(neg_blocks[2].to_json()["text"]
+        .as_str()
+        .unwrap()
+        .contains("0. C"));
+    assert!(neg_blocks[3].to_json()["text"]
+        .as_str()
+        .unwrap()
+        .contains("1. د"));
+    assert!(neg_blocks[4].to_json()["text"]
+        .as_str()
+        .unwrap()
+        .contains("2. E"));
 
     // Bounded `rich::plain` and `pictures::preview`: a huge link around thousands of paragraphs must stay bounded and fast.
     let t0 = std::time::Instant::now();
-    let giant_link = format!(r#"<a href="https://example.test/{}">{}</a>"#, "a".repeat(20_000), "<p>x</p>".repeat(20_000));
+    let giant_link = format!(
+        r#"<a href="https://example.test/{}">{}</a>"#,
+        "a".repeat(20_000),
+        "<p>x</p>".repeat(20_000)
+    );
     let plain = crate::rich::plain(&giant_link);
-    assert!(plain.ends_with("[…]"), "oversized plain text must truncate with ellipsis");
-    assert!(plain.len() <= 1024 * 1024 + 16, "plain text length must stay bounded: {}", plain.len());
+    assert!(
+        plain.ends_with("[…]"),
+        "oversized plain text must truncate with ellipsis"
+    );
+    assert!(
+        plain.len() <= 1024 * 1024 + 16,
+        "plain text length must stay bounded: {}",
+        plain.len()
+    );
     let prev = pictures::preview(&giant_link, &json!([]));
     assert_eq!(prev.len(), 1);
-    assert!(t0.elapsed() < std::time::Duration::from_secs(5), "bounded render took {:?}", t0.elapsed());
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(5),
+        "bounded render took {:?}",
+        t0.elapsed()
+    );
 }
 
 #[test]
@@ -2786,15 +3172,22 @@ fn notifications_and_account_addresses_strip_isolate_and_translate() {
         let _en = i18n::test_support::ScopedLang::new(i18n::Lang::En);
         let (title, body) = crate::new_mail_text(&[m(spoof_from, spoof_subj)], spoof_acct);
         assert!(!title.contains('\u{202E}') && !body.contains('\u{202E}'));
-        assert!(title.starts_with('\u{2068}') && title.ends_with('\u{2069}'), "{title:?}");
-        assert!(body.starts_with('\u{2068}') && body.ends_with('\u{2069}'), "{body:?}");
-
-        let (mtitle, mbody) = crate::new_mail_text(
-            &[m(spoof_from, "a"), m("Bob\u{2069}X", "b")],
-            spoof_acct,
+        assert!(
+            title.starts_with('\u{2068}') && title.ends_with('\u{2069}'),
+            "{title:?}"
         );
+        assert!(
+            body.starts_with('\u{2068}') && body.ends_with('\u{2069}'),
+            "{body:?}"
+        );
+
+        let (mtitle, mbody) =
+            crate::new_mail_text(&[m(spoof_from, "a"), m("Bob\u{2069}X", "b")], spoof_acct);
         assert!(!mtitle.contains('\u{202E}') && !mbody.contains('\u{202E}'));
-        assert!(mtitle.contains("\u{2066}userspoof@example.test\u{2069}"), "{mtitle:?}");
+        assert!(
+            mtitle.contains("\u{2066}userspoof@example.test\u{2069}"),
+            "{mtitle:?}"
+        );
         assert!(mbody.contains("\u{2068}Aliceevil\u{2069}"), "{mbody:?}");
         assert!(mbody.contains("\u{2068}BobX\u{2069}"), "{mbody:?}");
     }
@@ -2805,28 +3198,48 @@ fn notifications_and_account_addresses_strip_isolate_and_translate() {
         assert_eq!(t1, "مرسل غير معروف");
         assert_eq!(b1, "(بلا موضوع)");
 
-        let (t2, b2) = crate::new_mail_text(
-            &[m(spoof_from, "a"), m("سارة", "b")],
-            spoof_acct,
+        let (t2, b2) = crate::new_mail_text(&[m(spoof_from, "a"), m("سارة", "b")], spoof_acct);
+        assert!(
+            t2.contains("رسالتان جديدتان"),
+            "Arabic dual plural expected: {t2}"
         );
-        assert!(t2.contains("رسالتان جديدتان"), "Arabic dual plural expected: {t2}");
-        assert!(t2.contains("\u{2066}userspoof@example.test\u{2069}"), "{t2:?}");
+        assert!(
+            t2.contains("\u{2066}userspoof@example.test\u{2069}"),
+            "{t2:?}"
+        );
         assert!(b2.starts_with("من "), "{b2}");
         assert!(!b2.contains('\u{202E}'));
         assert!(b2.contains("، "), "Arabic comma separator expected: {b2}");
 
         // Proper Arabic plural forms for "and N more" (1 = singular, 2 = dual, never "و1 آخرين").
         let (_, b4) = crate::new_mail_text(
-            &[m("أحمد", "1"), m("سارة", "2"), m("خالد", "3"), m("نورة", "4")],
+            &[
+                m("أحمد", "1"),
+                m("سارة", "2"),
+                m("خالد", "3"),
+                m("نورة", "4"),
+            ],
             spoof_acct,
         );
-        assert!(b4.contains("ومرسل آخر واحد"), "Arabic singular plural expected: {b4}");
+        assert!(
+            b4.contains("ومرسل آخر واحد"),
+            "Arabic singular plural expected: {b4}"
+        );
         assert!(!b4.contains("و1 آخرين"), "{b4}");
         let (_, b5) = crate::new_mail_text(
-            &[m("أحمد", "1"), m("سارة", "2"), m("خالد", "3"), m("نورة", "4"), m("علي", "5")],
+            &[
+                m("أحمد", "1"),
+                m("سارة", "2"),
+                m("خالد", "3"),
+                m("نورة", "4"),
+                m("علي", "5"),
+            ],
             spoof_acct,
         );
-        assert!(b5.contains("ومرسلين آخرين"), "Arabic dual plural expected: {b5}");
+        assert!(
+            b5.contains("ومرسلين آخرين"),
+            "Arabic dual plural expected: {b5}"
+        );
     }
 
     // Account addresses in navigation, Settings, account-switch tooltips, and category dialog
@@ -2851,10 +3264,16 @@ fn notifications_and_account_addresses_strip_isolate_and_translate() {
         let shown_name = ui.get_account_name().to_string();
         assert_eq!(shown_name, "\u{2066}userspoof@example.test\u{2069}");
         let names = ui.get_account_names();
-        assert_eq!(names.row_data(0).unwrap().to_string(), "\u{2066}userspoof@example.test\u{2069}");
+        assert_eq!(
+            names.row_data(0).unwrap().to_string(),
+            "\u{2066}userspoof@example.test\u{2069}"
+        );
 
         w.open_category_dialog(false, &ui);
-        assert_eq!(ui.get_cat_manage_account().to_string(), "\u{2066}userspoof@example.test\u{2069}");
+        assert_eq!(
+            ui.get_cat_manage_account().to_string(),
+            "\u{2066}userspoof@example.test\u{2069}"
+        );
 
         // Setup instructions translate under Arabic (rendered in the scrollable form message).
         w.autoconfig_done(Err("not found".into()), &ui);
@@ -2881,19 +3300,69 @@ fn search_v1_index_fallback_and_deferred_merge_avoid_folder_scan() {
             "body": {"content": subj}
         })
     };
-    s.ingest("a", "m_ahmed", msg("تقرير أحمد", "2026-03-10T10:00:00Z"), &[]).unwrap();
-    s.ingest("a", "m_short", msg("أحم", "2026-03-09T10:00:00Z"), &[]).unwrap();
-    s.ingest("a", "m_ayah", msg("آية", "2026-03-08T12:00:00Z"), &[]).unwrap();
-    s.ingest("a", "m_school", msg("مدرسة النور", "2026-03-08T10:00:00Z"), &[]).unwrap();
-    s.ingest("a", "m_tashkeel", msg("مُحَمَّد", "2026-03-07T10:00:00Z"), &[]).unwrap();
-    s.ingest("a", "m_digits_ar", msg("فاتورة ٢٠٢٦", "2026-03-06T10:00:00Z"), &[]).unwrap();
-    s.ingest("a", "m_digits_en", msg("Invoice 2026", "2026-03-05T10:00:00Z"), &[]).unwrap();
-    s.ingest("a", "m_hamza", msg("مؤتمر بئر بڑے", "2026-03-04T12:00:00Z"), &[]).unwrap();
-    s.ingest("a", "m_greek", msg("ΟΔΟΣ Athens", "2026-03-04T10:00:00Z"), &[]).unwrap();
-    s.ingest("a", "m_unique_ascii", msg("Quarterly roadmap review", "2026-03-03T10:00:00Z"), &[]).unwrap();
+    s.ingest(
+        "a",
+        "m_ahmed",
+        msg("تقرير أحمد", "2026-03-10T10:00:00Z"),
+        &[],
+    )
+    .unwrap();
+    s.ingest("a", "m_short", msg("أحم", "2026-03-09T10:00:00Z"), &[])
+        .unwrap();
+    s.ingest("a", "m_ayah", msg("آية", "2026-03-08T12:00:00Z"), &[])
+        .unwrap();
+    s.ingest(
+        "a",
+        "m_school",
+        msg("مدرسة النور", "2026-03-08T10:00:00Z"),
+        &[],
+    )
+    .unwrap();
+    s.ingest("a", "m_tashkeel", msg("مُحَمَّد", "2026-03-07T10:00:00Z"), &[])
+        .unwrap();
+    s.ingest(
+        "a",
+        "m_digits_ar",
+        msg("فاتورة ٢٠٢٦", "2026-03-06T10:00:00Z"),
+        &[],
+    )
+    .unwrap();
+    s.ingest(
+        "a",
+        "m_digits_en",
+        msg("Invoice 2026", "2026-03-05T10:00:00Z"),
+        &[],
+    )
+    .unwrap();
+    s.ingest(
+        "a",
+        "m_hamza",
+        msg("مؤتمر بئر بڑے", "2026-03-04T12:00:00Z"),
+        &[],
+    )
+    .unwrap();
+    s.ingest(
+        "a",
+        "m_greek",
+        msg("ΟΔΟΣ Athens", "2026-03-04T10:00:00Z"),
+        &[],
+    )
+    .unwrap();
+    s.ingest(
+        "a",
+        "m_unique_ascii",
+        msg("Quarterly roadmap review", "2026-03-03T10:00:00Z"),
+        &[],
+    )
+    .unwrap();
     for i in 0..20 {
-        s.ingest("a", &format!("noise{i:02}"), msg(&format!("Unrelated bulletin {i}"), "2026-03-01T10:00:00Z"), &[])
-            .unwrap();
+        s.ingest(
+            "a",
+            &format!("noise{i:02}"),
+            msg(&format!("Unrelated bulletin {i}"), "2026-03-01T10:00:00Z"),
+            &[],
+        )
+        .unwrap();
     }
 
     // Greek final sigma lowercasing must be identical in `search::normalize` and `str::to_lowercase`.
@@ -2928,13 +3397,22 @@ fn search_v1_index_fallback_and_deferred_merge_avoid_folder_scan() {
     // via the bounded unmigrated-remainder scan without any variant enumeration.
     assert_eq!(run("احمد"), (vec!["m_ahmed".into()], false));
     assert_eq!(run("أحمد"), (vec!["m_ahmed".into()], false));
-    assert_eq!(run("احم"), (vec!["m_ahmed".into(), "m_short".into()], false));
+    assert_eq!(
+        run("احم"),
+        (vec!["m_ahmed".into(), "m_short".into()], false)
+    );
     assert_eq!(run("ايه"), (vec!["m_ayah".into()], false));
     assert_eq!(run("مدرسه"), (vec!["m_school".into()], false));
     assert_eq!(run("مُحَمَّد"), (vec!["m_tashkeel".into()], false));
     assert_eq!(run("محمد"), (vec!["m_tashkeel".into()], false));
-    assert_eq!(run("٢٠٢٦"), (vec!["m_digits_ar".into(), "m_digits_en".into()], false));
-    assert_eq!(run("2026"), (vec!["m_digits_ar".into(), "m_digits_en".into()], false));
+    assert_eq!(
+        run("٢٠٢٦"),
+        (vec!["m_digits_ar".into(), "m_digits_en".into()], false)
+    );
+    assert_eq!(
+        run("2026"),
+        (vec!["m_digits_ar".into(), "m_digits_en".into()], false)
+    );
     assert_eq!(run("فاتورة 2026"), (vec!["m_digits_ar".into()], false));
     assert_eq!(run("موتمر"), (vec!["m_hamza".into()], false));
     assert_eq!(run("بير"), (vec!["m_hamza".into()], false));
@@ -2948,18 +3426,29 @@ fn search_v1_index_fallback_and_deferred_merge_avoid_folder_scan() {
     s.index_search_batches(4, 1, &|| false).unwrap();
     assert!(!s.search_v2_ready());
     assert_eq!(run("ايه"), (vec!["m_ayah".into()], false));
-    assert_eq!(run("٢٠٢٦"), (vec!["m_digits_ar".into(), "m_digits_en".into()], false));
+    assert_eq!(
+        run("٢٠٢٦"),
+        (vec!["m_digits_ar".into(), "m_digits_en".into()], false)
+    );
 
     // When the remaining unmigrated scan exceeds its cap, Arabic/digit queries
     // report `incomplete = true` ("Results may be incomplete while indexing"),
     // while pure alphabetic ASCII queries stay on the fast v1 index path (`incomplete = false`).
-    s.unmigrated_scan_cap.store(2, std::sync::atomic::Ordering::Relaxed);
+    s.unmigrated_scan_cap
+        .store(2, std::sync::atomic::Ordering::Relaxed);
     let (_, inc_ar) = run("ايه");
-    assert!(inc_ar, "truncated unmigrated scan must flag results as incomplete");
+    assert!(
+        inc_ar,
+        "truncated unmigrated scan must flag results as incomplete"
+    );
     let (hits_ascii, inc_ascii) = run("roadmap");
-    assert!(!inc_ascii, "pure ASCII query must stay on fast v1 index path without remainder scan");
+    assert!(
+        !inc_ascii,
+        "pure ASCII query must stay on fast v1 index path without remainder scan"
+    );
     assert_eq!(hits_ascii, vec!["m_unique_ascii".to_owned()]);
-    s.unmigrated_scan_cap.store(2_000, std::sync::atomic::Ordering::Relaxed);
+    s.unmigrated_scan_cap
+        .store(2_000, std::sync::atomic::Ordering::Relaxed);
 
     // Now defer one message during v2 backfill: search must NOT fall back to a `list` folder scan,
     // yet must still find BOTH the deferred message and already-migrated messages.
@@ -2974,15 +3463,31 @@ fn search_v1_index_fallback_and_deferred_merge_avoid_folder_scan() {
         "a single deferred message must not trigger a folder scan: {nss_def:?}"
     );
     let hits_def: Vec<String> = s
-        .search_mail("a", &store::Scope::Folder("Inbox".into()), &f_def, 0, &|| false)
+        .search_mail(
+            "a",
+            &store::Scope::Folder("Inbox".into()),
+            &f_def,
+            0,
+            &|| false,
+        )
         .unwrap()
         .into_iter()
         .map(|e| e.id)
         .collect();
-    assert_eq!(hits_def, vec!["m_tashkeel"], "deferred message must be merged into search results");
+    assert_eq!(
+        hits_def,
+        vec!["m_tashkeel"],
+        "deferred message must be merged into search results"
+    );
 
     let hits_ok: Vec<String> = s
-        .search_mail("a", &store::Scope::Folder("Inbox".into()), &search::parse("ايه").unwrap(), 0, &|| false)
+        .search_mail(
+            "a",
+            &store::Scope::Folder("Inbox".into()),
+            &search::parse("ايه").unwrap(),
+            0,
+            &|| false,
+        )
         .unwrap()
         .into_iter()
         .map(|e| e.id)
@@ -3005,9 +3510,27 @@ fn corrupt_record_in_reindex_never_fails_search_and_eventually_quarantines() {
             "body": {"content": subj}
         })
     };
-    s.ingest("a", "m1", msg("Project alpha report", "2026-03-10T10:00:00Z"), &[]).unwrap();
-    s.ingest("a", "m2", msg("Project alpha corrupt", "2026-03-09T10:00:00Z"), &[]).unwrap();
-    s.ingest("a", "m3", msg("Project alpha summary", "2026-03-08T10:00:00Z"), &[]).unwrap();
+    s.ingest(
+        "a",
+        "m1",
+        msg("Project alpha report", "2026-03-10T10:00:00Z"),
+        &[],
+    )
+    .unwrap();
+    s.ingest(
+        "a",
+        "m2",
+        msg("Project alpha corrupt", "2026-03-09T10:00:00Z"),
+        &[],
+    )
+    .unwrap();
+    s.ingest(
+        "a",
+        "m3",
+        msg("Project alpha summary", "2026-03-08T10:00:00Z"),
+        &[],
+    )
+    .unwrap();
 
     // Simulate v1 index and corrupt one full Mail record.
     s.simulate_v1_search_index().unwrap();
@@ -3015,7 +3538,10 @@ fn corrupt_record_in_reindex_never_fails_search_and_eventually_quarantines() {
 
     // First indexing pass sets aside m2 (2 attempts < MAX_REINDEX_ATTEMPTS) so v2 is not ready yet.
     s.index_search_in(4, &|| false).unwrap();
-    assert!(!s.search_v2_ready(), "v2 must wait while corrupt record is still under retry cap");
+    assert!(
+        !s.search_v2_ready(),
+        "v2 must wait while corrupt record is still under retry cap"
+    );
 
     // Searching must return Ok (never fail with "Cannot authenticate cached record")
     // and return the readable matching messages.
@@ -3026,16 +3552,29 @@ fn corrupt_record_in_reindex_never_fails_search_and_eventually_quarantines() {
         .into_iter()
         .map(|e| e.id)
         .collect();
-    assert!(hits.contains(&"m1".to_owned()) && hits.contains(&"m3".to_owned()), "readable matches missing: {hits:?}");
+    assert!(
+        hits.contains(&"m1".to_owned()) && hits.contains(&"m3".to_owned()),
+        "readable matches missing: {hits:?}"
+    );
 
     // Subsequent passes reach MAX_REINDEX_ATTEMPTS, quarantine m2 as unindexable,
     // and allow v2 migration to finish cleanly so the account is not stuck forever.
     for _ in 0..3 {
         s.index_search_in(4, &|| false).unwrap();
     }
-    assert!(s.search_v2_ready(), "v2 must complete once permanently corrupt record is quarantined");
-    assert!(s.is_unindexable_for_test("a", "m2").unwrap(), "m2 must be recorded as unindexable");
-    assert_eq!(s.count_search_postings("search").unwrap(), 0, "v1 postings must be swept once v2 finishes");
+    assert!(
+        s.search_v2_ready(),
+        "v2 must complete once permanently corrupt record is quarantined"
+    );
+    assert!(
+        s.is_unindexable_for_test("a", "m2").unwrap(),
+        "m2 must be recorded as unindexable"
+    );
+    assert_eq!(
+        s.count_search_postings("search").unwrap(),
+        0,
+        "v1 postings must be swept once v2 finishes"
+    );
     let after: Vec<String> = s
         .search_mail("a", &store::Scope::Folder("Inbox".into()), &f, 0, &|| false)
         .unwrap()
@@ -3045,10 +3584,26 @@ fn corrupt_record_in_reindex_never_fails_search_and_eventually_quarantines() {
     assert_eq!(after, vec!["m1", "m3"]);
 
     // Rewriting a quarantined record via `write_mail_with` heals it and clears `unindexable`.
-    s.ingest_many("a", vec![("m2".into(), msg("Project alpha healed", "2026-03-09T10:00:00Z"))]).unwrap();
-    assert!(!s.is_unindexable_for_test("a", "m2").unwrap(), "rewriting m2 must clear unindexable marker");
+    s.ingest_many(
+        "a",
+        vec![(
+            "m2".into(),
+            msg("Project alpha healed", "2026-03-09T10:00:00Z"),
+        )],
+    )
+    .unwrap();
+    assert!(
+        !s.is_unindexable_for_test("a", "m2").unwrap(),
+        "rewriting m2 must clear unindexable marker"
+    );
     let healed: Vec<String> = s
-        .search_mail("a", &store::Scope::Folder("Inbox".into()), &search::parse("healed").unwrap(), 0, &|| false)
+        .search_mail(
+            "a",
+            &store::Scope::Folder("Inbox".into()),
+            &search::parse("healed").unwrap(),
+            0,
+            &|| false,
+        )
         .unwrap()
         .into_iter()
         .map(|e| e.id)
@@ -3082,13 +3637,22 @@ fn transient_lock_contention_never_quarantines_readable_record() {
     for _ in 0..8 {
         s.index_search_in(4, &|| false).unwrap();
     }
-    assert!(!s.search_v2_ready(), "readable message under contention must not let v2 complete without it");
+    assert!(
+        !s.search_v2_ready(),
+        "readable message under contention must not let v2 complete without it"
+    );
     assert!(
         !s.is_unindexable_for_test("a", "m1").unwrap(),
         "transient lock contention must never quarantine a readable record"
     );
     let hits: Vec<String> = s
-        .search_mail("a", &store::Scope::Folder("Inbox".into()), &search::parse("احمد").unwrap(), 0, &|| false)
+        .search_mail(
+            "a",
+            &store::Scope::Folder("Inbox".into()),
+            &search::parse("احمد").unwrap(),
+            0,
+            &|| false,
+        )
         .unwrap()
         .into_iter()
         .map(|e| e.id)
@@ -3101,7 +3665,13 @@ fn transient_lock_contention_never_quarantines_readable_record() {
     assert!(s.search_v2_ready());
     assert!(!s.is_unindexable_for_test("a", "m1").unwrap());
     let hits_after: Vec<String> = s
-        .search_mail("a", &store::Scope::Folder("Inbox".into()), &search::parse("احمد").unwrap(), 0, &|| false)
+        .search_mail(
+            "a",
+            &store::Scope::Folder("Inbox".into()),
+            &search::parse("احمد").unwrap(),
+            0,
+            &|| false,
+        )
         .unwrap()
         .into_iter()
         .map(|e| e.id)
@@ -3156,7 +3726,8 @@ fn woken_message_dedups_across_v1_and_remainder_and_legacy_corrupt_merge_skips_c
     )
     .unwrap();
     // Strip `wokeAt` from `brief` to simulate a legacy summary that predates `brief["wokeAt"]`.
-    s.strip_brief_fields_for_test("a", "m_woke", &["wokeAt"]).unwrap();
+    s.strip_brief_fields_for_test("a", "m_woke", &["wokeAt"])
+        .unwrap();
     s.simulate_v1_search_index().unwrap();
 
     // Query matches BOTH the v1 posting (`تقرير`) AND the unmigrated remainder scan (`تقرير`).
@@ -3165,14 +3736,28 @@ fn woken_message_dedups_across_v1_and_remainder_and_legacy_corrupt_merge_skips_c
         .search_mail("a", &store::Scope::Folder("Inbox".into()), &f, 0, &|| false)
         .unwrap();
     let ids1: Vec<&str> = page1.iter().map(|e| e.id.as_str()).collect();
-    assert_eq!(ids1, vec!["m_woke", "m_mid"], "woken message must appear once at its wokeAt position");
+    assert_eq!(
+        ids1,
+        vec!["m_woke", "m_mid"],
+        "woken message must appear once at its wokeAt position"
+    );
     // Resuming after `m_woke`'s cursor must never show `m_woke` again on a subsequent page.
     let cursor = page1[0].cursor.as_ref().unwrap();
     let after = s
-        .search_mail("a", &store::Scope::Folder("Inbox".into()), &f, cursor, &|| false)
+        .search_mail(
+            "a",
+            &store::Scope::Folder("Inbox".into()),
+            &f,
+            cursor,
+            &|| false,
+        )
         .unwrap();
     let ids_after: Vec<&str> = after.iter().map(|e| e.id.as_str()).collect();
-    assert_eq!(ids_after, vec!["m_mid"], "woken message must not duplicate past its cursor");
+    assert_eq!(
+        ids_after,
+        vec!["m_mid"],
+        "woken message must not duplicate past its cursor"
+    );
 
     // 2. Legacy brief missing `to` and `attach` + corrupt full Mail record must not fail
     // `to:` or `has:attachment` searches during the final merge.
@@ -3193,11 +3778,18 @@ fn woken_message_dedups_across_v1_and_remainder_and_legacy_corrupt_merge_skips_c
         &[],
     )
     .unwrap();
-    s.strip_brief_fields_for_test("a", "m_corrupt", &["to", "attach"]).unwrap();
+    s.strip_brief_fields_for_test("a", "m_corrupt", &["to", "attach"])
+        .unwrap();
     s.corrupt_mail_record_for_test("a", "m_corrupt").unwrap();
 
     let to_hits: Vec<String> = s
-        .search_mail("a", &store::Scope::Folder("Inbox".into()), &search::parse("to:bob").unwrap(), 0, &|| false)
+        .search_mail(
+            "a",
+            &store::Scope::Folder("Inbox".into()),
+            &search::parse("to:bob").unwrap(),
+            0,
+            &|| false,
+        )
         .expect("to: search must skip corrupt legacy record instead of failing")
         .into_iter()
         .map(|e| e.id)
@@ -3205,7 +3797,13 @@ fn woken_message_dedups_across_v1_and_remainder_and_legacy_corrupt_merge_skips_c
     assert_eq!(to_hits, vec!["m_woke", "m_mid"]);
 
     let att_hits: Vec<String> = s
-        .search_mail("a", &store::Scope::Folder("Inbox".into()), &search::parse("has:attachment").unwrap(), 0, &|| false)
+        .search_mail(
+            "a",
+            &store::Scope::Folder("Inbox".into()),
+            &search::parse("has:attachment").unwrap(),
+            0,
+            &|| false,
+        )
         .expect("has:attachment search must skip corrupt legacy record instead of failing")
         .into_iter()
         .map(|e| e.id)
@@ -3362,11 +3960,17 @@ fn bidi_overrides_stripped_at_all_display_boundaries_while_storage_stays_intact(
     // Stored original record keeps its exact raw bytes unchanged.
     let stored = s.record("a", "Mail", "m1").unwrap();
     assert!(stored["subject"].as_str().unwrap().contains('\u{202E}'));
-    assert!(stored["body"]["content"].as_str().unwrap().contains('\u{202E}'));
+    assert!(stored["body"]["content"]
+        .as_str()
+        .unwrap()
+        .contains('\u{202E}'));
 
     // Rich-text rendering strips bidi controls in both normal and <pre> text.
     let md = crate::rich::markdown(&raw_html).unwrap();
-    assert!(!md.contains('\u{202E}'), "rich::markdown leaked RLO: {md:?}");
+    assert!(
+        !md.contains('\u{202E}'),
+        "rich::markdown leaked RLO: {md:?}"
+    );
     let pl = crate::rich::plain(&raw_html);
     assert!(!pl.contains('\u{202E}'), "rich::plain leaked RLO: {pl:?}");
 
@@ -3392,7 +3996,11 @@ fn bidi_overrides_stripped_at_all_display_boundaries_while_storage_stays_intact(
     let card = after.row_data(0).unwrap();
     assert!(!card.sender.as_str().contains('\u{202E}'));
     assert!(!card.preview.as_str().contains('\u{202E}'));
-    assert!(!card.text.as_str().contains('\u{202E}'), "expanded card leaked RLO: {:?}", card.text);
+    assert!(
+        !card.text.as_str().contains('\u{202E}'),
+        "expanded card leaked RLO: {:?}",
+        card.text
+    );
 
     // Reply and Forward subjects must strip RLO from the quoted message subject.
     w.command("Reply", &ui).unwrap();
@@ -3408,7 +4016,11 @@ fn bidi_overrides_stripped_at_all_display_boundaries_while_storage_stays_intact(
     {
         let _ar = i18n::test_support::ScopedLang::new(i18n::Lang::Ar);
         w.retranslate(&ui).unwrap();
-        assert_eq!(w.selected_id(), "m2", "retranslate must keep open message selected");
+        assert_eq!(
+            w.selected_id(),
+            "m2",
+            "retranslate must keep open message selected"
+        );
     }
 }
 
@@ -3468,7 +4080,10 @@ fn dialog_choices_translate_system_presets_only_and_preserve_canonical_values() 
     assert_eq!(range_choices, vec!["الأسبوع المحدد", "اليوم المحدد"]);
     w.fields[0].value = "اليوم المحدد".into();
     let job = w.submit("Print", &ui).unwrap().unwrap();
-    assert_eq!(job["body"]["week"], false, "Arabic 'اليوم المحدد' must resolve to canonical 'Selected day'");
+    assert_eq!(
+        job["body"]["week"], false,
+        "Arabic 'اليوم المحدد' must resolve to canonical 'Selected day'"
+    );
 
     // Move dialog: user-defined folder literally named "Yes" must NOT be translated to "نعم"!
     w.section = "Mail".into();
@@ -3482,8 +4097,17 @@ fn dialog_choices_translate_system_presets_only_and_preserve_canonical_values() 
 
     // v0.6.22 Junk email UI strings translate cleanly in Arabic.
     assert!(workspace::sync_status(&json!({"unplaced": 2})).contains("اكتملت المزامنة"));
-    assert!(workspace::unplaced_note(&json!({"unplaced": {"attempts": 1, "why": ""}})).contains("المزيد"));
-    assert!(crate::junk::PagedSenders::label("Blocked senders (one per line or comma-separated)", 150, 0, 2).contains("الصفحة"));
+    assert!(
+        workspace::unplaced_note(&json!({"unplaced": {"attempts": 1, "why": ""}}))
+            .contains("المزيد")
+    );
+    assert!(crate::junk::PagedSenders::label(
+        "Blocked senders (one per line or comma-separated)",
+        150,
+        0,
+        2
+    )
+    .contains("الصفحة"));
 }
 
 #[test]
@@ -3509,17 +4133,31 @@ fn html_tables_preserve_explicit_left_align_and_reverse_rtl_columns_and_align_im
     );
     let explicit = pictures::mail::layout(html).unwrap();
     assert_eq!(
-        explicit.iter().find(|b| !b.is_rtl() || b.align() == 3).map(|b| b.align()),
+        explicit
+            .iter()
+            .find(|b| !b.is_rtl() || b.align() == 3)
+            .map(|b| b.align()),
         Some(3),
         "explicit align=\"left\" must map to 3 (distinct from auto=0) even in Arabic"
     );
 
     // Image-only cell inside `<table dir="rtl">` gets `rtl=true` and `align=0` so desktop.slint aligns it right.
-    let img_html = r#"<table dir="rtl"><tr><td><img src="https://example.test/a.png"></td></tr></table>"#;
+    let img_html =
+        r#"<table dir="rtl"><tr><td><img src="https://example.test/a.png"></td></tr></table>"#;
     let img_blocks = pictures::mail::layout(img_html).expect("image table layout");
-    let img_block = img_blocks.iter().find(|b| !b.src_str().is_empty()).expect("image block");
-    assert!(img_block.is_rtl(), "image-only cell inside dir=rtl must have rtl=true");
-    assert_eq!(img_block.align(), 0, "unspecified image cell align must be auto (0)");
+    let img_block = img_blocks
+        .iter()
+        .find(|b| !b.src_str().is_empty())
+        .expect("image block");
+    assert!(
+        img_block.is_rtl(),
+        "image-only cell inside dir=rtl must have rtl=true"
+    );
+    assert_eq!(
+        img_block.align(),
+        0,
+        "unspecified image cell align must be auto (0)"
+    );
 }
 
 #[test]
@@ -3531,13 +4169,25 @@ fn v0623_uses_layout_interim_bidi_stripping_and_retranslate_clear_structured_tex
     // 1. uses_layout recognizes explicit align="left" (align=3) and RTL tables,
     //    while rejecting decorative width-only divs even with document dir="ltr".
     let left_p = provider::mime::picture_html(r#"<p align="left">Explicit left</p>"#);
-    assert!(!left_p.is_empty() && pictures::mail::uses_layout(&left_p), "explicit align=left must use layout");
-    let left_ar = provider::mime::picture_html(r#"<div dir="rtl" style="text-align:left">مرحبا</div>"#);
-    assert!(!left_ar.is_empty() && pictures::mail::uses_layout(&left_ar), "explicit text-align:left in RTL must use layout");
-    let rtl_table = provider::mime::picture_html(r#"<table dir="rtl"><tr><td>أ</td><td>ب</td></tr></table>"#);
-    assert!(!rtl_table.is_empty() && pictures::mail::uses_layout(&rtl_table), "RTL table must use layout");
     assert!(
-        provider::mime::picture_html(r#"<body dir="ltr"><div width="600">Hello</div></body>"#).is_empty(),
+        !left_p.is_empty() && pictures::mail::uses_layout(&left_p),
+        "explicit align=left must use layout"
+    );
+    let left_ar =
+        provider::mime::picture_html(r#"<div dir="rtl" style="text-align:left">مرحبا</div>"#);
+    assert!(
+        !left_ar.is_empty() && pictures::mail::uses_layout(&left_ar),
+        "explicit text-align:left in RTL must use layout"
+    );
+    let rtl_table =
+        provider::mime::picture_html(r#"<table dir="rtl"><tr><td>أ</td><td>ب</td></tr></table>"#);
+    assert!(
+        !rtl_table.is_empty() && pictures::mail::uses_layout(&rtl_table),
+        "RTL table must use layout"
+    );
+    assert!(
+        provider::mime::picture_html(r#"<body dir="ltr"><div width="600">Hello</div></body>"#)
+            .is_empty(),
         "plain width-only div with inherited dir=ltr needs no second copy"
     );
 
@@ -3579,8 +4229,20 @@ fn v0623_uses_layout_interim_bidi_stripping_and_retranslate_clear_structured_tex
     // Start in English: install interim blocks from reader::read, verify RLO stripped + RTL columns reversed.
     {
         let _en = i18n::test_support::ScopedLang::new(i18n::Lang::En);
-        let entries = s.mail_from("a", "Inbox", "", store::Start::Page(0), false, false, None, &|| false).unwrap();
-        w.present(entries, s.accounts().unwrap(), vec![], (0, 0), &ui).unwrap();
+        let entries = s
+            .mail_from(
+                "a",
+                "Inbox",
+                "",
+                store::Start::Page(0),
+                false,
+                false,
+                None,
+                &|| false,
+            )
+            .unwrap();
+        w.present(entries, s.accounts().unwrap(), vec![], (0, 0), &ui)
+            .unwrap();
         let mut job = None;
         let data = reader::read(
             &s,
@@ -3599,20 +4261,35 @@ fn v0623_uses_layout_interim_bidi_stripping_and_retranslate_clear_structured_tex
             || false,
         )
         .unwrap();
-        let reader::Data::Detail(idx, rec, interim) = data else { panic!("expected detail") };
+        let reader::Data::Detail(idx, rec, interim) = data else {
+            panic!("expected detail")
+        };
         let interim = interim.expect("structured table must produce interim blocks");
         w.show_detail(idx, rec, &ui).unwrap();
         w.install_interim(&ui, interim);
-        assert!(w.structured_text.is_some(), "install_interim must populate structured_text");
+        assert!(
+            w.structured_text.is_some(),
+            "install_interim must populate structured_text"
+        );
         let rows = ui.get_body_blocks();
         assert_eq!(rows.row_count(), 1);
         let row0 = rows.row_data(0).unwrap();
         let cells = pictures::mail::texts(&row0);
         assert_eq!(cells.len(), 2);
         let (c0, c1) = (&cells[0], &cells[1]);
-        assert_eq!(c0.label.as_str(), "12345", "RTL interim row must reverse columns");
-        assert!(c1.label.as_str().contains("Left"), "first DOM cell must appear on visual right");
-        assert!(!c1.label.as_str().contains('\u{202E}'), "interim block must strip RLO");
+        assert_eq!(
+            c0.label.as_str(),
+            "12345",
+            "RTL interim row must reverse columns"
+        );
+        assert!(
+            c1.label.as_str().contains("Left"),
+            "first DOM cell must appear on visual right"
+        );
+        assert!(
+            !c1.label.as_str().contains('\u{202E}'),
+            "interim block must strip RLO"
+        );
 
         // Defense-in-depth: direct Block::display also strips RLO.
         let direct = pictures::Block::plain_with_rtl("Hi\u{202E}there".into(), false).display();
@@ -3631,8 +4308,15 @@ fn v0623_uses_layout_interim_bidi_stripping_and_retranslate_clear_structured_tex
         let _ar = i18n::test_support::ScopedLang::new(i18n::Lang::Ar);
         assert_eq!(w.selected_id(), "m1");
         w.retranslate(&ui).unwrap();
-        assert_eq!(w.selected_id(), "m1", "retranslate must keep open message selected");
-        assert!(w.structured_text.is_none(), "retranslate must clear cached structured_text");
+        assert_eq!(
+            w.selected_id(),
+            "m1",
+            "retranslate must keep open message selected"
+        );
+        assert!(
+            w.structured_text.is_none(),
+            "retranslate must clear cached structured_text"
+        );
         let ar_neutral = pictures::layout(&neutral_table).unwrap().interim().unwrap();
         w.install_interim(&ui, ar_neutral);
         assert!(
@@ -3655,7 +4339,9 @@ fn review_round_c30c45a2_fixes_sync_busy_all_day_bidi_dir_auto_retranslate_toolb
         let tmp = tempfile::tempdir().unwrap();
         let s = store::Store::open(tmp.path()).unwrap();
         let _first = jobs::AccountSync::claim(&s, "acct-1").unwrap();
-        let err = jobs::AccountSync::claim(&s, "acct-1").err().expect("second sync claim must fail");
+        let err = jobs::AccountSync::claim(&s, "acct-1")
+            .err()
+            .expect("second sync claim must fail");
         assert!(
             err.downcast_ref::<jobs::SyncBusy>().is_some(),
             "second sync claim must return typed SyncBusy"
@@ -3686,10 +4372,22 @@ fn review_round_c30c45a2_fixes_sync_busy_all_day_bidi_dir_auto_retranslate_toolb
             "calendarId": "c1"
         });
         let ev = calendar::event_in(&chrono::Utc, all_day_raw.clone()).unwrap();
-        assert!(calendar::is_all_day(&ev), "all-day helper must detect midnight-to-midnight event in Arabic");
-        assert!(!ev.subject.contains('\u{202E}'), "Event.subject must strip RLO");
-        assert!(!ev.location.contains('\u{202E}'), "Event.location must strip RLO");
-        assert!(ev.raw["subject"].as_str().unwrap().contains('\u{202E}'), "raw storage must stay untouched");
+        assert!(
+            calendar::is_all_day(&ev),
+            "all-day helper must detect midnight-to-midnight event in Arabic"
+        );
+        assert!(
+            !ev.subject.contains('\u{202E}'),
+            "Event.subject must strip RLO"
+        );
+        assert!(
+            !ev.location.contains('\u{202E}'),
+            "Event.location must strip RLO"
+        );
+        assert!(
+            ev.raw["subject"].as_str().unwrap().contains('\u{202E}'),
+            "raw storage must stay untouched"
+        );
 
         let month = calendar::month_in(
             &chrono::Utc,
@@ -3722,18 +4420,32 @@ fn review_round_c30c45a2_fixes_sync_busy_all_day_bidi_dir_auto_retranslate_toolb
             "isAllDay": true,
             "calendarId": "local"
         });
-        s.save_item(calendar::LOCAL, "calendar", local_all_day).unwrap();
+        s.save_item(calendar::LOCAL, "calendar", local_all_day)
+            .unwrap();
         let ui = crate::Desktop::new().unwrap();
-        let mut w = workspace::Workspace::new(reader::Reader::manual(), s.accounts().unwrap()).unwrap();
+        let mut w =
+            workspace::Workspace::new(reader::Reader::manual(), s.accounts().unwrap()).unwrap();
         w.navigate("Calendar", &ui).unwrap();
         let (list_token, q) = w.reader.take(reader::Lane::List).unwrap();
         let data = reader::read(&s, q, list_token, &mut None, || false).unwrap();
         reader::answer(&mut w, &ui, reader::Lane::List, list_token, Ok(data));
         w.pick_event(0, &ui).unwrap();
         w.command("Edit", &ui).unwrap();
-        let end_date_field = w.fields.iter().find(|f| f.label == i18n::tr("End date")).unwrap();
-        let all_day_field = w.fields.iter().find(|f| f.label == i18n::tr("All day")).unwrap();
-        assert_eq!(all_day_field.value, i18n::tr("Yes"), "Edit in Arabic must keep All day = Yes");
+        let end_date_field = w
+            .fields
+            .iter()
+            .find(|f| f.label == i18n::tr("End date"))
+            .unwrap();
+        let all_day_field = w
+            .fields
+            .iter()
+            .find(|f| f.label == i18n::tr("All day"))
+            .unwrap();
+        assert_eq!(
+            all_day_field.value,
+            i18n::tr("Yes"),
+            "Edit in Arabic must keep All day = Yes"
+        );
         assert_eq!(
             end_date_field.value,
             today.format("%Y-%m-%d").to_string(),
@@ -3745,7 +4457,10 @@ fn review_round_c30c45a2_fixes_sync_busy_all_day_bidi_dir_auto_retranslate_toolb
     // 3. Attachment-name bidi gaps: ALM (U+061C) in safe_name, print.rs, and attachment_note.
     {
         let clean_disk = attachments::safe_name("report\u{061C}fdp.exe");
-        assert!(!clean_disk.contains('\u{061C}'), "safe_name must neutralize ALM U+061C: {clean_disk:?}");
+        assert!(
+            !clean_disk.contains('\u{061C}'),
+            "safe_name must neutralize ALM U+061C: {clean_disk:?}"
+        );
         let html = print::render_message(
             &json!({
                 "subject": "Files",
@@ -3755,18 +4470,35 @@ fn review_round_c30c45a2_fixes_sync_busy_all_day_bidi_dir_auto_retranslate_toolb
             }),
             false,
         );
-        assert!(!html.contains('\u{202E}') && !html.contains('\u{061C}'), "print HTML must strip bidi from attachment names");
+        assert!(
+            !html.contains('\u{202E}') && !html.contains('\u{061C}'),
+            "print HTML must strip bidi from attachment names"
+        );
     }
 
     // 7. Runtime strings translate in Arabic (timed, jobs download plural, store snoozed preview).
     {
         let _ar = i18n::test_support::ScopedLang::new(i18n::Lang::Ar);
-        let err = crate::timed::future(&json!(0), chrono::Utc::now()).unwrap_err().to_string();
+        let err = crate::timed::future(&json!(0), chrono::Utc::now())
+            .unwrap_err()
+            .to_string();
         assert_ne!(err, "Choose a time in the future.");
-        assert_eq!(i18n::tr_n("Downloaded {} attachment.", "Downloaded {} attachments.", 1), "تم تنزيل مرفق واحد.");
-        assert_eq!(i18n::tr_n("Downloaded {} attachment.", "Downloaded {} attachments.", 2), "تم تنزيل مرفقَين.");
-        assert_eq!(i18n::tr_n("Downloaded {} attachment.", "Downloaded {} attachments.", 5), "تم تنزيل 5 مرفقات.");
-        assert_ne!(i18n::tr("The incoming mail server refused the connection."), "The incoming mail server refused the connection.");
+        assert_eq!(
+            i18n::tr_n("Downloaded {} attachment.", "Downloaded {} attachments.", 1),
+            "تم تنزيل مرفق واحد."
+        );
+        assert_eq!(
+            i18n::tr_n("Downloaded {} attachment.", "Downloaded {} attachments.", 2),
+            "تم تنزيل مرفقَين."
+        );
+        assert_eq!(
+            i18n::tr_n("Downloaded {} attachment.", "Downloaded {} attachments.", 5),
+            "تم تنزيل 5 مرفقات."
+        );
+        assert_ne!(
+            i18n::tr("The incoming mail server refused the connection."),
+            "The incoming mail server refused the connection."
+        );
         assert!(i18n::tr2("Wakes {} - {}", &"2026-12-15 08:00", &"hi").contains("يستيقظ"));
     }
 
@@ -3774,22 +4506,48 @@ fn review_round_c30c45a2_fixes_sync_busy_all_day_bidi_dir_auto_retranslate_toolb
     // and pictures in English mail align left even in Arabic UI.
     {
         let _en = i18n::test_support::ScopedLang::new(i18n::Lang::En);
-        let en_auto = pictures::mail::layout(r#"<div dir="ltr"><p dir="auto">مرحبا بالعالم</p></div>"#).unwrap();
-        assert!(en_auto[0].is_rtl(), "dir=auto with Arabic text inside dir=ltr must resolve to RTL in EN UI");
-        let en_pic_ar = pictures::mail::layout(r#"<p>مرحبا</p><img src="https://example.test/a.png">"#).unwrap();
+        let en_auto =
+            pictures::mail::layout(r#"<div dir="ltr"><p dir="auto">مرحبا بالعالم</p></div>"#)
+                .unwrap();
+        assert!(
+            en_auto[0].is_rtl(),
+            "dir=auto with Arabic text inside dir=ltr must resolve to RTL in EN UI"
+        );
+        let en_pic_ar =
+            pictures::mail::layout(r#"<p>مرحبا</p><img src="https://example.test/a.png">"#)
+                .unwrap();
         let img = en_pic_ar.iter().find(|b| !b.src_str().is_empty()).unwrap();
-        assert!(img.is_rtl(), "image following Arabic text in EN UI must inherit RTL");
+        assert!(
+            img.is_rtl(),
+            "image following Arabic text in EN UI must inherit RTL"
+        );
     }
     {
         let _ar = i18n::test_support::ScopedLang::new(i18n::Lang::Ar);
-        let ar_auto = pictures::mail::layout(r#"<div dir="rtl"><p dir="auto">Hello world</p></div>"#).unwrap();
-        assert!(!ar_auto[0].is_rtl(), "dir=auto with Latin text inside dir=rtl must resolve to LTR in AR UI");
-        let ar_pic_en = pictures::mail::layout(r#"<p>Hello world</p><img src="https://example.test/a.png">"#).unwrap();
+        let ar_auto =
+            pictures::mail::layout(r#"<div dir="rtl"><p dir="auto">Hello world</p></div>"#)
+                .unwrap();
+        assert!(
+            !ar_auto[0].is_rtl(),
+            "dir=auto with Latin text inside dir=rtl must resolve to LTR in AR UI"
+        );
+        let ar_pic_en =
+            pictures::mail::layout(r#"<p>Hello world</p><img src="https://example.test/a.png">"#)
+                .unwrap();
         let img_after = ar_pic_en.iter().find(|b| !b.src_str().is_empty()).unwrap();
-        assert!(!img_after.is_rtl(), "image following English text in AR UI must align left (rtl=false)");
-        let ar_logo_en = pictures::mail::layout(r#"<img src="https://example.test/logo.png"><p>Hello world</p>"#).unwrap();
+        assert!(
+            !img_after.is_rtl(),
+            "image following English text in AR UI must align left (rtl=false)"
+        );
+        let ar_logo_en = pictures::mail::layout(
+            r#"<img src="https://example.test/logo.png"><p>Hello world</p>"#,
+        )
+        .unwrap();
         let img_before = ar_logo_en.iter().find(|b| !b.src_str().is_empty()).unwrap();
-        assert!(!img_before.is_rtl(), "header logo before English text in AR UI must align left (rtl=false)");
+        assert!(
+            !img_before.is_rtl(),
+            "header logo before English text in AR UI must align left (rtl=false)"
+        );
     }
 
     // 9. Toolbar must NOT disappear between list and detail deliveries during `retranslate`.
@@ -3821,7 +4579,8 @@ fn review_round_c30c45a2_fixes_sync_busy_all_day_bidi_dir_auto_retranslate_toolb
         )
         .unwrap();
         let ui = crate::Desktop::new().unwrap();
-        let mut w = workspace::Workspace::new(reader::Reader::manual(), s.accounts().unwrap()).unwrap();
+        let mut w =
+            workspace::Workspace::new(reader::Reader::manual(), s.accounts().unwrap()).unwrap();
         {
             let _en = i18n::test_support::ScopedLang::new(i18n::Lang::En);
             w.refresh(&ui).unwrap();
@@ -3831,13 +4590,22 @@ fn review_round_c30c45a2_fixes_sync_busy_all_day_bidi_dir_auto_retranslate_toolb
             let (dg, dq) = w.reader.take(reader::Lane::Detail).unwrap();
             let dd = reader::read(&s, dq, dg, &mut None, || false).unwrap();
             reader::answer(&mut w, &ui, reader::Lane::Detail, dg, Ok(dd));
-            assert!(ui.get_tools().row_count() > 0, "toolbar must be populated when mail is open");
-            assert!(!ui.get_attachment_note().as_str().contains('\u{202E}'), "attachment_note must strip RLO");
+            assert!(
+                ui.get_tools().row_count() > 0,
+                "toolbar must be populated when mail is open"
+            );
+            assert!(
+                !ui.get_attachment_note().as_str().contains('\u{202E}'),
+                "attachment_note must strip RLO"
+            );
         }
         {
             let _ar = i18n::test_support::ScopedLang::new(i18n::Lang::Ar);
             w.retranslate(&ui).unwrap();
-            assert!(ui.get_tools().row_count() > 0, "retranslate must keep toolbar immediately");
+            assert!(
+                ui.get_tools().row_count() > 0,
+                "retranslate must keep toolbar immediately"
+            );
             // Deliver List ONLY — before Detail arrives!
             let (lg, lq) = w.reader.take(reader::Lane::List).unwrap();
             let ld = reader::read(&s, lq, lg, &mut None, || false).unwrap();
@@ -3958,12 +4726,21 @@ fn v0625_arabic_rtl_ribbon_mirroring_flyouts_measured_overflow_and_dialogs() {
         let count = ui.get_ribbon_count();
         let labels = ui.get_ribbon_labels();
         let total = ui.get_ribbon_commands().row_count() as i32;
-        assert!(count >= 1 && count <= total, "width={width}: count={count} out of 1..={total}");
-        assert!(labels >= 1 && labels <= count, "width={width}: labels={labels} out of 1..={count}");
+        assert!(
+            count >= 1 && count <= total,
+            "width={width}: count={count} out of 1..={total}"
+        );
+        assert!(
+            labels >= 1 && labels <= count,
+            "width={width}: labels={labels} out of 1..={count}"
+        );
         let thresholds: Vec<f32> = ui.get_ribbon_thresholds().iter().collect();
         assert_eq!(thresholds.len(), 17);
         for pair in thresholds.windows(2) {
-            assert!(pair[1] >= pair[0], "width={width}: ribbon thresholds must be monotonic: {thresholds:?}");
+            assert!(
+                pair[1] >= pair[0],
+                "width={width}: ribbon thresholds must be monotonic: {thresholds:?}"
+            );
         }
         if labels > 1 {
             let needed = thresholds[(labels - 2) as usize];
@@ -3976,7 +4753,11 @@ fn v0625_arabic_rtl_ribbon_mirroring_flyouts_measured_overflow_and_dialogs() {
 
     // 3. New 0.6.25 dialogs work cleanly in Arabic (Sweep, Reply with meeting, Report phishing, Ignore).
     w.command("Sweep", &ui).unwrap();
-    assert!(ui.get_form_title().as_str().contains("تنظيف"), "Sweep title must be Arabic: {:?}", ui.get_form_title());
+    assert!(
+        ui.get_form_title().as_str().contains("تنظيف"),
+        "Sweep title must be Arabic: {:?}",
+        ui.get_form_title()
+    );
     assert!(ui.get_form_title().as_str().contains("alice@example.test"));
     w.close_form(&ui);
 
@@ -3996,8 +4777,14 @@ fn v0625_arabic_rtl_ribbon_mirroring_flyouts_measured_overflow_and_dialogs() {
     w.close_form(&ui);
 
     w.command("Reply with meeting", &ui).unwrap();
-    assert!(!w.fields[0].value.as_str().contains('\u{202E}'), "Reply with meeting must strip RLO from subject");
-    let invite_field = w.fields.iter().find(|f| f.value.as_str().contains("alice@example.test"));
+    assert!(
+        !w.fields[0].value.as_str().contains('\u{202E}'),
+        "Reply with meeting must strip RLO from subject"
+    );
+    let invite_field = w
+        .fields
+        .iter()
+        .find(|f| f.value.as_str().contains("alice@example.test"));
     assert!(
         invite_field.is_some(),
         "Reply with meeting must prefill invitees even when field labels are translated in Arabic"
@@ -4021,12 +4808,18 @@ fn oauth_sign_in_page_translates_and_sets_rtl_in_arabic() {
         assert!(ok.contains("<html lang=ar dir=rtl>"), "{ok}");
         assert!(ok.contains("تم استلام تسجيل الدخول"), "{ok}");
         assert!(ok.contains("يمكنك إغلاق علامة التبويب هذه"), "{ok}");
-        assert!(ok.contains("لا يطّلع بريد أبدًا على كلمة مرور Microsoft"), "{ok}");
+        assert!(
+            ok.contains("لا يطّلع بريد أبدًا على كلمة مرور Microsoft"),
+            "{ok}"
+        );
 
         let stopped = sign_in_page("Google", Outcome::Stopped, "access_\u{202E}denied");
         assert!(stopped.contains("<html lang=ar dir=rtl>"));
         assert!(stopped.contains("لم يكتمل تسجيل الدخول"));
-        assert!(stopped.contains("أفاد Google: <q dir=auto>access_denied</q>"), "{stopped}");
+        assert!(
+            stopped.contains("أفاد Google: <q dir=auto>access_denied</q>"),
+            "{stopped}"
+        );
         assert!(!stopped.contains('\u{202E}'), "OAuth reason must strip RLO");
 
         let unknown = sign_in_page("Google", Outcome::Unknown, "");
@@ -4188,8 +4981,18 @@ fn seed_authorship_profile_when_requested() {
             "2026-12-14T09:15:00Z",
             json!({"orgs": ["parent-example.test"]}),
         ),
-        ("path", "Your monthly statement", "2026-12-14T08:00:00Z", Value::Null),
-        ("servers", "Your receipt from Harbor", "2026-12-14T07:00:00Z", Value::Null),
+        (
+            "path",
+            "Your monthly statement",
+            "2026-12-14T08:00:00Z",
+            Value::Null,
+        ),
+        (
+            "servers",
+            "Your receipt from Harbor",
+            "2026-12-14T07:00:00Z",
+            Value::Null,
+        ),
     ] {
         let evidence = if id == "servers" {
             "mx.bareed.example; spf=pass smtp.mailfrom=bounce@mailer-example.test; dkim=pass header.d=mailer-example.test; dmarc=none header.from=harbor-example.test"
@@ -4269,11 +5072,15 @@ fn scanner_regression_fixtures_catch_all_four_patterns() {
         "scanner must catch JSON \"message\": format!(...), got: {found:?}"
     );
     assert!(
-        found.iter().any(|v| v.contains("[\"note\"] = serde_json::json!(")),
+        found
+            .iter()
+            .any(|v| v.contains("[\"note\"] = serde_json::json!(")),
         "scanner must catch out[\"note\"] = json!(\"...\"), got: {found:?}"
     );
     assert!(
-        found.iter().any(|v| v.contains("`note`") && v.contains("\"note\":")),
+        found
+            .iter()
+            .any(|v| v.contains("`note`") && v.contains("\"note\":")),
         "scanner must catch JSON \"note\": var holding untranslated literal, got: {found:?}"
     );
     let good_json = r#"
@@ -4301,7 +5108,9 @@ fn scanner_regression_fixtures_catch_all_four_patterns() {
     "#;
     let found = scan_untranslated_user_strings("fixture.rs", bad_status_var, &[]);
     assert!(
-        found.iter().any(|v| v.contains("`status`") && v.contains("set_status(")),
+        found
+            .iter()
+            .any(|v| v.contains("`status`") && v.contains("set_status(")),
         "scanner must catch formatted intermediate status variable, got: {found:?}"
     );
     for var_name in ["status", "msg", "message", "text", "note", "error"] {
@@ -4333,7 +5142,9 @@ fn scanner_regression_fixtures_catch_all_four_patterns() {
     "#;
     let found = scan_untranslated_user_strings("fixture.rs", bad_json_status, &[]);
     assert!(
-        found.iter().any(|v| v.contains("`status`") && v.contains("\"status\":")),
+        found
+            .iter()
+            .any(|v| v.contains("`status`") && v.contains("\"status\":")),
         "scanner must catch JSON \"status\": var holding untranslated format!, got: {found:?}"
     );
     let bad_display = r#"
@@ -4356,7 +5167,9 @@ fn scanner_regression_fixtures_catch_all_four_patterns() {
     "#;
     let found = scan_untranslated_user_strings("fixture.rs", bad_err_note, &[]);
     assert!(
-        found.iter().any(|v| v.contains("`note`") && v.contains("Err(")),
+        found
+            .iter()
+            .any(|v| v.contains("`note`") && v.contains("Err(")),
         "scanner must catch `let note = \"...\"; Err(note.into())`, got: {found:?}"
     );
     let bad_unwrap_or = r#"
@@ -4367,15 +5180,21 @@ fn scanner_regression_fixtures_catch_all_four_patterns() {
     "#;
     let found = scan_untranslated_user_strings("fixture.rs", bad_unwrap_or, &[]);
     assert!(
-        found.iter().any(|v| v.contains(".unwrap_or(...)") && v.contains("Proton rejected")),
+        found
+            .iter()
+            .any(|v| v.contains(".unwrap_or(...)") && v.contains("Proton rejected")),
         "scanner must catch `.unwrap_or(\"...\")`, got: {found:?}"
     );
     assert!(
-        found.iter().any(|v| v.contains(".unwrap_or(if ...)") && v.contains("Returned to Drafts.")),
+        found
+            .iter()
+            .any(|v| v.contains(".unwrap_or(if ...)") && v.contains("Returned to Drafts.")),
         "scanner must catch `.unwrap_or(if ... {{ \"...\" }})`, got: {found:?}"
     );
     assert!(
-        found.iter().any(|v| v.contains(".unwrap_or(if ...)") && v.contains("Message submitted.")),
+        found
+            .iter()
+            .any(|v| v.contains(".unwrap_or(if ...)") && v.contains("Message submitted.")),
         "scanner must catch else branch in `.unwrap_or(if ...)`, got: {found:?}"
     );
     let good_status_var = r#"
@@ -4408,11 +5227,21 @@ fn scanner_regression_fixtures_catch_all_four_patterns() {
         .into_iter()
         .map(|(k, _)| k)
         .collect();
-    assert!(keys.contains("Dynamic constant error without catalog entry"), "must resolve const path: {keys:?}");
-    assert!(keys.contains("Branch A"), "must extract if-branch literal A: {keys:?}");
-    assert!(keys.contains("Branch B"), "must extract else-branch literal B: {keys:?}");
+    assert!(
+        keys.contains("Dynamic constant error without catalog entry"),
+        "must resolve const path: {keys:?}"
+    );
+    assert!(
+        keys.contains("Branch A"),
+        "must extract if-branch literal A: {keys:?}"
+    );
+    assert!(
+        keys.contains("Branch B"),
+        "must extract else-branch literal B: {keys:?}"
+    );
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let po_entries = parse_po_file(&root.join("assets/translations/ar/LC_MESSAGES/bareed-desktop.po"));
+    let po_entries =
+        parse_po_file(&root.join("assets/translations/ar/LC_MESSAGES/bareed-desktop.po"));
     let po_keys: BTreeSet<&str> = po_entries.iter().map(|e| e.msgid.as_str()).collect();
     let missing_dynamic: Vec<&String> = keys
         .iter()
@@ -4465,7 +5294,8 @@ fn review_round_25aaf61_fixes_all_twelve_items() {
         "all fragments inside <div dir=auto> starting with Arabic must share RTL: {:?}",
         blocks.iter().map(|b| b.is_rtl()).collect::<Vec<_>>()
     );
-    let auto_img_first = r#"<div dir="auto"><img src="https://example.test/a.png"><p>مرحبا بالعالم</p></div>"#;
+    let auto_img_first =
+        r#"<div dir="auto"><img src="https://example.test/a.png"><p>مرحبا بالعالم</p></div>"#;
     let blocks = pictures::bidi_blocks(auto_img_first).expect("img-first auto blocks");
     assert!(
         blocks.iter().all(|b| b.is_rtl()),
@@ -4479,14 +5309,21 @@ fn review_round_25aaf61_fixes_all_twelve_items() {
     );
     let css_rtl_html = r#"<div style="color: #222; direction: rtl"><p>Hello world</p></div>"#;
     let blocks = pictures::bidi_blocks(css_rtl_html).expect("css direction rtl");
-    assert!(blocks[0].is_rtl(), "CSS direction:rtl must override English text in pictures.rs");
+    assert!(
+        blocks[0].is_rtl(),
+        "CSS direction:rtl must override English text in pictures.rs"
+    );
     assert_eq!(
-        crate::provider::mime::document_dir(r#"<html style="direction: rtl"><body>Hi</body></html>"#),
+        crate::provider::mime::document_dir(
+            r#"<html style="direction: rtl"><body>Hi</body></html>"#
+        ),
         Some("rtl"),
         "mime::document_dir must honor CSS direction:rtl"
     );
     assert_eq!(
-        crate::provider::mime::document_dir(r#"<body style="direction: ltr !important" dir="rtl">مرحبا</body>"#),
+        crate::provider::mime::document_dir(
+            r#"<body style="direction: ltr !important" dir="rtl">مرحبا</body>"#
+        ),
         Some("ltr"),
         "mime::document_dir must let inline CSS direction override dir attribute"
     );
@@ -4497,18 +5334,24 @@ fn review_round_25aaf61_fixes_all_twelve_items() {
         mail_blocks.iter().all(|b| b.is_rtl()),
         "pictures/mail.rs must resolve dir=auto once per enclosing element for text and images"
     );
-    let mail_neutral = r#"<table><tr><td><div dir="auto"><p>2026-12-14</p></div></td></tr></table>"#;
+    let mail_neutral =
+        r#"<table><tr><td><div dir="auto"><p>2026-12-14</p></div></td></tr></table>"#;
     let mail_blocks = pictures::mail::layout(mail_neutral).expect("mail::layout neutral auto");
     assert!(
         mail_blocks.iter().all(|b| !b.is_rtl()),
         "pictures/mail.rs neutral dir=auto must resolve to LTR even in Arabic UI"
     );
-    let mail_css_table = r#"<table style="direction: rtl"><tr><td>Left</td><td>Right</td></tr></table>"#;
+    let mail_css_table =
+        r#"<table style="direction: rtl"><tr><td>Left</td><td>Right</td></tr></table>"#;
     let mail_blocks = pictures::mail::layout(mail_css_table).expect("mail::layout css table");
     let rows = pictures::mail::rows(mail_blocks);
     assert_eq!(rows.len(), 1);
     let first_cell = &pictures::mail::texts(&rows[0])[0];
-    assert_eq!(first_cell.label.as_str(), "Right", "CSS direction:rtl table must reverse column order");
+    assert_eq!(
+        first_cell.label.as_str(),
+        "Right",
+        "CSS direction:rtl table must reverse column order"
+    );
 
     // LOW 11: Undo icon has an RTL variant in desktop.slint.
     let ui = crate::Desktop::new().unwrap();
@@ -4516,7 +5359,10 @@ fn review_round_25aaf61_fixes_all_twelve_items() {
     let undo_rtl = ui.global::<crate::Toolbar>().invoke_lookup("Undo".into());
     ui.global::<crate::Dir>().set_rtl(false);
     let undo_ltr = ui.global::<crate::Toolbar>().invoke_lookup("Undo".into());
-    assert_ne!(undo_rtl.icon, undo_ltr.icon, "Undo icon must switch to undo-rtl.svg in RTL");
+    assert_ne!(
+        undo_rtl.icon, undo_ltr.icon,
+        "Undo icon must switch to undo-rtl.svg in RTL"
+    );
     ui.global::<crate::Dir>().set_rtl(true);
 
     // HIGH 1, HIGH 2, MEDIUM 3, MEDIUM 4, MEDIUM 7, LOW 9 via a live Arabic Workspace.
@@ -4554,24 +5400,43 @@ fn review_round_25aaf61_fixes_all_twelve_items() {
     .unwrap();
 
     // MEDIUM 4: "Waiting to delete" list preview & rule display names & "Folder already exists."
-    let list_entries = s.mail("a", "inbox-id", "", 0, false, false, &|| false).unwrap();
+    let list_entries = s
+        .mail("a", "inbox-id", "", 0, false, false, &|| false)
+        .unwrap();
     assert_eq!(list_entries[0].preview, i18n::tr("Waiting to delete"));
     assert_ne!(list_entries[0].preview, "Waiting to delete");
     let sweep_rule = json!({"name": "Sweep: alice@example.test (Keep latest)", "sweep": {"sender": "alice@example.test", "scope": "Keep latest"}});
     let shown_sweep = store::display_rule_name(&sweep_rule);
-    assert!(shown_sweep.contains("تنظيف:"), "Sweep rule display name must be Arabic: {shown_sweep}");
-    assert!(shown_sweep.contains(i18n::tr("Keep latest")), "Sweep scope must be Arabic: {shown_sweep}");
+    assert!(
+        shown_sweep.contains("تنظيف:"),
+        "Sweep rule display name must be Arabic: {shown_sweep}"
+    );
+    assert!(
+        shown_sweep.contains(i18n::tr("Keep latest")),
+        "Sweep scope must be Arabic: {shown_sweep}"
+    );
     let ignore_rule = json!({"name": "Ignore: Hello", "ignore": true});
     let shown_ignore = store::display_rule_name(&ignore_rule);
-    assert!(shown_ignore.contains("تجاهل:"), "Ignore rule display name must be Arabic: {shown_ignore}");
+    assert!(
+        shown_ignore.contains("تجاهل:"),
+        "Ignore rule display name must be Arabic: {shown_ignore}"
+    );
     // "Folder already exists." matches catalog in Arabic.
-    let dup_err = s.change_folders("a", None, Some("Inbox")).unwrap_err().to_string();
+    let dup_err = s
+        .change_folders("a", None, Some("Inbox"))
+        .unwrap_err()
+        .to_string();
     assert_eq!(dup_err, i18n::tr("Folder already exists."));
     assert_ne!(dup_err, "Folder already exists");
 
     // MEDIUM 3: Typed TerminalError stops rename_retry in Arabic (no English string matching).
-    let missing_err = crate::jobs::execute(&s, "missing-acct", json!({"op": "continue-rename"})).unwrap_err();
-    assert_ne!(missing_err.to_string(), "Account not found", "error display must be Arabic");
+    let missing_err =
+        crate::jobs::execute(&s, "missing-acct", json!({"op": "continue-rename"})).unwrap_err();
+    assert_ne!(
+        missing_err.to_string(),
+        "Account not found",
+        "error display must be Arabic"
+    );
     assert!(
         missing_err.downcast_ref::<store::TerminalError>().is_some(),
         "removed-account error must downcast to store::TerminalError"
@@ -4587,7 +5452,10 @@ fn review_round_25aaf61_fixes_all_twelve_items() {
         ui.get_search_incomplete(),
         "search_incomplete must stay true until the refreshed search response arrives"
     );
-    let (lg, lq) = w.reader.take(reader::Lane::List).expect("search_index_ready must queue a fresh search");
+    let (lg, lq) = w
+        .reader
+        .take(reader::Lane::List)
+        .expect("search_index_ready must queue a fresh search");
     let ld = reader::read(&s, lq, lg, &mut None, || false).unwrap();
     reader::answer(&mut w, &ui, reader::Lane::List, lg, Ok(ld));
     assert!(
@@ -4606,14 +5474,21 @@ fn review_round_25aaf61_fixes_all_twelve_items() {
     // LOW 9: retranslate keeps existing body_blocks until new ones replace them (no blank flash).
     ui.set_body_blocks(workspace::model(vec![crate::BodyBlock::default()]));
     w.retranslate(&ui).unwrap();
-    assert_eq!(ui.get_body_blocks().row_count(), 1, "retranslate must keep body_blocks before detail arrives");
+    assert_eq!(
+        ui.get_body_blocks().row_count(),
+        1,
+        "retranslate must keep body_blocks before detail arrives"
+    );
     let (lg, lq) = w.reader.take(reader::Lane::List).unwrap();
     let ld = reader::read(&s, lq, lg, &mut None, || false).unwrap();
     reader::answer(&mut w, &ui, reader::Lane::List, lg, Ok(ld));
     let (dg, dq) = w.reader.take(reader::Lane::Detail).unwrap();
     let dd = reader::read(&s, dq, dg, &mut None, || false).unwrap();
     reader::answer(&mut w, &ui, reader::Lane::Detail, dg, Ok(dd));
-    assert!(ui.get_body_blocks().row_count() >= 1, "retranslated detail must populate body_blocks cleanly");
+    assert!(
+        ui.get_body_blocks().row_count() >= 1,
+        "retranslated detail must populate body_blocks cleanly"
+    );
 
     // HIGH 2: search_scope stays canonical ("This folder" / "All folders") while Slint translates it.
     assert_eq!(ui.get_search_scope().as_str(), "This folder");
@@ -4631,7 +5506,11 @@ fn review_round_25aaf61_fixes_all_twelve_items() {
     // keep custom folder names verbatim, and submit canonical folder IDs.
     w.command("Move", &ui).unwrap();
     let move_choices: Vec<String> = w.fields[0].choices.iter().map(|s| s.to_string()).collect();
-    let move_keys: Vec<String> = w.fields[0].choice_keys.iter().map(|s| s.to_string()).collect();
+    let move_keys: Vec<String> = w.fields[0]
+        .choice_keys
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
     assert!(
         move_choices.contains(&i18n::tr("Archive").to_owned()),
         "system Archive must display Arabic in Move dialog: {move_choices:?}"
@@ -4648,7 +5527,10 @@ fn review_round_25aaf61_fixes_all_twelve_items() {
     assert!(move_keys.contains(&"custom-id".to_owned()));
     workspace::change_field(&mut w.fields, 0, "custom-id".into(), ui.get_fields());
     let job = w.submit("Apply", &ui).unwrap().unwrap();
-    assert_eq!(job["body"]["value"], "custom-id", "Move must submit canonical custom folder ID");
+    assert_eq!(
+        job["body"]["value"], "custom-id",
+        "Move must submit canonical custom folder ID"
+    );
     w.close_form(&ui);
 
     // Quick step editor shows localized Trash and submits canonical folder ID.
@@ -4664,9 +5546,19 @@ fn review_round_25aaf61_fixes_all_twelve_items() {
 
     // Sweep dialog shows localized Trash and submits canonical folder ID.
     w.command("Sweep", &ui).unwrap();
-    let sw_choices: Vec<String> = ui.get_sweep_destinations().iter().map(|s| s.to_string()).collect();
-    assert!(sw_choices.contains(&i18n::tr("Trash").to_owned()), "Sweep destinations must show localized Trash: {sw_choices:?}");
-    assert!(sw_choices.contains(&"Archive".to_owned()), "Sweep destinations must show custom Archive: {sw_choices:?}");
+    let sw_choices: Vec<String> = ui
+        .get_sweep_destinations()
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    assert!(
+        sw_choices.contains(&i18n::tr("Trash").to_owned()),
+        "Sweep destinations must show localized Trash: {sw_choices:?}"
+    );
+    assert!(
+        sw_choices.contains(&"Archive".to_owned()),
+        "Sweep destinations must show custom Archive: {sw_choices:?}"
+    );
     w.sweep_change("server-dest", "archive-id", &ui);
     w.sweep_change("local-dest", "archive-id", &ui);
     let sw_job = w.submit("Sweep", &ui).unwrap().unwrap();
@@ -4674,12 +5566,17 @@ fn review_round_25aaf61_fixes_all_twelve_items() {
     w.close_form(&ui);
 
     // LOW 10: Graph skipped-attachment notes wrap attachment name in FSI..PDI (isolate_auto).
-    let isolated = bidi::isolate_auto("invoice\u{202E}fdp.exe"
-        .chars()
-        .filter(|&c| !c.is_control() && !bidi::is_bidi_control(c))
-        .collect::<String>()
-        .as_str());
-    let note = i18n::tr1("{} is an attached Outlook item. Open it in Outlook on the web.", &isolated);
+    let isolated = bidi::isolate_auto(
+        "invoice\u{202E}fdp.exe"
+            .chars()
+            .filter(|&c| !c.is_control() && !bidi::is_bidi_control(c))
+            .collect::<String>()
+            .as_str(),
+    );
+    let note = i18n::tr1(
+        "{} is an attached Outlook item. Open it in Outlook on the web.",
+        &isolated,
+    );
     assert!(note.contains(bidi::FSI) && note.contains(bidi::PDI));
     assert!(!note.contains('\u{202E}'));
 }
@@ -4771,7 +5668,10 @@ fn v0627_gmail_archive_arabic_inbox_already_in_all_mail_partial_and_unavailable_
     // 1. Inbox archive queues an archiveAll move to [Gmail]/All Mail.
     w.refresh(&ui).unwrap();
     drain(&mut w, &ui);
-    let job = w.command("Archive", &ui).unwrap().expect("Inbox archive produces job");
+    let job = w
+        .command("Archive", &ui)
+        .unwrap()
+        .expect("Inbox archive produces job");
     assert_eq!(job["body"]["value"], "[Gmail]/All Mail");
     assert_eq!(job["body"]["archiveAll"], true);
     assert_eq!(job["body"]["inbox"], "INBOX");
@@ -4779,14 +5679,24 @@ fn v0627_gmail_archive_arabic_inbox_already_in_all_mail_partial_and_unavailable_
     // 2. Already in All Mail sets the translated Arabic status and produces no job.
     use slint::Model;
     let all_idx = (0..ui.get_folders().row_count())
-        .find(|&idx| ui.get_folders().row_data(idx).is_some_and(|n| n.name.as_str() == i18n::tr("All Mail")))
+        .find(|&idx| {
+            ui.get_folders()
+                .row_data(idx)
+                .is_some_and(|n| n.name.as_str() == i18n::tr("All Mail"))
+        })
         .expect("All Mail folder must appear in Arabic folder rail");
     w.pick_folder(all_idx, &ui).unwrap();
     drain(&mut w, &ui);
     let already = w.command("Archive", &ui).unwrap();
     assert!(already.is_none());
-    assert_eq!(ui.get_status().as_str(), i18n::tr("This message is already in All Mail."));
-    assert_ne!(ui.get_status().as_str(), "This message is already in All Mail.");
+    assert_eq!(
+        ui.get_status().as_str(),
+        i18n::tr("This message is already in All Mail.")
+    );
+    assert_ne!(
+        ui.get_status().as_str(),
+        "This message is already in All Mail."
+    );
 
     // 3. Unavailable Inbox lookup (label message only, unreachable IMAP) returns Arabic error.
     let unavail = crate::jobs::execute(
@@ -4819,7 +5729,11 @@ fn v0627_gmail_archive_arabic_inbox_already_in_all_mail_partial_and_unavailable_
         "partial archive note must include Arabic connection warning: {note}"
     );
     assert!(
-        note.contains(&i18n::tr_n("Queued for archive: {}.", "Queued for archive: {}.", 1)),
+        note.contains(&i18n::tr_n(
+            "Queued for archive: {}.",
+            "Queued for archive: {}.",
+            1
+        )),
         "partial archive note must use Arabic plural for queued count: {note}"
     );
     assert!(!note.contains("Queued for archive:"));
@@ -4868,7 +5782,8 @@ fn review_round_972471e_rule_editor_picture_retranslate_css_bdi_marks_upgrade_an
 
     // MEDIUM 6: Case-insensitive CSS property names in pictures/mail.rs AND
     // explicit `<bdi dir="rtl">` inside RTL content must stay RTL (not become Auto/LTR).
-    let css_upper = r#"<table style="DIRECTION: RTL"><tr><td>First</td><td>Second</td></tr></table>"#;
+    let css_upper =
+        r#"<table style="DIRECTION: RTL"><tr><td>First</td><td>Second</td></tr></table>"#;
     let mail_blocks = pictures::mail::layout(css_upper).expect("uppercase CSS direction table");
     let rows = pictures::mail::rows(mail_blocks);
     assert_eq!(rows.len(), 1);
@@ -4877,7 +5792,8 @@ fn review_round_972471e_rule_editor_picture_retranslate_css_bdi_marks_upgrade_an
         "Second",
         "uppercase CSS `DIRECTION: RTL` must reverse table columns"
     );
-    let bdi_explicit = r#"<table><tr><td><div dir="rtl"><bdi dir="rtl">Hello world</bdi></div></td></tr></table>"#;
+    let bdi_explicit =
+        r#"<table><tr><td><div dir="rtl"><bdi dir="rtl">Hello world</bdi></div></td></tr></table>"#;
     let bdi_blocks = pictures::mail::layout(bdi_explicit).expect("explicit bdi dir=rtl");
     assert!(
         bdi_blocks.iter().all(|b| b.is_rtl()),
@@ -4928,7 +5844,9 @@ fn review_round_972471e_rule_editor_picture_retranslate_css_bdi_marks_upgrade_an
             !reopened.pending_purge_briefs_migrated().unwrap(),
             "Store::open must defer pending-purge brief migration to background maintenance"
         );
-        let before = reopened.mail("u", "INBOX", "", 0, false, false, &|| false).unwrap();
+        let before = reopened
+            .mail("u", "INBOX", "", 0, false, false, &|| false)
+            .unwrap();
         for id in ["p1", "p2", "p3"] {
             let preview = before.iter().find(|e| e.id == id).unwrap().preview.as_str();
             assert_eq!(
@@ -4938,7 +5856,9 @@ fn review_round_972471e_rule_editor_picture_retranslate_css_bdi_marks_upgrade_an
         }
         // Bounded first batch processes 2 of the 4 briefs without writing the completion marker.
         assert!(
-            !reopened.migrate_pending_purge_briefs_in(2, 1, &|| false).unwrap(),
+            !reopened
+                .migrate_pending_purge_briefs_in(2, 1, &|| false)
+                .unwrap(),
             "first bounded batch must pause before reaching the end"
         );
         assert!(
@@ -4947,7 +5867,9 @@ fn review_round_972471e_rule_editor_picture_retranslate_css_bdi_marks_upgrade_an
         );
         // Cancelled run must pause cleanly without writing the completion marker.
         assert!(
-            !reopened.migrate_pending_purge_briefs_in(2, 1, &|| true).unwrap(),
+            !reopened
+                .migrate_pending_purge_briefs_in(2, 1, &|| true)
+                .unwrap(),
             "cancelled migration must stop without completing"
         );
         assert!(
@@ -4963,7 +5885,9 @@ fn review_round_972471e_rule_editor_picture_retranslate_css_bdi_marks_upgrade_an
             reopened.pending_purge_briefs_migrated().unwrap(),
             "completion marker must be written once all batches succeed"
         );
-        let entries = reopened.mail("u", "INBOX", "", 0, false, false, &|| false).unwrap();
+        let entries = reopened
+            .mail("u", "INBOX", "", 0, false, false, &|| false)
+            .unwrap();
         let by_id: std::collections::BTreeMap<&str, &str> = entries
             .iter()
             .map(|e| (e.id.as_str(), e.preview.as_str()))
@@ -4975,7 +5899,10 @@ fn review_round_972471e_rule_editor_picture_retranslate_css_bdi_marks_upgrade_an
                 "upgraded pending-purge brief {id} must translate dynamically in Arabic"
             );
         }
-        assert_eq!(by_id["n1"], "Body n1", "non-purging brief must keep its preview");
+        assert_eq!(
+            by_id["n1"], "Body n1",
+            "non-purging brief must keep its preview"
+        );
     }
 
     // HIGH 2: Rule editor uses mapped localized folder choices with canonical IDs for move rules,
@@ -5071,7 +5998,10 @@ fn review_round_972471e_rule_editor_picture_retranslate_css_bdi_marks_upgrade_an
     w.command("New", &ui).unwrap();
     assert_eq!(w.fields[5].choices.row_count(), 0);
     w.edit_field(4, "move".into(), &ui);
-    assert!(w.fields[5].choices.row_count() >= 3, "Action=move must populate mapped folder choices");
+    assert!(
+        w.fields[5].choices.row_count() >= 3,
+        "Action=move must populate mapped folder choices"
+    );
     w.edit_field(5, "[Gmail]/All Mail".into(), &ui);
     w.edit_field(0, "Archive newsletters".into(), &ui);
     assert_eq!(
@@ -5085,10 +6015,17 @@ fn review_round_972471e_rule_editor_picture_retranslate_css_bdi_marks_upgrade_an
         json!({"type": "move", "value": "[Gmail]/All Mail", "archiveAll": true})
     );
     w.edit_field(4, "categorize".into(), &ui);
-    assert_eq!(w.fields[5].choices.row_count(), 0, "Action=categorize must keep free text");
+    assert_eq!(
+        w.fields[5].choices.row_count(),
+        0,
+        "Action=categorize must keep free text"
+    );
     w.edit_field(5, "VIP".into(), &ui);
     let cat_rule = w.submit("Save", &ui).unwrap().unwrap();
-    assert_eq!(cat_rule["body"]["actions"][0], json!({"type": "categorize", "value": "VIP"}));
+    assert_eq!(
+        cat_rule["body"]["actions"][0],
+        json!({"type": "categorize", "value": "VIP"})
+    );
     w.close_form(&ui);
 
     // HIGH 3: Picture flash on retranslate — structured message with decoded images must NOT
@@ -5113,10 +6050,16 @@ fn review_round_972471e_rule_editor_picture_retranslate_css_bdi_marks_upgrade_an
         let blocks = ui.get_body_blocks();
         (0..blocks.row_count()).any(|r| {
             let b = blocks.row_data(r).unwrap();
-            b.picture.size().width > 0 || pictures::mail::items(&b).iter().any(|i| i.picture.size().width > 0)
+            b.picture.size().width > 0
+                || pictures::mail::items(&b)
+                    .iter()
+                    .any(|i| i.picture.size().width > 0)
         })
     };
-    assert!(has_decoded_picture(&ui), "fixture must render a decoded picture");
+    assert!(
+        has_decoded_picture(&ui),
+        "fixture must render a decoded picture"
+    );
     assert!(w.picture_version.is_some());
 
     // Switch language to English and call retranslate; drain List + Detail (which calls install_interim!).
@@ -5147,7 +6090,10 @@ fn review_round_972471e_rule_editor_picture_retranslate_css_bdi_marks_upgrade_an
         policy: Default::default(),
     };
     pictures::render_granted_fixture(&mut w, &ui, job_en);
-    assert!(has_decoded_picture(&ui), "re-rendered decoded pictures must be installed");
+    assert!(
+        has_decoded_picture(&ui),
+        "re-rendered decoded pictures must be installed"
+    );
 }
 
 #[test]
@@ -5207,7 +6153,10 @@ fn review_round_1cd2a73_retranslate_clears_stale_blocks_on_oversized_html() {
     w.command("Mail", &ui).unwrap();
     let job = drain(&mut w, &ui).expect("initial structured HTML must schedule picture job");
     pictures::render_granted_fixture(&mut w, &ui, job);
-    assert!(ui.get_body_blocks().row_count() > 0, "initial message must display body blocks");
+    assert!(
+        ui.get_body_blocks().row_count() > 0,
+        "initial message must display body blocks"
+    );
     assert!(w.picture_version.is_some());
 
     // Update the same message with HTML that exceeds HTML_LIMIT so pictures::layout returns None,
@@ -5245,15 +6194,23 @@ fn review_round_1cd2a73_retranslate_clears_stale_blocks_on_oversized_html() {
     i18n::apply_ui_lang(&ui);
     w.retranslate(&ui).unwrap();
     let job_after = drain(&mut w, &ui);
-    assert!(job_after.is_none(), "oversized HTML must not schedule a picture job");
-    assert!(w.picture_version.is_none(), "picture_version must clear when content changed");
+    assert!(
+        job_after.is_none(),
+        "oversized HTML must not schedule a picture job"
+    );
+    assert!(
+        w.picture_version.is_none(),
+        "picture_version must clear when content changed"
+    );
     assert_eq!(
         ui.get_body_blocks().row_count(),
         0,
         "stale body_blocks must be cleared when HTML changes to exceed layout budget"
     );
     assert!(
-        ui.get_body().as_str().contains("Oversized fallback plain text"),
+        ui.get_body()
+            .as_str()
+            .contains("Oversized fallback plain text"),
         "fallback plain text must replace stale blocks, got: {:?}",
         ui.get_body()
     );
@@ -5416,8 +6373,14 @@ fn v0_6_29_picture_policy_i18n_and_unblock_wording() {
 
         // PictureLimitReached Display translates in Arabic.
         let limit_msg = store::PictureLimitReached.to_string();
-        assert_ne!(limit_msg, "The 1,024-sender picture list limit has been reached.");
-        assert!(limit_msg.contains("1,024"), "Arabic limit message: {limit_msg}");
+        assert_ne!(
+            limit_msg,
+            "The 1,024-sender picture list limit has been reached."
+        );
+        assert!(
+            limit_msg.contains("1,024"),
+            "Arabic limit message: {limit_msg}"
+        );
     }
 }
 
@@ -5458,13 +6421,20 @@ fn mail_panes_and_row_semantics_in_both_directions() {
         ui.set_show_folders(false);
         step(-1, "Search");
         step(1, "Message list");
-        let row = ElementHandle::find_by_element_id(&ui, "Desktop::mailrow").next().unwrap();
+        let row = ElementHandle::find_by_element_id(&ui, "Desktop::mailrow")
+            .next()
+            .unwrap();
         assert_eq!(row.accessible_role(), Some(AccessibleRole::ListItem));
         assert_eq!(row.accessible_item_selected(), Some(true));
         let label = row.accessible_label().unwrap();
         assert!(label.contains("user@example.org") && label.contains("Report 42"));
         let detail = row.accessible_description().unwrap();
-        for field in ["10:30", i18n::tr("Unread"), i18n::tr("Flagged"), i18n::tr("Has attachments")] {
+        for field in [
+            "10:30",
+            i18n::tr("Unread"),
+            i18n::tr("Flagged"),
+            i18n::tr("Has attachments"),
+        ] {
             assert!(detail.contains(field));
         }
         ui.set_picked(-1);
@@ -5493,7 +6463,10 @@ fn switching_contrast_restores_the_regular_palette() {
     assert_eq!(colors.get_ink(), foreground);
     assert_eq!(colors.get_accent(), focus);
     colors.set_high_contrast(false);
-    assert_eq!((colors.get_list(), colors.get_ink(), colors.get_accent()), original);
+    assert_eq!(
+        (colors.get_list(), colors.get_ink(), colors.get_accent()),
+        original
+    );
 }
 
 #[test]
@@ -5559,7 +6532,8 @@ fn compact_privacy_chips_and_streamlined_thread_cards_render_in_ltr_and_rtl() {
             .find(|e| e.accessible_role() == Some(AccessibleRole::Text))
             .expect("dark theme chip must render");
         assert!(
-            (trk_chip.size().height - 22.).abs() < 1.0 && (dark_chip.size().height - 22.).abs() < 1.0,
+            (trk_chip.size().height - 22.).abs() < 1.0
+                && (dark_chip.size().height - 22.).abs() < 1.0,
             "{lang:?}: chips must be compact 22px pills, got {} and {}",
             trk_chip.size().height,
             dark_chip.size().height
@@ -5660,7 +6634,8 @@ fn sync_failure_preserves_sync_state_and_exposes_translated_sync_error() {
 #[test]
 fn the_not_supported_page_is_current_and_alike_in_both_languages() {
     let guide = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/guide");
-    let page = |lang: &str, name: &str| std::fs::read_to_string(guide.join(lang).join(name)).unwrap();
+    let page =
+        |lang: &str, name: &str| std::fs::read_to_string(guide.join(lang).join(name)).unwrap();
     let missing = "12-not-supported-yet.md";
     let outline = |lang: &str| -> Vec<usize> {
         let text = page(lang, missing);
@@ -5673,7 +6648,10 @@ fn the_not_supported_page_is_current_and_alike_in_both_languages() {
     for (old, arabic) in [
         ("One inbox for all accounts", "صندوق وارد واحد لكل الحسابات"),
         ("Opening an `.eml` file", "فتح ملف `.eml`"),
-        ("Making or changing repeating events", "إنشاء الأحداث المتكررة أو تغييرها"),
+        (
+            "Making or changing repeating events",
+            "إنشاء الأحداث المتكررة أو تغييرها",
+        ),
         ("Importing calendar files", "استيراد ملفات التقويم"),
     ] {
         assert!(!en.contains(old), "{old}");
@@ -5686,7 +6664,9 @@ fn the_not_supported_page_is_current_and_alike_in_both_languages() {
         let accounts = page(lang, "02-accounts.md");
         let line = accounts
             .lines()
-            .find(|line| line.contains("**Automatic replies**") || line.contains("**الردود التلقائية**"))
+            .find(|line| {
+                line.contains("**Automatic replies**") || line.contains("**الردود التلقائية**")
+            })
             .unwrap();
         assert!(line.contains("Gmail"), "{line}");
     }

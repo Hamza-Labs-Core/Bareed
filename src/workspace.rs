@@ -32330,6 +32330,79 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
     }
 
     #[test]
+    fn a_permission_gmail_took_back_leads_to_reconnect() {
+        // The stored sign-in still lists the permission, so only the answer tells.
+        let main_rs = include_str!("main.rs");
+        let offer = main_rs.find("offer_gmail_auto_replies_reconnect").expect("a refusal offers Reconnect");
+        let quiet = main_rs.find("\"auto-replies-read\" && view == u64::MAX").expect("the check in the background");
+        assert!(quiet < offer, "a check in the background stays quiet");
+    }
+
+    #[test]
+    fn a_gmail_schedule_may_leave_out_its_start_or_end() {
+        let mut v = View::new(false, &[]);
+        v.store.save_config("g", &json!({"id":"g","email":"g@gmail.com","provider":"imap","google":true})).unwrap();
+        v.w.accounts = v.store.accounts().unwrap();
+        let end = json!({"dateTime":"2100-01-08T17:00:00","timeZone":"UTC"});
+        let setting = |start: Value, end: &Value| {
+            json!({"status":"scheduled","internalReplyMessage":"Away.","externalAudience":"all","canSchedule":true,
+                "mailboxTimeZone":"UTC","scheduledStartDateTime":start,"scheduledEndDateTime":end})
+        };
+        let at = |v: &View, key: &str| v.w.fields.iter().position(|f| f.key == key).unwrap();
+        v.w.auto_replies_form("g", &setting(Value::Null, &end), &v.ui);
+        let (first, last) = (at(&v, AUTO_START), at(&v, AUTO_END));
+        assert_eq!(v.w.fields[first].value, "", "no start is made up");
+        assert_eq!(v.w.fields[last].value, "2100-01-08 17:00");
+        let body = v.w.submit("Save", &v.ui).unwrap().unwrap()["body"].clone();
+        assert_eq!(body["status"], "scheduled");
+        assert_eq!(body["scheduledStartDateTime"], Value::Null);
+        assert_eq!(body["scheduledEndDateTime"], end);
+        // The other way round.
+        v.w.fields[first].value = "2100-01-01 08:00".into();
+        v.w.fields[last].value = "".into();
+        let body = v.w.submit("Save", &v.ui).unwrap().unwrap()["body"].clone();
+        assert_eq!(body["scheduledStartDateTime"], json!({"dateTime":"2100-01-01T08:00:00","timeZone":"UTC"}));
+        assert_eq!(body["scheduledEndDateTime"], Value::Null);
+        // One of them it needs, and in order when it has both.
+        v.w.fields[first].value = "".into();
+        assert!(v.w.submit("Save", &v.ui).is_err());
+        v.w.fields[first].value = "2100-01-09 08:00".into();
+        v.w.fields[last].value = "2100-01-08 17:00".into();
+        assert!(v.w.submit("Save", &v.ui).is_err());
+        // Microsoft needs both, so its form still fills them in.
+        v.store.save_config("o", &json!({"id":"o","email":"o@x.test","provider":"outlook"})).unwrap();
+        v.w.accounts = v.store.accounts().unwrap();
+        v.w.auto_replies_form("o", &setting(Value::Null, &end), &v.ui);
+        assert_ne!(v.w.fields[at(&v, AUTO_START)].value, "");
+    }
+
+    #[test]
+    fn the_task_form_goes_back_with_the_steps_it_opened_with() {
+        let mut v = View::new(false, &[]);
+        let task = |steps: Value| json!({"id":"t","title":"Trip","status":"notStarted","steps":steps});
+        let shown = json!([{"id":"a","title":"Book","done":false}]);
+        v.store.save_item("a", "tasks", task(shown.clone())).unwrap();
+        v.command("Tasks").unwrap();
+        v.run(Lane::List);
+        v.run(Lane::Detail);
+        assert_eq!(v.rows(), ["t"]);
+        v.command("Edit").unwrap();
+        // Another device adds one before the form is saved.
+        v.store
+            .save_item("a", "tasks", task(json!([shown[0], {"id":"b","title":"Pack","done":false}])))
+            .unwrap();
+        let job = v.w.submit("Save", &v.ui).unwrap().unwrap();
+        assert_eq!(job["body"]["details"]["baseSteps"], shown);
+        assert_eq!(job["body"]["details"]["steps"], json!([{"title":"Book","done":false}]));
+        v.w.close_form(&v.ui);
+        // A new task started from none.
+        v.command("New").unwrap();
+        v.w.fields[0].value = "Next".into();
+        let job = v.w.submit("Save", &v.ui).unwrap().unwrap();
+        assert!(job["body"]["details"].get("baseSteps").is_none(), "{job}");
+    }
+
+    #[test]
     fn rules_reconnect_asks_gmail_for_filter_access() {
         let mut v = View::new(false, &[]);
         v.store.save_config("g", &json!({"id":"g","email":"g@gmail.com","provider":"imap","google":true})).unwrap();

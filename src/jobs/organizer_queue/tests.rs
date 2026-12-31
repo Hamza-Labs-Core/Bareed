@@ -1663,18 +1663,29 @@ fn a_saved_task_sends_only_the_steps_that_changed() {
     assert_eq!(steps_of(&s, "t"), ["Book", "Pack"]);
     // Ticked, renamed in its place, and one more.
     log.lock().unwrap().clear();
-    execute(&s, "a", task_form("t", "Voyage", &["x Book", "Pack bags", "Pay"])).unwrap();
+    execute(
+        &s,
+        "a",
+        task_form("t", "Voyage", &["x Book", "Pack bags", "Pay"]),
+    )
+    .unwrap();
     assert_eq!(
         sent(&log),
         ["PATCH t", "PATCH a", "PATCH b", "POST checklistItems"]
     );
-    assert_eq!(there.lock().unwrap().steps("t"), ["x Book", "Pack bags", "Pay"]);
+    assert_eq!(
+        there.lock().unwrap().steps("t"),
+        ["x Book", "Pack bags", "Pay"]
+    );
     assert_eq!(steps_of(&s, "t"), ["x Book", "Pack bags", "Pay"]);
     // Completing it keeps them, here and there.
     let done = json!({"op":"item","kind":"tasks","body":{"id":"t","title":"Voyage","keepDue":true,"done":true}});
     execute(&s, "a", done).unwrap();
     assert_eq!(steps_of(&s, "t"), ["x Book", "Pack bags", "Pay"]);
-    assert_eq!(there.lock().unwrap().steps("t"), ["x Book", "Pack bags", "Pay"]);
+    assert_eq!(
+        there.lock().unwrap().steps("t"),
+        ["x Book", "Pack bags", "Pay"]
+    );
     assert!(queue(&s).is_empty());
 }
 
@@ -1716,16 +1727,27 @@ fn steps_a_busy_server_did_not_take_go_later_and_once() {
     let (_dir, s, log, there) = with_todo(busy);
     execute(&s, "a", task_form("", "Trip", &["Book", "x Pay"])).unwrap();
     let id = val(&there.lock().unwrap().tasks[0], "/id");
-    assert_eq!(steps_of(&s, &id), ["Book", "x Pay"], "nothing typed is lost");
+    assert_eq!(
+        steps_of(&s, &id),
+        ["Book", "x Pay"],
+        "nothing typed is lost"
+    );
     let [waits] = queue(&s).try_into().unwrap();
-    assert_eq!((waits.operation, waits.local_id.as_str()), (MutationKind::Update, id.as_str()));
+    assert_eq!(
+        (waits.operation, waits.local_id.as_str()),
+        (MutationKind::Update, id.as_str())
+    );
     assert!(waits.retry_after.is_some());
     there.lock().unwrap().refuse_steps = 0;
     let later = Utc::now().timestamp() + 7200;
     sync_at(&s, later);
     sync_at(&s, later + 7200);
     assert!(queue(&s).is_empty(), "{:?}", queue(&s));
-    assert_eq!(there.lock().unwrap().tasks.len(), 1, "the task is made once");
+    assert_eq!(
+        there.lock().unwrap().tasks.len(),
+        1,
+        "the task is made once"
+    );
     assert_eq!(there.lock().unwrap().steps(&id), ["Book", "x Pay"]);
     let posts = sent(&log).iter().filter(|r| *r == "POST tasks").count();
     assert_eq!(posts, 1);
@@ -1777,4 +1799,263 @@ fn a_refresh_brings_steps_from_the_server_and_keeps_those_only_here() {
     there.lock().unwrap().old_tenant = true;
     refresh_organizer(&s, "a", "tasks").unwrap();
     assert_eq!(steps_of(&s, "t"), ["x Old note", "x Pack", "Book"]);
+}
+
+/// The task form as `task_form`, opened while its task had the steps `shown`.
+fn open_form(id: &str, title: &str, shown: &Value, steps: &[&str]) -> Value {
+    let mut form = task_form(id, title, steps);
+    form["body"]["details"]["baseSteps"] = shown.clone();
+    form
+}
+/// Someone else's change to the task `t`: a new version of it.
+fn on_a_phone(there: &SharedTodo, change: impl FnOnce(&mut Vec<Value>)) {
+    let mut there = there.lock().unwrap();
+    let task = &mut there.tasks[0];
+    change(task["checklistItems"].as_array_mut().unwrap());
+    let tag = val(task, "/@odata.etag");
+    let now: u32 = tag
+        .trim_matches(|c: char| !c.is_ascii_digit())
+        .parse()
+        .unwrap();
+    task["@odata.etag"] = json!(format!("W/\"{}\"", now + 100));
+}
+
+#[test]
+fn a_lost_create_found_without_its_steps_still_sends_them() {
+    let (_dir, s) = offline();
+    let steps = json!([{"title":"Book","done":true}]);
+    let body = json!({"title":"Trip","steps":steps});
+    let request =
+        json!({"op":"organizer","kind":"tasks","id":"","listId":"L","remove":false,"body":body});
+    s.queue_organizer(
+        waiting("a", "tasks", &request, &Value::Null, true).unwrap(),
+        Some(body),
+    )
+    .unwrap();
+    let asked = round(&s, NOW, |request| {
+        let mut there = item("tasks", "server", "Trip");
+        if request["probe"] == true {
+            // A mailbox that can't tell the steps: they are unknown, not there.
+            return json!({"item":there});
+        }
+        there["steps"] = json!([{"id":"n","title":"Book","done":true}]);
+        there
+    });
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert_eq!(asked[1]["id"], "server");
+    assert_eq!(asked[1]["body"], json!({"steps":steps}), "the steps alone");
+    assert!(queue(&s).is_empty(), "{:?}", queue(&s));
+    let kept = s.record("a", "tasks", "server").unwrap();
+    assert_eq!(kept["steps"][0]["id"], "n");
+}
+
+#[test]
+fn a_lost_edit_found_without_its_steps_still_sends_them() {
+    let (_dir, s) = offline();
+    let mut before = item("tasks", "t", "Before");
+    before["steps"] = json!([{"id":"a","title":"Book","done":false}]);
+    s.save_item("a", "tasks", before.clone()).unwrap();
+    let steps = json!([{"id":"a","title":"Book","done":true}]);
+    let body = json!({"title":"After","steps":steps});
+    let request =
+        json!({"op":"organizer","kind":"tasks","id":"t","listId":"L","remove":false,"body":body});
+    let mut shown = before.clone();
+    shown["title"] = json!("After");
+    shown["steps"] = steps.clone();
+    s.queue_organizer(
+        waiting("a", "tasks", &request, &before, true).unwrap(),
+        Some(shown),
+    )
+    .unwrap();
+    let asked = round(&s, NOW, |request| {
+        let mut there = versioned(item("tasks", "t", "After"), "2");
+        if request["current"] == true {
+            return json!({"item":there});
+        }
+        there["steps"] = steps.clone();
+        there
+    });
+    let last = asked.last().unwrap();
+    assert_eq!(last["body"], json!({"steps":steps}), "{asked:?}");
+    assert_eq!(last["base"]["steps"], before["steps"]);
+    assert!(queue(&s).is_empty(), "{:?}", queue(&s));
+    assert_eq!(steps_of(&s, "t"), ["x Book"]);
+}
+
+#[test]
+fn a_step_synced_while_the_form_was_open_is_not_deleted() {
+    for away in [false, true] {
+        let (_dir, s, log, there) = with_todo(trip());
+        let shown = s.record("a", "tasks", "t").unwrap()["steps"].clone();
+        on_a_phone(&there, |steps| {
+            steps.push(step("phone", "Call", false, 3));
+        });
+        refresh_organizer(&s, "a", "tasks").unwrap();
+        assert_eq!(steps_of(&s, "t"), ["Book", "Pack", "Call"]);
+        // The form still has the two steps it opened with: one is ticked, the
+        // other taken away.
+        let save = open_form("t", "Trip", &shown, &["x Book"]);
+        if away {
+            unplugged(&s, || {
+                execute(&s, "a", save).unwrap();
+            });
+            assert_eq!(steps_of(&s, "t"), ["x Book", "Call"], "shown at once");
+            sync_at(&s, Utc::now().timestamp());
+        } else {
+            execute(&s, "a", save).unwrap();
+        }
+        assert!(queue(&s).is_empty(), "{:?}", queue(&s));
+        assert_eq!(
+            there.lock().unwrap().steps("t"),
+            ["x Book", "Call"],
+            "{away}"
+        );
+        assert_eq!(steps_of(&s, "t"), ["x Book", "Call"], "{away}");
+        assert!(!sent(&log).contains(&"DELETE phone".to_owned()));
+    }
+}
+
+#[test]
+fn a_task_opened_before_its_steps_were_known_loses_none() {
+    let (_dir, s, _, there) = with_todo(trip());
+    execute(&s, "a", open_form("t", "Voyage", &json!([]), &["Pay"])).unwrap();
+    assert_eq!(there.lock().unwrap().steps("t"), ["Book", "Pack", "Pay"]);
+    let mut here = steps_of(&s, "t");
+    here.sort();
+    assert_eq!(here, ["Book", "Pack", "Pay"]);
+}
+
+#[test]
+fn refused_changes_to_steps_outlast_a_refresh_until_they_are_taken() {
+    let (_dir, s, _, there) = with_todo(trip());
+    there.lock().unwrap().refuse_steps = 403;
+    // One step renamed and ticked, the other deleted.
+    let answer = execute(&s, "a", task_form("t", "Trip", &["x Book tickets"])).unwrap();
+    assert!(answer["note"].is_string(), "the user is told: {answer}");
+    on_a_phone(&there, |steps| {
+        steps.push(step("phone", "Call", false, 3));
+    });
+    for _ in 0..2 {
+        refresh_organizer(&s, "a", "tasks").unwrap();
+        assert_eq!(steps_of(&s, "t"), ["x Book tickets", "Call"]);
+    }
+    assert_eq!(there.lock().unwrap().steps("t"), ["Book", "Pack", "Call"]);
+    // The next change takes everything along.
+    there.lock().unwrap().refuse_steps = 0;
+    let shown = s.record("a", "tasks", "t").unwrap()["steps"].clone();
+    let form = open_form("t", "Trip", &shown, &["x Book tickets", "x Call"]);
+    execute(&s, "a", form).unwrap();
+    assert_eq!(
+        there.lock().unwrap().steps("t"),
+        ["x Book tickets", "x Call"]
+    );
+    assert_eq!(steps_of(&s, "t"), ["x Book tickets", "x Call"]);
+    // From here on the server's word counts again.
+    on_a_phone(&there, |steps| {
+        steps[0]["displayName"] = json!("Book seats");
+    });
+    refresh_organizer(&s, "a", "tasks").unwrap();
+    assert_eq!(steps_of(&s, "t"), ["x Book seats", "x Call"]);
+}
+
+#[test]
+fn steps_refused_after_a_reconnection_are_told_and_stay_here() {
+    for whole in [false, true] {
+        let (_dir, s, _, there) = with_todo(trip());
+        unplugged(&s, || {
+            execute(&s, "a", task_form("t", "Voyage", &["x Book tickets"])).unwrap();
+        });
+        there.lock().unwrap().refuse_steps = 403;
+        let told = if whole {
+            drain_calendar_queue(&s, "a", &s.config("a").unwrap())
+        } else {
+            refresh_organizer(&s, "a", "tasks")
+        };
+        let told = told.unwrap_err().to_string();
+        assert!(told.contains("didn't accept its steps"), "{told}");
+        assert!(queue(&s).is_empty(), "{:?}", queue(&s));
+        assert_eq!(there.lock().unwrap().tasks[0]["title"], "Voyage");
+        // Told once, and kept.
+        refresh_organizer(&s, "a", "tasks").unwrap();
+        assert_eq!(steps_of(&s, "t"), ["x Book tickets"]);
+        assert_eq!(there.lock().unwrap().steps("t"), ["Book", "Pack"]);
+    }
+}
+
+#[test]
+fn a_task_and_the_steps_it_still_owes_are_saved_in_one_write() {
+    use std::sync::atomic::Ordering;
+    let (dir, s) = offline();
+    let body = json!({"title":"Trip","steps":[{"title":"Book","done":false}]});
+    let request =
+        json!({"op":"organizer","kind":"tasks","id":"","listId":"L","remove":false,"body":body});
+    let shown = s
+        .queue_organizer(
+            waiting("a", "tasks", &request, &Value::Null, false).unwrap(),
+            Some(body),
+        )
+        .unwrap();
+    let mut writes = 0;
+    round(&s, NOW, |_| {
+        writes = s.revision.load(Ordering::Acquire);
+        let mut made = item("tasks", "server", "Trip");
+        made["listId"] = json!("L");
+        made["stepsLeft"] = json!("wait");
+        made
+    });
+    // A crash between two writes would forget the steps.
+    assert_eq!(s.revision.load(Ordering::Acquire), writes + 1);
+    drop(s);
+    let s = Store::open(dir.path()).unwrap();
+    let [later] = queue(&s).try_into().unwrap();
+    assert_eq!(
+        (later.local_id.as_str(), later.operation),
+        ("server", MutationKind::Update)
+    );
+    assert!(later.only_steps(), "{later:?}");
+    assert_eq!(later.request["body"]["steps"][0]["title"], "Book");
+    assert_eq!(steps_of(&s, "server"), ["Book"]);
+    let old = val(&shown, "/id");
+    assert_eq!(s.organizer_id("a", "tasks", &old).unwrap(), "server");
+    assert!(s.record_if_present("a", "tasks", &old).unwrap().is_none());
+}
+
+#[test]
+fn steps_that_went_before_a_failure_are_known_by_their_ids() {
+    let mut busy = Todo::default();
+    (busy.refuse_steps, busy.take_first) = (503, 1);
+    let (_dir, s, _, there) = with_todo(busy);
+    execute(&s, "a", task_form("", "Trip", &["Book", "Pack", "Pay"])).unwrap();
+    let id = val(&there.lock().unwrap().tasks[0], "/id");
+    let known = |s: &Store| {
+        let [waits] = queue(s).try_into().unwrap();
+        let count = |steps: &Value| {
+            let steps = steps.as_array().cloned().unwrap_or_default();
+            steps.iter().filter(|s| s["id"].is_string()).count()
+        };
+        (
+            count(&waits.request["body"]["steps"]),
+            count(&waits.base.unwrap()["steps"]),
+        )
+    };
+    assert_eq!(known(&s), (1, 1));
+    // Renamed and ticked elsewhere before the rest could go.
+    on_a_phone(&there, |steps| {
+        steps[0]["displayName"] = json!("Book tickets");
+        steps[0]["isChecked"] = json!(true);
+    });
+    // The next try gets one step further, and that is kept too.
+    there.lock().unwrap().take_first = 1;
+    let later = Utc::now().timestamp() + 7200;
+    sync_at(&s, later);
+    assert_eq!(known(&s), (2, 2));
+    on_a_phone(&there, |steps| {
+        steps[1]["displayName"] = json!("Pack bags");
+    });
+    there.lock().unwrap().refuse_steps = 0;
+    sync_at(&s, later + 7200);
+    assert!(queue(&s).is_empty(), "{:?}", queue(&s));
+    let all = ["x Book tickets", "Pack bags", "Pay"];
+    assert_eq!(there.lock().unwrap().steps(&id), all);
+    assert_eq!(steps_of(&s, &id), all);
 }

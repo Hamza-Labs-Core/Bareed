@@ -13,6 +13,8 @@ pub struct Todo {
     pub old_tenant: bool,
     /// Answers every write of a step with this status, unless it is 0.
     pub refuse_steps: u16,
+    /// How many writes of a step are taken before that.
+    pub take_first: usize,
     /// Takes the next edit of a task, then loses the connection.
     pub lose_edit: bool,
     made: usize,
@@ -141,7 +143,10 @@ impl Todo {
             return (200, json!({"value":task["checklistItems"]}));
         }
         if self.refuse_steps != 0 {
-            return error(self.refuse_steps, "Refused");
+            if self.take_first == 0 {
+                return error(self.refuse_steps, "Refused");
+            }
+            self.take_first -= 1;
         }
         let steps = task["checklistItems"].as_array_mut().unwrap();
         let answer = if method == "POST" {

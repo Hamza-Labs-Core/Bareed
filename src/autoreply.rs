@@ -543,6 +543,11 @@ mod tests {
             "Automatic replies for \u{2066}me@x.test\u{2069} are scheduled from Dec 20, 2026 08:00 (Tokyo Standard Time) to Dec 27, 2026 17:00 (W. Europe Standard Time).");
         assert!(banner("me@x.test", &mixed, at("2026-12-19T23:00:00Z")).contains("are on"));
         assert_eq!(banner("me@x.test", &mixed, at("2026-12-27T16:00:00Z")), "");
+        // Gmail takes a start alone: on from then, with no end to name.
+        let open = json!({"status":"scheduled","scheduledStartDateTime":{"dateTime":"2026-12-20T08:00:00","timeZone":"UTC"},"scheduledEndDateTime":null});
+        assert!(banner("me@x.test", &open, at("2026-12-20T07:59:00Z")).contains("scheduled for"));
+        assert!(banner("me@x.test", &open, at("2026-12-20T08:00:00Z")).contains("are on for"));
+        assert_eq!(next_change(&open, at("2026-12-20T07:59:00Z")), Some(at("2026-12-20T08:00:00Z")));
         // An unknown zone: the times as written, shown until the end has passed in every zone.
         let unknown = window("2026-12-20T08:00:00.0000000", "2026-12-27T17:00:00.0000000", "tzone://Microsoft/Custom");
         let text = banner("me@x.test", &unknown, now);

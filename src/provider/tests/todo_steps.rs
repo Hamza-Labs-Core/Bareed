@@ -120,15 +120,22 @@ fn a_new_task_gets_its_steps_after_it_is_made() {
     assert!(saved["steps"][0]["id"].is_string());
     assert!(saved.get("stepsLeft").is_none());
     assert_eq!(
-        saved["@odata.etag"], there.lock().unwrap().tasks[0]["@odata.etag"],
+        saved["@odata.etag"],
+        there.lock().unwrap().tasks[0]["@odata.etag"],
         "the version is the one after the steps"
     );
     assert_eq!(
         writes(&log),
         [
             ("POST tasks".to_owned(), json!({"title":"Trip"})),
-            ("POST checklistItems".to_owned(), json!({"displayName":"Book","isChecked":true})),
-            ("POST checklistItems".to_owned(), json!({"displayName":"Pack","isChecked":false})),
+            (
+                "POST checklistItems".to_owned(),
+                json!({"displayName":"Book","isChecked":true})
+            ),
+            (
+                "POST checklistItems".to_owned(),
+                json!({"displayName":"Pack","isChecked":false})
+            ),
         ]
     );
 }
@@ -164,13 +171,19 @@ fn only_the_steps_that_changed_here_are_written() {
     );
     let mut now = told(&saved["steps"]);
     now.sort();
-    assert_eq!(now, ["Lock up", "Pack bags", "Water plants", "x Book", "x Call"]);
+    assert_eq!(
+        now,
+        ["Lock up", "Pack bags", "Water plants", "x Book", "x Call"]
+    );
     assert_eq!(
         writes(&log)[1..],
         [
             ("PATCH a".to_owned(), json!({"isChecked":true})),
             ("PATCH b".to_owned(), json!({"displayName":"Pack bags"})),
-            ("POST checklistItems".to_owned(), json!({"displayName":"Lock up","isChecked":false})),
+            (
+                "POST checklistItems".to_owned(),
+                json!({"displayName":"Lock up","isChecked":false})
+            ),
             ("DELETE c".to_owned(), Value::Null),
         ]
     );
@@ -191,7 +204,12 @@ fn a_conflict_writes_no_steps() {
 
 #[test]
 fn steps_that_fail_never_undo_or_repeat_the_task() {
-    for (status, left) in [(500, "wait"), (503, "wait"), (429, "wait"), (403, "refused")] {
+    for (status, left) in [
+        (500, "wait"),
+        (503, "wait"),
+        (429, "wait"),
+        (403, "refused"),
+    ] {
         let mut busy = Todo::default();
         busy.refuse_steps = status;
         let (url, log, there) = todo(busy);
@@ -200,7 +218,10 @@ fn steps_that_fail_never_undo_or_repeat_the_task() {
         let id = val(&saved, "/id");
         assert!(!id.is_empty(), "{status}: {saved}");
         assert_eq!(saved["stepsLeft"], left, "{status}");
-        assert!(saved.get("steps").is_none(), "{status}: not there, not named");
+        assert!(
+            saved.get("steps").is_none(),
+            "{status}: not there, not named"
+        );
         assert_eq!(there.lock().unwrap().tasks.len(), 1);
         // They go on their own later, without a second task.
         there.lock().unwrap().refuse_steps = 0;
@@ -209,7 +230,11 @@ fn steps_that_fail_never_undo_or_repeat_the_task() {
         for _ in 0..2 {
             let saved = ask(&url, later.clone());
             assert_eq!(told(&saved["steps"]), ["x Book"], "{status}: {saved}");
-            assert_eq!(there.lock().unwrap().steps(&id), ["x Book"], "{status}: once");
+            assert_eq!(
+                there.lock().unwrap().steps(&id),
+                ["x Book"],
+                "{status}: once"
+            );
         }
         assert_eq!(writes(&log).len(), 1, "{status}");
     }
@@ -231,4 +256,42 @@ fn a_mailbox_without_steps_keeps_the_task() {
     let now = ask(&url, json!({"id":"t","current":true}));
     assert_eq!(now["item"]["title"], "Voyage");
     assert!(now["item"].get("steps").is_none());
+}
+
+#[test]
+fn a_step_of_the_same_name_is_only_taken_over_when_it_can_be_no_other() {
+    let milk = |id: &str, done: bool, at: usize| step(id, "Milk", done, at);
+    let wanted = json!([{"title":"Milk","done":false}]);
+    // Nothing says this one's answer was lost: a step ticked by someone else,
+    // or two that could be it.
+    for (there_now, after) in [
+        (vec![milk("x", true, 1)], vec!["x Milk", "Milk"]),
+        (
+            vec![milk("x", false, 1), milk("y", false, 2)],
+            vec!["Milk", "Milk", "Milk"],
+        ),
+        (vec![milk("x", false, 1)], vec!["Milk"]),
+    ] {
+        let (url, log, there) = todo(Todo::with(vec![task("t", "Trip", there_now)]));
+        let saved = ask(
+            &url,
+            json!({"id":"t","base":{"steps":[]},"body":{"steps":wanted}}),
+        );
+        assert_eq!(there.lock().unwrap().steps("t"), after, "{saved}");
+        assert!(writes(&log)
+            .iter()
+            .all(|(what, _)| what == "POST checklistItems"));
+    }
+    // One deleted elsewhere and changed here comes back as itself, not as
+    // another that happens to have its new name.
+    let (url, log, there) = todo(Todo::with(vec![task(
+        "t",
+        "Trip",
+        vec![milk("x", false, 1)],
+    )]));
+    let changed = json!([{"id":"gone","title":"Milk","done":false}]);
+    let base = json!({"steps":[{"id":"gone","title":"Bread","done":false}]});
+    ask(&url, json!({"id":"t","base":base,"body":{"steps":changed}}));
+    assert_eq!(there.lock().unwrap().steps("t"), ["Milk", "Milk"]);
+    assert_eq!(writes(&log).len(), 1);
 }
