@@ -1959,6 +1959,33 @@ fn refused_changes_to_steps_outlast_a_refresh_until_they_are_taken() {
 }
 
 #[test]
+fn refused_steps_of_one_name_stay_apart_from_one_added_elsewhere() {
+    for (ours, all) in [
+        // One alone must be the one that is there now.
+        (vec!["Milk"], vec!["Milk"]),
+        (vec!["Milk", "Milk"], vec!["Milk", "Milk", "Milk"]),
+    ] {
+        let (_dir, s, _, there) = with_todo(Todo::with(vec![task("t", "Trip", vec![])]));
+        there.lock().unwrap().refuse_steps = 403;
+        let answer = execute(&s, "a", task_form("t", "Trip", &ours)).unwrap();
+        assert!(answer["note"].is_string(), "the user is told: {answer}");
+        on_a_phone(&there, |steps| {
+            steps.push(step("phone", "Milk", false, 1));
+        });
+        for _ in 0..2 {
+            refresh_organizer(&s, "a", "tasks").unwrap();
+            assert_eq!(steps_of(&s, "t"), all);
+        }
+        // Once they are taken, the server has as many.
+        there.lock().unwrap().refuse_steps = 0;
+        let shown = s.record("a", "tasks", "t").unwrap()["steps"].clone();
+        execute(&s, "a", open_form("t", "Trip", &shown, &all)).unwrap();
+        assert_eq!(there.lock().unwrap().steps("t"), all);
+        assert_eq!(steps_of(&s, "t"), all);
+    }
+}
+
+#[test]
 fn steps_refused_after_a_reconnection_are_told_and_stay_here() {
     for whole in [false, true] {
         let (_dir, s, _, there) = with_todo(trip());

@@ -295,3 +295,45 @@ fn a_step_of_the_same_name_is_only_taken_over_when_it_can_be_no_other() {
     assert_eq!(there.lock().unwrap().steps("t"), ["Milk", "Milk"]);
     assert_eq!(writes(&log).len(), 1);
 }
+
+#[test]
+fn two_new_steps_of_one_name_take_over_none_that_is_there() {
+    let (url, log, there) = todo(Todo::with(vec![task(
+        "t",
+        "Trip",
+        vec![step("x", "Milk", false, 1)],
+    )]));
+    let milk = json!({"title":"Milk","done":false});
+    let saved = ask(
+        &url,
+        json!({"id":"t","base":{"steps":[]},"body":{"steps":[milk, milk]}}),
+    );
+    assert_eq!(there.lock().unwrap().steps("t"), ["Milk", "Milk", "Milk"]);
+    let sent = writes(&log);
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(sent.iter().all(|(what, _)| what == "POST checklistItems"));
+    // The one that was there is told as one more, not as the first of the two.
+    let ids: Vec<_> = saved["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| val(s, "/id"))
+        .collect();
+    assert_eq!(ids.len(), 3, "{saved}");
+    assert_eq!(ids.iter().position(|id| id == "x"), Some(2), "{saved}");
+}
+
+#[test]
+fn a_step_found_again_after_a_lost_answer_is_not_sent_twice() {
+    let (url, log, there) = todo(Todo::with(vec![task(
+        "t",
+        "Trip",
+        vec![step("x", "Milk", false, 1)],
+    )]));
+    let base = json!({"steps":[{"id":"x","title":"Milk","done":false}]});
+    let wanted = json!({"steps":[{"title":"Milk","done":false}]});
+    let saved = ask(&url, json!({"id":"t","base":base,"body":wanted}));
+    assert!(writes(&log).is_empty(), "{:?}", writes(&log));
+    assert_eq!(saved["steps"], base["steps"]);
+    assert_eq!(there.lock().unwrap().steps("t"), ["Milk"]);
+}
