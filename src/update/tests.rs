@@ -959,6 +959,7 @@ fn update_stops_background_parts_and_reaches_setup() {
             request: json!({"op":"sync"}),
             category_toggle: None,
             cancel: None,
+            sync_gen: 0,
             _files: vec![],
         })
         .unwrap();

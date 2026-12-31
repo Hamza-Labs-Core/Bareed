@@ -2328,3 +2328,65 @@ fn proton_refused_clears_on_draft_refresh_and_successful_body_cache() {
     );
     assert_eq!(persisted["body"]["content"], "Now readable body");
 }
+
+/// Proton takes a refresh token only once. Work offline and the end of Bareed wait until the
+/// new one is saved.
+#[test]
+fn nothing_cuts_off_a_renewed_proton_sign_in() {
+    use std::{
+        sync::{
+            atomic::{AtomicBool, Ordering::SeqCst},
+            mpsc, Arc, Mutex,
+        },
+        time::{Duration, Instant},
+    };
+    for closes in [false, true] {
+        let hangs = Arc::new(AtomicBool::new(true));
+        let hanging = hangs.clone();
+        let (asks, asked) = mpsc::channel();
+        let asks = Mutex::new(asks);
+        let (base, _) = fixtures::http(move |r| {
+            if r.path != "/auth/v4/refresh" {
+                return (401, "{}".into());
+            }
+            let _ = asks.lock().unwrap().send(());
+            let until = Instant::now() + Duration::from_secs(60);
+            while hanging.load(SeqCst) && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let fresh =
+                json!({"Code":1000,"UID":"uid","AccessToken":"new","RefreshToken":"second"});
+            (200, fresh.to_string())
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path()).unwrap());
+        store.save_config("a", &config(&base)).unwrap();
+        let now = Arc::new(AtomicBool::new(false));
+        let (tx, ended) = mpsc::channel();
+        std::thread::spawn({
+            let (store, now) = (store.clone(), now.clone());
+            move || {
+                if closes {
+                    jobs::set_refresh_worker(true);
+                    crate::closes_with(now);
+                } else {
+                    crate::connectivity::offline_on_this_thread(now);
+                }
+                let end = jobs::execute(&store, "a", json!({"op":"folder","body":{"name":"work"}}));
+                let _ = tx.send(end.map_err(|e| e.to_string()));
+            }
+        });
+        asked
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the sign-in is renewed");
+        now.store(true, SeqCst);
+        assert!(ended.recv_timeout(Duration::from_millis(500)).is_err());
+        assert!(jobs::refreshing_credentials());
+        hangs.store(false, SeqCst);
+        let end = ended.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert!(end.is_err(), "{end:?}");
+        let saved = store.config("a").unwrap();
+        assert_eq!(saved["oauth"]["refreshToken"], "second");
+        assert_eq!(saved["oauth"]["accessToken"], "new");
+    }
+}

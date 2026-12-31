@@ -4024,7 +4024,7 @@ fn due_work_is_coalesced_until_completion_and_retried_after_full_queue() {
         saving: None,
         sign_in: None,
         account: account.into(), view: u64::MAX, form: u64::MAX,
-        request: json!({"op":op}), category_toggle: None, cancel: None, _files: vec![],
+        request: json!({"op":op}), category_toggle: None, cancel: None, sync_gen: 0, _files: vec![],
     }, "outlook");
     for _ in 0..32 {
         assert!(submit("a", "due"));
@@ -9596,6 +9596,7 @@ fn classification_override_routes_to_local_queue_for_imap_and_proton_and_provide
         category_toggle: None,
         request: json!({"op":"classification-override","body":{"address":"x@y.test","classifyAs":"other"}}),
         cancel: None,
+        sync_gen: 0,
         _files: vec![],
     };
     assert!(q.submit(mk(), "outlook"));
@@ -17714,7 +17715,7 @@ fn ribbon_delayed_reply_preserves_newer_undo_and_queue_order() {
     let queues = WorkQueues { inspect: local.clone(), sign_in: local.clone(), local, background: provider.clone(), provider, toggles };
     for op in ["sweep","ignore-conversation","run-step","undo-mail"] {
         assert!(queues.submit(Work { pending: None, saving: None, sign_in: None, account:"sample".into(), view:0, form:0,
-            request:json!({"op":op}), category_toggle:None, cancel:None, _files:vec![] }, "sample"));
+            request:json!({"op":op}), category_toggle:None, cancel:None, sync_gen:0, _files:vec![] }, "sample"));
         assert_eq!(rx.try_recv().unwrap().request["op"], op);
     }
     let tmp = tempfile::tempdir().unwrap();
@@ -19242,7 +19243,7 @@ fn inspection_source_does_not_block_send() {
     let (provider,_p) = std::sync::mpsc::sync_channel(1);
     let q = WorkQueues { inspect:local.clone(), sign_in:local.clone(),toggles:local.clone(),local,background:provider.clone(),provider };
     for op in ["message-source","send"] {
-        assert!(q.submit(Work {pending:None,saving:None,sign_in:None,account:"a".into(),view:0,form:0,request:json!({"op":op}),category_toggle:None,cancel:None,_files:vec![]},"outlook"),"blocked {op}");
+        assert!(q.submit(Work {pending:None,saving:None,sign_in:None,account:"a".into(),view:0,form:0,request:json!({"op":op}),category_toggle:None,cancel:None,sync_gen:0,_files:vec![]},"outlook"),"blocked {op}");
     }
 }
 
@@ -22596,6 +22597,23 @@ impl StuckServer {
         self.asked.recv_timeout(Duration::from_secs(20)).expect("the sync starts");
         ended
     }
+    /// Runs `work` on a thread of its own, which `prepare` readies first.
+    fn start(
+        prepare: impl FnOnce() + Send + 'static,
+        work: impl FnOnce() -> Result<Value> + Send + 'static,
+    ) -> mpsc::Receiver<SyncEnd> {
+        let (tx, ended) = mpsc::channel();
+        std::thread::spawn(move || {
+            prepare();
+            let end = work().map_err(|e| (e.is::<jobs::SyncCancelled>(), e.to_string()));
+            let _ = tx.send(end);
+        });
+        ended
+    }
+    /// The next path that the server is asked for.
+    fn next(&self) -> String {
+        self.asked.recv_timeout(Duration::from_secs(20)).expect("the server is asked")
+    }
 }
 impl Drop for StuckServer {
     fn drop(&mut self) {
@@ -22615,6 +22633,7 @@ fn job(account: &str, op: &str, view: u64) -> Work {
         request: json!({"op":op}),
         category_toggle: None,
         cancel: None,
+        sync_gen: 0,
         _files: vec![],
     }
 }
@@ -22863,4 +22882,358 @@ fn the_title_bar_cancels_a_running_sync() {
     ui.set_connection_lost(false);
     ui.set_syncing(false);
     assert!(!press("Cancel sync"));
+}
+
+/// The server takes a sign-in token only once. Work offline, Cancel and the end of Bareed
+/// all wait until the new one is saved.
+#[test]
+fn nothing_cuts_off_a_sign_in_that_is_being_renewed() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    for way in ["offline", "closing", "cancel"] {
+        let server = StuckServer::new();
+        let tmp = tempfile::tempdir().unwrap();
+        let s = Arc::new(Store::open(tmp.path()).unwrap());
+        let account = server.mailbox(&s, -60);
+        let mail = json!({"folder":"inbox-id","remote":"remote-m","subject":"Lunch",
+            "receivedDateTime":"2026-12-01T10:00:00Z"});
+        s.ingest(&account, "m", mail, &[]).unwrap();
+        let now = Arc::new(AtomicBool::new(false));
+        let token = message_view::Cancellation::default();
+        let prepare = {
+            let now = now.clone();
+            move || match way {
+                "offline" => connectivity::offline_on_this_thread(now),
+                "closing" => {
+                    jobs::set_refresh_worker(true);
+                    closes_with(now);
+                }
+                _ => {}
+            }
+        };
+        let ended = StuckServer::start(prepare, {
+            let (s, account, token) = (s.clone(), account.clone(), token.clone());
+            let file = tmp.path().join("saved.eml");
+            move || {
+                if way == "cancel" {
+                    jobs::save_message_source(&s, &account, "m", "remote-m", &file, &token)?;
+                    return Ok(Value::Null);
+                }
+                jobs::execute(&s, &account, json!({"op":"sync"}))
+            }
+        });
+        let asked = server.next();
+        assert!(asked.starts_with("/token"), "{way}: {asked}");
+
+        now.store(true, SeqCst);
+        token.cancel();
+        assert!(
+            ended.recv_timeout(Duration::from_millis(500)).is_err(),
+            "{way}"
+        );
+        assert!(
+            jobs::refreshing_credentials() && jobs::must_finish(),
+            "{way}"
+        );
+        assert_eq!(s.config(&account).unwrap()["oauth"]["refreshToken"], "r");
+
+        server.sign_in_hangs.store(false, SeqCst);
+        let (cancelled, text) = ended
+            .recv_timeout(Duration::from_secs(20))
+            .expect("it ends once the sign-in is saved")
+            .unwrap_err();
+        assert_eq!(cancelled, way == "closing", "{way}: {text}");
+        let saved = s.config(&account).unwrap();
+        assert_eq!(saved["oauth"]["refreshToken"], "r2", "{way}");
+        assert_eq!(saved["oauth"]["accessToken"], "live-2", "{way}");
+    }
+}
+
+/// Bareed ends soon, but gives work that must not be cut off a little longer.
+#[test]
+fn the_end_of_bareed_waits_for_what_must_finish() {
+    let ms = Duration::from_millis;
+    let took = |ended: &dyn Fn() -> bool, must_finish: &dyn Fn() -> bool, soon, at_most| {
+        let started = Instant::now();
+        background_ends(ended, must_finish, soon, at_most);
+        started.elapsed()
+    };
+    let long = Duration::from_secs(60);
+    assert!(took(&|| true, &|| true, long, long) < Duration::from_secs(20));
+    let stuck = took(&|| false, &|| false, ms(50), long);
+    assert!(
+        stuck >= ms(50) && stuck < Duration::from_secs(20),
+        "{stuck:?}"
+    );
+    // The sign-in is saved after a while.
+    let looks = Cell::new(0);
+    let renews = || {
+        looks.set(looks.get() + 1);
+        looks.get() < 20
+    };
+    assert!(took(&|| false, &renews, ms(1), long) < Duration::from_secs(20));
+    assert_eq!(looks.get(), 20);
+    // One that never ends does not hold Bareed up forever.
+    let never = took(&|| false, &|| true, ms(1), ms(60));
+    assert!(
+        never >= ms(60) && never < Duration::from_secs(20),
+        "{never:?}"
+    );
+}
+
+/// The sync that is asked for right after Cancel is not turned away by the one that still
+/// finishes its sign-in.
+#[test]
+fn a_new_sync_waits_for_the_cancelled_one() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let server = StuckServer::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Arc::new(Store::open(tmp.path()).unwrap());
+    let account = server.mailbox(&s, -60);
+    let sync = || {
+        let (s, account) = (s.clone(), account.clone());
+        StuckServer::start(
+            || {},
+            move || jobs::execute(&s, &account, json!({"op":"sync"})),
+        )
+    };
+    let old = sync();
+    assert!(server.next().starts_with("/token"));
+    assert_eq!(jobs::cancel_sync(&s.root, &account), 1);
+    let new = sync();
+    assert!(
+        new.recv_timeout(Duration::from_millis(300)).is_err(),
+        "it waits for its turn"
+    );
+
+    server.sign_in_hangs.store(false, SeqCst);
+    assert!(
+        old.recv_timeout(Duration::from_secs(20))
+            .unwrap()
+            .unwrap_err()
+            .0
+    );
+    assert!(
+        !server.next().starts_with("/token"),
+        "the new one reads mail"
+    );
+    assert_eq!(jobs::cancel_sync(&s.root, &account), 1);
+    assert!(
+        new.recv_timeout(Duration::from_secs(20))
+            .unwrap()
+            .unwrap_err()
+            .0
+    );
+}
+
+/// Each effect of a rule is taken off the list before it runs. While Bareed closes no other
+/// is taken, and they run after the next start.
+#[test]
+fn closing_bareed_keeps_rule_effects_for_the_next_start() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.seed().unwrap();
+    for id in ["one", "two", "three"] {
+        let effect = json!({"op":"rule-effect","id":id,"body":{"type":"show alert"}});
+        s.enqueue_pending_action("sample", &effect).unwrap();
+    }
+    let waiting = || s.list_queued_pending_actions("sample").unwrap().len();
+    for refresh in [true, false] {
+        jobs::set_refresh_worker(refresh);
+        set_closing(true);
+        for op in ["sync", "due"] {
+            jobs::execute(&s, "sample", json!({"op":op})).unwrap();
+            assert_eq!(waiting(), 3, "{op}");
+        }
+        set_closing(false);
+    }
+    jobs::execute(&s, "sample", json!({"op":"sync"})).unwrap();
+    assert_eq!(waiting(), 0);
+}
+
+/// An effect that already runs when Bareed closes is finished; the next one stays listed.
+#[test]
+fn closing_bareed_finishes_the_rule_effect_that_runs() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let hangs = Arc::new(AtomicBool::new(true));
+    let (asks, asked) = mpsc::channel();
+    let asks = Mutex::new(asks);
+    let hanging = hangs.clone();
+    let (url, _) = crate::provider::fixtures::http(move |r| {
+        if !r.path.ends_with("/copy") {
+            return (
+                500,
+                json!({"error":{"code":"ErrorInternalServerError"}}).to_string(),
+            );
+        }
+        let _ = asks.lock().unwrap().send(r.path.clone());
+        let until = Instant::now() + Duration::from_secs(60);
+        while hanging.load(SeqCst) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        (201, json!({"id":"the-copy"}).to_string())
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Arc::new(Store::open(tmp.path()).unwrap());
+    let account = s
+        .connect_account(json!({
+            "provider":"outlook","email":"me@example.test","homeId":"u.t",
+            "oauth":{"accessToken":"live","refreshToken":"r","expiresAt":chrono::Utc::now().timestamp() + 3600},
+            "folders":[{"id":"in","name":"Inbox","role":"inbox"},{"id":"p","name":"Projects","role":""}],
+            "testEnv":{"graph":format!("{url}/v1.0"),"authority":url}
+        }))
+        .unwrap();
+    for id in ["a", "b"] {
+        let mail = json!({"folder":"in","remote":id,"subject":id,"receivedDateTime":"2026-12-01T10:00:00Z"});
+        s.ingest(&account, id, mail, &[]).unwrap();
+        let effect = json!({"op":"rule-effect","id":id,"body":{"type":"copy","value":"p"}});
+        s.enqueue_pending_action(&account, &effect).unwrap();
+    }
+    let closes = Arc::new(AtomicBool::new(false));
+    let prepare = {
+        let closes = closes.clone();
+        move || {
+            jobs::set_refresh_worker(true);
+            closes_with(closes);
+        }
+    };
+    let ended = StuckServer::start(prepare, {
+        let (s, account) = (s.clone(), account.clone());
+        move || {
+            jobs::execute(
+                &s,
+                &account,
+                json!({"op":"run","body":{"folder":"in","skipSends":true}}),
+            )
+        }
+    });
+    let first = asked
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the copy starts");
+    assert!(first.ends_with("/a/copy"), "{first}");
+    closes.store(true, SeqCst);
+    assert!(
+        ended.recv_timeout(Duration::from_millis(500)).is_err(),
+        "it is not cut off"
+    );
+    assert!(jobs::must_finish(), "and Bareed waits for it");
+
+    hangs.store(false, SeqCst);
+    let end = ended.recv_timeout(Duration::from_secs(20)).unwrap();
+    assert!(end.is_ok(), "{end:?}");
+    assert!(asked.try_recv().is_err(), "no other one starts");
+    let left = s.list_queued_pending_actions(&account).unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].1["id"], "b");
+}
+
+/// Mail that a rule sends is marked as sent before it goes. While Bareed closes, none is.
+#[test]
+fn closing_bareed_starts_no_automatic_mail() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.seed().unwrap();
+    let mut config = s.config("sample").unwrap();
+    config["email"] = json!("me@bareed.example");
+    s.save_config("sample", &config).unwrap();
+    let now = chrono::DateTime::from_timestamp(1_760_000_000, 0).unwrap();
+    let rule = json!({"name":"bills","enabled":true,"mode":"all","stop":false,"exceptions":[],
+        "conditions":[{"field":"subject","op":"contains","value":"bill"}],
+        "actions":[{"type":"forward","value":"acct@work.test"}]});
+    jobs::run_at(&s, "sample", json!({"op":"rule","body":rule}), now).unwrap();
+    let ids = ["b1".to_owned(), "b2".to_owned()];
+    for id in &ids {
+        let mail = json!({"folder":"Inbox","subject":format!("{id} bill"),
+            "receivedDateTime":(now - chrono::Duration::seconds(300)).to_rfc3339(),
+            "internetMessageId":format!("<{id}@sender.test>"),"conversationId":format!("conv-{id}"),
+            "from":{"emailAddress":{"name":"Sender","address":"vendor@shop.test"}},
+            "toRecipients":[{"emailAddress":{"address":"me@bareed.example"}}],
+            "body":{"content":"Pay"},"loopHeaders":rules::LOOP_HEADERS_VERSION,
+            "hasAttachments":false,"attachments":[]});
+        s.ingest("sample", id, mail, &[]).unwrap();
+    }
+    let send = || {
+        jobs::execute_rule_sends(&s, "sample", &ids, now, true, false)
+            .unwrap()
+            .sent
+    };
+    set_closing(true);
+    assert_eq!(send(), 0);
+    set_closing(false);
+    assert_eq!(send(), 2, "none was marked as sent");
+}
+
+/// Only what is known to change nothing is stopped with its form.
+#[test]
+fn cancel_stops_only_known_lookups_of_microsoft_resources() {
+    let exchange = |action: &str| only_looks_up(&json!({"op":"exchange","body":{"action":action}}));
+    for action in [
+        "calendars",
+        "calendar",
+        "mailbox",
+        "read",
+        "groups",
+        "message",
+        "schedule",
+    ] {
+        assert!(exchange(action), "{action}");
+    }
+    for action in [
+        "mount",
+        "unmount",
+        "send",
+        "addEvent",
+        "share",
+        "something new",
+        "",
+    ] {
+        assert!(!exchange(action), "{action}");
+    }
+    assert!(!only_looks_up(&json!({"op":"exchange"})));
+    assert!(!only_looks_up(
+        &json!({"op":"account","body":{"provider":"outlook"}})
+    ));
+}
+
+/// Lists of server rules that load by themselves wait with the syncs, and hold up neither
+/// what the user does nor an update.
+#[test]
+fn server_rules_that_load_by_themselves_go_to_the_background() {
+    let (other, _other_rx) = mpsc::sync_channel(4);
+    let (provider, provider_rx) = mpsc::sync_channel(4);
+    let (background, background_rx) = mpsc::sync_channel(4);
+    let queues = WorkQueues {
+        inspect: other.clone(),
+        sign_in: other.clone(),
+        toggles: other.clone(),
+        local: other,
+        provider,
+        background,
+    };
+    let submit = |request: Value| {
+        assert!(queues.submit(
+            Work {
+                request,
+                ..job("a", "server-rules", 3)
+            },
+            "imap"
+        ));
+    };
+    submit(json!({"op":"server-rules","change":{"kind":"list"},"backgroundRefresh":true}));
+    let work = background_rx.try_recv().unwrap();
+    assert!(work.pending.is_none());
+    assert!(provider_rx.try_recv().is_err());
+
+    submit(json!({"op":"server-rules","change":{"kind":"list"}}));
+    assert!(
+        provider_rx.try_recv().unwrap().pending.is_none(),
+        "the user waits for it"
+    );
+    submit(json!({"op":"rule-check","script":"keep;"}));
+    assert!(provider_rx.try_recv().unwrap().pending.is_none());
+    for kind in ["create", "update", "toggle", "delete"] {
+        submit(json!({"op":"server-rules","change":{"kind":kind}}));
+        assert!(provider_rx.try_recv().unwrap().pending.is_some(), "{kind}");
+    }
+    assert!(background_rx.try_recv().is_err());
+    assert!(mutates("server-rules") && !mutates("rule-check"));
 }
