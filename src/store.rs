@@ -223,9 +223,16 @@ const ACCOUNT_FAMILIES: &[&str] = &[
     "label",
     "list",
     "mail-sorts",
+    "mailbox-unmount",
     "members",
     "msgid",
     "organizer-version",
+    "org-conflict",
+    "org-dirty",
+    "org-queue",
+    "org-remapped",
+    "org-seq",
+    "org-tombstone",
     "override",
     "pending",
     "pending-action",
@@ -252,6 +259,7 @@ const ACCOUNT_FAMILIES: &[&str] = &[
     "search2",
     "searchb",
     "sequence",
+    "shared-mailboxes",
     "signature",
     "sizeless",
     "sizes-queued",
@@ -969,6 +977,8 @@ pub struct Account {
     pub sender_name: String,
     pub receipt_policy: String,
     pub reply_to: String,
+    /// Mailboxes of others mounted beside this one. Not accounts of their own.
+    pub shared: Vec<mailboxes::SharedMailbox>,
     /// The signature new messages, replies and forwards start with.
     pub signature: crate::signature::Signature,
     /// The automatic replies setting last read from or saved to Microsoft
@@ -1336,6 +1346,8 @@ pub use recents::SavedSearch;
 mod search_more;
 mod sizes;
 mod organizer;
+pub mod organizer_queue;
+pub mod mailboxes;
 mod storage;
 #[cfg(test)]
 mod organizer_tests;
@@ -2476,6 +2488,7 @@ impl Store {
         for account in store.accounts()? {
             store.resume_folder_relocation(&account.id)?;
             store.recover_folders(&account.id)?;
+            store.resume_mailbox_unmounts(&account.id)?;
             for row in store.rows(key(&["record", &account.id, "drafts"])) {
                 let Ok(d) = store.unpack(&row?.1) else { continue };
                 if d["delivery"] == "sending" {
@@ -3487,6 +3500,7 @@ impl Store {
                 }
             }
             let outbox_count = self.outbox_count(&id) as u64;
+            let shared = self.shared_mailboxes(&id)?;
             out.push(Account {
                 mailboxes: Default::default(),
                 gmail: v["google"] == true || matches!(val(&v,"/imapHost").to_ascii_lowercase().as_str(),"imap.gmail.com"|"imap.googlemail.com"),
@@ -3520,6 +3534,7 @@ impl Store {
                 sender_name: crate::provider::mime::clean_name(&val(&v, "/displayName")),
                 receipt_policy: val(&v, "/receiptPolicy"),
                 reply_to: val(&v, "/replyTo"),
+                shared,
             });
         }
         if let Some(raw) = snapshot.get(key(&["mailboxes"]))? {
@@ -4066,6 +4081,12 @@ impl Store {
             next_cfg["id"] = json!(id);
             remove_field(&mut next_cfg, "categoryConsentMissing");
             crate::junk::ensure_folder(&provider, &mut next_cfg["folders"]);
+            if let Some(old) = tx.get(&ak)?.map(|raw| self.unpack(&raw)).transpose()? {
+                mailboxes::keep_mounted(&old["folders"], &mut next_cfg["folders"]);
+            }
+            if let Some(fields) = next_cfg.as_object_mut() {
+                fields.remove("sharedMailboxes");
+            }
             tx.put(&lookup, id.as_bytes())?;
             tx.put(&ak, self.pack(&next_cfg))?;
             if next_cfg["folders"].is_array() {
@@ -4572,6 +4593,7 @@ impl Store {
                 }
                 let mut next = rows.clone();
                 crate::junk::ensure_folder(&provider, &mut next);
+                mailboxes::keep_mounted(&prior_folders, &mut next);
                 if config["folders"] != next {
                     let ids: BTreeSet<_> = next
                         .as_array()
@@ -4777,7 +4799,7 @@ impl Store {
             let actual = tx
                 .get_for_update(key(&["organizer-version", account, kind]), true)?
                 .unwrap_or_default();
-            if actual != version {
+            if actual != version || self.org_protected_tx(&tx, account, kind, id)? {
                 return Ok(());
             }
             let k = Self::record_key(account, kind, id);
@@ -8105,6 +8127,19 @@ impl Store {
                     continue;
                 };
                 locked.push((id.as_str(), self.unpack(&bytes)?));
+            }
+            // Mail of one mailbox never moves into another's folders.
+            let target = val(action, "/value");
+            if action["type"] == "move" && !target.starts_with('@') {
+                // A snoozed message is in no server folder; its remote ID tells.
+                let home = |m: &Value| {
+                    let remote = val(m, "/remote");
+                    let id = if remote.is_empty() { val(m, "/folder") } else { remote };
+                    mailboxes::owner(&id).map(str::to_owned)
+                };
+                if locked.iter().any(|(_, m)| home(m).as_deref() != mailboxes::owner(&target)) {
+                    return Err(crate::i18n::tr("Mail can't move between mailboxes. Choose a folder in the same mailbox.").into());
+                }
             }
             if let Some(rule) = &rule {
                 tx.put(Self::record_key(account, "Rules", &val(rule, "/id")), self.pack(rule))?;
@@ -13564,8 +13599,9 @@ impl Store {
                 }
             }
         } else if provider == "outlook" {
-            self.queue_calendar(tx, account, id, &val(item, "/calendarId"),
-                &json!({"type":"rename-category","old":removed,"new":m.new_name}))?;
+            let action = json!({"type":"rename-category","old":removed,"new":m.new_name});
+            self.queue_event_categories_tx(tx, account, id, &val(item, "/calendarId"),
+                &organizer_queue::before_rename(item, &action), item)?;
         }
         Ok(true)
     }
@@ -14087,13 +14123,9 @@ impl Store {
                         tx.put(ek, self.pack(&ev))?;
                         if provider == "outlook" {
                             let cal_id = val(&ev, "/calendarId");
-                            self.queue_calendar(
-                                &tx,
-                                account,
-                                eid,
-                                &cal_id,
-                                &json!({"type":"rename-category","old":old_name,"new":new_name}),
-                            )?;
+                            let action = json!({"type":"rename-category","old":old_name,"new":new_name});
+                            let before = organizer_queue::before_rename(&ev, &action);
+                            self.queue_event_categories_tx(&tx, account, eid, &cal_id, &before, &ev)?;
                         }
                         changed_any = true;
                     }
@@ -14309,90 +14341,25 @@ impl Store {
         )?;
         Ok(())
     }
-    fn queue_calendar(
-        &self,
-        tx: &Tx,
-        account: &str,
-        event_id: &str,
-        calendar_id: &str,
-        action: &Value,
-    ) -> Result<()> {
-        if !calendar_id.is_empty() && self.calendars(account)?.iter()
-            .any(|c| c["id"] == calendar_id && c["canEdit"] == false)
-        {
-            return Ok(());
-        }
-        let seq_key = key(&["sequence", account]);
-        let prev = tx
-            .get_for_update(&seq_key, true)?
-            .map(|b| b.try_into().map(u64::from_be_bytes))
-            .transpose()
-            .map_err(|_| "Invalid queue sequence")?
-            .unwrap_or(0);
-        let seq = prev.checked_add(1).ok_or("Queue sequence overflow")?;
-        tx.put(seq_key, seq.to_be_bytes())?;
-        let dirty = key(&["cal-dirty", account, event_id]);
-        let count = tx
-            .get_for_update(&dirty, true)?
-            .map(|b| b.try_into().map(u64::from_be_bytes))
-            .transpose()
-            .map_err(|_| "Invalid queue count")?
-            .unwrap_or(0);
-        tx.put(dirty, (count + 1).to_be_bytes())?;
-        tx.put(
-            key(&["cal-pending", account, &format!("{seq:016x}")]),
-            self.pack(&json!({"event":event_id,"calendar":calendar_id,"action":action,"sequence":seq})),
-        )?;
-        Ok(())
-    }
+    /// The events whose categories alone wait to be sent, and their queue keys.
     #[cfg(test)]
     pub fn pending_calendar(&self, account: &str) -> Result<Vec<(Vec<u8>, Value)>> {
-        self.pending_calendar_after(account, None)
-    }
-    pub fn pending_calendar_after(
-        &self,
-        account: &str,
-        after: Option<&[u8]>,
-    ) -> Result<Vec<(Vec<u8>, Value)>> {
-        let prefix = key(&["cal-pending", account]);
-        let mut opts = ReadOptions::default();
-        opts.set_iterate_range(rocksdb::PrefixRange(prefix.as_slice()));
-        let from = after.unwrap_or(&prefix);
-        self.db
-            .iterator_opt(IteratorMode::From(from, Direction::Forward), opts)
-            .filter(|row| {
-                row.as_ref()
-                    .map_or(true, |(k, _)| Some(k.as_ref()) != after)
+        Ok(self
+            .organizer_queue(account)?
+            .iter()
+            .filter(|m| m.only_categories())
+            .map(|m| {
+                let k = key(&["org-queue", account, &format!("{:016x}", m.sequence)]);
+                (k, json!({"event":m.local_id,"sequence":m.sequence}))
             })
-            .take(100)
-            .map(|row| {
-                let (k, v) = row?;
-                Ok((k.to_vec(), self.unpack(&v)?))
-            })
-            .collect()
+            .collect())
     }
-    pub fn calendar_pending(&self, k: &[u8]) -> Result<bool> {
-        Ok(self.db.get(k)?.is_some())
-    }
-    pub fn ack_calendar(&self, account: &str, event_id: &str, k: &[u8]) -> Result<()> {
-        self.retrying(|| {
-            let tx = self.tx();
-            Self::mark_organizer_edit(&tx, account, "calendar")?;
-            if tx.get_for_update(k, true)?.is_none() {
-                return Ok(());
-            }
-            let dirty = key(&["cal-dirty", account, event_id]);
-            if let Some(bytes) = tx.get_for_update(&dirty, true)? {
-                let count = u64::from_be_bytes(bytes.try_into().map_err(|_| "Invalid queue count")?);
-                if count <= 1 {
-                    tx.delete(dirty)?;
-                } else {
-                    tx.put(dirty, (count - 1).to_be_bytes())?;
-                }
-            }
-            tx.delete(k)?;
-            self.commit(tx)
-        })
+    /// Queues a category change the way versions before this queue did.
+    #[cfg(test)]
+    pub fn queue_legacy_calendar(&self, account: &str, sequence: u64, job: &Value) {
+        let event = val(job, "/event");
+        self.db.put(key(&["cal-dirty", account, &event]), 1_u64.to_be_bytes()).unwrap();
+        self.db.put(key(&["cal-pending", account, &format!("{sequence:016x}")]), self.pack(job)).unwrap();
     }
     fn skip_archive(msg: &Value, action: &Value) -> bool {
         action["archiveAll"] == true && action["inbox"].is_string() && msg["folder"] != action["inbox"]
@@ -14874,7 +14841,7 @@ impl Store {
             Self::mark_organizer_edit(&tx, account, kind)?;
             let old_item = if let Some(data) = tx.get_for_update(&k, true)? {
                 let old = self.unpack(&data)?;
-                if kind == "calendar" && tx.get(key(&["cal-dirty", account, &id]))?.is_some() {
+                if kind == "calendar" && (tx.get(key(&["cal-dirty", account, &id]))?.is_some() || self.org_sends_categories(&tx, account, &id)?) {
                     item["categories"] = json!(crate::categories::names_of(&old));
                 }
                 if old["delivery"].is_string() {

@@ -657,6 +657,34 @@ pub fn build_as(identity: &Identity, from: &str, draft: &Value) -> Result<Vec<u8
     build_for_protection(identity, from, draft, false)
 }
 
+/// The IDs a reply names, without their brackets: what it answers, and the
+/// whole thread ending in that, each once.
+pub(super) fn thread_ids(reply: &str, references: &str) -> (Vec<String>, Vec<String>) {
+    let clean = |s: &str| -> Vec<String> {
+        s.split_whitespace()
+            .map(|i| i.trim_matches(['<', '>']).to_owned())
+            .filter(|i| !i.is_empty())
+            .collect()
+    };
+    let parents = clean(reply);
+    let mut thread: Vec<String> = vec![];
+    for id in clean(references).into_iter().chain(parents.iter().cloned()) {
+        if !thread.contains(&id) {
+            thread.push(id);
+        }
+    }
+    (parents, thread)
+}
+
+/// The message Microsoft submits as it is, with its own `In-Reply-To` when
+/// the message it answers is in another mailbox.
+pub(super) fn build_for_graph(identity: &Identity, from: &str, draft: &Value) -> Result<Vec<u8>> {
+    if super::protection::requested(draft) {
+        return Err(crate::i18n::tr("Protected mail requires a verified MIME envelope.").into());
+    }
+    build_for_protection(identity, from, draft, true)
+}
+
 /// Only Graph needs Bcc on its submission copy. SMTP has a separate envelope.
 pub(super) fn build_for_protection(identity: &Identity, from: &str, draft: &Value, graph: bool) -> Result<Vec<u8>> {
     let field = |k: &str| draft[k].as_str().unwrap_or("").to_owned();
@@ -682,6 +710,14 @@ pub(super) fn build_for_protection(identity: &Identity, from: &str, draft: &Valu
     }
     if let Some(level @ ("Personal" | "Private" | "Company-Confidential")) = draft["messageSensitivity"].as_str() {
         b = b.header("Sensitivity", Raw::new(level.to_owned()));
+    }
+    if let Some(d) = super::delivery::delegated(draft)?.filter(|d| d.on_behalf) {
+        // Who wrote it, beside whom it is from (RFC 5322).
+        let by = crate::store::val(draft, "/delegatedSender/by");
+        if super::delivery::single(&by).as_deref() != Some(by.as_str()) || by.eq_ignore_ascii_case(&d.owner) {
+            return Err(crate::i18n::tr("Choose an authorized From address.").into());
+        }
+        b = b.sender(mail_builder::headers::address::Address::new_address(None::<String>, by));
     }
     if draft["isReadReceiptRequested"] == true {
         b = b.header("Disposition-Notification-To", Raw::new(from.to_owned()));
@@ -729,21 +765,9 @@ pub(super) fn build_for_protection(identity: &Identity, from: &str, draft: &Valu
     }
     let reply = field("inReplyTo");
     if !reply.trim().is_empty() {
-        let clean = |s: String| -> Vec<String> {
-            s.split_whitespace()
-                .map(|i| i.trim_matches(['<', '>']).to_owned())
-                .filter(|i| !i.is_empty())
-                .collect()
-        };
-        b = b.in_reply_to(clean(reply.clone()));
-        let refs = clean(format!("{} {}", field("references"), reply));
-        let mut unique = vec![];
-        for r in refs {
-            if !unique.contains(&r) {
-                unique.push(r);
-            }
-        }
-        b = b.references(unique);
+        let (parents, references) = thread_ids(&reply, &field("references"));
+        b = b.in_reply_to(parents);
+        b = b.references(references);
     }
     use mail_builder::mime::MimePart;
     let html = if draft["plainTextOnly"] == true {

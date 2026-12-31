@@ -6,7 +6,7 @@ use i_slint_backend_testing::ElementHandle;
 use slint::platform::{update_timers_and_animations, Key, PointerEventButton, WindowEvent};
 use std::cell::RefCell;
 
-type Log = Rc<RefCell<Vec<String>>>;
+pub(super) type Log = Rc<RefCell<Vec<String>>>;
 
 fn english() -> crate::i18n::test_support::ScopedLang {
     crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En)
@@ -44,7 +44,7 @@ fn mailboxes(n: usize) -> View {
 }
 
 /// The window on screen, with what it asks for noted instead of done.
-fn listening(v: &View, width: u32, height: u32) -> Log {
+pub(super) fn listening(v: &View, width: u32, height: u32) -> Log {
     let log = Log::default();
     let note = |log: &Log| {
         let log = log.clone();
@@ -85,28 +85,28 @@ fn listening(v: &View, width: u32, height: u32) -> Log {
     log
 }
 
-fn mirrored(v: &View, rtl: bool) {
+pub(super) fn mirrored(v: &View, rtl: bool) {
     v.ui.set_rtl(rtl);
     v.ui.global::<crate::Dir>().set_rtl(rtl);
     settled(v);
 }
 
-fn found(v: &View, id: &str) -> Vec<ElementHandle> {
+pub(super) fn found(v: &View, id: &str) -> Vec<ElementHandle> {
     ElementHandle::find_by_element_id(&v.ui, id).collect()
 }
 
-fn one(v: &View, id: &str) -> ElementHandle {
+pub(super) fn one(v: &View, id: &str) -> ElementHandle {
     let mut all = found(v, id);
     assert_eq!(all.len(), 1, "{id}");
     all.remove(0)
 }
 
-fn labelled(v: &View, label: &str) -> usize {
+pub(super) fn labelled(v: &View, label: &str) -> usize {
     ElementHandle::find_by_accessible_label(&v.ui, label).count()
 }
 
 /// Left, top, right and bottom.
-fn sides(e: &ElementHandle) -> [f32; 4] {
+pub(super) fn sides(e: &ElementHandle) -> [f32; 4] {
     let (p, s) = (e.absolute_position(), e.size());
     [p.x, p.y, p.x + s.width, p.y + s.height]
 }
@@ -115,7 +115,7 @@ fn near(a: f32, b: f32) -> bool {
     (a - b).abs() <= 1.
 }
 
-fn middle(e: &ElementHandle) -> slint::LogicalPosition {
+pub(super) fn middle(e: &ElementHandle) -> slint::LogicalPosition {
     let [left, top, right, bottom] = sides(e);
     slint::LogicalPosition::new((left + right) / 2., (top + bottom) / 2.)
 }
@@ -131,11 +131,11 @@ fn hit(v: &View, position: slint::LogicalPosition, button: PointerEventButton) {
     settled(v);
 }
 
-fn tap(v: &View, e: &ElementHandle) {
+pub(super) fn tap(v: &View, e: &ElementHandle) {
     hit(v, middle(e), PointerEventButton::Left);
 }
 
-fn key(v: &View, text: impl Into<slint::SharedString>) {
+pub(super) fn key(v: &View, text: impl Into<slint::SharedString>) {
     press_keys(v, &[text.into()]);
     settled(v);
 }
@@ -151,7 +151,7 @@ fn open(v: &View) {
 }
 
 /// The keys go to the folder pane.
-fn in_folders(v: &View) {
+pub(super) fn in_folders(v: &View) {
     press_keys(v, &[Key::Control.into(), "6".into()]);
     settled(v);
 }
@@ -933,16 +933,22 @@ fn many_mailboxes_scroll_and_a_low_window_holds_it() {
     }
 }
 
-type Picture = slint::SharedPixelBuffer<slint::Rgba8Pixel>;
+pub(super) type Picture = slint::SharedPixelBuffer<slint::Rgba8Pixel>;
 
-fn pixel(picture: &Picture, x: f32, y: f32) -> [f32; 3] {
+pub(super) fn pixel(picture: &Picture, x: f32, y: f32) -> [f32; 3] {
     let p = picture.as_slice()[y as usize * picture.width() as usize + x as usize];
     [p.r, p.g, p.b].map(f32::from)
 }
 
 /// The place shows something in `ink` on `ground`, and no other colour: each pixel is
 /// one of the two, or lies between them at a soft edge.
-fn inked(picture: &Picture, what: &str, place: [f32; 4], ink: [f32; 3], ground: [f32; 3]) {
+pub(super) fn inked(
+    picture: &Picture,
+    what: &str,
+    place: [f32; 4],
+    ink: [f32; 3],
+    ground: [f32; 3],
+) {
     let [left, top, right, bottom] = place;
     // Measured where the two differ most.
     let gap = |c: usize| (ink[c] - ground[c]).abs();
@@ -968,7 +974,7 @@ fn inked(picture: &Picture, what: &str, place: [f32; 4], ink: [f32; 3], ground: 
 
 /// The picture with the pointer over `e`, and with its button held down there. The
 /// pointer leaves before the button is let go, so that nothing is clicked.
-fn under_the_pointer(v: &View, e: &ElementHandle) -> [(&'static str, Picture); 2] {
+pub(super) fn under_the_pointer(v: &View, e: &ElementHandle) -> [(&'static str, Picture); 2] {
     let position = middle(e);
     let button = PointerEventButton::Left;
     let taken_after = |event: WindowEvent| {

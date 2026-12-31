@@ -121,7 +121,7 @@ impl Workspace {
             }
             self.folder = saved.folder;
         } else if matches!(self.folder.as_str(), "" | "@draft" | "@scheduled" | "@outbox") {
-            self.folder = self.role("inbox").unwrap_or_default();
+            self.folder = self.home_inbox().unwrap_or_default();
         }
         self.navigate("Mail", ui)?;
         self.search_from = from;
@@ -260,7 +260,7 @@ impl Workspace {
         let id = crate::reader::search::message_id(&row.id).to_owned();
         self.view_version += 1;
         self.account = at;
-        self.folder = self.role("inbox").unwrap_or_default();
+        self.folder = self.home_inbox().unwrap_or_default();
         self.clear_extra_rows(ui);
         self.clear_detail(ui);
         self.focus.clear();

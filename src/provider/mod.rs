@@ -325,6 +325,26 @@ pub struct Env {
     pub authority: String,
     pub https_only: bool,
     pub browser: fn(&str) -> Result<()>,
+    /// Addresses of the mailboxes mounted beside the account's own, by mount.
+    pub mailboxes: Arc<std::collections::BTreeMap<String, String>>,
+}
+impl Env {
+    /// The same places, for an account with these mailboxes mounted.
+    fn with_mailboxes(&self, mounted: &Value) -> Self {
+        let mailboxes = mounted
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(mount, address)| Some((mount.clone(), address.as_str()?.to_owned())))
+            .collect();
+        Self {
+            graph: self.graph.clone(),
+            authority: self.authority.clone(),
+            https_only: self.https_only,
+            browser: self.browser,
+            mailboxes: Arc::new(mailboxes),
+        }
+    }
 }
 impl Default for Env {
     fn default() -> Self {
@@ -333,6 +353,7 @@ impl Default for Env {
             authority: oauth::AUTHORITY.into(),
             https_only: true,
             browser: net::open_browser,
+            mailboxes: Default::default(),
         }
     }
 }
@@ -347,6 +368,7 @@ impl Env {
             authority: t["authority"].as_str().unwrap_or(oauth::AUTHORITY).to_owned(),
             https_only: false,
             browser: oauth::tests::follow_redirect,
+            mailboxes: Default::default(),
         }
     }
 }
@@ -434,6 +456,9 @@ fn failure_passes(e: &(dyn std::error::Error + 'static), only_unreachable: bool)
             // A server error for the message itself is Uncertain; this one came before it.
             return !only_unreachable && (status.0 == 429 || status.0 >= 500 || (matches!(status.0, 400 | 403) && throttled(&status.1)));
         }
+        if let Some(refused) = err.downcast_ref::<address_book::Refused>() {
+            return !only_unreachable && matches!(refused.0, 408 | 429 | 500..=599);
+        }
         if let Some(status) = proton::status_of(err) {
             return !only_unreachable && (status == 429 || status >= 500);
         }
@@ -452,7 +477,7 @@ pub fn provider_error(e: &(dyn std::error::Error + 'static)) -> Value {
         "uncertain":e.downcast_ref::<Uncertain>().is_some(),
         "transient":transient(e),
         "unreachable":unreachable(e),
-        "status":graph::status_of(e),
+        "status":graph::status_of(e).or_else(|| e.downcast_ref::<address_book::Refused>().map(|r| r.0)),
         "permanent":e.is::<smtp::Permanent>() || certificate,
         "certificate":certificate,
         "needsConsent":oauth::is_consent_required(e)
@@ -964,6 +989,7 @@ fn queue_graph(io: &mut Io, g: &mut graph::Graph, config: &mut Value, env: &Env)
 
 pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
     io.coordinate_refresh = data["coordinateRefresh"] == true;
+    let env = &env.with_mailboxes(&data["config"]["sharedMailboxes"]);
     let op = val(&data, "/op");
     if op == "send" { delivery::validate(&data["config"], &data["body"])?; }
     if op == "autoconfig" {
@@ -1071,10 +1097,49 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
             match op.as_str() {
                 "send" => {
                     let mut data = data.clone();
+                    // The token may have been renewed with fewer permissions.
+                    delivery::validate(&config, &data["body"])?;
+                    let delegated = delivery::delegated(&data["body"])?;
+                    if let Some(d) = &delegated {
+                        data["body"]["delegatedSender"]["by"] = config["email"].clone();
+                        if let Some(mount) = &d.mount {
+                            if !config["sharedMailboxes"][mount.as_str()].as_str().is_some_and(|a| a.eq_ignore_ascii_case(&d.owner)) {
+                                return Err(crate::i18n::tr("This shared mailbox is no longer open in Bareed.").into());
+                            }
+                            g = g.scoped(mount)?;
+                        }
+                    }
+                    // Microsoft answers a message only in the mailbox it is in. From
+                    // another one it goes as a new message that names the original.
+                    let source = val(&data, "/body/replyRemote");
+                    let mount = delegated.as_ref().and_then(|d| d.mount.as_deref());
+                    if !source.is_empty() && crate::store::mailboxes::owner(&source) != mount {
+                        if let Some(fields) = data["body"].as_object_mut() {
+                            fields.remove("replyRemote");
+                            fields.remove("replyMethod");
+                        }
+                    }
+                    let refused = |e: Box<dyn std::error::Error>| -> Box<dyn std::error::Error> {
+                        if delegated.is_some() && graph::status_of(e.as_ref()) == Some(403) {
+                            tracing::warn!(event = "delegated.refused", "Microsoft refused a delegated message");
+                            return Box::new(Refused(crate::i18n::tr("Microsoft refused to send for this mailbox. Ask its owner for the Send As or Send on Behalf permission. Your draft is kept.").into()));
+                        }
+                        e
+                    };
                     if data["body"]["receiptOriginal"].is_string() {
                         data["body"]["receiptSender"] = config["email"].clone();
                     }
-                    let reply_to = delivery::identity(&config, &data["body"]).reply_to;
+                    let identity = delivery::identity(&config, &data["body"]);
+                    if data["body"].is_object() {
+                        let chosen = val(&data, "/body/deliveryFrom");
+                        let from = match &delegated {
+                            Some(d) => d.owner.clone(),
+                            None if chosen.is_empty() => val(&config, "/email"),
+                            None => chosen,
+                        };
+                        data["body"]["mimeSender"] = json!({"address":from,"name":identity.name,"replyTo":identity.reply_to});
+                    }
+                    let reply_to = identity.reply_to;
                     if !reply_to.is_empty() && data["body"].is_object() {
                         data["body"]["senderReplyTo"] = json!(reply_to);
                     }
@@ -1117,11 +1182,12 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                                 Ok(())
                             },
                             &mut emit_step,
-                        )?;
+                        )
+                        .map_err(refused)?;
                         let res = io.borrow_mut().emit(&json!({"ok":true,"remote":remote}));
                         return res;
                     }
-                    g.send_with(&data["body"], &mut emit_step)?;
+                    g.send_with(&data["body"], &mut emit_step).map_err(refused)?;
                     let res = io.borrow_mut().emit(&json!({"ok":true}));
                     res
                 }
@@ -1167,14 +1233,16 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                 }
                 "schedule-state" => {
                     let state = with_graph_auth(io, &mut config, &mut g, env, None, |g| {
-                        g.schedule_state(&val(&data, "/remote"))
+                        let remote = val(&data, "/remote");
+                        g.for_id(&remote)?.schedule_state(&remote)
                     })?;
                     io.emit(&json!({"state":state}))
                 }
                 "cancel-schedule" => {
                     let deadline = data["deadline"].as_i64().ok_or("Missing cancellation deadline")?;
                     let state = with_graph_auth(io, &mut config, &mut g, env, None, |g| {
-                        g.cancel_schedule(&val(&data, "/remote"), deadline)
+                        let remote = val(&data, "/remote");
+                        g.for_id(&remote)?.cancel_schedule(&remote, deadline)
                     })?;
                     io.emit(&json!({"state":state}))
                 }
@@ -1457,6 +1525,11 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                     let results = directory.req("GET", "/users", &[("$select","displayName,mail"), ("$filter",&filter), ("$top","10")], None)?;
                     io.emit(&json!({"matches":results["value"]}))
                 }
+                "shared-folders" => {
+                    let mount = val(&data, "/mailbox");
+                    let folders = with_graph_auth(io, &mut config, &mut g, env, None, |g| g.scoped(&mount)?.folders())?;
+                    io.emit(&json!({"sharedFolders":folders}))
+                }
                 "list-organizer" => {
                     let before = io.emitted();
                     match g.list_organizer(io, &data) {
@@ -1535,6 +1608,11 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                     if let Some(done) = data["backfill"].as_array() {
                         graph::backfill_conversations(io, &g, &folders, done)?;
                     }
+                    let consented = oauth::has_exchange_scope(&config, "Mail.ReadWrite.Shared");
+                    g.sync_mailboxes(io, consented, &data["cursors"], &data["skip"], &mut |io| {
+                        io.refresh(&mut config, false, |c| oauth::access(c, env))?;
+                        Ok(graph::Graph::new(&val(&config, "/oauth/accessToken"), env))
+                    })?;
                     io.emit(&json!({"ok":true}))
                 }
                 _ => Err("Unknown provider operation.".into()),
@@ -1546,7 +1624,7 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
             }
             if data["kind"] == "people" && matches!(op.as_str(), "list-organizer" | "organizer") && crate::contacts::dav(&config) {
                 return address_book::run(io, &config, env, &data)
-                    .map_err(|_| crate::i18n::tr("CardDAV sync failed. Check the address book URL and refresh before editing.").into());
+                    .map_err(address_book::explained);
             }
             if op == "connect" && config["google"] == true {
                 config = google::sign_in_with(env, grant(&config)?, &config)?;

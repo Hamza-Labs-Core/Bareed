@@ -1,0 +1,233 @@
+// The changes made offline that met a newer version on the server: a panel at the end
+// of the window where each one is settled. On a narrow window it lies over the panes.
+import { Colors, Dir, Tips, Action, IconAction, Words } from "widgets.slint";
+import { ScrollView } from "scroller.slint";
+import { Icons } from "@maktab_kit/kit.slint";
+
+/// One change and what the server has instead. `kind`: calendar, people or tasks;
+/// `fields` names what differs.
+export struct SyncConflict {
+    id: string, account: string, kind: string, fields: string, title: string,
+    local: string, server: string,
+    /// Whether there is a local version to save beside the server's; a deletion has none.
+    can-copy: bool,
+}
+
+component VersionBox inherits Rectangle {
+    in property <string> name;
+    in property <string> value;
+    horizontal-stretch: 1; preferred-width: 0px; min-width: 0px;
+    border-radius: 6px; border-width: 1px; border-color: Colors.edge; background: Colors.list;
+    accessible-role: text; accessible-label: root.name + ": " + root.value;
+    VerticalLayout {
+        padding: 8px; spacing: 4px; alignment: start;
+        Words { text: root.name; font-size: 11px; color: Colors.muted; accessible-role: none; }
+        Words { text: root.value; font-size: 12px; font-weight: 500; wrap: word-wrap; overflow: clip; accessible-role: none; }
+    }
+}
+
+component VersionChoice inherits Rectangle {
+    in property <string> text;
+    in property <bool> chosen;
+    in property <bool> enabled: true;
+    in property <int> index;
+    in property <int> count;
+    callback choose();
+    property <bool> lit: Colors.high-contrast && (root.chosen || hit.has-hover || hit.pressed);
+    property <color> words: root.lit ? Colors.highlighted-text : root.chosen ? Colors.chip-ink : Colors.body;
+    height: 34px; border-radius: 6px;
+    background: root.lit ? Colors.highlight : Colors.high-contrast ? transparent
+        : root.chosen ? Colors.chip : hit.has-hover ? Colors.hover : Colors.list;
+    border-width: keys.has-focus ? 2px : 1px;
+    border-color: root.lit ? Colors.highlighted-text : keys.has-focus || root.chosen ? Colors.accent : Colors.edge;
+    accessible-role: radio-button; accessible-label: root.text;
+    accessible-checkable: true; accessible-checked: root.chosen; accessible-enabled: root.enabled;
+    accessible-item-index: root.index; accessible-item-count: root.count;
+    accessible-action-default => { if (root.enabled) { root.choose(); } }
+    forward-focus: keys;
+    keys := FocusScope {
+        enabled: root.enabled;
+        key-pressed(e) => {
+            if ((e.text == " " || e.text == Key.Return) && !e.modifiers.control && !e.modifiers.alt) {
+                if (!e.repeat) { root.choose(); }
+                return accept;
+            }
+            return reject;
+        }
+    }
+    dot := Rectangle {
+        x: Dir.rtl ? parent.width - self.width - 10px : 10px; width: 14px; height: 14px; border-radius: 7px;
+        border-width: 1.5px; border-color: root.words;
+        if root.chosen: Rectangle { width: 6px; height: 6px; border-radius: 3px; background: root.words; }
+    }
+    label := Words {
+        x: Dir.rtl ? 8px : 32px; width: parent.width - 40px; height: 100%;
+        text: root.text; font-size: 12px; color: root.words; accessible-role: none;
+    }
+    hit := TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { keys.focus(); root.choose(); } }
+}
+
+component Side inherits HorizontalLayout {
+    in property <string> letter;
+    in property <string> name;
+    spacing: 6px;
+    Rectangle {
+        width: 20px; height: 20px; border-radius: 10px; border-width: 2px; border-color: Colors.accent;
+        Text { text: root.letter; font-size: 10px; color: Colors.ink; accessible-role: none; }
+    }
+    Words { text: root.name; font-size: 12px; accessible-role: none; }
+}
+
+export component OfflineSyncPanel inherits Rectangle {
+    in property <[SyncConflict]> conflicts;
+    /// Changes that still wait to be sent.
+    in property <int> waiting;
+    /// The conflict whose choice is being carried out.
+    in property <string> resolving;
+    /// Over the panes: it has the keys, and Escape closes it.
+    in property <bool> floating;
+    callback resolve(string, string, string);
+    callback close();
+
+    pure function kind-name(kind: string) -> string {
+        return kind == "calendar" ? @tr("Calendar event") : kind == "people" ? @tr("Contact") : @tr("Task");
+    }
+
+    background: Colors.high-contrast ? Colors.window : Colors.sidebar;
+    accessible-role: complementary; accessible-label: @tr("Offline sync");
+    forward-focus: scope;
+    // The pointer goes no further than the panel.
+    TouchArea { scroll-event(e) => { accept } }
+    Rectangle {
+        x: Dir.rtl ? parent.width - 1px : 0px; width: 1px; height: 100%; background: Colors.edge;
+    }
+    scope := FocusScope {
+        width: 100%; height: 100%;
+        init => { if (root.floating) { self.focus(); } }
+        key-pressed(e) => {
+            if (e.text == Key.Escape) { root.close(); return accept; }
+            // Nothing behind the panel may see a key while it lies over the panes.
+            if (root.floating && e.text != Key.Tab && e.text != Key.Backtab) { return accept; }
+            return reject;
+        }
+        VerticalLayout {
+            padding: 14px; spacing: 12px;
+            HorizontalLayout {
+                height: 28px; spacing: 8px;
+                Words {
+                    layout-order: Dir.rtl ? 3 : 0; horizontal-stretch: 1; accessible-role: none;
+                    text: @tr("Offline sync"); font-size: 15px; font-weight: 600;
+                }
+                count := Rectangle {
+                    layout-order: 1; width: told.preferred-width + 14px; border-radius: 6px;
+                    background: Colors.chip;
+                    accessible-role: text; accessible-label: told.text; accessible-live-region: polite;
+                    told := Words {
+                        x: 7px; height: 100%; font-size: 11px; font-weight: 600; color: Colors.chip-ink; accessible-role: none;
+                        text: root.conflicts.length > 0 ? @tr("{n} conflict" | "{n} conflicts" % root.conflicts.length)
+                            : root.waiting > 0 ? @tr("{n} change waiting" | "{n} changes waiting" % root.waiting) : @tr("Synced");
+                    }
+                }
+                closer := IconAction {
+                    layout-order: Dir.rtl ? 0 : 3; width: 28px; height: 28px;
+                    icon: Icons.close; focus-id: ""; hint: @tr("Close");
+                    bar-ink: Colors.high-contrast ? (self.hovered || self.down ? Colors.highlighted-text : Colors.ink) : transparent;
+                    background: Colors.high-contrast ? (self.hovered || self.down ? Colors.highlight : transparent)
+                        : self.down ? Dir.hover.darker(0.1) : self.hovered ? Dir.hover : transparent;
+                    trigger => { root.close(); }
+                }
+            }
+            Rectangle {
+                height: 40px; border-radius: 8px; border-width: 1px; border-color: Colors.edge;
+                background: Colors.high-contrast ? Colors.window : Colors.list;
+                HorizontalLayout {
+                    padding: 10px; spacing: 10px;
+                    Side { layout-order: Dir.rtl ? 2 : 0; letter: "A"; name: @tr("Local"); }
+                    Rectangle { layout-order: 1; horizontal-stretch: 1; Rectangle { height: 2px; border-radius: 1px; background: Colors.accent; } }
+                    Side { layout-order: Dir.rtl ? 0 : 2; letter: "B"; name: @tr("Server"); }
+                }
+            }
+            if root.conflicts.length == 0: banner := Rectangle {
+                height: done.preferred-height + 20px; border-radius: 8px; border-width: 1px;
+                border-color: root.waiting > 0 ? Colors.warning : Colors.success;
+                accessible-role: text; accessible-label: done.text; accessible-live-region: polite;
+                done := Words {
+                    x: 12px; width: parent.width - 24px; wrap: word-wrap; overflow: clip; font-size: 12px; accessible-role: none;
+                    text: root.waiting > 0 ? @tr("Your changes are saved on this computer and will sync when you're back online.")
+                        : @tr("All offline changes are synced.");
+                }
+            }
+            if root.conflicts.length > 0: ScrollView {
+                vertical-stretch: 1; content-width: self.visible-width; outside: 10px;
+                VerticalLayout {
+                    alignment: start; spacing: 12px;
+                    for c in root.conflicts: card := Rectangle {
+                        property <string> choice;
+                        // A card that now shows another conflict keeps no choice of the last.
+                        property <string> shown: c.id;
+                        changed shown => { self.choice = ""; }
+                        property <bool> busy: root.resolving != "";
+                        property <int> choices: c.can-copy ? 3 : 2;
+                        border-radius: 10px; border-width: 1px; background: Colors.paper;
+                        border-color: Colors.high-contrast ? Colors.edge : Colors.accent.with-alpha(0.55);
+                        VerticalLayout {
+                            padding: 12px; spacing: 8px;
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Words {
+                                    layout-order: Dir.rtl ? 1 : 0; horizontal-stretch: 1; accessible-role: none;
+                                    text: root.kind-name(c.kind); font-size: 11px; font-weight: 600;
+                                    color: Colors.high-contrast ? Colors.ink : Colors.accent;
+                                }
+                                Words {
+                                    layout-order: Dir.rtl ? 0 : 1; horizontal-alignment: Dir.end; accessible-role: none;
+                                    text: c.fields; font-size: 11px; font-weight: 600; max-width: 150px;
+                                    color: Colors.high-contrast ? Colors.ink : Colors.accent;
+                                }
+                            }
+                            Rectangle {
+                                height: name.preferred-height;
+                                accessible-role: text; accessible-label: root.kind-name(c.kind) + ", " + c.title + ", " + c.fields;
+                                name := Words { width: 100%; text: c.title; font-size: 14px; font-weight: 600; accessible-role: none; }
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                VersionBox { layout-order: Dir.rtl ? 1 : 0; name: @tr("Local (offline)"); value: c.local; }
+                                VersionBox { layout-order: Dir.rtl ? 0 : 1; name: @tr("Server"); value: c.server; }
+                            }
+                            Rectangle {
+                                accessible-role: radio-group; accessible-label: @tr("Which version to keep for {}", c.title);
+                                VerticalLayout {
+                                    spacing: 6px;
+                                    keep-mine := VersionChoice {
+                                        index: 0; count: card.choices; text: @tr("Keep my version"); enabled: !card.busy;
+                                        chosen: card.choice == "local"; choose => { card.choice = "local"; }
+                                    }
+                                    keep-server := VersionChoice {
+                                        index: 1; count: card.choices; text: @tr("Keep server version"); enabled: !card.busy;
+                                        chosen: card.choice == "server"; choose => { card.choice = "server"; }
+                                    }
+                                    if c.can-copy: save-copy := VersionChoice {
+                                        index: 2; count: card.choices; text: @tr("Save my version as a copy"); enabled: !card.busy;
+                                        chosen: card.choice == "copy"; choose => { card.choice = "copy"; }
+                                    }
+                                }
+                            }
+                            resolve-button := Action {
+                                height: 34px; text: root.resolving == c.id ? @tr("Resolving...") : @tr("Resolve");
+                                hint: @tr("Resolve the conflict in {}", c.title);
+                                enabled: card.choice != "" && (c.can-copy || card.choice != "copy") && !card.busy;
+                                primary: !Colors.high-contrast;
+                                bar-ink: Colors.high-contrast ? Colors.highlighted-text : transparent;
+                                background: Colors.high-contrast ? Colors.highlight
+                                    : self.down ? Dir.accent.darker(0.18) : self.hovered ? Dir.accent.darker(0.09) : Dir.accent;
+                                trigger => { root.resolve(c.account, c.id, card.choice); }
+                            }
+                        }
+                    }
+                }
+            }
+            if root.conflicts.length == 0: Rectangle { vertical-stretch: 1; }
+        }
+    }
+}

@@ -71,7 +71,7 @@ impl Graph {
         if b.get("owner").is_some()
             && !matches!(
                 action.as_str(),
-                "mailbox" | "read" | "send" | "calendar" | "addEvent"
+                "mailbox" | "mount" | "read" | "send" | "calendar" | "addEvent"
             )
         {
             return Err(tr("Select a Microsoft resource.").into());
@@ -163,6 +163,11 @@ impl Graph {
                         json!({"action":action,"owner":owner,"edit":calendar["canEdit"]==true,"items":Self::items(&events)?}),
                     );
                 }
+            }
+            "mount" => {
+                let owner = delegated()?;
+                self.probe_mailbox(&owner)?;
+                return Ok(json!({"action":action,"owner":owner}));
             }
             "mailbox" | "read" => {
                 let owner = delegated()?;

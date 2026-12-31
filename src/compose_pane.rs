@@ -19,6 +19,7 @@
 //! - Handles OS IME composition events via winit without persisting preedit text.
 
 mod review;
+pub(crate) mod delegated;
 mod microsoft;
 pub mod signing;
 mod unsaved_copy;
@@ -539,6 +540,8 @@ pub struct ComposeAccountChoice {
     pub label: String,
     pub provider: String,
     pub signature: Signature,
+    /// Shared mailboxes open beside it, which it may send for.
+    pub shared: Vec<crate::store::mailboxes::SharedMailbox>,
 }
 
 /// One attachment or inline picture held by a compose session.
@@ -1473,6 +1476,11 @@ impl DraftSession {
         if next.id == self.account {
             return false;
         }
+        // A shared mailbox belongs to this account: another one can't send for it.
+        if self.delegated() {
+            self.status = i18n::tr("This message is from a shared mailbox. Choose your own address in From before you change the account.").into();
+            return false;
+        }
         if crate::provider::protection::requested(&self.draft_base) && !matches!(next.provider.as_str(),"imap"|"outlook") {
             self.status = i18n::tr("Turn off message protection before switching to this account.").into();
             return false;
@@ -1663,6 +1671,7 @@ pub(crate) fn update_mailboxes(choices: &[ComposeAccountChoice]) {
             for account in &mut draft.accounts {
                 if let Some(choice) = choices.iter().find(|c| c.id == account.id) {
                     account.label.clone_from(&choice.label);
+                    account.shared.clone_from(&choice.shared);
                     if account.id == draft.account {
                         draft.account_label.clone_from(&choice.label);
                     }
@@ -3709,6 +3718,10 @@ fn submit_send_action(id: u64, kind: PendingSend, accept_key_changes: Option<Val
                 return (SendDecision::AlreadySending, None);
             }
         }
+        if let Some(problem) = s.sender_problem() {
+            s.status = problem;
+            return (SendDecision::AlreadySending, None);
+        }
         // Pre-send risky-reply / external / missing-attachment guard (#77).
         let split_addrs = |raw: &str| -> Vec<String> {
             raw.split([',', ';'])
@@ -4356,6 +4369,8 @@ fn handle_field_edited(id: u64, field: &str, value: &str) {
                 s.mark_dirty();
                 tracing::debug!("Message delivery option changed");
             }
+            "delegate" => s.choose_sender(value),
+            "delegateMode" => s.choose_mode(value),
             "subject" => {
                 s.subject = value.to_owned();
                 s.mark_dirty();
@@ -6403,7 +6418,12 @@ fn refresh_session_with(id: u64, workspace: Option<&crate::workspace::Workspace>
         let senders = s.accounts.iter().find(|a| a.id == s.account).map(|a| a.senders.as_slice()).unwrap_or_default();
         let chosen = d["deliveryFrom"].as_str().unwrap_or_default();
         let sender_index = if chosen.is_empty() {0} else {senders.iter().position(|v| v.eq_ignore_ascii_case(chosen)).map_or(-1, |v| v as i32)};
+        let (identities, identity_index, preview) = s.identities();
         let view = ComposeView {
+            identities: ModelRc::new(VecModel::from(identities)),
+            identity_index,
+            on_behalf: d[delegated::FIELD]["mode"] == "onBehalf",
+            sender_preview: preview.into(),
             open: s.window.is_some() || (inline_visible && active_inline == Some(s.id)),
             session_id: s.id as i32,
             windowed: s.window.is_some(),

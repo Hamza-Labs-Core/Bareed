@@ -1,6 +1,9 @@
 //! Provider behaviour against loopback fixtures: real sockets, real TLS.
+mod delegated;
 mod folders;
+mod offline;
 mod server_rules;
+mod shared_mailboxes;
 mod visual;
 use super::{fixtures::*, *};
 use base64::Engine;
@@ -46,7 +49,7 @@ pub(super) fn run_with(req: Value, input: &[Value]) -> (Vec<Value>, Result<()>) 
     (events(&out), result)
 }
 fn test_env(url: &str) -> Env {
-    Env { graph: format!("{url}/v1.0"), authority: url.to_owned(), https_only: false, browser: |_| Ok(()) }
+    Env { graph: format!("{url}/v1.0"), authority: url.to_owned(), https_only: false, browser: |_| Ok(()), mailboxes: Default::default() }
 }
 fn proton(cert: &Cert, imap: u16, smtp: u16) -> Value {
     json!({"provider":"proton","email":"local@example.test","username":"local","password":"fixture",
@@ -1176,7 +1179,7 @@ fn graph_send_separates_failures_from_uncertain_delivery() {
     let body: Value = serde_json::from_str(&sent.body).unwrap();
     assert_eq!(body["message"]["toRecipients"][0]["emailAddress"]["address"], "ann@x.test");
     assert_eq!(body["message"]["attachments"][0]["contentType"], "application/octet-stream");
-    for (code, uncertain) in [(200, true), (500, true), (503, true), (400, false), (403, false)] {
+    for (code, uncertain) in [(200, true), (408, true), (500, true), (503, true), (400, false), (403, false)] {
         *status.lock().unwrap() = code;
         let e = g.send(&json!({"to":"a@x.test","subject":"s","body":"b"})).unwrap_err();
         assert_eq!(e.downcast_ref::<Uncertain>().is_some(), uncertain, "HTTP {code}: {e}");
@@ -1190,6 +1193,21 @@ fn graph_send_separates_failures_from_uncertain_delivery() {
     drop(closed);
     let e = graph::Graph::new("t", &test_env(&format!("http://127.0.0.1:{port}"))).send(&json!({"to":"a@x.test","subject":"s","body":"b"})).unwrap_err();
     assert!(e.downcast_ref::<Uncertain>().is_none(), "{e}");
+}
+
+/// After a 408 the message may have gone out: the user is told to look in Sent,
+/// and the Outbox never sends it again by itself.
+#[test]
+fn graph_send_that_times_out_on_the_server_never_goes_again_by_itself() {
+    let (url, log) = http(|_| (408, json!({"error":{"code":"RequestTimeout"}}).to_string()));
+    let g = graph::Graph::new("live", &test_env(&url));
+    let e = g.send(&json!({"to":"a@x.test","subject":"s","body":"b"})).unwrap_err();
+    let answer = provider_error(e.as_ref());
+    assert_eq!((&answer["uncertain"], &answer["transient"]), (&json!(true), &json!(false)), "{answer}");
+    assert_eq!(answer["error"], "Delivery is uncertain. Check Sent before resending.");
+    let sent = log.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!((sent[0].method.as_str(), sent[0].path.as_str()), ("POST", "/v1.0/me/sendMail"));
 }
 
 mod google;
@@ -1596,7 +1614,7 @@ fn graph_large_attachments_upload_into_a_draft_before_sending() {
         assert!(sent(&calls()) && deleted(&calls()), "HTTP {refused}: {:?}", calls());
     }
     // An uncertain outcome keeps the server draft and says where it is.
-    for unclear in [500u16, 503, 200, 0] {
+    for unclear in [408u16, 500, 503, 200, 0] {
         log.lock().unwrap().clear();
         *send_status.lock().unwrap() = unclear;
         let err = g.send(&draft).unwrap_err();
@@ -5233,6 +5251,14 @@ fn only_failures_that_may_clear_up_wait_in_the_outbox() {
     assert!(boxed(Box::new(smtp::Deferred("451 try later".into()))));
     assert!(boxed(Box::new(graph::Status(429, String::new()))));
     assert!(boxed(Box::new(graph::Status(403, "ErrorExceededMessageLimit".into()))));
+    // An address book that is busy or down, but not one that refuses. It did answer.
+    for status in [408, 429, 500, 503, 599] {
+        assert!(boxed(Box::new(address_book::Refused(status))), "{status}");
+        assert!(!unreachable(&address_book::Refused(status)), "{status}");
+    }
+    for status in [400, 403, 404, 412, 428] {
+        assert!(!boxed(Box::new(address_book::Refused(status))), "{status}");
+    }
     // Any timeout, or a server error, before the message itself was handed over.
     assert!(boxed(Box::new(ureq::Error::Timeout(ureq::Timeout::Global))));
     assert!(boxed(Box::new(graph::Status(503, String::new()))));
@@ -5243,6 +5269,8 @@ fn only_failures_that_may_clear_up_wait_in_the_outbox() {
     assert!(!boxed(Box::new(smtp::Permanent("550 no such user".into()))));
     assert!(!boxed(Box::new(Uncertain("Delivery is uncertain.".into()))));
     assert!(!boxed(Box::new(graph::Status(400, "ErrorInvalidRecipients".into()))));
+    // Microsoft gave up waiting for a request it may have read.
+    assert!(!boxed(Box::new(graph::Status(408, String::new()))));
     assert!(!boxed("Enter a recipient.".into()));
     assert!(!boxed(Box::new(ureq::Error::BadUri("x".into()))));
     // The answer the desktop reads carries the same verdict.

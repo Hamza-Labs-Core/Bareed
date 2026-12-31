@@ -10555,9 +10555,6 @@ msgstr "أدخل عددًا صحيحًا للسعة."
 msgid "Enter one email address."
 msgstr "أدخل عنوان بريد إلكتروني واحدًا."
 
-msgid "Exchange accepted the delegated message."
-msgstr "قبل Exchange الرسالة المرسلة بالتفويض."
-
 msgid "Find rooms"
 msgstr "البحث عن قاعات"
 
@@ -10665,9 +10662,6 @@ msgstr "الإرسال باسم صندوق بريد أو بالنيابة عنه
 
 msgid "Send delegated mail"
 msgstr "إرسال بريد بالتفويض"
-
-msgid "Send from {} to {}? Exchange uses your Send As or Send on Behalf permission."
-msgstr "هل تريد الإرسال من {} إلى {}؟ يستخدم Exchange إذن الإرسال باسم المالك أو بالنيابة عنه."
 
 msgid "Sending was not confirmed. Check Sent Items and your delegated rights before retrying."
 msgstr "لم يُؤكَّد الإرسال. تحقق من العناصر المرسلة وأذونات التفويض قبل إعادة المحاولة."
@@ -11539,3 +11533,212 @@ msgstr "Fastmail"
 
 msgid "iCloud"
 msgstr "iCloud"
+
+# --- Shared mailboxes, delegated sending and offline changes ---
+
+msgid "This message is from a shared mailbox. Choose your own address in From before you change the account."
+msgstr "هذه الرسالة من صندوق بريد مشترك. اختر عنوانك في «من» قبل تغيير الحساب."
+
+msgid "This item still waits to sync. Try again when it has synced."
+msgstr "ما زال هذا العنصر ينتظر المزامنة. حاول مجددًا بعد مزامنته."
+
+msgid "Saved on this computer. It will sync when you're back online."
+msgstr "حُفظ على هذا الكمبيوتر، وستتم مزامنته عند عودة الاتصال."
+
+msgid "Turn off message protection to send for a shared mailbox."
+msgstr "أوقف حماية الرسالة لترسلها من صندوق بريد مشترك."
+
+msgid "Bareed needs your permission to send for a shared mailbox. Choose Microsoft resources, then Enable Microsoft permissions, then Send delegated mail. Your draft is kept."
+msgstr "يحتاج بريد إلى إذنك للإرسال من صندوق بريد مشترك. اختر «موارد Microsoft» ثم «تفعيل أذونات Microsoft» ثم «إرسال بريد بالتفويض». مسودتك محفوظة."
+
+msgid "This shared mailbox is no longer open in Bareed."
+msgstr "لم يعد صندوق البريد المشترك هذا مفتوحًا في بريد."
+
+msgid "Microsoft refused to send for this mailbox. Ask its owner for the Send As or Send on Behalf permission. Your draft is kept."
+msgstr "رفضت Microsoft الإرسال من صندوق البريد هذا. اطلب من مالكه إذن «الإرسال باسم» أو «الإرسال بالنيابة عن». مسودتك محفوظة."
+
+msgid "Mail can't move between mailboxes. Choose a folder in the same mailbox."
+msgstr "لا يمكن نقل البريد بين صناديق البريد. اختر مجلدًا في صندوق البريد نفسه."
+
+msgid "Choose which version to keep"
+msgstr "اختر النسخة التي تريد إبقاءها"
+
+msgid "Choose which version to keep."
+msgstr "اختر النسخة التي تريد إبقاءها."
+
+msgid "Changes that will sync when you're back online"
+msgstr "تغييرات ستتم مزامنتها عند عودة الاتصال"
+
+msgid "Shared mailbox"
+msgstr "صندوق بريد مشترك"
+
+msgid "Shared"
+msgstr "مشترك"
+
+msgid "Its mail is removed from this computer. Nothing changes on the server."
+msgstr "يُزال بريده من هذا الكمبيوتر، ولا يتغير شيء على الخادم."
+
+msgid "Shared mailbox added. Its mail appears after the next sync."
+msgstr "أُضيف صندوق البريد المشترك. سيظهر بريده بعد المزامنة التالية."
+
+msgid "Shared mailbox removed."
+msgstr "أُزيل صندوق البريد المشترك."
+
+msgid "{} on behalf of {}"
+msgstr "{} بالنيابة عن {}"
+
+msgid "This conflict was already resolved."
+msgstr "سبق حل هذا التعارض."
+
+msgid "You"
+msgstr "أنت"
+
+msgid "Send on Behalf"
+msgstr "الإرسال بالنيابة عن"
+
+msgid "Send As"
+msgstr "الإرسال باسم"
+
+msgid "Send from"
+msgstr "الإرسال من"
+
+msgid "How the shared mailbox sends"
+msgstr "طريقة الإرسال من صندوق البريد المشترك"
+
+msgid "Recipients see: {}"
+msgstr "يرى المستلمون: {}"
+
+msgid "Microsoft checks your permission when you send. If you have both, it uses Send As."
+msgstr "تتحقق Microsoft من إذنك عند الإرسال. إذا كان لديك الإذنان، فستستخدم «الإرسال باسم»."
+
+msgid "Calendar event"
+msgstr "حدث في التقويم"
+
+msgid "Offline sync"
+msgstr "المزامنة دون اتصال"
+
+msgid "Synced"
+msgstr "تمت المزامنة"
+
+msgid "Your changes are saved on this computer and will sync when you're back online."
+msgstr "تغييراتك محفوظة على هذا الكمبيوتر، وستتم مزامنتها عند عودة الاتصال."
+
+msgid "All offline changes are synced."
+msgstr "تمت مزامنة كل التغييرات التي أجريتها دون اتصال."
+
+msgid "Local (offline)"
+msgstr "محلي (دون اتصال)"
+
+msgid "Which version to keep for {}"
+msgstr "النسخة التي تريد إبقاءها من {}"
+
+msgid "Keep my version"
+msgstr "إبقاء نسختي"
+
+msgid "Keep server version"
+msgstr "إبقاء نسخة الخادم"
+
+msgid "Save my version as a copy"
+msgstr "حفظ نسختي كنسخة منفصلة"
+
+msgid "Resolving..."
+msgstr "جارٍ حل التعارض..."
+
+msgid "Resolve"
+msgstr "حل التعارض"
+
+msgid "Resolve the conflict in {}"
+msgstr "حل التعارض في {}"
+
+msgid "Attendees"
+msgstr "الحضور"
+
+msgid "Phone"
+msgstr "الهاتف"
+
+msgid "Status"
+msgstr "الحالة"
+
+msgid "Not completed"
+msgstr "غير مكتملة"
+
+msgid "Deleted"
+msgstr "محذوف"
+
+msgid "Other details"
+msgstr "تفاصيل أخرى"
+
+msgid "Changed on this computer"
+msgstr "تغيّر على هذا الكمبيوتر"
+
+msgid "Changed on the server"
+msgstr "تغيّر على الخادم"
+
+msgid "(Empty)"
+msgstr "(فارغ)"
+
+msgid "Conflict resolved. Your version will sync when you're back online."
+msgstr "حُل التعارض. ستتم مزامنة نسختك عند عودة الاتصال."
+
+msgid "Conflict resolved."
+msgstr "حُل التعارض."
+
+msgid "Bareed needs your permission to sync this shared mailbox. Open Microsoft resources to allow it."
+msgstr "يحتاج بريد إلى إذنك لمزامنة صندوق البريد المشترك هذا. افتح «موارد Microsoft» للسماح بذلك."
+
+msgid "You no longer have access to this shared mailbox. Its saved mail stays here until you close it."
+msgstr "لم يعد لديك وصول إلى صندوق البريد المشترك هذا. يبقى بريده المحفوظ هنا حتى تزيله."
+
+msgid "This shared mailbox could not sync. Bareed will try again."
+msgstr "تعذّرت مزامنة صندوق البريد المشترك هذا. سيحاول بريد مجددًا."
+
+msgid "Sync shared mailboxes"
+msgstr "مزامنة صناديق البريد المشتركة"
+
+msgid "Add a shared mailbox to the folder pane"
+msgstr "إضافة صندوق بريد مشترك إلى جزء المجلدات"
+
+msgid "Change the folders of a shared mailbox in Outlook."
+msgstr "غيّر مجلدات صندوق البريد المشترك في Outlook."
+
+msgid "Remove a shared mailbox from the folder pane"
+msgstr "إزالة صندوق بريد مشترك من جزء المجلدات"
+
+msgid "Mailbox"
+msgstr "صندوق البريد"
+
+msgid "{n} sync conflict"
+msgid_plural "{n} sync conflicts"
+msgstr[0] "لا توجد تعارضات مزامنة"
+msgstr[1] "تعارض مزامنة واحد"
+msgstr[2] "تعارضا مزامنة"
+msgstr[3] "{n} تعارضات مزامنة"
+msgstr[4] "{n} تعارض مزامنة"
+msgstr[5] "{n} تعارض مزامنة"
+
+msgid "{n} conflict"
+msgid_plural "{n} conflicts"
+msgstr[0] "لا توجد تعارضات"
+msgstr[1] "تعارض واحد"
+msgstr[2] "تعارضان"
+msgstr[3] "{n} تعارضات"
+msgstr[4] "{n} تعارضًا"
+msgstr[5] "{n} تعارض"
+
+msgid "{n} change waiting"
+msgid_plural "{n} changes waiting"
+msgstr[0] "لا توجد تغييرات في الانتظار"
+msgstr[1] "تغيير واحد في الانتظار"
+msgstr[2] "تغييران في الانتظار"
+msgstr[3] "{n} تغييرات في الانتظار"
+msgstr[4] "{n} تغييرًا في الانتظار"
+msgstr[5] "{n} تغيير في الانتظار"
+
+msgid "A deleted item cannot be saved as a copy."
+msgstr "لا يمكن حفظ عنصر محذوف كنسخة."
+
+msgid "Choose your own address in From before you move this draft to another account."
+msgstr "اختر عنوانك في «من» قبل نقل هذه المسودة إلى حساب آخر."
+
+msgid "Choose a From address"
+msgstr "اختر عنوان «من»"
