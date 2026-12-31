@@ -23916,14 +23916,16 @@ fn a_sync_that_ends_early_leaves_its_automatic_mail_for_the_next() {
                     let id = p.rsplit('/').next().unwrap();
                     (200, json!({"id":id,"internetMessageHeaders":headers}))
                 }
-                ("POST", "/v1.0/me/sendMail") => (202, Value::Null),
+                // A forward has a time: it is made as a draft first, and sent from there.
+                ("POST", "/v1.0/me/messages") => (201, json!({"id":"fwd"})),
+                ("POST", p) if sends_mail(p) => (202, Value::Null),
                 _ => graph_error(404, "ErrorItemNotFound"),
             }
         });
         let sent = || {
             writes(&log)
                 .iter()
-                .filter(|(_, path, _)| path.ends_with("/me/sendMail"))
+                .filter(|(_, path, _)| sends_mail(path))
                 .count()
         };
         let tmp = tempfile::tempdir().unwrap();
