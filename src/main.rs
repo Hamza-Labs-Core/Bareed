@@ -499,7 +499,7 @@ fn updating() -> bool { UPDATING.load(std::sync::atomic::Ordering::Acquire) }
 
 fn mutates(op:&str) -> bool {
     !matches!(op, "sync" | "organizer-periodic" | "calendar-master" | "calendar-range" | "refresh-organizer" | "categories-sync" | "auto-replies-read"
-        | "check-invitation" | "autoconfig" | "download-attachments" | "open-attachment"
+        | "check-invitation" | "autoconfig" | "detect-bridge" | "download-attachments" | "open-attachment"
         | "message-source" | "message-details" | "sweep-preview" | "local-rule-preview"
         | "save-attachment" | "print-message" | "print-conversation" | "print-calendar" | "export-markdown" | "folder-check"
         | "folder-properties")
@@ -773,7 +773,7 @@ impl WorkQueues {
             Some("organizer-periodic") => true,
             Some("organizer-tools") => matches!(work.request["body"]["action"].as_str(), Some("import" | "sync-notes" | "transfer")),
             Some(
-                "flush-moves" | "archive-inbox" | "due" | "undo-send-commit" | "schedule-change" | "outbox-retry" | "outbox-edit" | "account" | "autoconfig" | "sync" | "refresh-organizer" | "calendar-source" | "exchange"
+                "flush-moves" | "archive-inbox" | "due" | "undo-send-commit" | "schedule-change" | "outbox-retry" | "outbox-edit" | "account" | "autoconfig" | "detect-bridge" | "sync" | "refresh-organizer" | "calendar-source" | "exchange"
                 | "server-rules" | "server-rules-batch" | "sweep-server" | "undo-server-rule" | "run-rule-now" | "rule-check" | "check-invitation" | "auto-replies-read" | "auto-replies",
             ) => true,
             // Copying server rules reads them from the server again first.
@@ -1082,6 +1082,34 @@ fn finish_exit_after_save(ui: &Desktop, way: workspace::Leave, failures: usize, 
             ui.set_status(i18n::tr("Save or discard open drafts before closing Bareed.").into());
         }
     }
+}
+
+/// Asks for the certificate exported from Proton Mail Bridge. Only its place
+/// is kept; the file is read when the account connects.
+fn choose_bridge_certificate(ui: &Desktop) {
+    if ui.get_busy() {
+        return;
+    }
+    let mut form = None;
+    with_state(|w| form = Some(w.form_version));
+    let Some(form) = form else { return };
+    let dialog = rfd::AsyncFileDialog::new()
+        .set_title(i18n::tr("Choose the certificate exported from Bridge"))
+        .add_filter(i18n::tr("Certificates"), &["pem", "cer", "crt"])
+        .set_parent(&ui.window().window_handle())
+        .pick_file();
+    let weak = ui.as_weak();
+    let mut panel = leaving::FileSave::opening();
+    std::thread::spawn(move || {
+        let file = attachments::block_on(dialog);
+        panel.picked();
+        tracing::info!(event = "bridge.certificate.choose", chosen = file.is_some(), "Certificate file window closed");
+        let Some(file) = file else { return };
+        let path = file.path().display().to_string();
+        let _ = weak.upgrade_in_event_loop(move |ui| {
+            with_state(|w| w.bridge_certificate_picked(form, &path, &ui));
+        });
+    });
 }
 
 fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Option<Value>>) {
@@ -2061,6 +2089,20 @@ fn workers(
                     if op == "autoconfig" {
                         w.autoconfig_done(result, &ui);
                         return;
+                    }
+                    if op == "detect-bridge" {
+                        w.bridge_detected(result, &ui);
+                        return;
+                    }
+                    if op == "account" {
+                        match &result {
+                            Ok(v) if v["bridgeCertificatePrompt"].is_object() => {
+                                w.bridge_certificate_prompt(v, &ui);
+                                return;
+                            }
+                            Err(e) if w.proton_refused(e, &ui) => return,
+                            _ => {}
+                        }
                     }
                     if op == "auto-replies" {
                         if let Ok(v) = &result {
@@ -4844,6 +4886,10 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         let send = send.clone();
         move |s| {
             if let Some(ui) = weak.upgrade() {
+                if s == workspace::CHOOSE_CERTIFICATE {
+                    choose_bridge_certificate(&ui);
+                    return;
+                }
                 with_state(|w| {
                     let retry = w.sign_in.is_some() && matches!(s.as_str(), "Sign in with Google" | "Continue");
                     if !ui.get_cat_manage_open() && (!ui.get_busy() || (s == "Cancel" && !ui.get_form_lock_dismiss()) || retry) {

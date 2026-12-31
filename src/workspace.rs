@@ -738,6 +738,9 @@ pub struct Workspace {
     /// Settings behind the open setup form, and which config key each field edits.
     setup: Value,
     setup_keys: Vec<&'static str>,
+    /// The Bridge certificate being asked about, and the form it came from.
+    /// Holds a password, so it goes as soon as the question does.
+    bridge_prompt: Value,
     /// Files listed in the compose form, in order.
     compose_files: Vec<ComposeFile>,
     /// The bytes `compose_files` adds up to, kept as files come and go.
@@ -1092,6 +1095,7 @@ impl Workspace {
             reconnect_account: None,
             setup: Value::Null,
             setup_keys: vec![],
+            bridge_prompt: Value::Null,
             compose_files: vec![],
             compose_bytes: 0,
             proton_key_change_compose: None,
@@ -7693,6 +7697,7 @@ impl Workspace {
         self.server.seed=None;
         self.server.editor=None;
         self.reconnect_account = None;
+        self.bridge_prompt = Value::Null;
         ui.set_form_message("".into());
         ui.set_form_check_text("".into());
         ui.set_form_check(false);
@@ -7825,6 +7830,7 @@ impl Workspace {
         ui.set_sweep_dup_notice("".into());
         ui.set_sweep_server_note("".into());
         self.reconnect_account = None;
+        self.bridge_prompt = Value::Null;
         ui.set_form_message("".into());
         ui.set_form_check_text("".into());
         ui.set_form_check(false);
@@ -10686,10 +10692,8 @@ impl Workspace {
                     Preset::Microsoft => Ok(Some(
                         json!({"op":"account","body":{"provider":"outlook","loginHint":normalized}}),
                     )),
-                    Preset::Proton => {
-                        self.proton_form(ui);
-                        Ok(None)
-                    }
+                    // Its own sign-in or Bridge: what runs here decides.
+                    Preset::Proton => Ok(Some(look_for_bridge("setup"))),
                     Preset::Imap(settings) if settings["imapHost"] == "imap.gmail.com" => {
                         self.google_setup(ui);
                         Ok(None)
@@ -10729,7 +10733,8 @@ impl Workspace {
                 }
                 return match f(0).as_str() {
                     kind @ ("POP3" | "On-premises Exchange") => { self.legacy_setup(kind, ui); Ok(None) }
-                    "Proton Mail" => { self.proton_form(ui); Ok(None) }
+                    "Proton Mail" => { self.proton_form(true, ui); Ok(None) }
+                    "Proton Mail Bridge" => Ok(Some(look_for_bridge("bridge"))),
                     "Google" => {
                         self.google_setup(ui);
                         Ok(None)
@@ -10739,13 +10744,26 @@ impl Workspace {
                     )),
                     kind => {
                         // Manual setup: show every field, prefilled only with guesses.
-                        let guess = if kind == "Proton Mail Bridge" { json!({}) } else { guess_servers(&self.setup_email) };
-                        self.setup_form(kind, &guess, true, ui);
+                        self.setup_form(kind, &guess_servers(&self.setup_email), true, ui);
                         Ok(None)
                     }
                 };
             }
             "Proton Mail" => {
+                match action {
+                    "Back" => {
+                        let email = f(0);
+                        self.close_form(ui);
+                        self.address_form(ui);
+                        self.set_field(0, &email, ui);
+                        return Ok(None);
+                    }
+                    USE_BRIDGE => {
+                        self.setup_email = f(0).trim().to_owned();
+                        return Ok(Some(look_for_bridge("bridge")));
+                    }
+                    _ => {}
+                }
                 if f(0).is_empty() || self.fields[1].value.is_empty() {
                     return Err(crate::i18n::tr("Enter your Proton username and password.").into());
                 }
@@ -10765,6 +10783,14 @@ impl Workspace {
                     return Ok(None);
                 }
                 return Ok(Some(json!({"op":"account","body":{"provider":"imap","google":true,"loginHint":self.setup_email}})));
+            }
+            TRUST_BRIDGE => {
+                // Choosing a file is the window's own work.
+                if action != "Trust & Connect" || !self.bridge_form_again(true, ui) {
+                    return Ok(None);
+                }
+                tracing::info!(event = "bridge.certificate.trusted", "The person trusts this Bridge certificate");
+                return self.submit("Connect", ui);
             }
             "IMAP / SMTP" | "Proton Mail Bridge" => {
                 let values = self.setup_values();
@@ -10804,6 +10830,13 @@ impl Workspace {
                         }
                         return Ok(None);
                     }
+                    "Detect Bridge" => return Ok(Some(look_for_bridge("refresh"))),
+                    "Direct sign-in" => {
+                        self.setup_email = val(&values, "/email");
+                        self.proton_form(true, ui);
+                        return Ok(None);
+                    }
+                    CHOOSE_CERTIFICATE => return Ok(None),
                     _ => {}
                 }
                 for (key, msg) in [
@@ -10828,6 +10861,17 @@ impl Workspace {
                 }
                 if val(&config, "/username").is_empty() {
                     config["username"] = config["email"].clone();
+                }
+                if is_proton {
+                    // The file found in Bridge's own folder is one of the places
+                    // Bareed looks; only a file somebody named is binding.
+                    let file = val(&config, "/certificateFile");
+                    if file.is_empty() || file == val(&values, "/foundCertificate") {
+                        crate::store::remove_field(&mut config, "certificateFile");
+                        if !val(&values, "/trustedCertificate").is_empty() {
+                            config["certificate"] = values["trustedCertificate"].clone();
+                        }
+                    }
                 }
                 if let Some(id) = &self.reconnect_account {
                     config["expectedAccount"] = json!(id);
@@ -11238,7 +11282,7 @@ impl Workspace {
         };
         let form = match acc.provider.as_str() {
             "proton-native" => {
-                self.proton_form(ui);
+                self.proton_form(false, ui);
                 "Proton Mail"
             }
             "proton" => {
@@ -11272,6 +11316,178 @@ impl Workspace {
             crate::i18n::tr1("Enter the password for {} to reconnect it.", &address).into(),
         );
         Ok(None)
+    }
+    /// What was found of Proton Mail Bridge on this computer: opens the form
+    /// that fits, or brings the open Bridge form up to date.
+    pub fn bridge_detected(&mut self, found: std::result::Result<Value, String>, ui: &Desktop) {
+        ui.set_busy(false);
+        // Not finding out is the same as not finding Bridge, and no reason to
+        // replace a form that is already filled in.
+        let open = ui.get_form() == BRIDGE;
+        let mut found = found.unwrap_or_else(|_| json!({"then":if open { "refresh" } else { "setup" }}));
+        let then = val(&found, "/then");
+        crate::store::remove_field(&mut found, "then");
+        let (running, installed) = (found["running"] == true, found["installed"] == true);
+        tracing::info!(event = "bridge.setup", running, installed, then = then.as_str(), "Choosing the Proton setup form");
+        found["looked"] = json!(true);
+        found["foundCertificate"] = found["certificateFile"].clone();
+        if then != "refresh" {
+            if then == "bridge" || running || installed {
+                self.setup_form(BRIDGE, &found, true, ui);
+            } else {
+                self.proton_form(true, ui);
+            }
+            return;
+        }
+        if ui.get_form() != BRIDGE {
+            return;
+        }
+        // The certificate somebody chose stays; one found earlier is replaced.
+        let shown = val(&self.setup_values(), "/certificateFile");
+        let chosen = !shown.is_empty() && shown != val(&self.setup, "/foundCertificate");
+        for (key, value) in found.as_object().into_iter().flatten() {
+            self.setup[key] = value.clone();
+        }
+        for i in 0..self.setup_keys.len() {
+            let key = self.setup_keys[i];
+            let server = matches!(key, "imapHost" | "imapPort" | "imapTls" | "smtpHost" | "smtpPort" | "smtpTls");
+            // A closed Bridge says nothing better than what the form has.
+            if (server && running) || (key == "certificateFile" && !chosen) {
+                self.set_field(i, &val(&found, &format!("/{key}")), ui);
+            }
+        }
+        self.show_bridge_state(ui);
+    }
+    /// The note and the buttons of the Bridge form, from what detection found.
+    fn show_bridge_state(&self, ui: &Desktop) {
+        if ui.get_form() != BRIDGE {
+            return;
+        }
+        let running = self.setup["running"] == true;
+        let note = if running {
+            crate::i18n::tr("Bridge is running on this computer. Copy the Bridge password from Proton Mail Bridge: it isn't your Proton password.")
+        } else if self.setup["installed"] == true {
+            crate::i18n::tr("Proton Mail Bridge is installed but isn't running. Open it, then choose Detect Bridge.")
+        } else if self.setup["looked"] == true {
+            crate::i18n::tr("Bareed didn't find Proton Mail Bridge on this computer. Install and open it, then choose Detect Bridge.")
+        } else {
+            ""
+        };
+        if !note.is_empty() {
+            ui.set_form_message(note.into());
+            ui.set_status("".into());
+        }
+        // A mailbox that is being reconnected stays with the way it signs in.
+        let direct = running && self.reconnect_account.is_none();
+        ui.set_form_actions(strings(&[
+            "Cancel",
+            "Back",
+            CHOOSE_CERTIFICATE,
+            if direct { "Direct sign-in" } else { "Detect Bridge" },
+            "Connect",
+        ]));
+    }
+    /// Asks whether the certificate Bridge shows is to be trusted. The form it
+    /// came from is kept, and comes back with the answer.
+    pub fn bridge_certificate_prompt(&mut self, answer: &Value, ui: &Desktop) {
+        let mut prompt = answer["bridgeCertificatePrompt"].clone();
+        let reconnecting = self.reconnect_account.clone();
+        prompt["title"] = json!(ui.get_form_title().as_str());
+        self.dialog(ui, TRUST_BRIDGE, vec![], None, &["Cancel", CHOOSE_CERTIFICATE, "Trust & Connect"]);
+        if ui.get_form() != TRUST_BRIDGE {
+            return;
+        }
+        let why = if prompt["changed"] == true {
+            crate::i18n::tr("Proton Mail Bridge now shows another certificate than before. That is normal after Bridge was reinstalled or reset. If neither happened, choose Cancel.")
+        } else {
+            crate::i18n::tr("This is the first time Bareed sees this Bridge certificate. Trust it only if you set up Proton Mail Bridge on this computer yourself.")
+        };
+        // Two lines of 16 bytes, each read from the left in every language.
+        let sha256 = val(&prompt, "/sha256");
+        let (first, second) = sha256.split_at_checked(48).unwrap_or((sha256.as_str(), ""));
+        let print = [first.trim_end_matches(':'), second].map(crate::bidi::isolate_ltr).join("\n");
+        let label = crate::i18n::tr("Certificate fingerprint (SHA-256):");
+        ui.set_form_message(format!("{why}\n\n{label}\n{print}").into());
+        ui.set_form_height(360.0);
+        self.reconnect_account = reconnecting;
+        self.bridge_prompt = prompt;
+    }
+    /// Goes from the question about a certificate back to the filled form.
+    fn bridge_form_again(&mut self, trusted: bool, ui: &Desktop) -> bool {
+        let prompt = self.bridge_prompt.take();
+        if !prompt.is_object() {
+            return false;
+        }
+        let reconnecting = self.reconnect_account.clone();
+        let mut settings = self.setup.clone();
+        for (key, value) in prompt["config"].as_object().into_iter().flatten() {
+            settings[key] = value.clone();
+        }
+        crate::store::remove_field(&mut settings, "certificate");
+        settings["certificateFile"] = settings["foundCertificate"].clone();
+        settings["trustedCertificate"] = if trusted { prompt["pem"].clone() } else { Value::Null };
+        self.setup_form(BRIDGE, &settings, true, ui);
+        if ui.get_form() != BRIDGE {
+            return false;
+        }
+        if let Some(i) = self.setup_keys.iter().position(|k| *k == "password") {
+            self.set_field(i, &val(&prompt, "/config/password"), ui);
+        }
+        if reconnecting.is_some() {
+            self.reconnect_account = reconnecting;
+            ui.set_form_title(val(&prompt, "/title").into());
+            self.show_bridge_state(ui);
+        }
+        true
+    }
+    /// A certificate file was picked while form `version` was open.
+    pub fn bridge_certificate_picked(&mut self, version: u64, path: &str, ui: &Desktop) {
+        if self.form_version != version || ui.get_busy() {
+            return;
+        }
+        if ui.get_form() == TRUST_BRIDGE && !self.bridge_form_again(false, ui) {
+            return;
+        }
+        if ui.get_form() != BRIDGE {
+            return;
+        }
+        if let Some(i) = self.setup_keys.iter().position(|k| *k == "certificateFile") {
+            self.set_field(i, path, ui);
+        }
+    }
+    /// Proton does not let Bareed in yet. The way that works, Bridge, is put
+    /// next to what was typed. False when `error` is something else.
+    pub fn proton_refused(&mut self, error: &str, ui: &Desktop) -> bool {
+        let refused = crate::provider::proton::REFUSED;
+        if ui.get_form() != "Proton Mail" || (error != refused && error != crate::i18n::tr_str(refused)) {
+            return false;
+        }
+        let reconnecting = self.reconnect_account.is_some();
+        tracing::info!(event = "bridge.offer", reconnecting, "Proton refused the direct sign-in");
+        ui.set_status(crate::i18n::tr_str(refused).into());
+        ui.set_form_message(
+            if reconnecting {
+                crate::i18n::tr("Proton doesn't accept a direct sign-in from Bareed yet. With a paid Proton plan you can connect through Proton Mail Bridge, which adds a separate mailbox and leaves this one as it is.")
+            } else {
+                crate::i18n::tr("Proton doesn't accept a direct sign-in from Bareed yet. With a paid Proton plan you can connect today through Proton Mail Bridge.")
+            }
+            .into(),
+        );
+        ui.set_form_height(ui.get_form_height().max(440.0));
+        ui.set_form_actions(strings(if reconnecting {
+            &["Cancel", USE_BRIDGE, "Sign in"]
+        } else {
+            &["Cancel", "Back", USE_BRIDGE, "Sign in"]
+        }));
+        ui.set_form_focus_target(USE_BRIDGE.into());
+        ui.set_form_focus_tick(ui.get_form_focus_tick() + 1);
+        true
+    }
+    /// Puts `value` into field `i` of the open form.
+    fn set_field(&mut self, i: usize, value: &str, ui: &Desktop) {
+        if i < self.fields.len() {
+            change_field(&mut self.fields, i, value.into(), ui.get_fields());
+        }
     }
     fn legacy_setup(&mut self, kind: &str, ui: &Desktop) {
         tracing::info!(pop = kind == "POP3", "Stopped unsupported setup before sign-in");
@@ -11359,7 +11575,7 @@ impl Workspace {
             }
         }
         if proton {
-            rows.push(("certificateFile", field("Bridge certificate (.pem file exported from Bridge)", String::new())));
+            rows.push(("certificateFile", field("Bridge certificate file (optional)", val(&settings, "/certificateFile"))));
         }
         // The name people see next to the address, as Outlook asks at setup.
         rows.push(("displayName", field("Your name", val(&settings, "/displayName"))));
@@ -11383,6 +11599,7 @@ impl Workspace {
                 }
                 .into(),
             );
+            self.show_bridge_state(ui);
         }
     }
     /// Recomputes the IMAP / SMTP setup note from the live values `Connect`
@@ -11423,6 +11640,15 @@ impl Workspace {
     pub fn autoconfig_done(&mut self, found: std::result::Result<Value, String>, ui: &Desktop) {
         ui.set_busy(false);
         if let Ok(v) = &found {
+            if v["proton"] == true {
+                let mut bridge = v["bridge"].clone();
+                if !bridge.is_object() {
+                    bridge = json!({});
+                }
+                bridge["then"] = json!("setup");
+                self.bridge_detected(Ok(bridge), ui);
+                return;
+            }
             if let Some(kind) = v["unsupported"].as_str() {
                 self.legacy_setup(kind, ui);
                 self.setup["checkedDomain"] = json!(true);
@@ -15866,7 +16092,9 @@ impl Workspace {
         let _ = self.reload_open_detail(ui)?;
         Ok(())
     }
-    fn proton_form(&mut self, ui: &Desktop) {
+    /// Proton's own sign-in. A new account is also shown the way through
+    /// Bridge; a mailbox that is being reconnected stays with what it has.
+    fn proton_form(&mut self, new: bool, ui: &Desktop) {
         let secret = |name: &str| Field {
             secret: true,
             ..field(name, String::new())
@@ -15879,8 +16107,18 @@ impl Workspace {
                 secret("Password"),
             ],
             None,
-            &["Cancel", "Sign in"],
+            if new {
+                &["Cancel", "Back", USE_BRIDGE, "Sign in"]
+            } else {
+                &["Cancel", "Sign in"]
+            },
         );
+        if new && ui.get_form() == "Proton Mail" {
+            ui.set_form_message(
+                crate::i18n::tr("With a paid Proton plan you can connect today through Proton Mail Bridge, an app by Proton that runs on this computer.").into(),
+            );
+            ui.set_form_height(ui.get_form_height().max(380.0));
+        }
     }
     pub fn selected_id(&self) -> String {
         self.selected_id.clone()
@@ -16642,6 +16880,16 @@ pub(crate) fn apply_junk_form_action(
     }
     let version = draft.version;
     Ok(JunkFormOutcome::Save(draft.into_senders(), version))
+}
+const BRIDGE: &str = "Proton Mail Bridge";
+/// The form that asks about a certificate, and its way to a file.
+const TRUST_BRIDGE: &str = "Trust Proton Mail Bridge";
+pub const CHOOSE_CERTIFICATE: &str = "Choose certificate…";
+const USE_BRIDGE: &str = "Use Proton Mail Bridge";
+/// The job that looks for Proton Mail Bridge on this computer; `then` says
+/// what its answer is for.
+fn look_for_bridge(then: &str) -> Value {
+    json!({"op":"detect-bridge","body":{"then":then}})
 }
 /// Normalizes an address entered in Add account and picks its setup preset.
 fn add_account_plan(raw_email: &str) -> Result<(String, Preset)> {

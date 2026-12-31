@@ -4,6 +4,7 @@
 //! opens the mailbox database; the desktop process owns all storage.
 pub mod autoconfig;
 mod address_book;
+pub mod bridge;
 pub mod graph;
 pub mod google;
 pub mod imap;
@@ -968,6 +969,9 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
     if op == "send" { delivery::validate(&data["config"], &data["body"])?; }
     if op == "autoconfig" {
         return io.emit(&autoconfig::lookup(&val(&data, "/email"))?);
+    }
+    if op == "inspect-bridge" {
+        return io.emit(&bridge::inspect(&data["config"])?);
     }
     if op == "contact-photo" && data["config"]["provider"] == "proton-native" {
         proton::wipe(&mut data["config"]);

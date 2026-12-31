@@ -54,7 +54,7 @@ impl ServerCertVerifier for Pinned {
             Ok(ServerCertVerified::assertion())
         } else {
             Err(rustls::Error::General(
-                "Proton Mail Bridge presented a different certificate. Export it again from Bridge.".into(),
+                "Proton Mail Bridge presented a different certificate. Reconnect the account to check it.".into(),
             ))
         }
     }
@@ -89,6 +89,67 @@ impl ServerCertVerifier for Pinned {
             .signature_verification_algorithms
             .supported_schemes()
     }
+}
+/// Accepts any certificate, and keeps it so it can be compared or shown. The
+/// server still signs the handshake, which proves that it holds the key.
+/// Only for looking: nothing private may be sent over this connection.
+#[derive(Debug)]
+struct Inspecting {
+    shown: Shown,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+/// The certificate a server showed, as DER.
+pub type Shown = Arc<std::sync::Mutex<Option<Vec<u8>>>>;
+impl ServerCertVerifier for Inspecting {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp: &[u8],
+        _now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        *self.shown.lock().unwrap_or_else(|e| e.into_inner()) = Some(end_entity.to_vec());
+        Ok(ServerCertVerified::assertion())
+    }
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        let known = &self.provider.signature_verification_algorithms;
+        rustls::crypto::verify_tls12_signature(message, cert, dss, known)
+    }
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        let known = &self.provider.signature_verification_algorithms;
+        rustls::crypto::verify_tls13_signature(message, cert, dss, known)
+    }
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+/// TLS that shows which certificate a server on this computer has. What it
+/// finds counts only after the connection was made.
+pub fn inspecting_tls() -> Result<(Arc<ClientConfig>, Shown)> {
+    let (provider, shown) = (provider(), Shown::default());
+    let verifier = Inspecting {
+        shown: shown.clone(),
+        provider: provider.clone(),
+    };
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verifier))
+        .with_no_client_auth();
+    Ok((Arc::new(config), shown))
 }
 /// TLS certificate verification or configuration error that cannot recover on
 /// automatic retry and requires user action.
@@ -624,7 +685,7 @@ mod tests {
         let wrapped = std::io::Error::new(std::io::ErrorKind::InvalidData, unknown_issuer);
         assert!(is_certificate_error(&wrapped));
         let mismatch = rustls::Error::General(
-            "Proton Mail Bridge presented a different certificate. Export it again from Bridge.".into(),
+            "Proton Mail Bridge presented a different certificate. Reconnect the account to check it.".into(),
         );
         assert!(is_certificate_error(&mismatch));
         assert!(is_certificate_error(&rustls::Error::NoCertificatesPresented));

@@ -54,6 +54,8 @@ src/provider/
   mod.rs        entry point: read the request, dispatch, emit events, report errors
   net.rs        TLS (rustls; system roots via webpki-roots; pinned Proton Bridge
                 certificate) and the HTTP agent (ureq: no redirects, timeouts)
+  bridge.rs     finds Proton Mail Bridge on this computer and settles which
+                certificate to pin before a password is sent
   oauth.rs      Microsoft sign-in: authorization code + PKCE, system browser,
                 loopback redirect; token refresh
   graph.rs      Microsoft Graph: folders, delta sync, change queue, send,
