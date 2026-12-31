@@ -153,19 +153,18 @@ pub(in crate::provider) fn vacation(
 }
 fn vacation_once(gmail: &GmailRules, change: Option<&Value>) -> Result<Value> {
     const PATH: &str = "/settings/vacation";
-    let now = chrono::Utc::now();
     let current = gmail.call("GET", PATH, None)?;
     let Some(change) = change else {
-        return Ok(crate::autoreply::from_gmail(&current, now));
+        return Ok(crate::autoreply::from_gmail(&current));
     };
-    let next = crate::autoreply::to_gmail(change, &current, now)?;
+    let next = crate::autoreply::to_gmail(change, &current)?;
     let saved = gmail.call("PUT", PATH, Some(&next))?;
     tracing::info!(
         event = "vacation.gmail.saved",
         enabled = next["enableAutoReply"] == true
     );
     let saved = if saved.is_object() { saved } else { next };
-    Ok(crate::autoreply::from_gmail(&saved, now))
+    Ok(crate::autoreply::from_gmail(&saved))
 }
 
 pub(super) struct GmailRules {

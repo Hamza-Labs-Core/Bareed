@@ -24,7 +24,7 @@ Bareed does not have these in this version.
 
 ## Calendar, contacts and tasks
 
-- Making or changing repeating events, or events with attendees, in a CalDAV calendar. Bareed shows them. Use the calendar on the provider's website to make or change them.
+- Creating or editing CalDAV repeating events, or CalDAV events with attendees. Bareed shows them. Use the calendar on the provider's website to create or edit them.
 - Repeating patterns such as "the second Tuesday of each month". Bareed repeats an event every so many days, weeks, months or years.
 - Changing repeating events while you are offline.
 - Offline synchronization of delegated calendars opened by address.

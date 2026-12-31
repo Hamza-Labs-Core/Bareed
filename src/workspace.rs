@@ -8477,8 +8477,17 @@ impl Workspace {
                 if let Some(aid) = val["account"].as_str().filter(|s| !s.is_empty()) {
                     self.server_account_reconnected(aid);
                 }
+                let draft = self
+                    .vacation_draft
+                    .take()
+                    .filter(|draft| reconnecting && expected.as_ref() == Some(&draft.account));
                 self.close_form(ui);
-                match self.refresh(ui) {
+                let refreshed = self.refresh(ui);
+                if let Some(draft) = draft {
+                    // Ready to save, now that Gmail takes it.
+                    self.restore_vacation(draft, ui);
+                }
+                match refreshed {
                     Ok(()) => ui.set_status(crate::i18n::tr("Account connected.").into()),
                     Err(e) => ui.set_status(e.to_string().into()),
                 }
@@ -10971,21 +10980,27 @@ impl Workspace {
             }
             if ui.get_form() == "Review calendar changes" {
                 if let Some(draft) = self.vacation_draft.take() {
-                    self.dialog(
-                        ui,
-                        "Automatic replies",
-                        draft.fields,
-                        Some(draft.body),
-                        &["Cancel", "Save"],
-                    );
-                    self.draft_base = draft.base;
-                    ui.set_form_title(draft.title.into());
-                    ui.set_form_message(draft.hint.into());
-                    ui.set_form_focus_target("first-field".into());
-                    ui.set_form_focus_tick(1);
+                    self.restore_vacation(draft, ui);
                     ui.set_status(
                         crate::i18n::tr("Preview canceled. No changes were made.").into(),
                     );
+                    return Ok(None);
+                }
+            }
+            if ui.get_form() == "Reconnect account" {
+                let waits = |draft: &VacationDraft| {
+                    self.reconnect_account.as_deref() == Some(draft.account.as_str())
+                };
+                if self.vacation_draft.as_ref().is_some_and(waits) {
+                    if !self.cancel_sign_in(ui) {
+                        // Allowed just now: its answer brings the form back.
+                        return Ok(None);
+                    }
+                    if let Some(draft) = self.vacation_draft.take() {
+                        let hint = draft.hint.clone();
+                        self.restore_vacation(draft, ui);
+                        ui.set_status(hint.into());
+                    }
                     return Ok(None);
                 }
             }
@@ -13151,6 +13166,32 @@ impl Workspace {
             _ => self.open_account_setting(action, &id, ui),
         }
     }
+    /// The automatic replies form as it is now, to come back to.
+    fn vacation_draft_now(&self, ui: &Desktop) -> VacationDraft {
+        VacationDraft {
+            account: self.settings_account.clone(),
+            fields: self.fields.clone(),
+            body: ui.get_editor_body().to_string(),
+            base: self.draft_base.clone(),
+            title: ui.get_form_title().to_string(),
+            hint: ui.get_form_message().to_string(),
+        }
+    }
+    fn restore_vacation(&mut self, draft: VacationDraft, ui: &Desktop) {
+        self.dialog(
+            ui,
+            "Automatic replies",
+            draft.fields,
+            Some(draft.body),
+            &["Cancel", "Save"],
+        );
+        self.settings_account = draft.account;
+        self.draft_base = draft.base;
+        ui.set_form_title(draft.title.into());
+        ui.set_form_message(draft.hint.into());
+        ui.set_form_focus_target("first-field".into());
+        ui.set_form_focus_tick(1);
+    }
     /// Says why Gmail's automatic replies need another permission, and offers
     /// to ask for it. It is asked for only here, on top of the access to mail.
     pub fn offer_gmail_auto_replies_reconnect(&mut self, account: &str, ui: &Desktop) {
@@ -13162,6 +13203,9 @@ impl Workspace {
         else {
             return;
         };
+        // What was typed comes back once this is settled either way.
+        let typed = ui.get_form() == "Automatic replies" && self.settings_account == account;
+        self.vacation_draft = typed.then(|| self.vacation_draft_now(ui));
         let why = crate::i18n::tr(crate::autoreply::GMAIL_NEEDS_CONSENT);
         ui.set_status(why.into());
         self.dialog(
@@ -13719,13 +13763,7 @@ impl Workspace {
             "Affected meetings and invitations: {}. Apply saves replies and sends the listed notifications. This cannot be undone.",
             &[&items.len()],
         );
-        self.vacation_draft = Some(VacationDraft {
-            fields: self.fields.clone(),
-            body: ui.get_editor_body().to_string(),
-            base: self.draft_base.clone(),
-            title: ui.get_form_title().to_string(),
-            hint: ui.get_form_message().to_string(),
-        });
+        self.vacation_draft = Some(self.vacation_draft_now(ui));
         self.dialog(
             ui,
             "Review calendar changes",
@@ -18359,8 +18397,10 @@ fn auto_reply_change(fields: &[Field], internal: &str, original: &Value) -> Resu
     }
     Ok(change)
 }
-/// Kept only while reviewing calendar notifications, so Escape can restore every edit.
+/// The automatic replies form, kept while calendar notifications are reviewed
+/// or Gmail is asked for its permission, so that no edit is lost.
 struct VacationDraft {
+    account: String,
     fields: Vec<Field>,
     body: String,
     base: Value,

@@ -474,21 +474,18 @@ fn only_steps_left(m: &OrganizerMutation, item: &Value) -> bool {
                 || m.base.as_ref().is_some_and(|base| holds(&base[field], v))
         })
 }
-/// Those of the steps found with a task that its own create put there. One
-/// since ticked elsewhere may be someone else's, so it is left alone.
+/// Those of the steps found with a task that its own create must have put
+/// there: the only one there, and the only one sent, with its title and
+/// state. Any other may be someone else's, so it is left alone.
 fn created_steps(found: &Value, sent: &Value) -> Value {
-    let ours = |step: &&Value| {
-        sent.as_array()
-            .into_iter()
-            .flatten()
-            .any(|s| s["title"] == step["title"] && (s["done"] == true) == (step["done"] == true))
+    let all = |steps: &Value| steps.as_array().cloned().unwrap_or_default();
+    let (found, sent) = (all(found), all(sent));
+    let one = |steps: &[Value], step: &Value| {
+        let mut like = steps.iter().filter(|s| tasks::alike(s, step));
+        like.next().is_some() && like.next().is_none()
     };
-    json!(found
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(ours)
-        .collect::<Vec<_>>())
+    let ours = |step: &&Value| one(&found, step) && one(&sent, step);
+    json!(found.iter().filter(ours).collect::<Vec<_>>())
 }
 /// Whether the server's contact has everything of the two merged into it.
 fn holds_both(m: &OrganizerMutation, item: &Value) -> bool {

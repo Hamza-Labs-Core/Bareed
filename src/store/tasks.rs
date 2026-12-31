@@ -53,7 +53,8 @@ fn named(id: &Value) -> bool {
 fn with_id<'a>(all: &'a [Value], id: &Value) -> Option<&'a Value> {
     all.iter().find(|s| named(id) && s["id"] == *id)
 }
-fn alike(a: &Value, b: &Value) -> bool {
+/// Whether both steps say the same.
+pub fn alike(a: &Value, b: &Value) -> bool {
     a["title"] == b["title"] && (a["done"] == true) == (b["done"] == true)
 }
 /// The place in `all` of the one step that must be `step`, which has no ID
@@ -68,6 +69,15 @@ fn only_one(all: &[Value], step: &Value, known: &[&Value]) -> Option<usize> {
         .filter(|_| like.next().is_none())
         .map(|(at, _)| at)
 }
+/// The place in `theirs` of the step that must be `step`, one of `ours`
+/// without an ID: neither side has another like it. `ours` knows the others.
+fn counterpart(theirs: &[Value], step: &Value, ours: &Value) -> Option<usize> {
+    let mut same = steps(ours)
+        .iter()
+        .filter(|s| !named(&s["id"]) && alike(s, step));
+    same.next().filter(|_| same.next().is_none())?;
+    only_one(theirs, step, &[ours])
+}
 /// `shown`, with the IDs its steps were given since by `now`.
 pub fn recognized(shown: &Value, now: &Value) -> Value {
     let mut out = steps(shown).to_vec();
@@ -79,11 +89,7 @@ pub fn recognized(shown: &Value, now: &Value) -> Value {
             // Known already, or still on its way.
             continue;
         }
-        let at = left
-            .iter()
-            .position(|s| alike(s, step))
-            .or_else(|| left.iter().position(same));
-        if let Some(at) = at {
+        if let Some(at) = counterpart(&left, step, shown) {
             step["id"] = left.remove(at)["id"].take();
         }
     }
@@ -151,13 +157,11 @@ fn merged(theirs: &Value, ours: &Value) -> Value {
     let mut left = steps(theirs).to_vec();
     let mut out = vec![];
     for step in steps(ours) {
-        let at = left.iter().position(|s| {
-            if named(&step["id"]) {
-                s["id"] == step["id"]
-            } else {
-                s["title"] == step["title"] && !steps(ours).iter().any(|o| o["id"] == s["id"])
-            }
-        });
+        let at = if named(&step["id"]) {
+            left.iter().position(|s| s["id"] == step["id"])
+        } else {
+            counterpart(&left, step, ours)
+        };
         match at {
             Some(at) => out.push(left.remove(at)),
             None if named(&step["id"]) => {}
@@ -167,17 +171,22 @@ fn merged(theirs: &Value, ours: &Value) -> Value {
     out.append(&mut left);
     json!(out)
 }
-/// The form's steps with the IDs of the ones they were before: by title, or
-/// where the title is new, by place, as a step renamed.
+/// The form's steps with the IDs of the ones they were before: by title and
+/// state, by title, or where the title is new, by place, as a step renamed.
 pub fn identified(new: &Value, before: &Value) -> Value {
     let mut out = steps(new).to_vec();
     let mut left: Vec<_> = steps(before).iter().map(Some).collect();
-    for step in &mut out {
-        let same = left
-            .iter()
-            .position(|b| b.is_some_and(|b| b["title"] == step["title"]));
-        if let Some(before) = same.and_then(|at| left[at].take()) {
-            step["id"] = before["id"].clone();
+    for state in [true, false] {
+        for step in &mut out {
+            if step.get("id").is_some() {
+                continue;
+            }
+            let same = left.iter().position(|b| {
+                b.is_some_and(|b| b["title"] == step["title"] && (!state || alike(b, step)))
+            });
+            if let Some(before) = same.and_then(|at| left[at].take()) {
+                step["id"] = before["id"].clone();
+            }
         }
     }
     for (step, before) in out.iter_mut().zip(left) {

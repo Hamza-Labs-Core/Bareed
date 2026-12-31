@@ -183,7 +183,7 @@ fn gmail_message(setting: &Value) -> String {
 /// Gmail's vacation responder in Bareed's shape, its times in this
 /// computer's time zone. Gmail also takes a start or an end alone: the other
 /// is null then.
-pub fn from_gmail(setting: &Value, now: DateTime<Utc>) -> Value {
+pub fn from_gmail(setting: &Value) -> Value {
     let zone = crate::zones::local_name();
     let pair = |at: Option<DateTime<Utc>>| match at {
         Some(at) => {
@@ -201,7 +201,7 @@ pub fn from_gmail(setting: &Value, now: DateTime<Utc>) -> Value {
     );
     let status = if setting["enableAutoReply"] != true {
         "disabled"
-    } else if end.is_some() || start.is_some_and(|start| start > now) {
+    } else if start.is_some() || end.is_some() {
         "scheduled"
     } else {
         "alwaysEnabled"
@@ -247,11 +247,11 @@ pub fn check_gmail(change: &Value) -> Result<()> {
 /// Gmail's whole setting after a change made in Bareed: Gmail replaces all of
 /// it. The subject, who gets replies, and the formatting of a message left as
 /// it was stay as they are in `current`.
-pub fn to_gmail(change: &Value, current: &Value, now: DateTime<Utc>) -> Result<Value> {
+pub fn to_gmail(change: &Value, current: &Value) -> Result<Value> {
     use crate::i18n::tr;
     check_gmail(change)?;
     let status = val(change, "/status");
-    let shown = from_gmail(current, now);
+    let shown = from_gmail(current);
     let mut next = if current.is_object() {
         current.clone()
     } else {
