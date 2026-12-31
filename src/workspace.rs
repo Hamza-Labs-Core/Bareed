@@ -759,6 +759,9 @@ pub struct Workspace {
     /// Mail syncs running per mailbox, and how each mailbox's last one ended.
     syncing: std::collections::HashMap<String, usize>,
     sync_note: std::collections::HashMap<String, SyncNote>,
+    /// Counts for each mailbox how often its syncs were stopped. One that started before
+    /// that says nothing more when it ends.
+    sync_gen: std::collections::HashMap<String, u64>,
     pub category_ops: Vec<String>,
     /// Drafts written by a save or send, with the revision stored. A copy of
     /// one shown from before that write is stale: Edit waits for a fresh one.
@@ -1110,6 +1113,7 @@ impl Workspace {
             writes_pending: 0,
             syncing: Default::default(),
             sync_note: Default::default(),
+            sync_gen: Default::default(),
             category_ops: Vec::new(),
             written_drafts: Default::default(),
             invitation_checks: Default::default(),
@@ -3018,6 +3022,28 @@ impl Workspace {
             && self.current().id == account
         {
             ui.set_status(crate::i18n::tr("Offline. Choose Reconnect to retry sync.").into());
+        }
+    }
+    /// What a sync of `account` that starts now belongs to.
+    pub fn sync_generation(&self, account: &str) -> u64 {
+        self.sync_gen.get(account).copied().unwrap_or(0)
+    }
+    /// The syncs of `account` were told to stop. The title bar shows that at once: one that
+    /// still waits for its turn can take minutes to end, and another may start before.
+    pub fn stop_sync(&mut self, account: &str, ui: &Desktop) {
+        if self.syncing.remove(account).is_none_or(|syncs| syncs == 0) {
+            return;
+        }
+        *self.sync_gen.entry(account.to_owned()).or_default() += 1;
+        self.sync_note.insert(account.to_owned(), SyncNote::Canceled);
+        self.show_sync_state(ui);
+        self.tell_sync_cancelled(account, ui);
+    }
+    /// The syncs of every mailbox were told to stop.
+    pub fn stop_all_syncs(&mut self, ui: &Desktop) {
+        let accounts: Vec<String> = self.syncing.keys().cloned().collect();
+        for account in accounts {
+            self.stop_sync(&account, ui);
         }
     }
     /// A mail sync for `account` was stopped, by the user or because it is not wanted any
@@ -7751,6 +7777,7 @@ impl Workspace {
         ui.set_form_key_changes(model(vec![]));
         self.proton_key_change_compose = None;
         ui.set_form_lock_dismiss(false);
+        ui.set_form_cancelable(false);
         ui.set_rule_conflict("".into());
         ui.set_rule_conflict_active(false);
         ui.set_rule_conflict_mine("".into());
@@ -7885,6 +7912,7 @@ impl Workspace {
         ui.set_form_key_changes(model(vec![]));
         self.proton_key_change_compose = None;
         ui.set_form_lock_dismiss(false);
+        ui.set_form_cancelable(false);
         ui.set_rule_conflict("".into());
         ui.set_rule_conflict_active(false);
         ui.set_rule_conflict_mine("".into());
@@ -8673,10 +8701,11 @@ impl Workspace {
 
     pub fn command(&mut self, action: &str, ui: &Desktop) -> Result<Option<Value>> {
         if action == "Cancel sync" {
-            // The sync tells when it ended.
             let root = crate::DB.with(|db| db.borrow().as_ref().map(|s| s.root.clone()));
             if let Some(root) = root.filter(|_| self.connected()) {
-                crate::jobs::cancel_sync(&root, &self.current().id);
+                let account = self.current().id.clone();
+                crate::jobs::cancel_sync(&root, &account);
+                self.stop_sync(&account, ui);
             }
             return Ok(None);
         }

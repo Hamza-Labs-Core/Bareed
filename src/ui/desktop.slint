@@ -2909,6 +2909,8 @@ export component Desktop inherits Window {
     in-out property <bool> form-check: false;
     in property <[KeyChangeRow]> form-key-changes;
     in property <bool> form-lock-dismiss: false;
+    // The form is busy with a job that Cancel stops.
+    in property <bool> form-cancelable: false;
     in property <string> rule-error;
     in property <string> rule-conflict;
     in property <bool> rule-conflict-active: false;

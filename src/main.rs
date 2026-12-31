@@ -416,6 +416,7 @@ fn submit_server_rule_loads(w: &mut Workspace) {
                     request: request.clone(),
                     category_toggle: None,
                     cancel: None,
+                    sync_gen: 0,
                     _files: vec![],
                 };
                 if q.submit(work, &w.current().provider) {
@@ -458,6 +459,7 @@ fn submit_server_rule_loads(w: &mut Workspace) {
                 cancel: only_looks_up(&req).then(|| w.form_job()),
                 request: req,
                 category_toggle: None,
+                sync_gen: 0,
                 _files: vec![],
             };
             let _ = q.submit(work, &provider);
@@ -486,6 +488,7 @@ fn submit_server_rule_loads(w: &mut Workspace) {
             request,
             category_toggle: None,
             cancel: None,
+            sync_gen: 0,
             _files: vec![],
         };
         if !queue.as_ref().is_some_and(|q| q.submit(work, &provider)) {
@@ -509,11 +512,18 @@ fn closing() -> bool { CLOSING.load(std::sync::atomic::Ordering::Acquire) }
 #[cfg(not(test))]
 fn set_closing(on: bool) { CLOSING.store(on, std::sync::atomic::Ordering::Release) }
 #[cfg(test)]
-thread_local! { static CLOSING: Cell<bool> = const { Cell::new(false) }; }
+thread_local! {
+    static CLOSING: RefCell<Arc<std::sync::atomic::AtomicBool>> = RefCell::default();
+}
 #[cfg(test)]
-fn closing() -> bool { CLOSING.get() }
+fn closing() -> bool { CLOSING.with_borrow(|on| on.load(std::sync::atomic::Ordering::Acquire)) }
 #[cfg(test)]
-fn set_closing(on: bool) { CLOSING.set(on) }
+fn set_closing(on: bool) {
+    CLOSING.with_borrow(|now| now.store(on, std::sync::atomic::Ordering::Release));
+}
+/// This thread closes when the test sets `on`, whatever it is doing.
+#[cfg(test)]
+fn closes_with(on: Arc<std::sync::atomic::AtomicBool>) { CLOSING.set(on) }
 /// Bareed closes or restarts: background work gives up, and no new one starts.
 fn stopping() -> bool { updating() || closing() }
 
@@ -532,7 +542,10 @@ fn only_looks_up(request: &Value) -> bool {
         ) => true,
         // A sign-in in the browser has its own way to stop.
         Some("account") => body["google"] != true && body["provider"] != "outlook",
-        Some("exchange") => !matches!(body["action"].as_str(), Some("send" | "addEvent" | "share")),
+        Some("exchange") => matches!(
+            body["action"].as_str(),
+            Some("calendars" | "calendar" | "mailbox" | "read" | "groups" | "message" | "schedule")
+        ),
         _ => false,
     }
 }
@@ -540,9 +553,18 @@ fn only_looks_up(request: &Value) -> bool {
 fn mutates(op:&str) -> bool {
     !matches!(op, "sync" | "organizer-periodic" | "calendar-master" | "calendar-range" | "refresh-organizer" | "categories-sync" | "auto-replies-read"
         | "check-invitation" | "autoconfig" | "detect-bridge" | "download-attachments" | "open-attachment"
-        | "message-source" | "message-details" | "sweep-preview" | "local-rule-preview"
+        | "message-source" | "message-details" | "sweep-preview" | "local-rule-preview" | "rule-check"
         | "save-attachment" | "print-message" | "print-conversation" | "print-calendar" | "export-markdown" | "folder-check"
         | "folder-properties")
+}
+/// Whether the server rules are only listed, without anybody waiting for that.
+fn refreshes_server_rules(request: &Value) -> bool {
+    request["op"] == "server-rules" && request["backgroundRefresh"] == true
+}
+/// `mutates`, also for an operation that changes something only sometimes.
+fn mutates_request(request: &Value) -> bool {
+    let lists = request["op"] == "server-rules" && request["change"]["kind"] == "list";
+    request["op"].as_str().is_some_and(mutates) && !lists && !refreshes_server_rules(request)
 }
 
 struct Pending;
@@ -777,6 +799,8 @@ struct Work {
     category_toggle: Option<workspace::CategoryToggle>,
     /// Stops this job, also while it waits: a sync, or what an open form looks up.
     cancel: Option<message_view::Cancellation>,
+    /// For a sync: `Workspace::sync_generation` when it started.
+    sync_gen: u64,
     /// Files picked for the message being saved or sent: held until the job
     /// is done with them, even if the form closes first.
     _files: Vec<Arc<attachments::Picked>>,
@@ -794,7 +818,7 @@ struct WorkQueues {
 impl WorkQueues {
     fn submit(&self, mut work: Work, provider: &str) -> bool {
         // All queues, including the scheduler and follow-up moves, converge here.
-        work.pending = work.request["op"].as_str().filter(|op| mutates(op)).map(|_| Pending::new());
+        work.pending = mutates_request(&work.request).then(Pending::new);
         if work.pending.is_none() && stopping() { return false; }
         // It changes nothing in the mailbox, but closing now would lose the file.
         work.saving = (work.request["op"] == "save-attachment").then(leaving::FileSave::writing);
@@ -858,7 +882,8 @@ impl WorkQueues {
         let background = matches!(
             work.request["op"].as_str(),
             Some("sync" | "refresh-organizer" | "organizer-periodic" | "flush-moves" | "check-invitation")
-        ) || network && work.view == u64::MAX && work.pending.is_none();
+        ) || refreshes_server_rules(&work.request)
+            || network && work.view == u64::MAX && work.pending.is_none();
         let queue = if background {
             &self.background
         } else if network {
@@ -867,6 +892,22 @@ impl WorkQueues {
             &self.local
         };
         queue.try_send(work).is_ok()
+    }
+}
+/// Checks the rule in the open editor. The check ends with the editor.
+fn rule_check_work(w: &Workspace, request: Value, form: u64) -> Work {
+    Work {
+        pending: None,
+        saving: None,
+        sign_in: None,
+        account: store::val(&request, "/account"),
+        view: w.view_version,
+        form,
+        request,
+        category_toggle: None,
+        cancel: Some(w.form_job()),
+        sync_gen: 0,
+        _files: vec![],
     }
 }
 fn schedule_rule_check(
@@ -892,22 +933,7 @@ fn schedule_rule_check(
                 let revision = w.rule_revision();
                 match w.rule_check_step(revision, &ui) {
                     workspace::LiveCheck::Request(request) => {
-                        let account = store::val(&request, "/account");
-                        queue.submit(
-                            Work {
-                                pending: None,
-                                saving: None,
-                                account,
-                                request,
-                                view: w.view_version,
-                                form,
-                                sign_in: None,
-                                category_toggle: None,
-                                cancel: None,
-                                _files: vec![],
-                            },
-                            "imap",
-                        );
+                        queue.submit(rule_check_work(w, request, form), "imap");
                     }
                     workspace::LiveCheck::RetryAfter(wait) => {
                         retry_delay = Some(wait);
@@ -963,6 +989,7 @@ fn dispatch_server_refresh(
                 request,
                 category_toggle: None,
                 cancel: None,
+                sync_gen: 0,
                 _files: vec![],
             },
             &provider,
@@ -1268,21 +1295,22 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
                 form,
                 category_toggle: category_toggle.clone(),
                 cancel: (!ui.get_form().is_empty() && only_looks_up(&request)).then(|| w.form_job()),
+                sync_gen: w.sync_generation(&account),
                 _files: if writes { w.held_files() } else { vec![] },
                 request,
             };
             let category_account = work.request["op"].as_str().is_some_and(|op| op.starts_with("categories-"))
                 .then(|| work.account.clone());
             let (sync_account, syncs) = (work.account.clone(), work.request["op"] == "sync");
-            let bg_server_refresh = work.request["op"] == "server-rules"
-                && work.request["backgroundRefresh"] == true;
+            let cancelable = work.cancel.is_some();
+            let bg_server_refresh = refreshes_server_rules(&work.request);
             let reconcile_token = work.request["reconcileToken"].as_u64();
             let resolves = work.request["op"] == "resolve-conflict";
             let server_list = work.request["op"] == "server-rules"
                 && work.request["change"]["kind"] == "list";
             let list_gen = work.request["listGen"].as_u64();
             let lock_dismiss = (work.request["op"] == "exchange"
-                && matches!(work.request["body"]["action"].as_str(), Some("send" | "addEvent" | "share")))
+                && matches!(work.request["body"]["action"].as_str(), Some("send" | "addEvent" | "share" | "mount" | "unmount")))
                 || work.request["op"] == "server-rules"
                 && matches!(
                     work.request["change"]["kind"].as_str(),
@@ -1373,6 +1401,7 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
                         || (ui.get_cat_manage_open() && w.category_ops.contains(&w.current().id))
                     {
                         ui.set_busy(true);
+                        ui.set_form_cancelable(cancelable);
                         if lock_dismiss && !ui.get_form().is_empty() {
                             ui.set_form_lock_dismiss(true);
                         }
@@ -1589,6 +1618,79 @@ fn finish_inspection(w: &Workspace, ui: &Desktop, account: &str, view: u64, form
     }
 }
 
+/// What became of a mail sync, apart from what it found.
+#[derive(Clone, Copy, PartialEq)]
+enum SyncEnding {
+    Cancelled,
+    Offline,
+    /// Another one held the mailbox.
+    Busy,
+    Done,
+}
+/// Shows how a sync ended. False: there is nothing more to say of it.
+fn sync_ended(
+    w: &mut Workspace,
+    ui: &Desktop,
+    account: &str,
+    sync_gen: u64,
+    ending: SyncEnding,
+    result: &std::result::Result<Value, String>,
+) -> bool {
+    if w.sync_generation(account) != sync_gen {
+        // It was stopped, and the title bar said so at once. What it shows by now is about
+        // a newer sync. Only new mail that came all the same is worth telling.
+        if let Ok(v) = result {
+            announce(ui, w, account, &v["newMail"]);
+        }
+        return false;
+    }
+    match ending {
+        SyncEnding::Cancelled => {
+            w.sync_cancelled(account, ui);
+            return false;
+        }
+        SyncEnding::Offline => {
+            tracing::warn!(event = "sync.offline", "Mailbox sync went offline");
+            w.sync_offline(account, ui);
+            return false;
+        }
+        SyncEnding::Busy | SyncEnding::Done => {}
+    }
+    let busy = ending == SyncEnding::Busy;
+    let sync_err = match result {
+        Err(e) => Some(e.as_str()),
+        Ok(v) => v["error"].as_str(),
+    };
+    if !busy {
+        match sync_err {
+            Some(err) => tracing::warn!(event = "sync.failed", error = err, "Mailbox sync failed"),
+            None => tracing::info!(event = "sync.completed", "Mailbox sync completed"),
+        }
+    }
+    w.sync_finished_with_error(account, (!busy).then_some(sync_err.is_none()), sync_err, ui);
+    if !busy && w.current().id == account {
+        if let Some(err) = sync_err {
+            // Surface the failure reason even if the user clicked
+            // another message or folder while foreground sync ran.
+            if !ui.get_work_offline() && ui.get_form().is_empty() {
+                ui.set_status(i18n::tr_str(err).into());
+            }
+        } else if ui.get_status().as_str() == i18n::tr("Reconnecting…")
+            || ui.get_status().as_str() == i18n::tr("Offline. Choose Reconnect to retry sync.")
+        {
+            ui.set_status(ui.get_sync_state());
+        }
+    }
+    true
+}
+/// The connection is paused: every sync ends, also those that wait for their turn.
+fn pause_syncs(ui: &Desktop) {
+    if let Some(root) = profile_root() {
+        jobs::cancel_all_syncs(&root);
+    }
+    with_state(|w| w.stop_all_syncs(ui));
+}
+
 fn workers(
     renames: mpsc::Sender<String>,
     store: Arc<store::Store>,
@@ -1717,7 +1819,15 @@ fn workers(
                     );
                 }
             }
-            let offline = op == "sync" && result.as_ref().is_err_and(|e| e.is::<jobs::Offline>());
+            let ending = if cancelled {
+                SyncEnding::Cancelled
+            } else if result.as_ref().is_err_and(|e| e.is::<jobs::Offline>()) {
+                SyncEnding::Offline
+            } else if sync_busy {
+                SyncEnding::Busy
+            } else {
+                SyncEnding::Done
+            };
             let result = result.map_err(|e| e.to_string());
             let (account, view, form, category_toggle) = (work.account, work.view, work.form, work.category_toggle);
             let _ = weak.upgrade_in_event_loop(move |ui| {
@@ -1806,52 +1916,8 @@ fn workers(
                         }
                         return;
                     }
-                    if op == "sync" {
-                        if cancelled {
-                            w.sync_cancelled(&account, &ui);
-                            return;
-                        }
-                        let sync_err = match &result {
-                            Err(e) => Some(e.as_str()),
-                            Ok(v) => v["error"].as_str(),
-                        };
-                        if offline {
-                            tracing::warn!(event = "sync.offline", "Mailbox sync went offline");
-                            w.sync_offline(&account, &ui);
-                            return;
-                        }
-                        if !sync_busy {
-                            match sync_err {
-                                Some(err) => tracing::warn!(
-                                    event = "sync.failed",
-                                    error = err,
-                                    "Mailbox sync failed"
-                                ),
-                                None => tracing::info!(
-                                    event = "sync.completed",
-                                    "Mailbox sync completed"
-                                ),
-                            }
-                        }
-                        w.sync_finished_with_error(
-                            &account,
-                            (!sync_busy).then_some(sync_err.is_none()),
-                            sync_err,
-                            &ui,
-                        );
-                        if !sync_busy && w.current().id == account {
-                            if let Some(err) = sync_err {
-                                // Surface the failure reason even if the user clicked
-                                // another message or folder while foreground sync ran.
-                                if !ui.get_work_offline() && ui.get_form().is_empty() {
-                                    ui.set_status(i18n::tr_str(err).into());
-                                }
-                            } else if ui.get_status().as_str() == i18n::tr("Reconnecting…")
-                                || ui.get_status().as_str() == i18n::tr("Offline. Choose Reconnect to retry sync.")
-                            {
-                                ui.set_status(ui.get_sync_state());
-                            }
-                        }
+                    if op == "sync" && !sync_ended(w, &ui, &account, work.sync_gen, ending, &result) {
+                        return;
                     }
                     if op == "check-invitation" {
                         // Quiet either way; a failed check is tried again next time
@@ -2101,6 +2167,7 @@ fn workers(
                     if !ui.get_cat_manage_open() {
                         ui.set_busy(false);
                     }
+                    ui.set_form_cancelable(false);
                     if op == "exchange" {
                         w.finish_exchange(result, &ui);
                         return;
@@ -2502,7 +2569,7 @@ fn shortcut_ignores_busy(ui: &Desktop, command: &str) -> bool {
     if command != "Cancel" {
         return true;
     }
-    if ui.get_mode() == "Rules" {
+    if ui.get_mode() == "Rules" || ui.get_form_cancelable() {
         ui.get_form_lock_dismiss()
     } else {
         ui.get_sign_in_status().is_empty()
@@ -2582,7 +2649,8 @@ pub(crate) fn handle_shortcut(
             tracing::debug!(event = "a11y.pane_focus", reverse = command == "Previous pane");
         }
         // A dialog busy with its last action ignores the keys, as its buttons do.
-        // In Rules mode, Cancel remains allowed unless form_lock_dismiss is set.
+        // In Rules mode, and while the form only looks something up, Cancel remains
+        // allowed unless form_lock_dismiss is set.
         "Cancel" | "Send" if shortcut_ignores_busy(ui, command) => {}
         "Cancel" | "Send" => on_submit(command),
         _ => on_shortcut(command),
@@ -3941,6 +4009,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 sign_in: None,
                 category_toggle: None,
                 cancel: None,
+                sync_gen: 0,
                 view: 0,
                 form: 0,
                 _files: vec![],
@@ -4024,9 +4093,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             let _ = theme_tx.send(format!("connection:{value}"));
             with_state(|w| w.show_sync_state(&ui));
             if paused {
-                if let Some(root) = profile_root() {
-                    jobs::cancel_all_syncs(&root);
-                }
+                pause_syncs(&ui);
                 reconnect.set(false);
                 ui.set_status(i18n::tr("Working offline").into());
             } else if resumed || retry {
@@ -5768,6 +5835,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                             request: req,
                             category_toggle: None,
                             cancel: None,
+                            sync_gen: 0,
                             _files: vec![],
                         },
                         provider,
@@ -5903,6 +5971,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                                     request: request.clone(),
                                     category_toggle: None,
                                     cancel: None,
+                                    sync_gen: w.sync_generation(account),
                                     _files: vec![],
                                 },
                                 "outlook",
@@ -5991,8 +6060,11 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         });
     });
     let ran = slint::run_event_loop();
-    // However it ended.
+    // However it ended: also when nobody closed the window.
     set_closing(true);
+    if let Some(root) = profile_root() {
+        jobs::cancel_all_syncs(&root);
+    }
     // The window can end by itself, for example when a Wayland desktop takes the display
     // away. On X11 its library ends the app at once, and nothing after this line runs.
     // Every way out of the app closes the drafts first, so what is open here is not saved.
@@ -6010,14 +6082,30 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         if ran.is_ok() && !updating() && store.cleanup_exit().is_err() {
             tracing::warn!(event="retention.exit_failed");
         }
-        // Syncs give up within a moment, and end the mail processes that they started.
-        let until = std::time::Instant::now() + Duration::from_millis(500);
-        while Arc::strong_count(&store) > 1 && std::time::Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        // Syncs give up within a moment, and end the mail processes that they started. A
+        // sign-in that is being renewed is saved first, and what a rule sends goes out.
+        background_ends(
+            || Arc::strong_count(&store) == 1,
+            jobs::must_finish,
+            Duration::from_millis(500),
+            Duration::from_secs(10),
+        );
     }
     ran?;
     Ok(())
+}
+/// Waits until `ended`: for `soon`, and for `at_most` as long as something runs that
+/// `must_finish`.
+fn background_ends(
+    ended: impl Fn() -> bool,
+    must_finish: impl Fn() -> bool,
+    soon: Duration,
+    at_most: Duration,
+) {
+    let started = std::time::Instant::now();
+    while !ended() && (started.elapsed() < soon || must_finish() && started.elapsed() < at_most) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 /// Setup asks the installed copy to close so it can replace it. Close as if
 /// the user had. What is not saved is asked about, once for each time setup
@@ -6089,7 +6177,7 @@ fn setup_waiting(request: &std::path::Path) -> bool {
 pub(crate) fn background(account: &str, request: Value) -> bool {
     QUEUES.with(|q| {
         q.borrow().as_ref().is_some_and(|q| {
-            q.submit(Work { pending: None, saving: None, sign_in: None, account: account.to_owned(), view: u64::MAX, form: u64::MAX, request, category_toggle: None, cancel: None, _files: vec![] }, "outlook")
+            q.submit(Work { pending: None, saving: None, sign_in: None, account: account.to_owned(), view: u64::MAX, form: u64::MAX, request, category_toggle: None, cancel: None, sync_gen: 0, _files: vec![] }, "outlook")
         })
     })
 }

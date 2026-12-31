@@ -14,7 +14,10 @@ use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
     io::{BufRead, BufReader, Write},
-    sync::{mpsc, LazyLock, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering::SeqCst},
+        mpsc, LazyLock, Mutex,
+    },
     time::{Duration, Instant},
 };
 #[cfg(not(test))]
@@ -96,13 +99,75 @@ fn checkpoint() -> Result<()> {
     }
     Ok(())
 }
+/// While it lives, neither Cancel nor the end of Bareed stops what this thread does.
+struct Unstopped {
+    _job: JobScope,
+    refresh: bool,
+}
+impl Unstopped {
+    fn enter() -> Self {
+        Self { _job: JobScope::enter(None), refresh: REFRESH_WORKER.replace(false) }
+    }
+}
+impl Drop for Unstopped {
+    fn drop(&mut self) {
+        REFRESH_WORKER.set(self.refresh);
+    }
+}
 /// Runs `step` to its end, whatever happens to the job it is part of.
 fn uninterrupted<T>(step: impl FnOnce() -> T) -> T {
-    let _job = JobScope::enter(None);
-    let refresh = REFRESH_WORKER.replace(false);
-    let done = step();
-    REFRESH_WORKER.set(refresh);
-    done
+    let _unstopped = Unstopped::enter();
+    step()
+}
+
+/// Sign-ins that are being renewed. The server takes the old one only once, so each is
+/// finished and saved before the connection is paused or Bareed ends.
+static ACTIVE_TOKEN_REFRESHES: AtomicUsize = AtomicUsize::new(0);
+thread_local! { static RENEWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+/// A sign-in is being renewed by this thread, until what came back was saved.
+struct Renewal;
+impl Renewal {
+    fn begin() -> Self {
+        ACTIVE_TOKEN_REFRESHES.fetch_add(1, SeqCst);
+        RENEWS.set(RENEWS.get() + 1);
+        Self
+    }
+}
+impl Drop for Renewal {
+    fn drop(&mut self) {
+        RENEWS.set(RENEWS.get() - 1);
+        ACTIVE_TOKEN_REFRESHES.fetch_sub(1, SeqCst);
+    }
+}
+pub(crate) fn refreshing_credentials() -> bool {
+    ACTIVE_TOKEN_REFRESHES.load(SeqCst) != 0
+}
+
+/// Rule effects and automatic mail that run now. Each was taken off its list, so one that is
+/// cut off never runs again.
+static ACTIVE_CLAIMS: AtomicUsize = AtomicUsize::new(0);
+struct Claimed {
+    _unstopped: Unstopped,
+}
+impl Claimed {
+    fn enter() -> Self {
+        ACTIVE_CLAIMS.fetch_add(1, SeqCst);
+        Self { _unstopped: Unstopped::enter() }
+    }
+}
+impl Drop for Claimed {
+    fn drop(&mut self) {
+        ACTIVE_CLAIMS.fetch_sub(1, SeqCst);
+    }
+}
+/// Whether this thread takes nothing more off a list, because Bareed closes. An update
+/// first waits for what the user asked for.
+fn takes_no_more() -> bool {
+    crate::stopping() && (REFRESH_WORKER.get() || !crate::updating())
+}
+/// Something runs that must not be cut off in the middle, also when Bareed closes.
+pub(crate) fn must_finish() -> bool {
+    refreshing_credentials() || ACTIVE_CLAIMS.load(SeqCst) != 0
 }
 
 /// The syncs that wait or run, by profile and mailbox.
@@ -134,17 +199,39 @@ fn cancel_syncs(all: bool, which: impl Fn(&str) -> bool) -> usize {
     SYNCS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .retain(|key, list| {
-            if which(key) {
-                syncs += list.iter().filter(|sync| sync.cancel()).count();
-                return false;
-            }
-            true
-        });
+        .iter()
+        .filter(|(key, _)| which(key))
+        .for_each(|(_, list)| syncs += list.iter().filter(|sync| sync.cancel()).count());
     if syncs > 0 {
         tracing::info!(event = "sync.cancel_requested", syncs, all, "Stopping mailbox syncs");
     }
     syncs
+}
+
+/// Whether a cancelled sync of this mailbox has not ended yet.
+fn sync_ends(root: &std::path::Path, account: &str) -> bool {
+    SYNCS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&format!("{}\0{account}", root.display()))
+        .is_some_and(|list| list.iter().any(Watched::ends))
+}
+/// Claims the mailbox for a sync. One that was cancelled a moment ago ends first: the sync
+/// asked for after it must not be turned away.
+fn claim_after_cancelled(s: &Store, account: &str) -> Result<AccountSync> {
+    let until = Instant::now() + SYNC_ENDS_WITHIN;
+    loop {
+        match AccountSync::claim(s, account) {
+            Err(_)
+                if sync_ends(&s.root, account)
+                    && (Instant::now() < until || refreshing_credentials()) =>
+            {
+                goes_on(None)?;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            claimed => return claimed,
+        }
+    }
 }
 
 pub(crate) struct AccountSync(String);
@@ -167,8 +254,8 @@ impl Drop for AccountSync {
 /// Default per-reply deadline for provider IPC reads so a stalled worker
 /// cannot hold a queue drain or sync forever.
 const IPC_READ_TIMEOUT: Duration = Duration::from_secs(180);
-/// How long the removal of a mailbox waits for the sync that it stopped. A sign-in that is
-/// being renewed is finished first.
+/// How long the removal of a mailbox, or its next sync, waits for the one that was
+/// stopped. A sign-in that is being renewed is finished first.
 const SYNC_ENDS_WITHIN: Duration = Duration::from_secs(5);
 /// Longer IPC deadline for large uploads/downloads (`send`, full `attachments`).
 const IPC_TRANSFER_TIMEOUT: Duration = Duration::from_secs(960);
@@ -335,6 +422,20 @@ impl Drop for ProviderRequest<'_> {
     }
 }
 
+/// What stops a job while it waits for the mail process. An update alone must not interrupt
+/// a change that the user made.
+fn goes_on(cancel: Option<&Cancellation>) -> Result<()> {
+    if let Some(token) = cancel { token.check()?; }
+    if REFRESH_WORKER.get() && crate::updating() {
+        return Err(crate::i18n::tr("Closing Bareed to finish the update...").into());
+    }
+    require_connection()?;
+    if REFRESH_WORKER.get() && crate::stopping() {
+        return Err(Box::new(SyncCancelled));
+    }
+    checkpoint()
+}
+
 impl<'a> Transport<'a> {
     fn open(store: &'a Store, config: &Value, mut request: Value) -> Result<Self> {
         Self::open_request(store, config, ProviderRequest(&mut request))
@@ -458,20 +559,11 @@ impl<'a> Transport<'a> {
             if remaining.is_zero() {
                 return Err(lost(crate::i18n::tr("The mail provider took too long to respond.")));
             }
-            // Poll cancellation even while refreshing credentials. An update
-            // alone must not interrupt an in-flight token exchange and commit.
-            let interruptible = REFRESH_WORKER.get() && refresh_guard.is_none();
-            let cancelable = JOB.with_borrow(Option::is_some) && refresh_guard.is_none();
-            if let Some(token) = cancel { token.check()?; }
-            if interruptible && crate::updating() {
-                return Err(crate::i18n::tr("Closing Bareed to finish the update...").into());
-            }
-            require_connection()?;
-            if interruptible && crate::stopping() {
-                return Err(Box::new(SyncCancelled));
-            }
-            if cancelable { checkpoint()?; }
-            let wait = provider_wait(remaining, cancel.is_some() || cancelable, interruptible)
+            // Nothing interrupts an in-flight token exchange and commit: not Cancel, not
+            // Work offline, not the end of Bareed. The old token works no more.
+            if refresh_guard.is_none() { goes_on(cancel)?; }
+            let cancelable = cancel.is_some() || JOB.with_borrow(Option::is_some);
+            let wait = provider_wait(remaining, cancelable, REFRESH_WORKER.get())
                 .min(Duration::from_millis(200));
             let buf = match self.lines.recv_timeout(wait) {
                 Ok(IpcLine::Line(buf)) => buf,
@@ -495,6 +587,7 @@ impl<'a> Transport<'a> {
                 )));
             }
             if event["refreshProton"] == true {
+                goes_on(cancel)?;
                 // Its token exchange and what it saves belong together.
                 let renewed = uninterrupted(|| {
                     refresh_proton(self.store, &self.account, self.refresh.as_deref())
@@ -514,7 +607,9 @@ impl<'a> Transport<'a> {
                 if refresh_guard.is_some() || self.account.is_empty() {
                     return Err(crate::i18n::tr("Unexpected token refresh request.").into());
                 }
-                refresh_guard = Some(lock.write().unwrap_or_else(|e| e.into_inner()));
+                let exclusive = lock.write().unwrap_or_else(|e| e.into_inner());
+                goes_on(cancel)?;
+                refresh_guard = Some((exclusive, Renewal::begin()));
                 let current = self.store.config(&self.account)?;
                 self.refresh = current["oauth"]["refreshToken"].as_str().map(str::to_owned);
                 self.write(&current["oauth"])?;
@@ -554,7 +649,8 @@ pub(crate) fn checked_reply(v: Value) -> Result<Value> {
 pub(crate) struct Offline(String);
 
 fn require_connection() -> Result<()> {
-    if crate::connectivity::POLICY.paused() {
+    // A sign-in that is being renewed is finished and saved first.
+    if RENEWS.get() == 0 && crate::connectivity::POLICY.paused() {
         return Err(Box::new(Offline(
             crate::i18n::tr("Working offline").to_string(),
         )));
@@ -630,6 +726,8 @@ fn refresh_proton(s: &Store, account: &str, previous: Option<&str>) -> Result<Va
         return Err(crate::i18n::tr("Invalid refresh request").into());
     }
     if c["oauth"]["refreshToken"].as_str() == previous {
+        require_connection()?;
+        let _renewal = Renewal::begin();
         call(s, &c, json!({"op":"refresh"}))?;
     }
     Ok(s.config(account)?["oauth"].take())
@@ -3173,7 +3271,7 @@ impl Drop for Snapshot<'_> {
     }
 }
 fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool) -> Result<Value> {
-    let _guard = AccountSync::claim(s, account)?;
+    let _guard = claim_after_cancelled(s, account)?;
     s.resume_folder_relocation(account)?;
     let config = s.config(account)?;
     if config["provider"] == "sample" {
@@ -3655,7 +3753,7 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
             .as_array()
             .and_then(|fs| fs.iter().find(|f| f["role"] == "inbox"))
             .map(|f| val(f, "/id"));
-        // Mail that leaves is not cut off halfway.
+        // Cancel does not take back what a rule sends for mail that is stored by now.
         let _sends = JobScope::enter(None);
         send_for_rules(s, account, &new_inbox_ids, SendFor::Folder(inbox_folder.as_deref()), now, false, false).unwrap_or_else(|e| {
             tracing::warn!(account, error = %e, "rule send execution failed after sync");
@@ -4720,7 +4818,7 @@ fn execute_now(s: &Store, account: &str, req: Value) -> Result<Value> {
     let lock = lifecycle(&format!("{}\0{account}", s.root.display()));
     if matches!(op.as_str(), "remove-account" | "backup-and-remove-account") {
         // Its sync has nothing left to do, and ends in a moment.
-        let stopped = cancel_sync(&s.root, account) > 0;
+        let stopped = cancel_sync(&s.root, account) > 0 || sync_ends(&s.root, account);
         let until = Instant::now() + if stopped { SYNC_ENDS_WITHIN } else { Duration::ZERO };
         // The lock guards no data, so a panic that poisoned it leaves nothing to repair.
         let _only = loop {
@@ -4774,7 +4872,8 @@ fn run_durable(
         }
         let op = val(&req, "/op");
         let (owner, req) = crate::store::local::route(account, req);
-        let res = run_with_clock(s, owner, req, clock);
+        // It is off its list, so it never runs again: nothing cuts it off now.
+        let res = uninterrupted(|| run_with_clock(s, owner, req, clock));
         let _ = s.finish_pending_action(account, &did);
         tracing::info!(
             event = "pending_action.completed",
@@ -4797,9 +4896,15 @@ fn drain_pending_actions(
     let queued = s.list_queued_pending_actions(account)?;
     let mut ran = 0usize;
     for (id, mut req) in queued {
-        if req["op"] == "rule-effect" && !rule_effects::ready(s, account, &req)? {
+        let effect = req["op"] == "rule-effect";
+        if effect && !rule_effects::ready(s, account, &req)? {
             continue;
         }
+        // The rest stays on the list for the next start.
+        if takes_no_more() {
+            break;
+        }
+        let _claimed = effect.then(Claimed::enter);
         if let Some(obj) = req.as_object_mut() {
             obj.insert("_durableId".into(), json!(id));
         }
@@ -8879,6 +8984,9 @@ fn send_for_rules(
     let mut rules_dirty = false;
 
     for msg_id in message_ids {
+        if takes_no_more() {
+            break;
+        }
         if rules_dirty {
             rules = current()?;
             rules_dirty = false;
@@ -9044,6 +9152,11 @@ fn send_for_rules(
                 None
             };
 
+            if takes_no_more() {
+                return Ok(report);
+            }
+            // Claimed once, it is not sent again: from here on nothing cuts it off.
+            let _claimed = Claimed::enter();
             if !claimed_in_msg.contains(&rule_id) {
                 if resend {
                     s.record_rule_send(account, &rule_id, &msg_dedupe, now.timestamp())?;

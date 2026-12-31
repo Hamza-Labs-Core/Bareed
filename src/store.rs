@@ -51,6 +51,14 @@ const ALIAS_HOPS: usize = 64;
 const WRITE_ATTEMPTS: u32 = 6;
 /// Messages of one conversation the migration indexes in one transaction.
 const INDEX_BATCH: usize = 256;
+/// Ends the indexing of old mail when Bareed closes. Only an update shows why.
+fn closing_error() -> Box<dyn std::error::Error> {
+    if crate::updating() {
+        crate::i18n::tr("Closing Bareed to finish the update...").into()
+    } else {
+        "Bareed closes.".into()
+    }
+}
 /// Upper bounds on the unmigrated-remainder scan during search-v2 backfill.
 const UNMIGRATED_SCAN_MAX_ITEMS: usize = 2_000;
 const UNMIGRATED_SCAN_MAX_TIME: Duration = Duration::from_millis(200);
@@ -6219,7 +6227,7 @@ impl Store {
     }
     /// `index_conversations` in batches of `size`, stopping after `batches`.
     pub fn index_conversations_in(&self, size: usize, batches: usize) -> Result<bool> {
-        self.index_mail_in("conversation-index", size, batches, &crate::updating)
+        self.index_mail_in("conversation-index", size, batches, &crate::stopping)
     }
     /// Returns true once the v2 search index migration has finished with no
     /// deferred `reindex` messages remaining.
@@ -7049,7 +7057,7 @@ impl Store {
             let mut last: Option<Box<[u8]>> = None;
             let mut rows = self.db.iterator_opt(mode, bounds);
             loop {
-                if crate::stopping() { return Err(crate::i18n::tr("Closing Bareed to finish the update...").into()); }
+                if crate::stopping() { return Err(closing_error()); }
                 let row = rows.next().transpose()?;
                 let end = row.is_none();
                 if let Some((k, _)) = row {
@@ -7162,7 +7170,7 @@ impl Store {
                     }
                 }
                 for chunk in ids.chunks(size.max(1)) {
-                    if crate::stopping() { return Err(crate::i18n::tr("Closing Bareed to finish the update...").into()); }
+                    if crate::stopping() { return Err(closing_error()); }
                     if chunks_done >= max_chunks {
                         return Ok(false);
                     }
@@ -7245,7 +7253,7 @@ impl Store {
         let mut indexed = false;
         let mut first_error = None;
         for k in keys {
-            if crate::stopping() { return Err(crate::i18n::tr("Closing Bareed to finish the update...").into()); }
+            if crate::stopping() { return Err(closing_error()); }
             let parts = split_key(&k);
             if parts.len() != 3 {
                 self.db.delete(&k)?;

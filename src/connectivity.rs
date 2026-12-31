@@ -6,6 +6,18 @@ use std::sync::atomic::{AtomicU8, Ordering};
 pub struct Policy(AtomicU8);
 pub static POLICY: Policy = Policy(AtomicU8::new(0));
 
+#[cfg(test)]
+thread_local! {
+    static OFFLINE_HERE: std::cell::RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> =
+        const { std::cell::RefCell::new(None) };
+}
+/// While `off` is set, this thread works offline. Tests share one process, and one that
+/// pauses the connection must not stop the others.
+#[cfg(test)]
+pub fn offline_on_this_thread(off: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    OFFLINE_HERE.set(Some(off));
+}
+
 // One atomic snapshot shared by the scheduler and network workers.
 // Low bits pause traffic and optional downloads. Upper bits hold months.
 impl Policy {
@@ -15,6 +27,12 @@ impl Policy {
     }
 
     pub fn paused(&self) -> bool {
+        #[cfg(test)]
+        if OFFLINE_HERE
+            .with_borrow(|off| off.as_ref().is_some_and(|off| off.load(Ordering::SeqCst)))
+        {
+            return true;
+        }
         self.0.load(Ordering::Acquire) & 1 != 0
     }
 

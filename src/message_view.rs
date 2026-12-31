@@ -318,6 +318,12 @@ impl Watched {
     pub(crate) fn runs(&self) -> bool {
         self.0.strong_count() > 0
     }
+    /// Cancelled, and not over yet.
+    pub(crate) fn ends(&self) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|token| token.load(std::sync::atomic::Ordering::Acquire))
+    }
     /// False when the job is over, or was cancelled before.
     pub(crate) fn cancel(&self) -> bool {
         self.0
