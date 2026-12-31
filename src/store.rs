@@ -1005,6 +1005,9 @@ pub struct Account {
     pub directory_consent_missing: bool,
     /// Whether this IMAP account is a Google/Gmail account (`"google": true` in config).
     pub google: bool,
+    /// Whether its Google sign-in may change Gmail's settings: filters and
+    /// automatic replies.
+    pub gmail_settings: bool,
     /// The account's non-secret server settings (IMAP, SMTP, username and
     /// CardDAV address), as text, so a reconnect form starts from them.
     pub connection: Value,
@@ -3520,6 +3523,7 @@ impl Store {
                 categories,
                 directory_consent_missing: v["directoryConsentMissing"] == true,
                 google: v["google"] == true,
+                gmail_settings: crate::provider::google::has_filters_scope(&v),
                 connection: connection_settings(&v),
                 quick_steps: self.quick_steps_in(&snapshot, &id)?,
                 templates: self.templates_in(&snapshot, &id)?,
@@ -4832,7 +4836,7 @@ impl Store {
                 let old_val = tx.get_for_update(&k, true)?.map(|old| self.unpack(&old)).transpose()?;
                 if kind == "tasks" {
                     if let Some(old) = &old_val {
-                        tasks::restore_local(&mut item, old);
+                        tasks::refreshed(&mut item, old);
                     }
                 }
                 let unchanged = if let Some(old_val) = &old_val {

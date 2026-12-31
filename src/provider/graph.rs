@@ -11,6 +11,7 @@ pub(crate) mod mailbox;
 mod offline;
 use offline::{mark_created, normalize, unmark};
 mod sizes;
+mod steps;
 pub(crate) mod votes;
 mod notes;
 pub(crate) mod drive;
@@ -1979,17 +1980,20 @@ impl Graph {
             "people" => (self.item_path("people")?, vec![("$select", offline::CONTACT_FIELDS)]),
             "tasks" => {
                 // Project flags from mail, including non-Microsoft mailboxes.
+                let mut known = true;
                 self.pages("/me/todo/lists", &[], |list| {
                     if list["wellknownListName"] == "flaggedEmails" {
                         return Ok(());
                     }
                     let path = format!("/me/todo/lists/{}/tasks", quote(&val(&list, "/id")));
-                    self.pages(
+                    self.tasks_with_steps(
                         &path,
                         &[(
                             "$select",
                             "id,title,status,dueDateTime,reminderDateTime,isReminderOn,importance,body,categories,recurrence",
                         )],
+                        "",
+                        &mut known,
                         |mut task| {
                             match task.pointer("/recurrence/pattern/type").and_then(Value::as_str) {
                                 Some("daily") => task["repeat"] = json!("Daily"),
@@ -2126,6 +2130,9 @@ impl Graph {
         }
     }
     pub fn organizer(&self, data: &Value) -> Result<Value> {
+        if Self::writes_steps(data) {
+            return self.task_with_steps(data);
+        }
         let kind = val(data, "/kind");
         let mut calendar = val(data, "/calendar");
         let id = val(data, "/id");
@@ -2244,6 +2251,9 @@ impl Graph {
             return Ok(body);
         }
         let mut result = normalize(&kind, result, &list, &name);
+        if kind == "tasks" {
+            steps::forget_checklist(&mut result);
+        }
         if kind == "calendar" && id.is_empty() && !calendar.is_empty() {
             if let Some(o) = result.as_object_mut() {
                 o.insert("calendarId".into(), json!(calendar));

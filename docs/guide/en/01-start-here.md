@@ -38,11 +38,11 @@ In a narrow window, commands that do not fit move into **More**.
 ## People and Tasks
 
 - **People** keeps a name, an email address, a company and a photo for each contact.
-- **Tasks** keeps a title and a due date for each task. Choose **Complete** when a task is done.
+- **Tasks** keeps a title, a due date, a reminder, notes and steps for each task. Choose **Complete** when a task is done. With a Microsoft account, tasks and their steps sync with Microsoft To Do, also after you edit them offline.
 
 ## When you close Bareed
 
-Closing the window closes the app. While it is closed, Bareed does not check for mail, run its own rules, show reminders or send what waits in the **Outbox**. If mail is waiting there, Bareed asks before it closes.
+Closing the window closes the app, unless you turned on **Keep in tray when closed** in **Settings**. While it is closed, Bareed does not check for mail, run its own rules, show reminders or send what waits in the **Outbox**. If mail is waiting there, Bareed asks before it closes.
 
 If you are still writing, Bareed says how many drafts have unsaved changes. **Save draft** saves them all and then closes. **Keep editing** or <kbd>Esc</kbd> goes back to your message. **Discard** closes without the latest changes. If a draft cannot be saved, Bareed stays open. On a Mac, **Quit Bareed** (<kbd>Cmd+Q</kbd>) and **Quit** in the Dock ask the same.
 

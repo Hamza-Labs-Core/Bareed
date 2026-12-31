@@ -7344,7 +7344,7 @@ pub(crate) fn run_with_clock(
         }
         "auto-replies-read" | "auto-replies" => {
             let config = s.config(account)?;
-            if !matches!(config["provider"].as_str(), Some("outlook" | "imap")) || config["google"] == true {
+            if !matches!(config["provider"].as_str(), Some("outlook" | "imap")) {
                 return Err(crate::i18n::tr(crate::autoreply::NOT_AVAILABLE).into());
             }
             if op == "auto-replies" && b["calendar"].is_object() && !b["preview"].is_array() {
@@ -7361,11 +7361,28 @@ pub(crate) fn run_with_clock(
             } else {
                 (json!({"op":"auto-replies"}), Some(s.auto_reply_version(account)))
             };
-            let setting = call(s, &config, request)?["autoReplies"].clone();
+            // The provider process has no log of its own.
+            let google = config["google"] == true;
+            let answer = call(s, &config, request);
+            let consent = answer.as_ref().err().is_some_and(|e| {
+                let text = e.to_string();
+                text == crate::i18n::tr(crate::autoreply::NEEDS_CONSENT)
+                    || text == crate::i18n::tr(crate::autoreply::GMAIL_NEEDS_CONSENT)
+            });
+            if answer.is_err() {
+                tracing::warn!(event = "auto_replies.failed", save = op == "auto-replies", google, consent);
+            }
+            let setting = answer?["autoReplies"].clone();
             if !setting.is_object() {
                 return Err(crate::i18n::tr("Microsoft didn't return the automatic replies setting.").into());
             }
             let (stored, version) = s.store_auto_replies(account, &setting, read_at)?;
+            tracing::info!(
+                event = if op == "auto-replies" { "auto_replies.saved" } else { "auto_replies.read" },
+                google,
+                enabled = setting["status"] != "disabled",
+                stale = !stored
+            );
             return Ok(json!({"ok":true,"autoReplies":setting,"version":version,"stale":!stored}));
         }
         "check-invitation" => {
@@ -7579,6 +7596,10 @@ pub(crate) fn run_with_clock(
                                 &mut value,
                                 if b["details"].is_object() { &b["details"] } else { &previous_task },
                             );
+                            if b["details"]["steps"].is_array() {
+                                // The form knows the steps by their text alone.
+                                value["steps"] = crate::store::tasks::identified(&value["steps"], &previous_task["steps"]);
+                            }
                         }
                         value
                     }
@@ -7693,6 +7714,7 @@ pub(crate) fn run_with_clock(
             }
             // Kept to be sent later, instead of an answer from the server.
             let mut deferred = None;
+            let mut steps_note = None;
             if let Some(c) = provider.as_ref().filter(|_| outlook || carddav_contact || caldav_event) {
                 let target = if op == "item" { val(&v, "/id") } else { id.clone() };
                 let queued = s.organizer_pending(account, &kind, &target)?
@@ -7760,6 +7782,13 @@ pub(crate) fn run_with_clock(
                             body.remove(k);
                         }
                     }
+                    if op == "item"
+                        && b["details"]["steps"].is_array()
+                        && crate::store::tasks::steps_to_send(&v["steps"], &previous_task["steps"])
+                    {
+                        request["body"]["steps"] = v["steps"].clone();
+                        request["base"] = json!({"steps":previous_task["steps"]});
+                    }
                 }
                 let previous = if target.is_empty() { Value::Null } else { s.record_if_present(account, &kind, &target)?.unwrap_or_default() };
                 // CalDAV takes no invitations from here: told now, not once it is sent.
@@ -7804,7 +7833,31 @@ pub(crate) fn run_with_clock(
                     }
                 };
                 if kind == "tasks" && op == "item" {
+                    let sent = deferred.is_none() && request["body"]["steps"].is_array();
+                    let left = organizer_queue::take_steps_left(&mut result, sent);
+                    // As the server has them now, with those added elsewhere.
+                    let theirs = result.get("steps").filter(|_| deferred.is_none()).cloned();
                     crate::store::tasks::restore_local(&mut result, &v);
+                    if let Some(theirs) = theirs {
+                        result["steps"] = theirs;
+                    }
+                    match left {
+                        Some(organizer_queue::StepsLeft::Wait) => {
+                            deferred = Some(organizer_queue::steps_later(
+                                account,
+                                &result,
+                                &v["steps"],
+                                &previous_task["steps"],
+                                Utc::now().timestamp(),
+                            )?);
+                        }
+                        Some(organizer_queue::StepsLeft::Refused)
+                            if !crate::store::tasks::same_steps(&v["steps"], &previous_task["steps"]) =>
+                        {
+                            steps_note = Some(crate::i18n::tr("Task saved, but Microsoft To Do didn't accept its steps. They stay on this computer.").to_owned());
+                        }
+                        _ => {}
+                    }
                 }
                 v = result;
                 if kind == "calendar" && op == "item" && b["recurrence"].is_object() {
@@ -7835,7 +7888,7 @@ pub(crate) fn run_with_clock(
                 }
             }
             // Every other mailbox tells the people invited by mail.
-            let mut warning = None;
+            let mut warning = steps_note;
             if let Some(c) = provider.as_ref().filter(|_| !outlook && !caldav_event && kind == "calendar") {
                 warning = meetings::organize(s, account, c, &if op == "item" { val(&v, "/id") } else { id.clone() }, op == "remove-item", &mut v)?;
             }

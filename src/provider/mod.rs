@@ -1647,6 +1647,15 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                 let rules=server::manage::run(&mut config, &data["change"],io,env)?;
                 return io.emit(&rules);
             }
+            // So does Gmail's vacation responder.
+            if config["google"] == true && matches!(op.as_str(), "auto-replies" | "set-auto-replies") {
+                if data["setting"]["calendar"].is_object() {
+                    return Err(crate::i18n::tr(crate::autoreply::NOT_AVAILABLE).into());
+                }
+                let change = (op == "set-auto-replies").then_some(&data["setting"]);
+                let setting = server::gmail::vacation(&mut config, change, io, env)?;
+                return io.emit(&json!({"autoReplies":setting}));
+            }
             imap::check(&mut config)?;
             if op == "send" {
                 let steps = data["steps"] == true;

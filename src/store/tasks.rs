@@ -12,6 +12,82 @@ pub fn restore_local(item: &mut Value, old: &Value) {
         }
     }
 }
+/// What a refresh keeps of the task here: the fields Microsoft has no word
+/// for, the order of its steps, and steps it was never sent.
+pub fn refreshed(item: &mut Value, old: &Value) {
+    let theirs = item.get("steps").filter(|s| s.is_array()).cloned();
+    restore_local(item, old);
+    if let Some(theirs) = theirs {
+        item["steps"] = merged(&theirs, &old["steps"]);
+    }
+}
+fn steps(v: &Value) -> &[Value] {
+    v.as_array().map(Vec::as_slice).unwrap_or_default()
+}
+fn merged(theirs: &Value, ours: &Value) -> Value {
+    let named = |id: &Value| id.as_str().is_some_and(|id| !id.is_empty());
+    let mut left = steps(theirs).to_vec();
+    let mut out = vec![];
+    for step in steps(ours) {
+        let at = left.iter().position(|s| {
+            if named(&step["id"]) {
+                s["id"] == step["id"]
+            } else {
+                s["title"] == step["title"] && !steps(ours).iter().any(|o| o["id"] == s["id"])
+            }
+        });
+        match at {
+            Some(at) => out.push(left.remove(at)),
+            None if named(&step["id"]) => {}
+            None => out.push(step.clone()),
+        }
+    }
+    out.append(&mut left);
+    json!(out)
+}
+/// The form's steps with the IDs of the ones they were before: by title, or
+/// where the title is new, by place, as a step renamed.
+pub fn identified(new: &Value, before: &Value) -> Value {
+    let mut out = steps(new).to_vec();
+    let mut left: Vec<_> = steps(before).iter().map(Some).collect();
+    for step in &mut out {
+        let same = left
+            .iter()
+            .position(|b| b.is_some_and(|b| b["title"] == step["title"]));
+        if let Some(before) = same.and_then(|at| left[at].take()) {
+            step["id"] = before["id"].clone();
+        }
+    }
+    for (step, before) in out.iter_mut().zip(left) {
+        if let Some(before) = before.filter(|_| step.get("id").is_none()) {
+            step["id"] = before["id"].clone();
+        }
+    }
+    for step in &mut out {
+        if step["id"].is_null() {
+            if let Some(fields) = step.as_object_mut() {
+                fields.remove("id");
+            }
+        }
+    }
+    json!(out)
+}
+/// Whether both lists have the same steps, in any order: Microsoft keeps none.
+pub fn same_steps(a: &Value, b: &Value) -> bool {
+    let sorted = |v: &Value| {
+        let mut all: Vec<_> = steps(v)
+            .iter()
+            .map(|s| (val(s, "/title"), s["done"] == true))
+            .collect();
+        all.sort();
+        all
+    };
+    sorted(a) == sorted(b)
+}
+/// Whether steps have to be sent: they changed, or some never went.
+pub fn steps_to_send(now: &Value, before: &Value) -> bool {
+    !same_steps(now, before) || steps(now).iter().any(|s| s["id"].is_null())
+}
 pub fn instant(v: &Value) -> Option<DateTime<Utc>> {
     crate::calendar::instants(&Local, &json!({"start":v})).map(|p| p.0)
 }

@@ -223,6 +223,14 @@ pub fn local() -> TimeZone {
         })
 }
 
+/// This computer's time zone by name, or UTC when Bareed doesn't know it.
+pub fn local_name() -> String {
+    iana_time_zone::get_timezone()
+        .ok()
+        .filter(|name| zone(name).is_some())
+        .unwrap_or_else(|| "UTC".into())
+}
+
 /// The first instant of a day in `tz`, as microseconds since the epoch:
 /// local midnight, or where a daylight saving change skips midnight (as in
 /// Santiago or Havana), the first time the clocks show that day. When

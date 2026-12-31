@@ -1,6 +1,7 @@
-//! Automatic replies for Microsoft and ManageSieve accounts: Microsoft
-//! Graph's mailboxSettings.automaticRepliesSetting, the settings form's
-//! values, and the banner the mail view shows while replies are on.
+//! Automatic replies for Microsoft, Gmail and ManageSieve accounts: Microsoft
+//! Graph's mailboxSettings.automaticRepliesSetting, Gmail's vacation
+//! responder, the settings form's values, and the banner the mail view shows
+//! while replies are on.
 //!
 //! Bareed keeps the setting in a plain-text shape of its own:
 //! `status` (disabled, alwaysEnabled, scheduled), `externalAudience` (none,
@@ -36,6 +37,9 @@ pub fn interval(setting: &Value) -> Result<(DateTime<Utc>, DateTime<Utc>)> {
 pub const CHECK_TICKS: u32 = 900;
 pub const NOT_AVAILABLE: &str = "Automatic replies aren't available for this account type in Bareed. Set them up on your email provider's website.";
 pub const NEEDS_CONSENT: &str = "Bareed needs your permission to manage automatic replies. Reconnect this account (Settings → Add account) and allow it, then try again.";
+
+/// Shown when a Google sign-in may not change Gmail's settings yet.
+pub const GMAIL_NEEDS_CONSENT: &str = "Bareed needs your permission to manage automatic replies in Gmail. Choose Reconnect and allow it in your browser.";
 
 /// The form's name for a stored value, from two parallel lists.
 pub fn label(values: &[&str; 3], labels: &[&'static str; 3], value: &str) -> &'static str {
@@ -137,6 +141,112 @@ pub fn to_graph(change: &Value) -> Result<Value> {
         }
     }
     Ok(json!({"automaticRepliesSetting":setting}))
+}
+
+/// A time in Gmail's setting: milliseconds, as text.
+fn gmail_time(setting: &Value, key: &str) -> Option<DateTime<Utc>> {
+    let ms = setting[key].as_i64().or_else(|| setting[key].as_str()?.trim().parse().ok())?;
+    DateTime::from_timestamp_millis(ms).filter(|_| ms > 0)
+}
+/// The reply Gmail sends, as plain text. The HTML one goes before the other.
+fn gmail_message(setting: &Value) -> String {
+    match val(setting, "/responseBodyHtml") {
+        html if html.trim().is_empty() => plain(&val(setting, "/responseBodyPlainText")),
+        html => plain(&html),
+    }
+}
+/// Gmail's vacation responder in Bareed's shape, its times in this
+/// computer's time zone. Gmail also takes a start or an end alone.
+pub fn from_gmail(setting: &Value, now: DateTime<Utc>) -> Value {
+    let zone = crate::zones::local_name();
+    let pair = |at: Option<DateTime<Utc>>| match at {
+        Some(at) => {
+            let (wall, zone) = match crate::zones::wall_clock(at, &zone) {
+                Some(wall) => (wall, zone.as_str()),
+                None => (at.naive_utc(), "UTC"),
+            };
+            json!({"dateTime":wall.format("%Y-%m-%dT%H:%M:%S%.f").to_string(),"timeZone":zone})
+        }
+        None => Value::Null,
+    };
+    let (start, end) = (gmail_time(setting, "startTime"), gmail_time(setting, "endTime"));
+    let status = if setting["enableAutoReply"] != true {
+        "disabled"
+    } else if end.is_some() || start.is_some_and(|start| start > now) {
+        "scheduled"
+    } else {
+        "alwaysEnabled"
+    };
+    let audience = if setting["restrictToDomain"] == true {
+        "none"
+    } else if setting["restrictToContacts"] == true {
+        "contactsOnly"
+    } else {
+        "all"
+    };
+    json!({
+        "status": status,
+        "externalAudience": audience,
+        "scheduledStartDateTime": pair(start.or(end.map(|end| end.min(now)))),
+        "scheduledEndDateTime": pair(end),
+        "internalReplyMessage": gmail_message(setting),
+        "mailboxTimeZone": zone,
+        "canSchedule": true,
+    })
+}
+/// Gmail's whole setting after a change made in Bareed: Gmail replaces all of
+/// it. The subject, who gets replies, and the formatting of a message left as
+/// it was stay as they are in `current`.
+pub fn to_gmail(change: &Value, current: &Value, now: DateTime<Utc>) -> Result<Value> {
+    use crate::i18n::tr;
+    // The same rules for what a change may say.
+    to_graph(change)?;
+    let status = val(change, "/status");
+    let shown = from_gmail(current, now);
+    let mut next = if current.is_object() { current.clone() } else { json!({}) };
+    let mut drop = vec![];
+    next["enableAutoReply"] = json!(status != "disabled");
+    if let Some(text) = change["internalReplyMessage"].as_str().map(str::trim) {
+        if shown["internalReplyMessage"] != text {
+            drop.push("responseBodyPlainText");
+            if text.is_empty() {
+                drop.push("responseBodyHtml");
+            } else {
+                next["responseBodyHtml"] = json!(html(text));
+            }
+        }
+    }
+    if let Some(audience) = change["externalAudience"].as_str() {
+        next["restrictToDomain"] = json!(audience == "none");
+        next["restrictToContacts"] = json!(audience == "contactsOnly");
+    }
+    if status == "alwaysEnabled" {
+        drop.extend(["startTime", "endTime"]);
+    }
+    if status == "scheduled" {
+        let mut bounds = vec![];
+        for (ours, theirs) in [("scheduledStartDateTime", "startTime"), ("scheduledEndDateTime", "endTime")] {
+            // A time left as shown goes back to the millisecond.
+            let kept = gmail_time(current, theirs).filter(|_| change[ours] == shown[ours]);
+            let at = kept
+                .or_else(|| pair_instant(&change[ours]))
+                .ok_or(tr("Enter when automatic replies start and end, with a time zone."))?;
+            next[theirs] = json!(at.timestamp_millis().to_string());
+            bounds.push(at);
+        }
+        if bounds[1] <= bounds[0] {
+            return Err(tr("Automatic replies must end after they start.").into());
+        }
+    }
+    if let Some(fields) = next.as_object_mut() {
+        for field in drop {
+            fields.remove(field);
+        }
+    }
+    if status != "disabled" && gmail_message(&next).is_empty() {
+        return Err(tr("Write the automatic reply.").into());
+    }
+    Ok(next)
 }
 
 /// A Graph dateTime: "2026-12-20T08:00:00", with or without a fraction of

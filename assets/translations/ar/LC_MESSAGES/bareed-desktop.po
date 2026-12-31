@@ -5441,8 +5441,8 @@ msgstr "تحديد الرسائل كمقروءة تلقائياً عند الف�
 msgid "Signed in with a different Microsoft account. Sign in with the selected account."
 msgstr "تم تسجيل الدخول بحساب Microsoft مختلف. سجّل الدخول بالحساب المحدد."
 
-msgid "Google did not grant permission to manage Gmail filters. Reconnect and allow filter access."
-msgstr "لم يمنح Google إذن إدارة فلاتر Gmail. أعد الاتصال واسمح بالوصول إلى الفلاتر."
+msgid "Google did not grant permission to manage Gmail filters and automatic replies. Reconnect and allow it."
+msgstr "لم يمنح Google إذن إدارة فلاتر Gmail والردود التلقائية. أعد الاتصال واسمح بذلك."
 
 msgid "Reconnect account"
 msgstr "إعادة توصيل الحساب"
@@ -5453,8 +5453,8 @@ msgstr "إعادة توصيل {}"
 msgid "Sign in with this Microsoft account in your browser to reconnect it."
 msgstr "سجّل الدخول بحساب Microsoft هذا في المتصفح لإعادة توصيله."
 
-msgid "Sign in with this Google account in your browser and allow Bareed to manage Gmail filters."
-msgstr "سجّل الدخول بحساب Google هذا في المتصفح واسمح لبريد بإدارة فلاتر Gmail."
+msgid "Sign in with this Google account in your browser and allow Bareed to manage Gmail filters and automatic replies."
+msgstr "سجّل الدخول بحساب Google هذا في المتصفح واسمح لبريد بإدارة فلاتر Gmail والردود التلقائية."
 
 msgid "Sign in with this Google account in your browser to reconnect it."
 msgstr "سجّل الدخول بحساب Google هذا في المتصفح لإعادة توصيله."
@@ -11812,3 +11812,12 @@ msgstr "قدّم Proton Mail Bridge شهادة مختلفة. أعد توصيل �
 
 msgid "Proton Mail Bridge must be on this computer."
 msgstr "يجب أن يكون Proton Mail Bridge على هذا الجهاز."
+
+msgid "Bareed needs your permission to manage automatic replies in Gmail. Choose Reconnect and allow it in your browser."
+msgstr "يحتاج بريد إلى إذنك لإدارة الردود التلقائية في Gmail. اختر إعادة الاتصال واسمح بذلك في المتصفح."
+
+msgid "Use **bold** in replies. The subject and who gets replies stay as set in Gmail. Calendar changes are unavailable."
+msgstr "استخدم **نصًا عريضًا** في الردود. يبقى الموضوع ومن يصلهم الرد كما ضبطتهما في Gmail. ولا يمكن تغيير التقويم من هنا."
+
+msgid "Task saved, but Microsoft To Do didn't accept its steps. They stay on this computer."
+msgstr "حُفظت المهمة، لكن Microsoft To Do لم يقبل خطواتها. ستبقى الخطوات على هذا الجهاز."

@@ -15,14 +15,15 @@ pub const PEOPLE_API: &str = "https://people.googleapis.com";
 /// The default Gmail sign-in scopes. Kept unchanged so Google's OAuth app
 /// verification for normal sign-in is not disturbed.
 pub const DEFAULT_SCOPES: &str = "https://mail.google.com/ openid email";
-/// Read and manage Gmail filters (`users.settings.filters`) and read labels.
+/// Read and manage Gmail filters (`users.settings.filters`) and automatic
+/// replies (`users.settings.vacation`), and read labels.
 pub const GMAIL_FILTERS_SCOPE: &str = "https://www.googleapis.com/auth/gmail.settings.basic";
 /// Requested only when the user explicitly allows Bareed to manage Gmail
-/// filters. Paired with `include_granted_scopes=true` so mail access is kept.
+/// filters or automatic replies. Paired with `include_granted_scopes=true` so mail access is kept.
 pub const GMAIL_FILTERS_SCOPES: &str =
     "https://mail.google.com/ https://www.googleapis.com/auth/gmail.settings.basic openid email";
 const FILTERS_NOT_GRANTED: &str =
-    "Google did not grant permission to manage Gmail filters. Reconnect and allow filter access.";
+    "Google did not grant permission to manage Gmail filters and automatic replies. Reconnect and allow it.";
 
 /// Whether the account's granted Google OAuth scopes include managing Gmail filters.
 pub fn has_filters_scope(config: &Value) -> bool {

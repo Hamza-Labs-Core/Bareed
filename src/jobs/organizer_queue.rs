@@ -12,6 +12,8 @@ mod tests;
 
 /// Seconds before a change the server refused is tried again.
 const REFUSED_PAUSE: i64 = 6 * 3600;
+/// Seconds before the steps of a task that was saved are tried again.
+const STEPS_PAUSE: i64 = 60;
 type Send<'a> = &'a mut dyn FnMut(Value) -> Result<Value>;
 
 /// The server answered, but is too busy or broken to take the change now.
@@ -125,6 +127,8 @@ pub(super) fn waiting(
             "kind",
             "id",
             "remove",
+            // Kept whole, as the entry's own.
+            "base",
         ] {
             fields.remove(field);
         }
@@ -141,6 +145,54 @@ pub(super) fn waiting(
     if sent {
         m.state = MutationState::AwaitingReconciliation;
     }
+    Ok(m)
+}
+
+/// What becomes of the steps of a task that was saved without them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StepsLeft {
+    Wait,
+    Refused,
+}
+/// Takes the word on a task's steps out of the server's answer. `sent` says
+/// whether any were on their way.
+pub(super) fn take_steps_left(answer: &mut Value, sent: bool) -> Option<StepsLeft> {
+    let left = answer.as_object_mut().and_then(|a| a.remove("stepsLeft"));
+    let left = match left {
+        Some(left) if left == "refused" => StepsLeft::Refused,
+        Some(_) => StepsLeft::Wait,
+        None => {
+            if sent {
+                tracing::info!(
+                    event = "tasks.steps_synced",
+                    steps = answer["steps"].as_array().map_or(0, Vec::len)
+                );
+            }
+            return None;
+        }
+    };
+    tracing::warn!(
+        event = "tasks.steps_left",
+        outcome = ?left,
+        "A task was saved without all of its steps"
+    );
+    Some(left)
+}
+/// The queue entry for `steps` of the task that was `saved` without them.
+/// `before` are the steps the user started from.
+pub(super) fn steps_later(
+    account: &str,
+    saved: &Value,
+    steps: &Value,
+    before: &Value,
+    now: i64,
+) -> Result<OrganizerMutation> {
+    let request = json!({"id":saved["id"],"listId":saved["listId"],"listName":saved["listName"],
+        "body":{"steps":steps}});
+    let mut base = saved.clone();
+    base["steps"] = before.clone();
+    let mut m = waiting(account, "tasks", &request, &base, false)?;
+    m.retry_after = Some(now + STEPS_PAUSE);
     Ok(m)
 }
 
@@ -188,7 +240,7 @@ fn drain_with(
                     continue;
                 };
                 tried.insert(m.sequence);
-                if let Err(e) = send_one(s, account, &m, send) {
+                if let Err(e) = send_one(s, account, &m, now, send) {
                     if m.only_categories() {
                         refused.get_or_insert_with(|| e.to_string());
                     }
@@ -364,7 +416,50 @@ fn made(m: &OrganizerMutation, item: &Value) -> bool {
             return true;
         }
     }
-    holds(item, body)
+    let Some(fields) = body.as_object() else {
+        return holds(item, body);
+    };
+    steps_held(m, item)
+        && fields
+            .iter()
+            .all(|(field, v)| field == "steps" || holds(&item[field.as_str()], v))
+}
+/// Whether the server's task has the steps of a change. One that says nothing
+/// of its steps can't be asked.
+fn steps_held(m: &OrganizerMutation, item: &Value) -> bool {
+    let steps = &m.request["body"]["steps"];
+    m.collection != OrganizerKind::Tasks
+        || !steps.is_array()
+        || !item["steps"].is_array()
+        || crate::store::tasks::same_steps(steps, &item["steps"])
+}
+/// Whether nothing but its steps is left to send of a change to a task: the
+/// server has the rest, or the user left it as it was.
+fn only_steps_left(m: &OrganizerMutation, item: &Value) -> bool {
+    let body = &m.request["body"];
+    m.collection == OrganizerKind::Tasks
+        && body["steps"].is_array()
+        && body.as_object().into_iter().flatten().all(|(field, v)| {
+            let field = field.as_str();
+            field == "steps"
+                || holds(&item[field], v)
+                || m.base.as_ref().is_some_and(|base| holds(&base[field], v))
+        })
+}
+/// Those of the steps found with a task that its own create put there.
+fn created_steps(found: &Value, sent: &Value) -> Value {
+    let ours = |step: &&Value| {
+        sent.as_array()
+            .into_iter()
+            .flatten()
+            .any(|s| s["title"] == step["title"])
+    };
+    json!(found
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(ours)
+        .collect::<Vec<_>>())
 }
 /// Whether the server's contact has everything of the two merged into it.
 fn holds_both(m: &OrganizerMutation, item: &Value) -> bool {
@@ -386,7 +481,37 @@ fn confirm(s: &Store, account: &str, m: &OrganizerMutation, answer: &Value) -> R
     s.conflict_organizer(account, m.sequence, Some(answer))
 }
 
-fn send_one(s: &Store, account: &str, m: &OrganizerMutation, send: Send) -> Result<()> {
+/// Takes the server's answer to a write. Steps it was too busy for wait in
+/// line on their own; the task itself has gone.
+fn finish(
+    s: &Store,
+    account: &str,
+    m: &OrganizerMutation,
+    mut answer: Value,
+    base_steps: &Value,
+    now: i64,
+) -> Result<()> {
+    let steps = &m.request["body"]["steps"];
+    if take_steps_left(&mut answer, steps.is_array()) != Some(StepsLeft::Wait) {
+        return confirm(s, account, m, &answer);
+    }
+    let id = val(&answer, "/id");
+    let later = steps_later(account, &answer, steps, base_steps, now)?;
+    // A task made just now goes by another name from here on.
+    let _item = (id != m.local_id).then(|| s.lock_event(account, &id));
+    s.acknowledge_organizer(account, m.sequence, Some(&answer))?;
+    let record = s.record(account, "tasks", &id)?;
+    s.queue_organizer(later, Some(record))?;
+    Ok(())
+}
+
+fn send_one(
+    s: &Store,
+    account: &str,
+    m: &OrganizerMutation,
+    now: i64,
+    send: Send,
+) -> Result<()> {
     let request = |id: &str, more: Value| {
         let mut request = m.request.clone();
         request["op"] = json!("organizer");
@@ -409,13 +534,16 @@ fn send_one(s: &Store, account: &str, m: &OrganizerMutation, send: Send) -> Resu
     let mut revision = json!(m.base_revision);
     let mut base = m.base.clone().unwrap_or_default();
     let mut list = m.request["listId"].clone();
-    if unsettled(m) {
+    // Whether to write the steps and nothing else of a task.
+    let mut alone = m.only_steps();
+    if unsettled(m) && !alone {
         if id.is_empty() {
             // An earlier create may have gone through without an answer.
             let body = match &m.request["created"] {
                 Value::Null => m.request["body"].clone(),
                 first => first.clone(),
             };
+            let first_steps = body["steps"].clone();
             let answer = ask(
                 send,
                 request("", json!({"probe":true,"remove":false,"body":body})),
@@ -433,8 +561,11 @@ fn send_one(s: &Store, account: &str, m: &OrganizerMutation, send: Send) -> Resu
                 }
                 (false, _) => s.create_anew(account, m.sequence)?,
                 (true, MutationKind::Delete) => {}
-                (true, _) if !m.edited => return confirm(s, account, m, &found),
-                (true, _) => {}
+                (true, _) if !m.edited && steps_held(m, &found) => {
+                    return confirm(s, account, m, &found)
+                }
+                // The task went through before its steps did.
+                (true, _) => alone = !m.edited,
             }
             if found.is_object() {
                 id = val(&found, "/id");
@@ -443,21 +574,27 @@ fn send_one(s: &Store, account: &str, m: &OrganizerMutation, send: Send) -> Resu
                     list = found["listId"].clone();
                 }
                 base = found;
+                if base["steps"].is_array() {
+                    base["steps"] = created_steps(&base["steps"], &first_steps);
+                }
             }
         } else {
-            let now = ask(send, request(&id, json!({"current":true})), false)?;
-            if now["missing"] == true {
+            let there = ask(send, request(&id, json!({"current":true})), false)?;
+            if there["missing"] == true {
                 return if m.operation == MutationKind::Delete || m.only_categories() {
                     s.acknowledge_organizer(account, m.sequence, None)
                 } else {
                     s.conflict_organizer(account, m.sequence, None)
                 };
             }
-            if revision_of(&now["item"]) != revision {
-                if m.operation != MutationKind::Delete && made(m, &now["item"]) {
-                    return confirm(s, account, m, &now["item"]);
+            if revision_of(&there["item"]) != revision {
+                if m.operation != MutationKind::Delete && made(m, &there["item"]) {
+                    return confirm(s, account, m, &there["item"]);
                 }
-                return s.conflict_organizer(account, m.sequence, Some(&now["item"]));
+                if m.operation == MutationKind::Delete || !only_steps_left(m, &there["item"]) {
+                    return s.conflict_organizer(account, m.sequence, Some(&there["item"]));
+                }
+                alone = true;
             }
         }
     }
@@ -466,14 +603,23 @@ fn send_one(s: &Store, account: &str, m: &OrganizerMutation, send: Send) -> Resu
         // Made and merged into another contact before it was ever sent.
         return s.acknowledge_organizer(account, m.sequence, None);
     }
+    let base_steps = base["steps"].clone();
+    // Written whatever the version: every step is compared on its own.
+    let steps_alone = |list: &Value| {
+        let body = json!({"steps":m.request["body"]["steps"]});
+        request(&id, json!({"remove":false,"listId":list,"base":{"steps":base_steps},"body":body}))
+    };
     let mut write = request(&id, json!({"remove":remove}));
     if m.collection == OrganizerKind::Tasks {
-        write["listId"] = list;
+        write["listId"] = list.clone();
     }
     if !id.is_empty() {
         write["conditional"] = json!(true);
         write["etag"] = revision;
         write["base"] = base;
+    }
+    if alone {
+        write = steps_alone(&list);
     }
     let answer = match ask(send, write, true) {
         Err(e)
@@ -493,21 +639,28 @@ fn send_one(s: &Store, account: &str, m: &OrganizerMutation, send: Send) -> Resu
         if remove && status == 404 {
             return s.acknowledge_organizer(account, m.sequence, None);
         }
-        let now = ask(send, request(&id, json!({"current":true})), false)?;
-        let server = Some(&now["item"]).filter(|_| now["missing"] != true);
-        if server.is_none() && (remove || m.only_categories()) {
+        let there = ask(send, request(&id, json!({"current":true})), false)?;
+        let server = Some(&there["item"]).filter(|_| there["missing"] != true);
+        if server.is_none() && (remove || m.only_categories() || m.only_steps()) {
             return s.acknowledge_organizer(account, m.sequence, None);
         }
-        if let Some(now) = server.filter(|now| !remove && made(m, now)) {
+        if let Some(item) = server.filter(|item| !remove && made(m, item)) {
             // An earlier try went through, or the same was done elsewhere.
-            return confirm(s, account, m, now);
+            return confirm(s, account, m, item);
+        }
+        if server.is_some_and(|item| !remove && only_steps_left(m, item)) {
+            let answer = ask(send, steps_alone(&list), true)?;
+            if answer["conflict"].is_number() {
+                return s.conflict_organizer(account, m.sequence, None);
+            }
+            return finish(s, account, m, answer, &base_steps, now);
         }
         return s.conflict_organizer(account, m.sequence, server);
     }
     if remove {
         return s.acknowledge_organizer(account, m.sequence, None);
     }
-    confirm(s, account, m, &answer)
+    finish(s, account, m, answer, &base_steps, now)
 }
 
 /// Carries out the choice made on a conflict and sends what it leaves to send.

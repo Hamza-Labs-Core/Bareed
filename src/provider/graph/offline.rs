@@ -234,7 +234,7 @@ impl Graph {
             "tasks" => {
                 // Never by title: another task may have the same one, and
                 // this one may have a new one since.
-                self.pages(path, &[("$expand", "extensions")], |task| {
+                self.tasks_with_steps(path, &[], "extensions", &mut true, |task| {
                     if made_by(&task, &operation) {
                         found.push(normalize(kind, task, list, name));
                     }
@@ -264,7 +264,12 @@ impl Graph {
             "people" => &[("$select", CONTACT_FIELDS)],
             _ => &[],
         };
-        match self.req("GET", path, query, None) {
+        let now = if kind == "tasks" {
+            self.task_now(path)
+        } else {
+            self.req("GET", path, query, None)
+        };
+        match now {
             Ok(item) => Ok(json!({"item":normalize(kind, item, list, name)})),
             Err(e) if matches!(status_of(e.as_ref()), Some(404 | 410)) => {
                 Ok(json!({"missing":true}))
@@ -327,7 +332,11 @@ impl Graph {
             return Ok(json!({"ok":true}));
         }
         if saved["id"].is_string() && !crate::calendar::revision(&saved).is_null() {
-            return Ok(normalize(kind, saved, list, name));
+            let mut saved = normalize(kind, saved, list, name);
+            if kind == "tasks" {
+                steps::forget_checklist(&mut saved);
+            }
+            return Ok(saved);
         }
         Ok(self.current_item(kind, path, list, name)?["item"].clone())
     }

@@ -153,6 +153,15 @@ impl OrganizerMutation {
                 .as_object()
                 .is_some_and(|fields| fields.len() == 1 && fields.contains_key("categories"))
     }
+    /// Whether the change is of a task's steps alone. They are compared one
+    /// by one with the server's, so the task's own version says nothing.
+    pub fn only_steps(&self) -> bool {
+        self.collection == OrganizerKind::Tasks
+            && self.operation == MutationKind::Update
+            && self.request["body"]
+                .as_object()
+                .is_some_and(|fields| fields.len() == 1 && fields.contains_key("steps"))
+    }
     /// Whether there is a version of the user's to save beside the server's.
     pub fn can_copy(&self) -> bool {
         self.operation != MutationKind::Delete && self.local.is_some()
@@ -244,6 +253,7 @@ fn whole_body(provider: &str, kind: OrganizerKind, record: &Value) -> Value {
             "body",
             "categories",
             "recurrence",
+            "steps",
         ],
     };
     let mut out = json!({});

@@ -10061,6 +10061,17 @@ impl Workspace {
         if ui.get_form() == rules_link::KEEP_FORM {
             return self.submit_keep_copy(action, ui);
         }
+        if ui.get_form() == "Reconnect account" && action == "Reconnect" {
+            let Some(acc) = self
+                .reconnect_account
+                .as_deref()
+                .and_then(|id| self.accounts.iter().find(|a| a.id == id))
+                .cloned()
+            else {
+                return Err(crate::i18n::tr("Account not found").into());
+            };
+            return self.reconnect_account_with(&acc, true, ui);
+        }
         if ui.get_form()=="Server rules" && action=="Reconnect" {
             let Some(a) = self.reconnect_account.as_deref().and_then(|id| {
                 self.accounts
@@ -11345,7 +11356,7 @@ impl Workspace {
             }
             ui.set_status(
                 crate::i18n::tr(if gmail_filters {
-                    "Sign in with this Google account in your browser and allow Bareed to manage Gmail filters."
+                    "Sign in with this Google account in your browser and allow Bareed to manage Gmail filters and automatic replies."
                 } else {
                     "Sign in with this Google account in your browser to reconnect it."
                 })
@@ -11846,6 +11857,22 @@ impl Workspace {
                 )
                 .into());
             }
+            if acc.google && !acc.gmail_settings {
+                // Asked for only here, on top of the access to mail.
+                self.dialog(ui, "Reconnect account", vec![], None, &["Cancel", "Reconnect"]);
+                if ui.get_form() != "Reconnect account" {
+                    return Ok(None);
+                }
+                self.reconnect_account = Some(acc.id.clone());
+                ui.set_form_title(
+                    crate::i18n::tr1("Automatic replies for {}", &crate::bidi::safe_address(&acc.email)).into(),
+                );
+                let why = crate::i18n::tr(crate::autoreply::GMAIL_NEEDS_CONSENT);
+                ui.set_form_message(why.into());
+                ui.set_status(why.into());
+                tracing::info!(event = "auto_replies.consent_offered");
+                return Ok(None);
+            }
             // Read the provider setting first, off the UI thread;
             // the form opens when it arrives.
             ui.set_status(
@@ -12204,6 +12231,8 @@ impl Workspace {
         );
         let hint = if acc.provider == "outlook" {
             crate::i18n::tr("Use **bold** in replies. Save previews selected calendar changes before applying them. Only existing events on your primary calendar are included.")
+        } else if acc.google {
+            crate::i18n::tr("Use **bold** in replies. The subject and who gets replies stay as set in Gmail. Calendar changes are unavailable.")
         } else if setting["canSchedule"] == false {
             crate::i18n::tr("Use **bold** in replies to all senders. Scheduling and calendar changes are unavailable on this server.")
         } else {
@@ -16491,7 +16520,11 @@ fn auto_reply_change(fields: &[Field], internal: &str, original: &Value) -> Resu
     if status != "disabled" && internal.is_empty() {
         return Err(crate::i18n::tr("Write the automatic reply.").into());
     }
-    let mut change = json!({"status":status,"externalAudience":audience});
+    let mut change = json!({"status":status});
+    // Where the form can't ask who gets replies, that stays as it is.
+    if fields.iter().any(|f| f.key == "Send replies outside your organization") {
+        change["externalAudience"] = json!(audience);
+    }
     if status == "scheduled" {
         let zone = get(AUTO_ZONE);
         if zone.is_empty() {
