@@ -2,6 +2,7 @@
 use super::*;
 use crate::calendar::LOCAL;
 use chrono::{DateTime, Local, Utc};
+use std::collections::HashSet;
 
 pub const FLAG: &str = "@flag/";
 /// Set while Microsoft refuses the steps kept here: the steps it has, as last
@@ -70,13 +71,65 @@ fn only_one(all: &[Value], step: &Value, known: &[&Value]) -> Option<usize> {
         .map(|(at, _)| at)
 }
 /// The place in `theirs` of the step that must be `step`, one of `ours`
-/// without an ID: neither side has another like it. `known` has the others.
+/// without an ID: neither side has another like it, with an ID or without.
+/// `known` has the others, as they are or as they were.
 fn counterpart(theirs: &[Value], step: &Value, ours: &Value, known: &[&Value]) -> Option<usize> {
-    let mut same = steps(ours)
-        .iter()
-        .filter(|s| !named(&s["id"]) && alike(s, step));
+    let mut same = steps(ours).iter().filter(|s| alike(s, step));
     same.next().filter(|_| same.next().is_none())?;
+    let other = |s: &Value| named(&s["id"]) && alike(s, step);
+    if known.iter().any(|k| steps(k).iter().any(other)) {
+        return None;
+    }
     only_one(theirs, step, known)
+}
+/// The step `there` that must be `step`, one of `wanted` without an ID: it
+/// went before its answer was lost. None if it could as well be another's:
+/// if either side has a second one like it, or `base` knew one by another ID,
+/// as after a try that went halfway. The IDs in `taken` belong to others.
+pub fn arrived<'a>(
+    step: &Value,
+    wanted: &[Value],
+    base: &[Value],
+    there: &'a [Value],
+    taken: &HashSet<String>,
+) -> Option<&'a Value> {
+    let mut own = wanted.iter().filter(|w| alike(w, step));
+    own.next().filter(|_| own.next().is_none())?;
+    let mut like = there
+        .iter()
+        .filter(|s| alike(s, step) && !taken.contains(&val(s, "/id")));
+    let found = like.next().filter(|_| like.next().is_none())?;
+    let other = |b: &Value| named(&b["id"]) && b["id"] != found["id"] && alike(b, step);
+    (!base.iter().any(other)).then_some(found)
+}
+/// Whether `there` already has what makes `wanted` of `base`, each step on
+/// its own, so that writing them would change nothing. Equal lists are not
+/// enough: two steps of one name here and two there may be four.
+pub fn steps_held(wanted: &Value, base: &Value, there: &Value) -> bool {
+    let (wanted, base, there) = (steps(wanted), steps(base), steps(there));
+    let mut taken: HashSet<String> = wanted
+        .iter()
+        .filter(|s| named(&s["id"]))
+        .map(|s| val(s, "/id"))
+        .collect();
+    for step in wanted {
+        if named(&step["id"]) {
+            // One deleted there stays so, unless it was changed here.
+            let now = with_id(there, &step["id"]).or_else(|| with_id(base, &step["id"]));
+            if !now.is_some_and(|now| alike(now, step)) {
+                return false;
+            }
+        } else if !val(step, "/title").is_empty() {
+            let Some(found) = arrived(step, wanted, base, there, &taken) else {
+                return false;
+            };
+            taken.insert(val(found, "/id"));
+        }
+    }
+    // What was taken away here is gone there.
+    !there
+        .iter()
+        .any(|s| with_id(base, &s["id"]).is_some() && !taken.contains(&val(s, "/id")))
 }
 /// `shown`, with the IDs its steps were given since by `now`.
 pub fn recognized(shown: &Value, now: &Value) -> Value {

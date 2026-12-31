@@ -459,7 +459,7 @@ fn steps_held(m: &OrganizerMutation, item: &Value) -> bool {
     m.collection != OrganizerKind::Tasks
         || !steps.is_array()
         || !tasks::steps_to_send(steps, base)
-        || item["steps"].is_array() && tasks::same_steps(steps, &item["steps"])
+        || item["steps"].is_array() && tasks::steps_held(steps, base, &item["steps"])
 }
 /// Whether nothing but its steps is left to send of a change to a task: the
 /// server has the rest, or the user left it as it was.
