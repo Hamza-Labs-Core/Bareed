@@ -2965,7 +2965,8 @@ fn a_series_kept_here_follows_a_change_to_all_of_it() {
             let edit = json!({"op":"item","kind":"calendar","body":{"id":"s","title":"Planning","calendar":"own",
                 "etag":"W/\"1\"","start":"2027-03-01T09:00:00Z","end":"2027-03-01T10:00:00Z",
                 "previousStart":time("2027-03-01", 9),"previousEnd":time("2027-03-01", 10),
-                "keepSchedule":!moved,"recurrence":rule,"visible":in_view()}});
+                // With only the rule changed the form leaves the times out.
+                "keepTimes":moved,"keepSchedule":!moved,"recurrence":rule,"visible":in_view()}});
             crate::jobs::execute(&s, "a", edit).unwrap();
             assert_eq!(sent(&log), ["PATCH s"]);
             let days = first_days(&s);
