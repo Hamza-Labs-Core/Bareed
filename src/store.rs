@@ -4488,6 +4488,18 @@ impl Store {
         Ok(id)
     }
 
+    /// All of them or none, in this order.
+    pub(crate) fn enqueue_pending_actions(&self, account: &str, requests: &[Value]) -> Result<()> {
+        let entries: Vec<_> = requests.iter().map(|r| Self::pending_entry(account, r)).collect();
+        self.retrying(|| {
+            let tx = self.synced_tx();
+            for (id, entry) in &entries {
+                tx.put(key(&["pending-action", account, id]), self.pack(entry))?;
+            }
+            self.commit(tx)
+        })
+    }
+
     fn pending_entry(account: &str, request: &Value) -> (String, Value) {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let op = val(request, "/op");

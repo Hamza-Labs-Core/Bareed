@@ -74,7 +74,7 @@ pub(super) fn copy_messages(s: &Store, account: &str, ids: &[String], picked: Op
         return Err(stopped.or(gone).unwrap_or_else(||
             crate::i18n::tr("Copy not confirmed. Check the destination before retrying.").to_owned()).into());
     }
-    let synced = sync_mail(s, account, now, false).is_ok();
+    let synced = interruptible(|| sync_mail(s, account, now, false)).is_ok();
     let named: Vec<String> = copies.iter().filter_map(|c| c["remote"].as_str().map(str::to_owned)).collect();
     // Undo takes back every copy or is not offered.
     let undoable = synced && named.len() == copies.len()

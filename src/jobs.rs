@@ -33,7 +33,8 @@ mod organizer;
 mod organizer_queue;
 mod shared_mailboxes;
 
-static ACTIVE: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+/// The mailboxes that are taken, each with what can stop the job that took it.
+static ACTIVE: LazyLock<Mutex<HashMap<String, Option<Watched>>>> = LazyLock::new(Default::default);
 /// One lifecycle lock per mailbox. Every job for an account holds it shared;
 /// removal holds it exclusively, so no write can land after the account is gone.
 static LIFECYCLE: LazyLock<Mutex<std::collections::HashMap<String, std::sync::Arc<std::sync::RwLock<()>>>>> =
@@ -99,24 +100,60 @@ fn checkpoint() -> Result<()> {
     }
     Ok(())
 }
-/// While it lives, neither Cancel nor the end of Bareed stops what this thread does.
+thread_local! {
+    /// How many [`Unstopped`] of this thread began with a connection. They keep it when the
+    /// user works offline from then on.
+    static STAYS_ONLINE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many [`Claimed`] this thread holds.
+    static CLAIMED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+/// While it lives, neither Cancel nor Work offline nor the end of Bareed stops what this
+/// thread does.
 struct Unstopped {
     _job: JobScope,
     refresh: bool,
+    online: bool,
 }
 impl Unstopped {
     fn enter() -> Self {
-        Self { _job: JobScope::enter(None), refresh: REFRESH_WORKER.replace(false) }
+        // What starts offline stays offline.
+        let online = !crate::connectivity::POLICY.paused();
+        STAYS_ONLINE.set(STAYS_ONLINE.get() + usize::from(online));
+        Self { _job: JobScope::enter(None), refresh: REFRESH_WORKER.replace(false), online }
     }
 }
 impl Drop for Unstopped {
     fn drop(&mut self) {
         REFRESH_WORKER.set(self.refresh);
+        STAYS_ONLINE.set(STAYS_ONLINE.get() - usize::from(self.online));
     }
 }
 /// Runs `step` to its end, whatever happens to the job it is part of.
 fn uninterrupted<T>(step: impl FnOnce() -> T) -> T {
     let _unstopped = Unstopped::enter();
+    step()
+}
+/// What [`interruptible`] puts back, also after a panic.
+struct Interruptible {
+    online: usize,
+    claimed: usize,
+    refresh: bool,
+}
+impl Drop for Interruptible {
+    fn drop(&mut self) {
+        STAYS_ONLINE.set(self.online);
+        CLAIMED.set(self.claimed);
+        REFRESH_WORKER.set(self.refresh);
+    }
+}
+/// Runs a sync that only shows what was done already. Even after something that had to run
+/// to its end, Work offline and the end of Bareed stop it.
+fn interruptible<T>(step: impl FnOnce() -> T) -> T {
+    let _before = Interruptible {
+        online: STAYS_ONLINE.replace(0),
+        claimed: CLAIMED.replace(0),
+        refresh: REFRESH_WORKER.replace(true),
+    };
     step()
 }
 
@@ -152,18 +189,21 @@ struct Claimed {
 impl Claimed {
     fn enter() -> Self {
         ACTIVE_CLAIMS.fetch_add(1, SeqCst);
+        CLAIMED.set(CLAIMED.get() + 1);
         Self { _unstopped: Unstopped::enter() }
     }
 }
 impl Drop for Claimed {
     fn drop(&mut self) {
+        CLAIMED.set(CLAIMED.get() - 1);
         ACTIVE_CLAIMS.fetch_sub(1, SeqCst);
     }
 }
 /// Whether this thread takes nothing more off a list, because Bareed closes. An update
-/// first waits for what the user asked for.
+/// first waits for what the user asked for, and what was taken runs to its end.
 fn takes_no_more() -> bool {
-    crate::stopping() && (REFRESH_WORKER.get() || !crate::updating())
+    CLAIMED.get() == 0
+        && crate::stopping() && (REFRESH_WORKER.get() || !crate::updating())
 }
 /// Something runs that must not be cut off in the middle, also when Bareed closes.
 pub(crate) fn must_finish() -> bool {
@@ -196,12 +236,16 @@ pub(crate) fn cancel_all_syncs(root: &std::path::Path) -> usize {
 }
 fn cancel_syncs(all: bool, which: impl Fn(&str) -> bool) -> usize {
     let mut syncs = 0;
-    SYNCS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+    let mut all_syncs = SYNCS.lock().unwrap_or_else(|e| e.into_inner());
+    all_syncs.retain(|_, list| {
+        list.retain(Watched::runs);
+        !list.is_empty()
+    });
+    all_syncs
         .iter()
         .filter(|(key, _)| which(key))
         .for_each(|(_, list)| syncs += list.iter().filter(|sync| sync.cancel()).count());
+    drop(all_syncs);
     if syncs > 0 {
         tracing::info!(event = "sync.cancel_requested", syncs, all, "Stopping mailbox syncs");
     }
@@ -216,34 +260,42 @@ fn sync_ends(root: &std::path::Path, account: &str) -> bool {
         .get(&format!("{}\0{account}", root.display()))
         .is_some_and(|list| list.iter().any(Watched::ends))
 }
-/// Claims the mailbox for a sync. One that was cancelled a moment ago ends first: the sync
-/// asked for after it must not be turned away.
+/// Claims the mailbox for a sync. One that was cancelled a moment ago ends first, however
+/// long that takes: the sync asked for after it must not be turned away.
 fn claim_after_cancelled(s: &Store, account: &str) -> Result<AccountSync> {
-    let until = Instant::now() + SYNC_ENDS_WITHIN;
     loop {
-        match AccountSync::claim(s, account) {
-            Err(_)
-                if sync_ends(&s.root, account)
-                    && (Instant::now() < until || refreshing_credentials()) =>
-            {
+        match AccountSync::try_claim(s, account) {
+            Ok(claimed) => return Ok(claimed),
+            Err(HolderEnds(true)) => {
                 goes_on(None)?;
                 std::thread::sleep(Duration::from_millis(20));
             }
-            claimed => return claimed,
+            Err(HolderEnds(false)) => return Err(Box::new(SyncBusy)),
         }
     }
 }
 
 pub(crate) struct AccountSync(String);
+/// The mailbox is taken. Whether that is by a job that was cancelled, and so ends soon.
+struct HolderEnds(bool);
 impl AccountSync {
-    /// Claims are per profile: two stores in one process never block each other.
     pub(crate) fn claim(s: &Store, account: &str) -> Result<Self> {
-        let key = format!("{}\0{account}", s.root.display());
-        if ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone()) {
-            Ok(Self(key))
-        } else {
-            Err(Box::new(SyncBusy))
+        match Self::try_claim(s, account) {
+            Ok(claimed) => Ok(claimed),
+            Err(HolderEnds(_)) => Err(Box::new(SyncBusy)),
         }
+    }
+    /// Claims are per profile: two stores in one process never block each other. Who holds
+    /// it is looked up with the claim, so one that ends in between is not taken for busy.
+    fn try_claim(s: &Store, account: &str) -> std::result::Result<Self, HolderEnds> {
+        let key = format!("{}\0{account}", s.root.display());
+        let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(holder) = active.get(&key) {
+            return Err(HolderEnds(holder.as_ref().is_some_and(Watched::ends)));
+        }
+        let job = JOB.with_borrow(|job| job.as_ref().map(Cancellation::watch));
+        active.insert(key.clone(), job);
+        Ok(Self(key))
     }
 }
 impl Drop for AccountSync {
@@ -254,8 +306,7 @@ impl Drop for AccountSync {
 /// Default per-reply deadline for provider IPC reads so a stalled worker
 /// cannot hold a queue drain or sync forever.
 const IPC_READ_TIMEOUT: Duration = Duration::from_secs(180);
-/// How long the removal of a mailbox, or its next sync, waits for the one that was
-/// stopped. A sign-in that is being renewed is finished first.
+/// How long the removal of a mailbox waits for a sync that was stopped.
 const SYNC_ENDS_WITHIN: Duration = Duration::from_secs(5);
 /// Longer IPC deadline for large uploads/downloads (`send`, full `attachments`).
 const IPC_TRANSFER_TIMEOUT: Duration = Duration::from_secs(960);
@@ -368,7 +419,7 @@ struct Transport<'a> {
     lines: mpsc::Receiver<IpcLine>,
     read_timeout: Duration,
     #[cfg(not(test))]
-    child: std::sync::Arc<Mutex<Child>>,
+    child: Child,
     #[cfg(all(windows, not(test)))]
     _job: OwnedHandle,
 }
@@ -401,9 +452,8 @@ impl Drop for Transport<'_> {
         self.input = Box::new(std::io::sink());
         #[cfg(not(test))]
         {
-            let mut child = self.child.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = self.child.kill();
+            let _ = self.child.wait();
         }
     }
 }
@@ -481,7 +531,7 @@ impl<'a> Transport<'a> {
             input: Box::new(input),
             lines: spawn_ipc_reader(Box::new(reader)),
             read_timeout,
-            child: std::sync::Arc::new(Mutex::new(child)),
+            child,
             #[cfg(windows)]
             _job: job,
         };
@@ -547,6 +597,20 @@ impl<'a> Transport<'a> {
     }
     fn read(&mut self) -> Result<Value> {
         self.read_cancelable(None)
+    }
+    /// Reads the answer for the message that is shown. Another selection stops it, but not
+    /// in the middle of renewing a sign-in: the mail process ends with this transport.
+    fn read_selected(&mut self, selection: Option<Selection<'_>>) -> Result<Value> {
+        let cancel = selection.map(|_| Cancellation::default());
+        let _stop = selection
+            .zip(cancel.clone())
+            .map(|(current, token)| watch_selection(current, move || token.cancel()))
+            .transpose()?;
+        let answer = self.read_cancelable(cancel.as_ref()).and_then(checked);
+        if outdated(selection) {
+            return Err(crate::i18n::tr("Selection changed.").into());
+        }
+        answer
     }
     fn read_cancelable(&mut self, cancel: Option<&Cancellation>) -> Result<Value> {
         let deadline = Instant::now() + self.read_timeout;
@@ -649,8 +713,9 @@ pub(crate) fn checked_reply(v: Value) -> Result<Value> {
 pub(crate) struct Offline(String);
 
 fn require_connection() -> Result<()> {
-    // A sign-in that is being renewed is finished and saved first.
-    if RENEWS.get() == 0 && crate::connectivity::POLICY.paused() {
+    // A sign-in that is being renewed is finished and saved first, and what was taken off a
+    // list while there was a connection runs to its end.
+    if RENEWS.get() == 0 && STAYS_ONLINE.get() == 0 && crate::connectivity::POLICY.paused() {
         return Err(Box::new(Offline(
             crate::i18n::tr("Working offline").to_string(),
         )));
@@ -760,19 +825,7 @@ fn proton_body_locked(
         return Err(crate::i18n::tr("Selection changed.").into());
     }
     let mut transport = Transport::open(s, &s.config(account)?, json!({"op":"body","remote":remote}))?;
-    #[cfg(not(test))]
-    let _stop = selection
-        .map(|current| {
-            let child = transport.child.clone();
-            watch_selection(current, move || {
-                let _ = child.lock().unwrap_or_else(|e| e.into_inner()).kill();
-            })
-        })
-        .transpose()?;
-    let patch = transport.read().and_then(checked)?;
-    if outdated(selection) {
-        return Err(crate::i18n::tr("Selection changed.").into());
-    }
+    let patch = transport.read_selected(selection)?;
     *record = s.cache_proton_body(account, &required(record, "/id")?, &remote, &patch)?;
     Ok(())
 }
@@ -3270,6 +3323,30 @@ impl Drop for Snapshot<'_> {
         self.store.sync_progress.lock().unwrap_or_else(|e| e.into_inner()).remove(self.account);
     }
 }
+/// New mail of a sync that rules may still send. It is stored by now and never counts as
+/// new again, so whatever ends the sync before that leaves it on the durable list.
+struct NewInbox<'a> {
+    store: &'a Store,
+    account: &'a str,
+    ids: Vec<String>,
+}
+impl NewInbox<'_> {
+    /// Where all of it arrived. A rule may have moved it since.
+    fn folder(&self) -> Result<Option<String>> {
+        Ok(self.store.config(self.account)?["folders"]
+            .as_array()
+            .and_then(|fs| fs.iter().find(|f| f["role"] == "inbox"))
+            .map(|f| val(f, "/id")))
+    }
+}
+impl Drop for NewInbox<'_> {
+    fn drop(&mut self) {
+        if !self.ids.is_empty() {
+            let folder = self.folder().unwrap_or_default();
+            put_off_rule_sends(self.store, self.account, &self.ids, folder.as_deref());
+        }
+    }
+}
 fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool) -> Result<Value> {
     let _guard = claim_after_cancelled(s, account)?;
     s.resume_folder_relocation(account)?;
@@ -3327,7 +3404,7 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
         pending: Vec::with_capacity(128),
     };
     let mut fresh = vec![];
-    let mut new_inbox_ids: Vec<String> = vec![];
+    let mut new_inbox = NewInbox { store: s, account, ids: vec![] };
     let (mut cursors, mut scan_gens) = s.cursors_with_scan_gens(account)?;
     if refresh_rights && config["provider"] == "imap" {
         for cursor in cursors
@@ -3684,7 +3761,7 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
                 )?
             };
             if inbox && is_new && had_folder_cursor {
-                new_inbox_ids.push(id.clone());
+                new_inbox.ids.push(id.clone());
             }
             snapshot.mark(id)?;
             snapshot.progress(snapshot.count + 1);
@@ -3746,13 +3823,12 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
     crate::diagnostics::set_job_stage("run_sweeps");
     s.run_sweeps(account, Utc::now().timestamp_micros())?;
     crate::diagnostics::set_job_stage("send_for_rules");
-    let rule_sends = if !new_inbox_ids.is_empty() {
+    let rule_sends = if !new_inbox.ids.is_empty() {
         // These all arrived in the inbox. A rule may have moved them since, and
         // it still sends what it said it would.
-        let inbox_folder = s.config(account)?["folders"]
-            .as_array()
-            .and_then(|fs| fs.iter().find(|f| f["role"] == "inbox"))
-            .map(|f| val(f, "/id"));
+        let inbox_folder = new_inbox.folder()?;
+        // From here on `send_for_rules` puts off what it does not get to.
+        let new_inbox_ids = std::mem::take(&mut new_inbox.ids);
         // Cancel does not take back what a rule sends for mail that is stored by now.
         let _sends = JobScope::enter(None);
         send_for_rules(s, account, &new_inbox_ids, SendFor::Folder(inbox_folder.as_deref()), now, false, false).unwrap_or_else(|e| {
@@ -4280,8 +4356,8 @@ fn outdated(selection: Option<Selection<'_>>) -> bool {
     })
 }
 
-// The pipe reader can be blocked in read_line. Stop only this job's child
-// on navigation. Dropping the sender disarms the watcher on normal return.
+// Stop only this job on navigation. Dropping the sender disarms the watcher on
+// normal return.
 fn watch_selection(
     (epoch, generation): Selection<'_>,
     cancel: impl FnOnce() + Send + 'static,
@@ -4376,19 +4452,7 @@ fn policy_headers_locked(
         "policy-headers"
     };
     let mut transport = Transport::open(s, &config, json!({"op": op, "remote": remote}))?;
-    #[cfg(not(test))]
-    let _stop = selection
-        .map(|current| {
-            let child = transport.child.clone();
-            watch_selection(current, move || {
-                let _ = child.lock().unwrap_or_else(|e| e.into_inner()).kill();
-            })
-        })
-        .transpose()?;
-    let found = checked(transport.read()?)?;
-    if outdated(selection) {
-        return Err(crate::i18n::tr("Selection changed.").into());
-    }
+    let found = transport.read_selected(selection)?;
     let policy = if provider == "proton-native" {
         &found
     } else {
@@ -4425,15 +4489,7 @@ fn inline_locked(s: &Store, account: &str, id: &str, selection: Option<Selection
         &config,
         json!({"op":"attachments","remote":remote,"inline":true}),
     )?;
-    #[cfg(not(test))]
-    let _stop = selection.map(|current| {
-        let child = transport.child.clone();
-        watch_selection(current, move || {
-            let _ = child.lock().unwrap_or_else(|e| e.into_inner()).kill();
-        })
-    }).transpose()?;
-    let mut found = checked(transport.read()?)?;
-    if outdated(selection) { return Err(crate::i18n::tr("Selection changed.").into()); }
+    let mut found = transport.read_selected(selection)?;
     let files = found["attachments"].take();
     let mut cache = s.inline_cache.lock().unwrap_or_else(|e| e.into_inner());
     cache.0.retain(|(k, _)| k != &key);
@@ -4866,14 +4922,15 @@ fn run_durable(
         .and_then(|obj| obj.remove("_durableId"))
         .and_then(|v| v.as_str().map(str::to_owned));
     if let Some(did) = durable_id {
+        // Off its list it never runs again: nothing cuts it off from here on.
+        let _unstopped = Unstopped::enter();
         if s.claim_pending_action(account, &did)?.is_none() {
             tracing::info!(event = "pending_action.skipped_already_claimed", op = %val(&req, "/op"));
             return Ok(json!({"ok": true, "alreadyRan": true}));
         }
         let op = val(&req, "/op");
         let (owner, req) = crate::store::local::route(account, req);
-        // It is off its list, so it never runs again: nothing cuts it off now.
-        let res = uninterrupted(|| run_with_clock(s, owner, req, clock));
+        let res = run_with_clock(s, owner, req, clock);
         let _ = s.finish_pending_action(account, &did);
         tracing::info!(
             event = "pending_action.completed",
@@ -4888,6 +4945,16 @@ pub(crate) fn recover_local_actions(s: &Store) -> Result<usize> {
     drain_pending_actions(s, crate::calendar::LOCAL, &Utc::now)
 }
 
+/// Whether a queued action has to wait while the user works offline. One that is taken off
+/// its list then fails, and never runs again.
+fn needs_connection(s: &Store, account: &str, req: &Value) -> Result<bool> {
+    if req["op"] == "rule-effect" && matches!(req["body"]["type"].as_str(), Some("show alert" | "play sound"))
+        || crate::store::local::route(account, req.clone()).0 == crate::calendar::LOCAL
+    {
+        return Ok(false);
+    }
+    Ok(!matches!(s.config(account)?["provider"].as_str(), Some("local" | "sample")))
+}
 fn drain_pending_actions(
     s: &Store,
     account: &str,
@@ -4895,6 +4962,7 @@ fn drain_pending_actions(
 ) -> Result<usize> {
     let queued = s.list_queued_pending_actions(account)?;
     let mut ran = 0usize;
+    let mut waits = false;
     for (id, mut req) in queued {
         let effect = req["op"] == "rule-effect";
         if effect && !rule_effects::ready(s, account, &req)? {
@@ -4905,6 +4973,13 @@ fn drain_pending_actions(
             break;
         }
         let _claimed = effect.then(Claimed::enter);
+        let _unstopped = Unstopped::enter();
+        // Once one waits for a connection, those after it that need one wait too: they may
+        // build on it.
+        if (waits || require_connection().is_err()) && needs_connection(s, account, &req)? {
+            waits = true;
+            continue;
+        }
         if let Some(obj) = req.as_object_mut() {
             obj.insert("_durableId".into(), json!(id));
         }
@@ -8950,6 +9025,32 @@ enum SendFor<'a> {
     Only(&'a str, Option<&'a HashMap<String, String>>),
 }
 
+/// Whether a rule sends mail for what arrives, without being asked.
+fn sends_by_itself(rule: &Value) -> bool {
+    rule["enabled"] == true
+        && rule["paused"] != true
+        && !rule["sweep"].is_object()
+        && crate::rules::rule_has_send_action(rule)
+}
+
+/// Leaves the automatic mail for these messages, which arrived in `folder`, on the durable
+/// list. What a rule sent for one of them already is not sent again.
+fn put_off_rule_sends(s: &Store, account: &str, ids: &[String], folder: Option<&str>) {
+    if s.rules(account).is_ok_and(|rules| !rules.iter().any(sends_by_itself)) {
+        return;
+    }
+    // Bareed does not end before they are saved.
+    let _claimed = Claimed::enter();
+    let sends: Vec<Value> = ids
+        .iter()
+        .map(|id| json!({"op":"rule-effect","id":id,"body":{"type":"send","folder":folder}}))
+        .collect();
+    match s.enqueue_pending_actions(account, &sends) {
+        Ok(()) => tracing::info!(event = "rule_sends.put_off", messages = ids.len()),
+        Err(_) => tracing::warn!(event = "rule_sends.put_off_failed", messages = ids.len()),
+    }
+}
+
 fn send_for_rules(
     s: &Store,
     account: &str,
@@ -8967,10 +9068,7 @@ fn send_for_rules(
     let has_active_send_rule = |list: &[Value]| {
         list.iter().any(|r| match send_for {
             SendFor::Only(_, _) => !crate::rules::sends_of(r).is_empty(),
-            SendFor::Folder(_) => r["enabled"] == true
-                && r["paused"] != true
-                && !r["sweep"].is_object()
-                && crate::rules::rule_has_send_action(r),
+            SendFor::Folder(_) => sends_by_itself(r),
         })
     };
     if !has_active_send_rule(&rules) {
@@ -8982,9 +9080,17 @@ fn send_for_rules(
     let templates = s.templates(account)?;
     let mut report = RuleSendReport::default();
     let mut rules_dirty = false;
+    // While Bareed closes nothing more is claimed. What rules send by themselves also waits
+    // for a connection; what the user asked for goes to the Outbox without one.
+    let stops = || takes_no_more() || (!confirmed_manual_run && require_connection().is_err());
+    let put_off = |ids: &[String]| match send_for {
+        SendFor::Folder(folder) if !confirmed_manual_run => put_off_rule_sends(s, account, ids, folder),
+        _ => {}
+    };
 
-    for msg_id in message_ids {
-        if takes_no_more() {
+    for (at, msg_id) in message_ids.iter().enumerate() {
+        if stops() {
+            put_off(&message_ids[at..]);
             break;
         }
         if rules_dirty {
@@ -9038,6 +9144,10 @@ fn send_for_rules(
             match policy_headers_locked(s, account, msg_id, None, None, true) {
                 Ok(updated) if updated.is_object() => msg = updated,
                 Ok(_) => {}
+                Err(_) if stops() => {
+                    put_off(&message_ids[at..]);
+                    return Ok(report);
+                }
                 Err(e) => {
                     tracing::warn!(
                         account,
@@ -9052,6 +9162,10 @@ fn send_for_rules(
         }
         if msg["protonBody"] == true && !msg["body"].is_object() {
             if let Err(e) = proton_body_locked(s, account, &mut msg, None) {
+                if stops() {
+                    put_off(&message_ids[at..]);
+                    return Ok(report);
+                }
                 tracing::warn!(account, msg_id, error = %e, "could not fetch Proton body for rule send");
                 report.skipped += send_pairs.len();
                 continue;
@@ -9065,8 +9179,12 @@ fn send_for_rules(
         let mut paused_in_msg = HashSet::new();
         let mut claimed_in_msg = HashSet::new();
         let msg_dedupe = crate::rules::message_dedupe_key(&msg);
+        let mut claimed: Option<(String, Claimed)> = None;
         for (rule, action) in send_pairs {
             let rule_id = val(&rule, "/id");
+            if claimed.as_ref().is_some_and(|(rule, _)| *rule != rule_id) {
+                claimed = None;
+            }
             let rule_name = crate::store::display_rule_name(&rule);
             if paused_in_msg.contains(&rule_id) {
                 report.skipped += 1;
@@ -9152,11 +9270,19 @@ fn send_for_rules(
                 None
             };
 
-            if takes_no_more() {
-                return Ok(report);
+            // Claimed once, a rule does not send for this message again: from here on nothing
+            // cuts it off, until all that this rule sends is done.
+            if claimed.is_none() {
+                let mut stopped = stops();
+                if !stopped {
+                    claimed = Some((rule_id.clone(), Claimed::enter()));
+                    stopped = stops();
+                }
+                if stopped {
+                    put_off(&message_ids[at..]);
+                    return Ok(report);
+                }
             }
-            // Claimed once, it is not sent again: from here on nothing cuts it off.
-            let _claimed = Claimed::enter();
             if !claimed_in_msg.contains(&rule_id) {
                 if resend {
                     s.record_rule_send(account, &rule_id, &msg_dedupe, now.timestamp())?;
