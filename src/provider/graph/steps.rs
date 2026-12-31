@@ -14,7 +14,13 @@ fn steps_of(mut items: Vec<Value>) -> Vec<Value> {
     items.sort_by_cached_key(|item| val(item, "/createdDateTime"));
     items
         .iter()
-        .map(|item| kept(&val(item, "/id"), &val(item, "/displayName"), item["isChecked"] == true))
+        .map(|item| {
+            kept(
+                &val(item, "/id"),
+                &val(item, "/displayName"),
+                item["isChecked"] == true,
+            )
+        })
         .collect()
 }
 fn kept(id: &str, title: &str, done: bool) -> Value {
@@ -134,14 +140,17 @@ impl Graph {
     pub(super) fn writes_steps(data: &Value) -> bool {
         data["kind"] == "tasks"
             && data["body"]["steps"].is_array()
-            && !["probe", "current", "remove"].iter().any(|k| data[*k] == true)
+            && !["probe", "current", "remove"]
+                .iter()
+                .any(|k| data[*k] == true)
     }
     /// Writes a task, then its steps. `base.steps` are the ones the user
     /// started from. A task that was written stays written whatever becomes
     /// of its steps: when they did not all go, the answer has none, and
     /// `stepsLeft` says whether to `wait` and try them again or that they
-    /// were `refused`. A body of steps alone changes nothing else, whichever
-    /// version the task is at.
+    /// were `refused`. `stepsMade` then names those that did go, by their
+    /// place in the request: `{at, id}`. A body of steps alone changes
+    /// nothing else, whichever version the task is at.
     pub(super) fn task_with_steps(&self, data: &Value) -> Result<Value> {
         let mut rest = data.clone();
         let mut alone = false;
@@ -159,8 +168,9 @@ impl Graph {
         if task["conflict"].is_number() {
             return Ok(task);
         }
-        let made = id.is_empty();
-        if made {
+        let new = id.is_empty();
+        let mut made = vec![];
+        if new {
             id = val(&task, "/id");
             if id.is_empty() {
                 // Made, but nowhere to put its steps.
@@ -168,12 +178,19 @@ impl Graph {
                 return Ok(task);
             }
         }
-        match self.save_steps(data, &id, made, alone, &mut task) {
+        match self.save_steps(data, &id, new, alone, &mut task, &mut made) {
             Ok(()) => Ok(task),
-            Err(e) if alone && !refused(e.as_ref()) => Err(e),
+            Err(e) if alone && made.is_empty() && !refused(e.as_ref()) => Err(e),
             Err(e) => {
                 task["id"] = json!(id);
-                task["stepsLeft"] = json!(if refused(e.as_ref()) { "refused" } else { "wait" });
+                task["stepsLeft"] = json!(if refused(e.as_ref()) {
+                    "refused"
+                } else {
+                    "wait"
+                });
+                if !made.is_empty() {
+                    task["stepsMade"] = json!(made);
+                }
                 if let Some(fields) = task.as_object_mut() {
                     fields.remove("steps");
                 }
@@ -185,9 +202,10 @@ impl Graph {
         &self,
         data: &Value,
         id: &str,
-        made: bool,
+        new: bool,
         alone: bool,
         task: &mut Value,
+        made: &mut Vec<Value>,
     ) -> Result<()> {
         let mut place = val(task, "/listId");
         if place.is_empty() {
@@ -200,8 +218,12 @@ impl Graph {
         };
         let path = format!("{tasks}/{}", quote(id));
         if alone {
-            let found =
-                self.current_item("tasks", &path, &val(data, "/listId"), &val(data, "/listName"))?;
+            let found = self.current_item(
+                "tasks",
+                &path,
+                &val(data, "/listId"),
+                &val(data, "/listName"),
+            )?;
             if found["missing"] == true {
                 *task = json!({"conflict":404});
                 return Ok(());
@@ -210,11 +232,12 @@ impl Graph {
         }
         let there = match task["steps"].as_array() {
             Some(steps) => steps.clone(),
-            None if made => vec![],
+            None if new => vec![],
             None => self.steps_at(&path)?,
         };
         let wanted = list(&data["body"]["steps"]);
-        let written = self.write_steps(&path, wanted, list(&data["base"]["steps"]), &there);
+        let base = list(&data["base"]["steps"]);
+        let written = self.write_steps(&path, wanted, base, &there, made);
         if !matches!(&written, Ok((_, false))) {
             // Every step makes a new version of its task. Without this the
             // next change here would look like a conflict with this one.
@@ -229,12 +252,14 @@ impl Graph {
     }
     /// Writes what differs between `wanted` and `base` to the steps that are
     /// `there`. Returns the steps as they are then, and whether any changed.
+    /// `made` gets each new ID at once, so that none is lost to a failure.
     fn write_steps(
         &self,
         path: &str,
         wanted: &[Value],
         base: &[Value],
         there: &[Value],
+        made: &mut Vec<Value>,
     ) -> Result<(Vec<Value>, bool)> {
         let one = |id: &str| format!("{path}/{STEPS}/{}", quote(id));
         // A step deleted on another device in the meantime has nothing to change.
@@ -249,19 +274,29 @@ impl Graph {
         let mut taken: HashSet<String> = found.iter().flatten().map(|s| val(s, "/id")).collect();
         let mut out = vec![];
         let mut wrote = false;
-        for (step, found) in wanted.iter().zip(&mut found) {
+        for (at, (step, found)) in wanted.iter().zip(&mut found).enumerate() {
             let title = val(step, "/title");
-            let before = with_id(base, &val(step, "/id"));
+            let id = val(step, "/id");
+            let before = with_id(base, &id);
             if found.is_none() {
                 if before.is_some_and(|b| b["title"] == step["title"] && done(b) == done(step)) {
                     // Deleted on another device, and not changed here.
                     continue;
                 }
-                // One that went through before its answer was lost.
-                *found = there
-                    .iter()
-                    .find(|s| s["title"] == step["title"] && !taken.contains(&val(s, "/id")));
-                taken.extend(found.iter().map(|s| val(s, "/id")));
+                if id.is_empty() {
+                    // One that went through before its answer was lost, unless
+                    // it could as well be someone else's.
+                    let mut like = there.iter().filter(|s| {
+                        s["title"] == step["title"]
+                            && done(s) == done(step)
+                            && !taken.contains(&val(s, "/id"))
+                    });
+                    *found = like.next().filter(|_| like.next().is_none());
+                }
+                if let Some(now) = *found {
+                    taken.insert(val(now, "/id"));
+                    made.push(json!({"at":at,"id":now["id"]}));
+                }
             }
             let Some(now) = *found else {
                 if title.is_empty() {
@@ -270,13 +305,17 @@ impl Graph {
                 let body = json!({"displayName":title,"isChecked":done(step)});
                 let new = self.req("POST", &format!("{path}/{STEPS}"), &[], Some(&body))?;
                 wrote = true;
+                made.push(json!({"at":at,"id":new["id"]}));
                 out.push(kept(&val(&new, "/id"), &title, done(step)));
                 continue;
             };
             let before = before.unwrap_or(now);
             let mut after = now.clone();
             let mut change = json!({});
-            if step["title"] != before["title"] && step["title"] != now["title"] && !title.is_empty() {
+            if step["title"] != before["title"]
+                && step["title"] != now["title"]
+                && !title.is_empty()
+            {
                 change["displayName"] = json!(title);
                 after["title"] = json!(title);
             }

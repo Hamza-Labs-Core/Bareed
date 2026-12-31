@@ -2,28 +2,28 @@
 //! network job. It reads a request line from stdin, talks to the mail
 //! service and writes newline-delimited JSON events to stdout. It never
 //! opens the mailbox database; the desktop process owns all storage.
-pub mod autoconfig;
 mod address_book;
+pub mod autoconfig;
 pub mod bridge;
-pub mod graph;
-pub mod google;
-pub mod imap;
 pub mod delivery;
+pub mod google;
+pub mod graph;
+pub mod imap;
 pub mod mime;
-pub(crate) mod protection;
 pub mod net;
 pub mod oauth;
+pub(crate) mod protection;
 pub(crate) mod proton;
 mod server;
 #[cfg(test)]
 pub(crate) use server::{test_create_confirmed_reload_fail, test_sieve_create_refusal};
-pub mod smtp;
 #[cfg(test)]
 pub mod fixtures;
-#[cfg(test)]
-pub mod todo_fixture;
+pub mod smtp;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub mod todo_fixture;
 
 use crate::{store::val, Result};
 use serde_json::{json, Value};
@@ -47,7 +47,9 @@ fn emit_source(io: &mut Io, mut input: impl std::io::Read, export: bool) -> Resu
     let mut total = 0u64;
     loop {
         let n = input.read(&mut buf)?;
-        if n == 0 { break; }
+        if n == 0 {
+            break;
+        }
         total += n as u64;
         if !export && total > SOURCE_LIMIT as u64 {
             return io.emit(&json!({"tooLarge":true}));
@@ -93,10 +95,19 @@ impl std::error::Error for Gone {}
 /// before the first copy is an error. After `COPY_TURN` the rest is left for
 /// another call, and `tried` says where to go on: the caller stops waiting
 /// for an answer that takes too long, and would not know what was copied.
-fn copy_each(data: &Value, turn: std::time::Duration, mut one: impl FnMut(&str) -> Result<Value>) -> Result<Value> {
+fn copy_each(
+    data: &Value,
+    turn: std::time::Duration,
+    mut one: impl FnMut(&str) -> Result<Value>,
+) -> Result<Value> {
     let (mut copied, mut gone, mut stopped, mut tried) = (vec![], None, Value::Null, 0);
     let started = std::time::Instant::now();
-    let remotes: Vec<&str> = data["remotes"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let remotes: Vec<&str> = data["remotes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
     for remote in &remotes {
         if tried > 0 && started.elapsed() >= turn {
             break;
@@ -104,7 +115,9 @@ fn copy_each(data: &Value, turn: std::time::Duration, mut one: impl FnMut(&str) 
         tried += 1;
         match one(remote) {
             Ok(copy) => copied.push(copy),
-            Err(e) if e.downcast_ref::<Gone>().is_some() => gone = Some(crate::i18n::tr_str(&e.to_string())),
+            Err(e) if e.downcast_ref::<Gone>().is_some() => {
+                gone = Some(crate::i18n::tr_str(&e.to_string()))
+            }
             Err(e) if copied.is_empty() => return Err(e),
             Err(e) => {
                 stopped = json!(crate::i18n::tr_str(&e.to_string()));
@@ -133,8 +146,11 @@ impl std::error::Error for MoveNotExecuted {
         Some(self.0.as_ref())
     }
 }
-fn unwrap_not_executed<'a>(e: &'a (dyn std::error::Error + 'static)) -> &'a (dyn std::error::Error + 'static) {
-    e.downcast_ref::<MoveNotExecuted>().map_or(e, |m| m.0.as_ref())
+fn unwrap_not_executed<'a>(
+    e: &'a (dyn std::error::Error + 'static),
+) -> &'a (dyn std::error::Error + 'static) {
+    e.downcast_ref::<MoveNotExecuted>()
+        .map_or(e, |m| m.0.as_ref())
 }
 
 /// What a failed change means for the change queue.
@@ -163,7 +179,11 @@ pub fn outcome(e: &(dyn std::error::Error + 'static)) -> Outcome {
         return Outcome::Gone;
     }
     if let Some(no) = imap::no_of(e) {
-        return if no.is_final() { Outcome::Refused } else { Outcome::Retry };
+        return if no.is_final() {
+            Outcome::Refused
+        } else {
+            Outcome::Retry
+        };
     }
     if let Some(status) = e.downcast_ref::<graph::Status>() {
         return match status.0 {
@@ -245,7 +265,7 @@ pub const MAX_IPC_LINE: usize = 256 * 1024 * 1024;
 pub struct Io {
     input: Arc<Mutex<Box<dyn BufRead + Send>>>,
     output: Arc<Mutex<Box<dyn Write + Send>>>,
-    emitted: Arc< std::sync::atomic::AtomicUsize >,
+    emitted: Arc<std::sync::atomic::AtomicUsize>,
     coordinate_refresh: bool,
 }
 impl Io {
@@ -262,7 +282,12 @@ impl Io {
     }
     /// Ask the desktop to serialize exchanges for this mailbox. A sibling
     /// may already have replaced the rejected or expired token while we waited.
-    fn refresh(&mut self, config: &mut Value, settings: bool, issue: impl FnOnce(&Value) -> Result<Value>) -> Result<()> {
+    fn refresh(
+        &mut self,
+        config: &mut Value,
+        settings: bool,
+        issue: impl FnOnce(&Value) -> Result<Value>,
+    ) -> Result<()> {
         if self.coordinate_refresh {
             self.emit(&json!({"beginRefresh":true}))?;
             let latest = self.receive()?;
@@ -300,7 +325,8 @@ impl Io {
         serde_json::to_writer(&mut *output, v)?;
         output.write_all(b"\n")?;
         output.flush()?;
-        self.emitted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.emitted
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
     pub fn receive(&mut self) -> Result<Value> {
@@ -368,7 +394,10 @@ impl Env {
         let t = &req["config"]["testEnv"];
         Self {
             graph: t["graph"].as_str().unwrap_or(graph::BASE).to_owned(),
-            authority: t["authority"].as_str().unwrap_or(oauth::AUTHORITY).to_owned(),
+            authority: t["authority"]
+                .as_str()
+                .unwrap_or(oauth::AUTHORITY)
+                .to_owned(),
             https_only: false,
             browser: oauth::tests::follow_redirect,
             mailboxes: Default::default(),
@@ -448,16 +477,20 @@ fn failure_passes(e: &(dyn std::error::Error + 'static), only_unreachable: bool)
                 // A timeout once the message itself was handed over is Uncertain, above.
                 ureq::Error::Timeout(_) => return true,
                 ureq::Error::Io(io) if io_kind(io.kind()) => return true,
-                ureq::Error::Tls(_) | ureq::Error::Rustls(_) | ureq::Error::BadUri(_) | ureq::Error::RequireHttpsOnly(_) => {
-                    return false
-                }
+                ureq::Error::Tls(_)
+                | ureq::Error::Rustls(_)
+                | ureq::Error::BadUri(_)
+                | ureq::Error::RequireHttpsOnly(_) => return false,
                 other if net::never_sent(other) => return true,
                 _ => {}
             }
         }
         if let Some(status) = err.downcast_ref::<graph::Status>() {
             // A server error for the message itself is Uncertain; this one came before it.
-            return !only_unreachable && (status.0 == 429 || status.0 >= 500 || (matches!(status.0, 400 | 403) && throttled(&status.1)));
+            return !only_unreachable
+                && (status.0 == 429
+                    || status.0 >= 500
+                    || (matches!(status.0, 400 | 403) && throttled(&status.1)));
         }
         if let Some(refused) = err.downcast_ref::<address_book::Refused>() {
             return !only_unreachable && matches!(refused.0, 408 | 429 | 500..=599);
@@ -522,7 +555,7 @@ struct BulkItem {
     action: Value,
     #[serde(default)]
     verify: bool,
-    #[serde(default, rename="keepServer")]
+    #[serde(default, rename = "keepServer")]
     keep_server: bool,
 }
 fn bulk_items(job: &Value) -> Result<Vec<Value>> {
@@ -572,7 +605,8 @@ pub(crate) fn queue_with(
         if job.get("bulk").is_some() {
             // Whole-folder jobs pause for review instead of guessing.
             let items = bulk_items(&job)?;
-            let e: Box<dyn std::error::Error> = "Review: folder actions are not available for this account yet".into();
+            let e: Box<dyn std::error::Error> =
+                "Review: folder actions are not available for this account yet".into();
             io.emit(&json!({"results": bulk_error(&items, e.as_ref())}))?;
             continue;
         }
@@ -731,10 +765,15 @@ fn with_settings<T>(
     let result = (|| match f(g) {
         Ok(v) => Ok(v),
         Err(e) if matches!(graph::status_of(e.as_ref()), Some(401 | 403)) => {
-            io.refresh(config, true, |c| oauth::settings_access(c, env, needs_consent))?;
+            io.refresh(config, true, |c| {
+                oauth::settings_access(c, env, needs_consent)
+            })?;
             *g = graph::Graph::new(&val(config, "/oauth/accessToken"), env);
             f(g).map_err(|err| {
-                if graph::status_of(err.as_ref()) == Some(403) || (needs_consent == crate::server_rules::CONSENT && graph::status_of(err.as_ref()) == Some(401)) {
+                if graph::status_of(err.as_ref()) == Some(403)
+                    || (needs_consent == crate::server_rules::CONSENT
+                        && graph::status_of(err.as_ref()) == Some(401))
+                {
                     oauth::ConsentRequired(needs_consent.to_owned()).into()
                 } else {
                     err
@@ -843,7 +882,9 @@ fn queue_graph(io: &mut Io, g: &mut graph::Graph, config: &mut Value, env: &Env)
         }
         if job.get("bulk").is_some() {
             let items = bulk_items(&job)?;
-            let mut results = g.folder_batch(&items).unwrap_or_else(|e| bulk_error(&items, e.as_ref()));
+            let mut results = g
+                .folder_batch(&items)
+                .unwrap_or_else(|e| bulk_error(&items, e.as_ref()));
             let mut refresh_expired = false;
             if !refreshed && results.iter().any(|r| r["status"] == 401) {
                 refreshed = true;
@@ -855,9 +896,9 @@ fn queue_graph(io: &mut Io, g: &mut graph::Graph, config: &mut Value, env: &Env)
                         let retry: Vec<_> = items
                             .into_iter()
                             .filter_map(|mut i| {
-                                let r = results
-                                    .iter()
-                                    .find(|r| r["sequence"] == i["sequence"] && r["status"] == 401)?;
+                                let r = results.iter().find(|r| {
+                                    r["sequence"] == i["sequence"] && r["status"] == 401
+                                })?;
                                 if r["verify"] == true {
                                     i["verify"] = json!(true);
                                 }
@@ -865,7 +906,10 @@ fn queue_graph(io: &mut Io, g: &mut graph::Graph, config: &mut Value, env: &Env)
                             })
                             .collect();
                         results.retain(|r| r["status"] != 401);
-                        results.extend(g.folder_batch(&retry).unwrap_or_else(|e| bulk_error(&retry, e.as_ref())));
+                        results.extend(
+                            g.folder_batch(&retry)
+                                .unwrap_or_else(|e| bulk_error(&retry, e.as_ref())),
+                        );
                     }
                     Err(e) if e.to_string() == oauth::EXPIRED => {
                         refresh_expired = true;
@@ -894,9 +938,10 @@ fn queue_graph(io: &mut Io, g: &mut graph::Graph, config: &mut Value, env: &Env)
             let mut outcomes = g.apply_batch_outcomes(&pairs);
             let mut refresh_expired = false;
             if !refreshed
-                && outcomes
-                    .iter()
-                    .any(|r| r.as_ref().is_err_and(|e| graph::status_of(e.as_ref()) == Some(401)))
+                && outcomes.iter().any(|r| {
+                    r.as_ref()
+                        .is_err_and(|e| graph::status_of(e.as_ref()) == Some(401))
+                })
             {
                 refreshed = true;
                 match io.refresh(config, false, |c| oauth::access(c, env)) {
@@ -994,7 +1039,9 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
     io.coordinate_refresh = data["coordinateRefresh"] == true;
     let env = &env.with_mailboxes(&data["config"]["sharedMailboxes"]);
     let op = val(&data, "/op");
-    if op == "send" { delivery::validate(&data["config"], &data["body"])?; }
+    if op == "send" {
+        delivery::validate(&data["config"], &data["body"])?;
+    }
     if op == "autoconfig" {
         return io.emit(&autoconfig::lookup(&val(&data, "/email"))?);
     }
@@ -1021,11 +1068,17 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
     match val(&config, "/provider").as_str() {
         "outlook" => {
             if op == "onenote" {
-                if config["notesEnabled"] != true {return Err(crate::i18n::tr("Connect OneNote first.").into());}
-                if !oauth::usable(&config["oauth"]) || !val(&config,"/oauth/scope").split_whitespace().any(|s|s.eq_ignore_ascii_case("Notes.ReadWrite")){
-                    io.refresh(&mut config,true,|c|oauth::notes_access(c,env))?;
+                if config["notesEnabled"] != true {
+                    return Err(crate::i18n::tr("Connect OneNote first.").into());
                 }
-                let g=graph::Graph::new(&val(&config,"/oauth/accessToken"),env);
+                if !oauth::usable(&config["oauth"])
+                    || !val(&config, "/oauth/scope")
+                        .split_whitespace()
+                        .any(|s| s.eq_ignore_ascii_case("Notes.ReadWrite"))
+                {
+                    io.refresh(&mut config, true, |c| oauth::notes_access(c, env))?;
+                }
+                let g = graph::Graph::new(&val(&config, "/oauth/accessToken"), env);
                 return io.emit(&g.note(&data["note"])?);
             }
             if op == "connect" {
@@ -1041,9 +1094,13 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                 };
                 if let Some(scope) = permission {
                     if !crate::avatar::is_microsoft_work_account(&config) {
-                        return Err(crate::i18n::tr("Choose a Microsoft work or school account.").into());
+                        return Err(
+                            crate::i18n::tr("Choose a Microsoft work or school account.").into(),
+                        );
                     }
-                    if !oauth::usable(&config["oauth"]) || !oauth::has_exchange_scope(&config, scope) {
+                    if !oauth::usable(&config["oauth"])
+                        || !oauth::has_exchange_scope(&config, scope)
+                    {
                         io.refresh(&mut config, true, |c| oauth::exchange_access(c, env, scope))?;
                     }
                 } else if !oauth::usable(&config["oauth"]) {
@@ -1051,12 +1108,18 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                 }
                 let g = graph::Graph::new(&val(&config, "/oauth/accessToken"), env);
                 let result = g.exchange(&config, b);
-                tracing::info!(success = result.is_ok(), delegated = b["owner"].is_string(), "Microsoft resource request finished");
+                tracing::info!(
+                    success = result.is_ok(),
+                    delegated = b["owner"].is_string(),
+                    "Microsoft resource request finished"
+                );
                 return io.emit(&result?);
             }
             // Automatic replies need a token that may manage mailbox settings.
             if matches!(op.as_str(), "auto-replies" | "set-auto-replies") {
-                io.refresh(&mut config, true, |c| oauth::settings_access(c, env, crate::autoreply::NEEDS_CONSENT))?;
+                io.refresh(&mut config, true, |c| {
+                    oauth::settings_access(c, env, crate::autoreply::NEEDS_CONSENT)
+                })?;
                 let g = graph::Graph::new(&val(&config, "/oauth/accessToken"), env);
                 let setting = if op == "auto-replies" {
                     g.auto_replies()?
@@ -1092,7 +1155,8 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
             }
             let token = val(&config, "/oauth/accessToken");
             // Sending and downloading files may move tens of megabytes.
-            let mut g = if (op == "attachments" && data["inline"] == true) || op == "policy-headers" {
+            let mut g = if (op == "attachments" && data["inline"] == true) || op == "policy-headers"
+            {
                 // One background picture worker serves the whole reading pane.
                 graph::Graph::with_timeout(&token, env, 10)
             } else if matches!(op.as_str(), "send" | "attachments" | "message-source") {
@@ -1109,8 +1173,14 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                     if let Some(d) = &delegated {
                         data["body"]["delegatedSender"]["by"] = config["email"].clone();
                         if let Some(mount) = &d.mount {
-                            if !config["sharedMailboxes"][mount.as_str()].as_str().is_some_and(|a| a.eq_ignore_ascii_case(&d.owner)) {
-                                return Err(crate::i18n::tr("This shared mailbox is no longer open in Bareed.").into());
+                            if !config["sharedMailboxes"][mount.as_str()]
+                                .as_str()
+                                .is_some_and(|a| a.eq_ignore_ascii_case(&d.owner))
+                            {
+                                return Err(crate::i18n::tr(
+                                    "This shared mailbox is no longer open in Bareed.",
+                                )
+                                .into());
                             }
                             g = g.scoped(mount)?;
                         }
@@ -1127,7 +1197,10 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                     }
                     let refused = |e: Box<dyn std::error::Error>| -> Box<dyn std::error::Error> {
                         if delegated.is_some() && graph::status_of(e.as_ref()) == Some(403) {
-                            tracing::warn!(event = "delegated.refused", "Microsoft refused a delegated message");
+                            tracing::warn!(
+                                event = "delegated.refused",
+                                "Microsoft refused a delegated message"
+                            );
                             return Box::new(Refused(crate::i18n::tr("Microsoft refused to send for this mailbox. Ask its owner for the Send As or Send on Behalf permission. Your draft is kept.").into()));
                         }
                         e
@@ -1175,25 +1248,27 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                         return io.borrow_mut().emit(&json!({"ok":true}));
                     }
                     if data["body"]["sendAt"].is_number() || data["checkpoint"] == true {
-                        let remote = g.schedule(
-                            &data["body"],
-                            |remote| {
-                                if data["checkpoint"] == true {
-                                    let mut io = io.borrow_mut();
-                                    io.emit(&json!({"prepared":remote}))?;
-                                    if io.receive()?["continue"] != true {
-                                        return Err("Scheduled send interrupted.".into());
+                        let remote = g
+                            .schedule(
+                                &data["body"],
+                                |remote| {
+                                    if data["checkpoint"] == true {
+                                        let mut io = io.borrow_mut();
+                                        io.emit(&json!({"prepared":remote}))?;
+                                        if io.receive()?["continue"] != true {
+                                            return Err("Scheduled send interrupted.".into());
+                                        }
                                     }
-                                }
-                                Ok(())
-                            },
-                            &mut emit_step,
-                        )
-                        .map_err(refused)?;
+                                    Ok(())
+                                },
+                                &mut emit_step,
+                            )
+                            .map_err(refused)?;
                         let res = io.borrow_mut().emit(&json!({"ok":true,"remote":remote}));
                         return res;
                     }
-                    g.send_with(&data["body"], &mut emit_step).map_err(refused)?;
+                    g.send_with(&data["body"], &mut emit_step)
+                        .map_err(refused)?;
                     let res = io.borrow_mut().emit(&json!({"ok":true}));
                     res
                 }
@@ -1204,8 +1279,13 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                     io.emit(&headers)
                 }
                 "message-sizes" => {
-                    let remotes: Vec<String> =
-                        data["remotes"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+                    let remotes: Vec<String> = data["remotes"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect();
                     let sizes = with_graph_auth(io, &mut config, &mut g, env, None, |g| {
                         g.message_sizes(&remotes)
                     })?;
@@ -1216,9 +1296,16 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                     let export = data["export"] == true;
                     let before = io.emitted();
                     match g.source(io, &remote, export) {
-                        Err(e) if io.emitted() == before && graph::status_of(e.as_ref()) == Some(401) => {
+                        Err(e)
+                            if io.emitted() == before
+                                && graph::status_of(e.as_ref()) == Some(401) =>
+                        {
                             io.refresh(&mut config, false, |c| oauth::access(c, env))?;
-                            g = graph::Graph::with_timeout(&val(&config, "/oauth/accessToken"), env, 900);
+                            g = graph::Graph::with_timeout(
+                                &val(&config, "/oauth/accessToken"),
+                                env,
+                                900,
+                            );
                             g.source(io, &remote, export)
                         }
                         other => other,
@@ -1245,7 +1332,9 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                     io.emit(&json!({"state":state}))
                 }
                 "cancel-schedule" => {
-                    let deadline = data["deadline"].as_i64().ok_or("Missing cancellation deadline")?;
+                    let deadline = data["deadline"]
+                        .as_i64()
+                        .ok_or("Missing cancellation deadline")?;
                     let state = with_graph_auth(io, &mut config, &mut g, env, None, |g| {
                         let remote = val(&data, "/remote");
                         g.for_id(&remote)?.cancel_schedule(&remote, deadline)
@@ -1262,10 +1351,19 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                 "folder-rename" | "folder-delete" | "folder-move" | "folder-copy" => {
                     let path = format!("/me/mailFolders/{}", graph::quote(&val(&data, "/id")));
                     let parent = val(&data, "/parent");
-                    let destination = if parent.is_empty() { "msgfolderroot".to_owned() } else { parent };
+                    let destination = if parent.is_empty() {
+                        "msgfolderroot".to_owned()
+                    } else {
+                        parent
+                    };
                     with_graph_auth(io, &mut config, &mut g, env, None, |g| match op.as_str() {
                         "folder-rename" => {
-                            g.req("PATCH", &path, &[], Some(&json!({"displayName":val(&data, "/name")})))?;
+                            g.req(
+                                "PATCH",
+                                &path,
+                                &[],
+                                Some(&json!({"displayName":val(&data, "/name")})),
+                            )?;
                             Ok(())
                         }
                         // Outlook moves a deleted folder, with its contents,
@@ -1275,9 +1373,19 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                             // GET counts followed by DELETE is a TOCTOU race with
                             // delivery or subfolder creation, so fail closed.
                             if data["ifEmpty"] == true {
-                                let f = g.req("GET", &path, &[("$select", "totalItemCount,childFolderCount")], None)?;
-                                if f["totalItemCount"].as_u64() != Some(0) || f["childFolderCount"].as_u64() != Some(0) {
-                                    return Err(crate::i18n::tr("Mail is in this folder now, so it was kept.").into());
+                                let f = g.req(
+                                    "GET",
+                                    &path,
+                                    &[("$select", "totalItemCount,childFolderCount")],
+                                    None,
+                                )?;
+                                if f["totalItemCount"].as_u64() != Some(0)
+                                    || f["childFolderCount"].as_u64() != Some(0)
+                                {
+                                    return Err(crate::i18n::tr(
+                                        "Mail is in this folder now, so it was kept.",
+                                    )
+                                    .into());
                                 }
                                 return Err(crate::i18n::tr(
                                     "This mail server can't safely confirm the folder is empty before deleting it, so it was kept.",
@@ -1288,16 +1396,27 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                             Ok(())
                         }
                         "folder-delete" => {
-                            g.req("POST", &format!("{path}/move"), &[], Some(&json!({"destinationId":"deleteditems"})))?;
+                            g.req(
+                                "POST",
+                                &format!("{path}/move"),
+                                &[],
+                                Some(&json!({"destinationId":"deleteditems"})),
+                            )?;
                             Ok(())
                         }
                         _ => {
                             let verb = if op == "folder-move" { "move" } else { "copy" };
-                            g.req("POST", &format!("{path}/{verb}"), &[], Some(&json!({"destinationId":destination})))?;
+                            g.req(
+                                "POST",
+                                &format!("{path}/{verb}"),
+                                &[],
+                                Some(&json!({"destinationId":destination})),
+                            )?;
                             Ok(())
                         }
                     })?;
-                    let folders = with_graph_auth(io, &mut config, &mut g, env, None, |g| g.folders())?;
+                    let folders =
+                        with_graph_auth(io, &mut config, &mut g, env, None, |g| g.folders())?;
                     io.emit(&json!({"folders":folders}))
                 }
                 // Items deleted from Deleted Items wait in the recoverable
@@ -1328,7 +1447,12 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                     // failed instead of silently dropped.
                     let mut requested = vec![];
                     let mut picked = std::collections::HashSet::new();
-                    for id in data["ids"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                    for id in data["ids"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                    {
                         if !id.is_empty() && picked.insert(id.to_owned()) {
                             requested.push(id.to_owned());
                         }
@@ -1337,10 +1461,16 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                     let mut found_ids = std::collections::HashSet::new();
                     g.pages(
                         "/me/mailFolders/recoverableitemsdeletions/messages",
-                        &[("$select", "id,subject,from,receivedDateTime"), ("$top", "100")],
+                        &[
+                            ("$select", "id,subject,from,receivedDateTime"),
+                            ("$top", "100"),
+                        ],
                         |m| {
                             let id = val(&m, "/id");
-                            if !id.is_empty() && picked.contains(&id) && found_ids.insert(id.clone()) {
+                            if !id.is_empty()
+                                && picked.contains(&id)
+                                && found_ids.insert(id.clone())
+                            {
                                 items.push(json!({
                                     "id": id,
                                     "subject": val(&m, "/subject"),
@@ -1411,10 +1541,13 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                             created_id = val(&made, "/id");
                             created = !created_id.is_empty();
                         }
-                        Err(e) if data["ensure"] == true && graph::status_of(e.as_ref()) == Some(409) => {}
+                        Err(e)
+                            if data["ensure"] == true
+                                && graph::status_of(e.as_ref()) == Some(409) => {}
                         Err(e) => return Err(e),
                     }
-                    let folders = with_graph_auth(io, &mut config, &mut g, env, None, |g| g.folders())?;
+                    let folders =
+                        with_graph_auth(io, &mut config, &mut g, env, None, |g| g.folders())?;
                     let mut out = json!({"folders":folders,"created":created});
                     if created {
                         out["createdId"] = json!(created_id);
@@ -1443,103 +1576,142 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                         }
                         Err(e) => return Err(e),
                     };
-                    let mut result = match with_settings(io, &mut config, &mut g, env, consent, |g| {
-                        server::reload(&mut server::Microsoft(g), outcome.conflict())
-                    }) {
-                        Ok(mut v) => {
-                            if outcome.is_created() {
-                                v["created"] = json!(true);
-                                if let Some(cid) = outcome.created_id() {
-                                    v["createdId"] = json!(cid);
+                    let mut result =
+                        match with_settings(io, &mut config, &mut g, env, consent, |g| {
+                            server::reload(&mut server::Microsoft(g), outcome.conflict())
+                        }) {
+                            Ok(mut v) => {
+                                if outcome.is_created() {
+                                    v["created"] = json!(true);
+                                    if let Some(cid) = outcome.created_id() {
+                                        v["createdId"] = json!(cid);
+                                    }
                                 }
+                                v
                             }
-                            v
-                        }
-                        Err(reload_err) if kind != "list" && kind != "check" => {
-                            let msg = reload_err.to_string();
-                            let needs_consent = oauth::is_consent_required(reload_err.as_ref());
-                            let out = if outcome.pre_write_conflict() {
-                                server::not_applied_json(caps, &msg, needs_consent)
-                            } else if outcome.is_created() {
-                                server::create_confirmed_json(
-                                    caps,
-                                    outcome.created_id(),
-                                    &msg,
-                                    needs_consent,
-                                )
-                            } else {
-                                server::outcome_unknown_json(
-                                    caps,
-                                    &id,
-                                    kind == "toggle" && change["enabled"] == true,
-                                    &msg,
-                                    needs_consent,
-                                    false,
-                                )
-                            };
-                            return io.emit(&out);
-                        }
-                        Err(e) => return Err(e),
-                    };
+                            Err(reload_err) if kind != "list" && kind != "check" => {
+                                let msg = reload_err.to_string();
+                                let needs_consent = oauth::is_consent_required(reload_err.as_ref());
+                                let out = if outcome.pre_write_conflict() {
+                                    server::not_applied_json(caps, &msg, needs_consent)
+                                } else if outcome.is_created() {
+                                    server::create_confirmed_json(
+                                        caps,
+                                        outcome.created_id(),
+                                        &msg,
+                                        needs_consent,
+                                    )
+                                } else {
+                                    server::outcome_unknown_json(
+                                        caps,
+                                        &id,
+                                        kind == "toggle" && change["enabled"] == true,
+                                        &msg,
+                                        needs_consent,
+                                        false,
+                                    )
+                                };
+                                return io.emit(&out);
+                            }
+                            Err(e) => return Err(e),
+                        };
                     // This header isn't normally synced. Fetch it only for
                     // the message explicitly chosen as a template.
-                    let remote=val(change,"/sourceMessage");
-                    if !remote.is_empty() && change["kind"]=="list" {
-                        let path=format!("/me/messages/{}",graph::quote(&remote));
-                        if let Ok(message)=g.req("GET",&path,&[("$select","internetMessageHeaders")],None) {
-                            result["listHeader"]=crate::server_rules::prefill(&message)["headerContains"].clone();
+                    let remote = val(change, "/sourceMessage");
+                    if !remote.is_empty() && change["kind"] == "list" {
+                        let path = format!("/me/messages/{}", graph::quote(&remote));
+                        if let Ok(message) =
+                            g.req("GET", &path, &[("$select", "internetMessageHeaders")], None)
+                        {
+                            result["listHeader"] =
+                                crate::server_rules::prefill(&message)["headerContains"].clone();
                         }
                     }
                     io.emit(&result)
                 }
                 "categories" => {
-                    let list = with_settings(io, &mut config, &mut g, env, crate::categories::NEEDS_CONSENT, |g| {
-                        Ok(json!(g.master_categories()?))
-                    })?;
+                    let list = with_settings(
+                        io,
+                        &mut config,
+                        &mut g,
+                        env,
+                        crate::categories::NEEDS_CONSENT,
+                        |g| Ok(json!(g.master_categories()?)),
+                    )?;
                     io.emit(&json!({"categories":list}))
                 }
                 "category-create" => {
                     let name = val(&data, "/name");
                     let color = val(&data, "/color");
-                    let created = with_settings(io, &mut config, &mut g, env, crate::categories::NEEDS_CONSENT, |g| {
-                        g.create_category(&name, &color)
-                    })?;
+                    let created = with_settings(
+                        io,
+                        &mut config,
+                        &mut g,
+                        env,
+                        crate::categories::NEEDS_CONSENT,
+                        |g| g.create_category(&name, &color),
+                    )?;
                     io.emit(&json!({"category":created}))
                 }
                 "category-recolor" => {
                     let id = val(&data, "/id");
                     let color = val(&data, "/color");
-                    let updated = with_settings(io, &mut config, &mut g, env, crate::categories::NEEDS_CONSENT, |g| {
-                        g.recolor_category(&id, &color)
-                    })?;
+                    let updated = with_settings(
+                        io,
+                        &mut config,
+                        &mut g,
+                        env,
+                        crate::categories::NEEDS_CONSENT,
+                        |g| g.recolor_category(&id, &color),
+                    )?;
                     io.emit(&json!({"category":updated}))
                 }
                 "category-delete" => {
                     let id = val(&data, "/id");
-                    with_settings(io, &mut config, &mut g, env, crate::categories::NEEDS_CONSENT, |g| {
-                        g.delete_category(&id)
-                    })?;
+                    with_settings(
+                        io,
+                        &mut config,
+                        &mut g,
+                        env,
+                        crate::categories::NEEDS_CONSENT,
+                        |g| g.delete_category(&id),
+                    )?;
                     io.emit(&json!({"ok":true}))
                 }
                 "search-directory" => {
                     if !oauth::has_directory_scope(&config) {
                         io.refresh(&mut config, true, |c| oauth::directory_access(c, env))?;
                     }
-                    let directory = graph::Graph::with_timeout(&val(&config, "/oauth/accessToken"), env, 5);
+                    let directory =
+                        graph::Graph::with_timeout(&val(&config, "/oauth/accessToken"), env, 5);
                     let q = val(&data, "/query").replace('\'', "''");
                     let filter = format!("startswith(displayName,'{q}') or startswith(mail,'{q}')");
-                    let results = directory.req("GET", "/users", &[("$select","displayName,mail"), ("$filter",&filter), ("$top","10")], None)?;
+                    let results = directory.req(
+                        "GET",
+                        "/users",
+                        &[
+                            ("$select", "displayName,mail"),
+                            ("$filter", &filter),
+                            ("$top", "10"),
+                        ],
+                        None,
+                    )?;
                     io.emit(&json!({"matches":results["value"]}))
                 }
                 "shared-folders" => {
                     let mount = val(&data, "/mailbox");
-                    let folders = with_graph_auth(io, &mut config, &mut g, env, None, |g| g.scoped(&mount)?.folders())?;
+                    let folders = with_graph_auth(io, &mut config, &mut g, env, None, |g| {
+                        g.scoped(&mount)?.folders()
+                    })?;
                     io.emit(&json!({"sharedFolders":folders}))
                 }
                 "list-organizer" => {
                     let before = io.emitted();
                     match g.list_organizer(io, &data) {
-                        Err(e) if io.emitted() == before && graph::status_of(e.as_ref()) == Some(401) => {
+                        Err(e)
+                            if io.emitted() == before
+                                && graph::status_of(e.as_ref()) == Some(401) =>
+                        {
                             io.refresh(&mut config, false, |c| oauth::access(c, env))?;
                             g = graph::Graph::new(&val(&config, "/oauth/accessToken"), env);
                             g.list_organizer(io, &data)
@@ -1548,16 +1720,22 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                     }
                 }
                 "calendar-source" => {
-                    let out = with_graph_auth(io, &mut config, &mut g, env, None, |g| g.calendar_source(&data))?;
+                    let out = with_graph_auth(io, &mut config, &mut g, env, None, |g| {
+                        g.calendar_source(&data)
+                    })?;
                     io.emit(&out)
                 }
                 "organizer" => {
-                    let out = with_graph_auth(io, &mut config, &mut g, env, None, |g| g.organizer(&data))?;
+                    let out = with_graph_auth(io, &mut config, &mut g, env, None, |g| {
+                        g.organizer(&data)
+                    })?;
                     io.emit(&out)
                 }
                 "copy-message" => {
                     let to = val(&data, "/destination");
-                    io.emit(&copy_each(&data, COPY_TURN, |remote| Ok(json!({"remote":g.copy_message(remote, &to)?})))?)
+                    io.emit(&copy_each(&data, COPY_TURN, |remote| {
+                        Ok(json!({"remote":g.copy_message(remote, &to)?}))
+                    })?)
                 }
                 "report-phishing" => {
                     with_graph_auth(io, &mut config, &mut g, env, None, |g| {
@@ -1566,7 +1744,8 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                     io.emit(&json!({"reported":true}))
                 }
                 "rsvp" => {
-                    let out = with_graph_auth(io, &mut config, &mut g, env, None, |g| g.respond(&data))?;
+                    let out =
+                        with_graph_auth(io, &mut config, &mut g, env, None, |g| g.respond(&data))?;
                     io.emit(&out)
                 }
                 "meeting" => {
@@ -1590,25 +1769,40 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                     io.emit(&json!({"account":config}))
                 }
                 "sync" => {
-                    let folders = with_graph_auth(io, &mut config, &mut g, env, None, |g| g.folders())?;
+                    let folders =
+                        with_graph_auth(io, &mut config, &mut g, env, None, |g| g.folders())?;
                     io.emit(&json!({"folders":folders}))?;
                     learn_tenant(io, &mut config, &g)?;
                     refresh_outlook_aliases(io, &mut config, &g)?;
                     if config["categoryConsentMissing"] != true {
-                        match with_settings(io, &mut config, &mut g, env, crate::categories::NEEDS_CONSENT, |g| {
-                            Ok(json!(g.master_categories()?))
-                        }) {
+                        match with_settings(
+                            io,
+                            &mut config,
+                            &mut g,
+                            env,
+                            crate::categories::NEEDS_CONSENT,
+                            |g| Ok(json!(g.master_categories()?)),
+                        ) {
                             Ok(list) => io.emit(&json!({"masterCategories":list}))?,
                             Err(_) => {}
                         }
                     }
-                    graph::sync_pages(io, &mut g, &folders, &data["cursors"], &data["skip"], |io| {
-                        io.refresh(&mut config, false, |c| oauth::access(c, env))?;
-                        Ok(graph::Graph::new(&val(&config, "/oauth/accessToken"), env))
-                    })?;
-                    if let Ok(overrides) = with_graph_auth(io, &mut config, &mut g, env, None, |g| {
-                        g.classification_overrides()
-                    }) {
+                    graph::sync_pages(
+                        io,
+                        &mut g,
+                        &folders,
+                        &data["cursors"],
+                        &data["skip"],
+                        |io| {
+                            io.refresh(&mut config, false, |c| oauth::access(c, env))?;
+                            Ok(graph::Graph::new(&val(&config, "/oauth/accessToken"), env))
+                        },
+                    )?;
+                    if let Ok(overrides) =
+                        with_graph_auth(io, &mut config, &mut g, env, None, |g| {
+                            g.classification_overrides()
+                        })
+                    {
                         io.emit(&json!({"classificationOverrides":overrides}))?;
                     }
                     if let Some(done) = data["backfill"].as_array() {
@@ -1628,9 +1822,11 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
             if op == "contact-photo" {
                 return fetch_imap_contact_photo(io, &mut config, env, &data);
             }
-            if data["kind"] == "people" && matches!(op.as_str(), "list-organizer" | "organizer") && crate::contacts::dav(&config) {
-                return address_book::run(io, &config, env, &data)
-                    .map_err(address_book::explained);
+            if data["kind"] == "people"
+                && matches!(op.as_str(), "list-organizer" | "organizer")
+                && crate::contacts::dav(&config)
+            {
+                return address_book::run(io, &config, env, &data).map_err(address_book::explained);
             }
             if op == "connect" && config["google"] == true {
                 config = google::sign_in_with(env, grant(&config)?, &config)?;
@@ -1644,11 +1840,13 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                 if server::gmail::app_password_host(&config) {
                     return io.emit(&json!({"unsupported":true,"reason":"gmail-app-password"}));
                 }
-                let rules=server::manage::run(&mut config, &data["change"],io,env)?;
+                let rules = server::manage::run(&mut config, &data["change"], io, env)?;
                 return io.emit(&rules);
             }
             // So does Gmail's vacation responder.
-            if config["google"] == true && matches!(op.as_str(), "auto-replies" | "set-auto-replies") {
+            if config["google"] == true
+                && matches!(op.as_str(), "auto-replies" | "set-auto-replies")
+            {
                 if data["setting"]["calendar"].is_object() {
                     return Err(crate::i18n::tr(crate::autoreply::NOT_AVAILABLE).into());
                 }
@@ -1662,7 +1860,11 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                 let gate = std::cell::RefCell::new(io.clone());
                 let bytes = google::with_auth(io, &mut config, env, |c| {
                     smtp::send(c, &data["body"], &|| {
-                        if steps { gate.borrow_mut().step(&json!({"handover":true})) } else { Ok(()) }
+                        if steps {
+                            gate.borrow_mut().step(&json!({"handover":true}))
+                        } else {
+                            Ok(())
+                        }
                     })
                 })?;
                 // The server has it. That is settled first, so nothing that
@@ -1672,14 +1874,17 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                 }
                 let redirected = !val(&data["body"], "/rawMime").is_empty();
                 return match imap::append_sent(&config, &bytes, redirected) {
-                    Err(e) => io.emit(&json!({"ok":true,"notice":crate::i18n::tr1(NO_SENT_COPY, &e)})),
+                    Err(e) => {
+                        io.emit(&json!({"ok":true,"notice":crate::i18n::tr1(NO_SENT_COPY, &e)}))
+                    }
                     Ok(None) => io.emit(&json!({"ok":true})),
                     Ok(Some(own)) => io.emit(&json!({"ok":true,"ownSentCopy":own})),
                 };
             }
             if op == "sent-duplicates" {
                 let copies = data["copies"].as_array().cloned().unwrap_or_default();
-                return io.emit(&json!({"ok":true,"done":imap::sent_duplicates(&config, &copies)?}));
+                return io
+                    .emit(&json!({"ok":true,"done":imap::sent_duplicates(&config, &copies)?}));
             }
             if op == "attachments" {
                 return Err("IMAP messages arrive with their attachments.".into());
@@ -1692,11 +1897,13 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                     return Err(crate::i18n::tr(crate::autoreply::NOT_AVAILABLE).into());
                 }
                 let change = (op == "set-auto-replies").then_some(&data["setting"]);
-                let setting = server::manage::vacation(&mut config,change,io,env)?;
+                let setting = server::manage::vacation(&mut config, change, io, env)?;
                 return io.emit(&json!({"autoReplies":setting}));
             }
             if matches!(op.as_str(), "list-organizer" | "organizer") {
-                return Err("Calendar, contacts and tasks sync with Microsoft accounts only.".into());
+                return Err(
+                    "Calendar, contacts and tasks sync with Microsoft accounts only.".into(),
+                );
             }
             let mut c = if op == "connect" {
                 // The authorization code just minted this token.
@@ -1711,14 +1918,21 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
             let result = match op.as_str() {
                 "message-headers" => {
                     let uid = imap::select_source(&mut c, &val(&data, "/remote"))?;
-                    let headers = c.fetch(&[uid], "(UID BODY.PEEK[HEADER])")?.remove(&uid)
-                        .and_then(|f| f.body).ok_or(crate::i18n::tr("Missing IMAP message headers."))?;
+                    let headers = c
+                        .fetch(&[uid], "(UID BODY.PEEK[HEADER])")?
+                        .remove(&uid)
+                        .and_then(|f| f.body)
+                        .ok_or(crate::i18n::tr("Missing IMAP message headers."))?;
                     io.emit(&json!({"headers":String::from_utf8_lossy(&headers)}))
                 }
-                "message-source" => imap::source(&mut c, io, &val(&data, "/remote"), data["export"] == true),
+                "message-source" => {
+                    imap::source(&mut c, io, &val(&data, "/remote"), data["export"] == true)
+                }
                 "copy-message" => {
                     let copy = json!({"type":"copy","value":data["destination"]});
-                    io.emit(&copy_each(&data, COPY_TURN, |remote| imap::apply(&config, &mut c, remote, &copy, |_| Ok(())))?)
+                    io.emit(&copy_each(&data, COPY_TURN, |remote| {
+                        imap::apply(&config, &mut c, remote, &copy, |_| Ok(()))
+                    })?)
                 }
                 "queue" => queue(io, &config, &mut c),
                 "folder-rename" | "folder-delete" | "folder-move" | "folder-copy" => {
@@ -1731,7 +1945,9 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                     }
                     io.emit(&out)
                 }
-                "recover-deleted" | "recover-list" => Err("Recovering deleted items needs a Microsoft account.".into()),
+                "recover-deleted" | "recover-list" => {
+                    Err("Recovering deleted items needs a Microsoft account.".into())
+                }
                 "folder" if !val(&data, "/parent").is_empty() => {
                     let outcome = imap::folder_command(&config, &mut c, &op, &data)?;
                     let mut out = json!({"folders":imap::folders_checked(&config, &mut c)?,"created":outcome.created});
@@ -1744,7 +1960,9 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                     let name = val(&data, "/name");
                     let created = imap::create_folder_checked(&config, &mut c, &name);
                     let (folders, was_created, created_id) = match created {
-                        Ok((target, true)) => (imap::folders_checked(&config, &mut c)?, true, Some(target)),
+                        Ok((target, true)) => {
+                            (imap::folders_checked(&config, &mut c)?, true, Some(target))
+                        }
                         Ok((_, false)) => (imap::folders_checked(&config, &mut c)?, false, None),
                         Err(e) if data["ensure"] == true => {
                             let folders = imap::folders_checked(&config, &mut c)?;
@@ -1846,8 +2064,7 @@ fn fetch_graph_contact_photo(
                 match client.resolve_directory_user_id(&upn) {
                     Ok(Some(user_id)) => {
                         // Stage B: fetch 96x96 photo for that specific user.
-                        let path =
-                            format!("/users/{}/photos/96x96/$value", graph::quote(&user_id));
+                        let path = format!("/users/{}/photos/96x96/$value", graph::quote(&user_id));
                         client.photo_bytes(&path, max_bytes).map(|r| (true, r))
                     }
                     Ok(None) => Ok((true, graph::PhotoResponse::NotFound)),
@@ -1862,9 +2079,7 @@ fn fetch_graph_contact_photo(
         let mut token_has_dir_scope = oauth::has_directory_scope(config);
         let result = match lookup_user_and_photo(&photo_g) {
             Ok((resolved, resp)) => Ok((resolved, resp)),
-            Err(e)
-                if graph::status_of(e.as_ref()) == Some(403) && token_has_dir_scope =>
-            {
+            Err(e) if graph::status_of(e.as_ref()) == Some(403) && token_has_dir_scope => {
                 // Token already grants User.ReadBasic.All: a per-user 403 means that
                 // individual user's photo is restricted, NOT account-wide missing consent.
                 Ok((true, graph::PhotoResponse::NotFound))
@@ -1936,8 +2151,7 @@ fn fetch_graph_contact_photo(
 /// Basic credentials are NEVER sent across origins, subdomains, or port changes.
 pub fn same_origin(a: &url::Url, b: &url::Url) -> bool {
     a.scheme().eq_ignore_ascii_case(b.scheme())
-        && a.host_str().map(str::to_ascii_lowercase)
-            == b.host_str().map(str::to_ascii_lowercase)
+        && a.host_str().map(str::to_ascii_lowercase) == b.host_str().map(str::to_ascii_lowercase)
         && a.port_or_known_default() == b.port_or_known_default()
 }
 
@@ -1971,7 +2185,8 @@ static CARDDAV_BOOK_CACHE: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<(String, String), String>>,
 > = std::sync::OnceLock::new();
 
-fn carddav_book_cache() -> &'static std::sync::Mutex<std::collections::HashMap<(String, String), String>> {
+fn carddav_book_cache(
+) -> &'static std::sync::Mutex<std::collections::HashMap<(String, String), String>> {
     CARDDAV_BOOK_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
@@ -1984,15 +2199,17 @@ pub fn clear_carddav_cache_for_test() {
 }
 
 fn carddav_agent(env: &Env) -> ureq::Agent {
-    net::agent(ureq::Agent::config_builder()
-        .https_only(env.https_only)
-        .http_status_as_error(false)
-        .max_redirects(0)
-        .allow_non_standard_methods(true)
-        .timeout_connect(Some(std::time::Duration::from_secs(10)))
-        .timeout_global(Some(std::time::Duration::from_secs(10)))
-        .user_agent(concat!("Bareed/", env!("CARGO_PKG_VERSION")))
-        .build())
+    net::agent(
+        ureq::Agent::config_builder()
+            .https_only(env.https_only)
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .allow_non_standard_methods(true)
+            .timeout_connect(Some(std::time::Duration::from_secs(10)))
+            .timeout_global(Some(std::time::Duration::from_secs(10)))
+            .user_agent(concat!("Bareed/", env!("CARGO_PKG_VERSION")))
+            .build(),
+    )
 }
 
 fn dav_propfind(
@@ -2070,14 +2287,20 @@ fn visit_dav_200_props<'a>(
     if !is_xml_tag(root, DAV_NS, "multistatus") {
         return false;
     }
-    for resp in root.children().filter(|n| is_xml_tag(*n, DAV_NS, "response")) {
+    for resp in root
+        .children()
+        .filter(|n| is_xml_tag(*n, DAV_NS, "response"))
+    {
         let resp_href = resp
             .children()
             .find(|c| is_xml_tag(*c, DAV_NS, "href"))
             .and_then(|c| c.text())
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        for ps in resp.children().filter(|n| is_xml_tag(*n, DAV_NS, "propstat")) {
+        for ps in resp
+            .children()
+            .filter(|n| is_xml_tag(*n, DAV_NS, "propstat"))
+        {
             let ok_200 = ps
                 .children()
                 .find(|c| is_xml_tag(*c, DAV_NS, "status"))
@@ -2103,7 +2326,10 @@ fn dav_prop_href(
 ) -> std::result::Result<Option<String>, ()> {
     let mut found = None;
     let valid = visit_dav_200_props(doc, |_, prop| {
-        for item in prop.children().filter(|c| is_xml_tag(*c, parent_ns, parent_local)) {
+        for item in prop
+            .children()
+            .filter(|c| is_xml_tag(*c, parent_ns, parent_local))
+        {
             if let Some(href) = item
                 .children()
                 .find(|c| is_xml_tag(*c, DAV_NS, "href"))
@@ -2123,11 +2349,19 @@ fn dav_prop_href(
     Ok(found)
 }
 
-fn dav_has_addressbook_resourcetype(doc: &roxmltree::Document<'_>) -> std::result::Result<bool, ()> {
+fn dav_has_addressbook_resourcetype(
+    doc: &roxmltree::Document<'_>,
+) -> std::result::Result<bool, ()> {
     let mut found = false;
     let valid = visit_dav_200_props(doc, |_, prop| {
-        for rt in prop.children().filter(|c| is_xml_tag(*c, DAV_NS, "resourcetype")) {
-            if rt.children().any(|c| is_xml_tag(c, CARDDAV_NS, "addressbook")) {
+        for rt in prop
+            .children()
+            .filter(|c| is_xml_tag(*c, DAV_NS, "resourcetype"))
+        {
+            if rt
+                .children()
+                .any(|c| is_xml_tag(c, CARDDAV_NS, "addressbook"))
+            {
                 found = true;
                 return true;
             }
@@ -2140,14 +2374,22 @@ fn dav_has_addressbook_resourcetype(doc: &roxmltree::Document<'_>) -> std::resul
     Ok(found)
 }
 
-fn dav_find_addressbook_href(doc: &roxmltree::Document<'_>) -> std::result::Result<Option<String>, ()> {
+fn dav_find_addressbook_href(
+    doc: &roxmltree::Document<'_>,
+) -> std::result::Result<Option<String>, ()> {
     let mut found = None;
     let valid = visit_dav_200_props(doc, |resp_href, prop| {
         let Some(href) = resp_href else {
             return false;
         };
-        for rt in prop.children().filter(|c| is_xml_tag(*c, DAV_NS, "resourcetype")) {
-            if rt.children().any(|c| is_xml_tag(c, CARDDAV_NS, "addressbook")) {
+        for rt in prop
+            .children()
+            .filter(|c| is_xml_tag(*c, DAV_NS, "resourcetype"))
+        {
+            if rt
+                .children()
+                .any(|c| is_xml_tag(c, CARDDAV_NS, "addressbook"))
+            {
                 found = Some(href.to_owned());
                 return true;
             }
@@ -2240,7 +2482,14 @@ fn discover_carddav_addressbook(
     <D:resourcetype/>
   </D:prop>
 </D:propfind>"#;
-    let principal_body = match dav_propfind(&agent, &allowed_origin, &context_url, &basic, "0", step2_xml)? {
+    let principal_body = match dav_propfind(
+        &agent,
+        &allowed_origin,
+        &context_url,
+        &basic,
+        "0",
+        step2_xml,
+    )? {
         Ok(b) => b,
         Err(401 | 403) => return Ok(CardDavDiscovery::AuthError),
         Err(404 | 410) => return Ok(CardDavDiscovery::Absent),
@@ -2273,7 +2522,14 @@ fn discover_carddav_addressbook(
     <C:addressbook-home-set/>
   </D:prop>
 </D:propfind>"#;
-    let home_body = match dav_propfind(&agent, &allowed_origin, &principal_url, &basic, "0", step3_xml)? {
+    let home_body = match dav_propfind(
+        &agent,
+        &allowed_origin,
+        &principal_url,
+        &basic,
+        "0",
+        step3_xml,
+    )? {
         Ok(b) => b,
         Err(401 | 403) => return Ok(CardDavDiscovery::AuthError),
         Err(404 | 410) => return Ok(CardDavDiscovery::Absent),
@@ -2301,11 +2557,14 @@ fn discover_carddav_addressbook(
     <D:resourcetype/>
   </D:prop>
 </D:propfind>"#;
-    let books_body = match dav_propfind(&agent, &allowed_origin, &home_url, &basic, "1", step4_xml)? {
+    let books_body = match dav_propfind(&agent, &allowed_origin, &home_url, &basic, "1", step4_xml)?
+    {
         Ok(b) => b,
         Err(401 | 403) => return Ok(CardDavDiscovery::AuthError),
         Err(404 | 410) => return Ok(CardDavDiscovery::Absent),
-        Err(st) => return Err(format!("CardDAV addressbook list PROPFIND returned HTTP {st}.").into()),
+        Err(st) => {
+            return Err(format!("CardDAV addressbook list PROPFIND returned HTTP {st}.").into())
+        }
     };
     let Ok(doc4) = roxmltree::Document::parse(&books_body) else {
         return Ok(CardDavDiscovery::Malformed);
@@ -2348,7 +2607,8 @@ fn fetch_imap_contact_photo(
         return io.emit(&json!({"noPhoto":true}));
     }
     if config["google"] == true {
-        return match google::contact_photo(io, config, env, &email, crate::avatar::MAX_PHOTO_BYTES)? {
+        return match google::contact_photo(io, config, env, &email, crate::avatar::MAX_PHOTO_BYTES)?
+        {
             google::PhotoLookup::Found(bytes) => {
                 let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
                 io.emit(&json!({"source":"contact","bytes":encoded}))
@@ -2359,7 +2619,8 @@ fn fetch_imap_contact_photo(
         };
     }
     if !val(config, "/carddavUrl").trim().is_empty() {
-        return match carddav_contact_photo(io, config, env, &email, crate::avatar::MAX_PHOTO_BYTES)? {
+        return match carddav_contact_photo(io, config, env, &email, crate::avatar::MAX_PHOTO_BYTES)?
+        {
             CardDavOutcome::Found(bytes) => {
                 let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
                 io.emit(&json!({"source":"contact","bytes":encoded}))
@@ -2462,7 +2723,9 @@ fn carddav_contact_photo(
             match discover_carddav_addressbook(url_str, &user, &pass, env)? {
                 CardDavDiscovery::AddressBook(found) => {
                     {
-                        let mut map = carddav_book_cache().lock().unwrap_or_else(|e| e.into_inner());
+                        let mut map = carddav_book_cache()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
                         if map.len() > 256 {
                             map.clear();
                         }
@@ -2623,7 +2886,10 @@ fn carddav_contact_photo(
     };
     let mut found_photo: Option<std::result::Result<Vec<u8>, ()>> = None;
     let valid = visit_dav_200_props(&doc, |_, prop| {
-        for ad in prop.children().filter(|c| is_xml_tag(*c, CARDDAV_NS, "address-data")) {
+        for ad in prop
+            .children()
+            .filter(|c| is_xml_tag(*c, CARDDAV_NS, "address-data"))
+        {
             if let Some(vcard) = ad.text() {
                 if crate::avatar::vcard_has_email(vcard, &target) {
                     if let Some(photo) = crate::avatar::parse_vcard_photo(vcard) {

@@ -271,6 +271,7 @@ impl Workspace {
         ui.set_status(
             match result {
                 Err(e) => e,
+                Ok(v) if v["note"].is_string() => crate::store::val(&v, "/note"),
                 Ok(_)
                     if !ui.get_sync_conflicts().iter().any(|_| true)
                         && ui.get_sync_waiting() > 0 =>

@@ -2759,6 +2759,9 @@ msgstr "اختر من يتلقى الردود خارج مؤسستك."
 msgid "Enter when automatic replies start and end."
 msgstr "أدخل وقت بدء وانتهاء الردود التلقائية."
 
+msgid "Enter when automatic replies start or end."
+msgstr "أدخل وقت بدء الردود التلقائية أو وقت انتهائها."
+
 msgid "Enter when automatic replies start and end, with a time zone."
 msgstr "أدخل وقت بدء وانتهاء الردود التلقائية مع المنطقة الزمنية."
 

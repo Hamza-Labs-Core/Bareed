@@ -4,7 +4,10 @@ use crate::calendar::LOCAL;
 use chrono::{DateTime, Local, Utc};
 
 pub const FLAG: &str = "@flag/";
-pub const EXTRA: [&str; 3] = ["myDay", "steps", "repeat"];
+/// Set while Microsoft refuses the steps kept here: the steps it has, as last
+/// known. What differs from them is the user's own, and no refresh takes it.
+pub const REFUSED: &str = "stepsLocal";
+pub const EXTRA: [&str; 4] = ["myDay", "steps", "repeat", REFUSED];
 pub fn restore_local(item: &mut Value, old: &Value) {
     for k in EXTRA {
         if let Some(x) = old.get(k) {
@@ -13,19 +16,138 @@ pub fn restore_local(item: &mut Value, old: &Value) {
     }
 }
 /// What a refresh keeps of the task here: the fields Microsoft has no word
-/// for, the order of its steps, and steps it was never sent.
+/// for, the order of its steps, steps it was never sent, and every change to
+/// its steps that it refused.
 pub fn refreshed(item: &mut Value, old: &Value) {
     let theirs = item.get("steps").filter(|s| s.is_array()).cloned();
     restore_local(item, old);
-    if let Some(theirs) = theirs {
+    let Some(theirs) = theirs else {
+        return;
+    };
+    if !old[REFUSED].is_array() {
         item["steps"] = merged(&theirs, &old["steps"]);
+        return;
+    }
+    item["steps"] = rebased(&old["steps"], &old[REFUSED], &theirs);
+    if steps_to_send(&item["steps"], &theirs) {
+        item[REFUSED] = theirs;
+    } else if let Some(fields) = item.as_object_mut() {
+        // Made elsewhere in the meantime: nothing is only here any more.
+        fields.remove(REFUSED);
+    }
+}
+/// The steps Microsoft has of a task, as far as they are known here.
+pub fn on_server(task: &Value) -> &Value {
+    if task[REFUSED].is_array() {
+        &task[REFUSED]
+    } else {
+        &task["steps"]
     }
 }
 fn steps(v: &Value) -> &[Value] {
     v.as_array().map(Vec::as_slice).unwrap_or_default()
 }
+fn named(id: &Value) -> bool {
+    id.as_str().is_some_and(|id| !id.is_empty())
+}
+fn with_id<'a>(all: &'a [Value], id: &Value) -> Option<&'a Value> {
+    all.iter().find(|s| named(id) && s["id"] == *id)
+}
+fn alike(a: &Value, b: &Value) -> bool {
+    a["title"] == b["title"] && (a["done"] == true) == (b["done"] == true)
+}
+/// The place in `all` of the one step that must be `step`, which has no ID
+/// yet: with its title and state, not in `known`, and no other like it.
+fn only_one(all: &[Value], step: &Value, known: &[&Value]) -> Option<usize> {
+    let known = |id: &Value| known.iter().any(|k| with_id(steps(k), id).is_some());
+    let mut like = all
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| named(&s["id"]) && alike(s, step) && !known(&s["id"]));
+    like.next()
+        .filter(|_| like.next().is_none())
+        .map(|(at, _)| at)
+}
+/// `shown`, with the IDs its steps were given since by `now`.
+pub fn recognized(shown: &Value, now: &Value) -> Value {
+    let mut out = steps(shown).to_vec();
+    let mut left = steps(now).to_vec();
+    left.retain(|s| with_id(steps(shown), &s["id"]).is_none());
+    for step in &mut out {
+        let same = |s: &Value| s["title"] == step["title"];
+        if named(&step["id"]) || left.iter().any(|s| !named(&s["id"]) && same(s)) {
+            // Known already, or still on its way.
+            continue;
+        }
+        let at = left
+            .iter()
+            .position(|s| alike(s, step))
+            .or_else(|| left.iter().position(same));
+        if let Some(at) = at {
+            step["id"] = left.remove(at)["id"].take();
+        }
+    }
+    json!(out)
+}
+/// The changes that made `ours` of `base`, made to `theirs` instead: what was
+/// added, changed or deleted on either side since stays so. Where both
+/// changed the same thing of a step, ours counts.
+pub fn rebased(ours: &Value, base: &Value, theirs: &Value) -> Value {
+    if !theirs.is_array() {
+        return json!(steps(ours));
+    }
+    let mut left = steps(theirs).to_vec();
+    let mut out = vec![];
+    for step in steps(ours) {
+        if !named(&step["id"]) {
+            // One of ours that arrived there before its answer was lost.
+            let same = only_one(&left, step, &[base, ours]);
+            out.push(same.map_or_else(|| step.clone(), |at| left.remove(at)));
+            continue;
+        }
+        let before = with_id(steps(base), &step["id"]);
+        match left.iter().position(|s| s["id"] == step["id"]) {
+            Some(at) => {
+                let mut now = left.remove(at);
+                if let Some(before) = before {
+                    for field in ["title", "done"] {
+                        if step[field] != before[field] {
+                            now[field] = step[field].clone();
+                        }
+                    }
+                }
+                out.push(now);
+            }
+            // Deleted there, and not changed here.
+            None if before.is_some_and(|before| alike(before, step)) => {}
+            None => out.push(step.clone()),
+        }
+    }
+    let new = |s: &Value| named(&s["id"]) && with_id(steps(base), &s["id"]).is_none();
+    out.extend(left.into_iter().filter(new));
+    json!(out)
+}
+/// Notes in `steps`, and in what is `known` of the server's, the IDs in
+/// `made`: `{at, id}` for each step that went before another one failed.
+pub fn note_made(steps: &mut Value, known: &mut Value, made: &Value) {
+    for new in made.as_array().into_iter().flatten() {
+        let at = new["at"].as_u64().and_then(|at| usize::try_from(at).ok());
+        let Some(step) = at.and_then(|at| steps.as_array_mut()?.get_mut(at)) else {
+            continue;
+        };
+        if !step.is_object() || !named(&new["id"]) {
+            continue;
+        }
+        step["id"] = new["id"].clone();
+        if !known.is_array() {
+            *known = json!([]);
+        }
+        if let Some(known) = known.as_array_mut() {
+            known.push(step.clone());
+        }
+    }
+}
 fn merged(theirs: &Value, ours: &Value) -> Value {
-    let named = |id: &Value| id.as_str().is_some_and(|id| !id.is_empty());
     let mut left = steps(theirs).to_vec();
     let mut out = vec![];
     for step in steps(ours) {
@@ -107,7 +229,11 @@ pub fn reminder(account: &str, v: &Value) -> Option<crate::reminders::Due> {
         &v["dueDateTime"]
     })?;
     Some(crate::reminders::Due {
-        key: format!("{account}\u{1f}task\u{1f}{}\u{1f}{}", val(v, "/id"), at.timestamp()),
+        key: format!(
+            "{account}\u{1f}task\u{1f}{}\u{1f}{}",
+            val(v, "/id"),
+            at.timestamp()
+        ),
         at,
         start: at,
         end: at.checked_add_signed(chrono::Duration::days(1))?,
@@ -129,12 +255,16 @@ impl Store {
         Ok(Self::entry(&self.unpack(&raw)?))
     }
     pub fn flag_task(&self, account: &str, id: &str) -> Result<Value> {
-        let source = id.strip_prefix(FLAG).ok_or(crate::i18n::tr("This item is no longer available."))?;
+        let source = id
+            .strip_prefix(FLAG)
+            .ok_or(crate::i18n::tr("This item is no longer available."))?;
         let mail = self.record(account, "Mail", source)?;
         if mail["flagged"] != true {
             return Err(crate::i18n::tr("This item is no longer available.").into());
         }
-        let mut v = self.record_if_present(account, "flag-details", id)?.unwrap_or_else(|| json!({}));
+        let mut v = self
+            .record_if_present(account, "flag-details", id)?
+            .unwrap_or_else(|| json!({}));
         v["id"] = json!(id);
         v["source"] = json!(source);
         v["status"] = json!("notStarted");
@@ -171,7 +301,13 @@ impl Store {
         }
         Ok(rows)
     }
-    pub fn task_page(&self, account: &str, query: &str, page: usize, cancel: &dyn Fn() -> bool) -> Result<Vec<Entry>> {
+    pub fn task_page(
+        &self,
+        account: &str,
+        query: &str,
+        page: usize,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Vec<Entry>> {
         let parts: Vec<_> = query.splitn(4, '\u{1f}').collect();
         let (view, list, sort, q) = match parts.as_slice() {
             [a, b, c, d] => (*a, *b, *c, *d),
@@ -212,7 +348,13 @@ impl Store {
                     .filter(|s| !s.is_empty())
                     .collect::<Vec<_>>()
                     .join(" · ");
-                if !crate::search::normalize(&format!("{title} {subtitle} {} {}", v["categories"], val(&v, "/body/content"))).contains(&q) {
+                if !crate::search::normalize(&format!(
+                    "{title} {subtitle} {} {}",
+                    v["categories"],
+                    val(&v, "/body/content")
+                ))
+                .contains(&q)
+                {
                     continue;
                 }
                 rows.push((
@@ -234,7 +376,12 @@ impl Store {
             _ => {}
         }
         tracing::debug!(count = rows.len(), "task view loaded");
-        Ok(rows.into_iter().skip(page * PAGE).take(PAGE + 1).map(|r| r.2).collect())
+        Ok(rows
+            .into_iter()
+            .skip(page * PAGE)
+            .take(PAGE + 1)
+            .map(|r| r.2)
+            .collect())
     }
 }
 
@@ -249,7 +396,8 @@ pub fn advance(v: &mut Value) -> Result<()> {
             let next = at
                 .checked_add_signed(chrono::Duration::days(days))
                 .ok_or(crate::i18n::tr("Choose a follow-up date."))?;
-            v[field] = json!({"dateTime":next.format("%Y-%m-%dT%H:%M:%S").to_string(),"timeZone":"UTC"});
+            v[field] =
+                json!({"dateTime":next.format("%Y-%m-%dT%H:%M:%S").to_string(),"timeZone":"UTC"});
         }
     }
     v["status"] = json!("notStarted");

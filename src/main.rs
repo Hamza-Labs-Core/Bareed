@@ -1,26 +1,26 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 mod alerts;
+mod archive;
 mod attachments;
-mod mail_files;
-mod message_view;
 mod autoreply;
 mod avatar;
-mod contacts;
 mod backup;
 mod bidi;
 mod bimi;
 mod body_index;
-mod archive;
 mod calendar;
 mod categories;
 mod compose;
 mod compose_pane;
 mod compose_recipients;
 mod connectivity;
+mod contacts;
 mod diagnostics;
 mod drop_down;
 mod file_search;
 mod focused;
+#[cfg(test)]
+mod fuzz_corpus_tests;
 mod hijri;
 mod holders;
 mod i18n;
@@ -28,15 +28,18 @@ mod i18n;
 mod i18n_tests;
 mod install_paths;
 mod invitation;
-#[cfg(windows)]
-mod system_libraries;
 mod jobs;
 mod junk;
 mod keyboard_layout;
 mod leaving;
 mod list_sort;
+#[cfg(test)]
+mod local_items_tests;
 mod login;
 mod lookalike;
+mod mail_files;
+mod message_view;
+mod message_window;
 mod physical_key;
 mod pictures;
 mod print;
@@ -50,42 +53,39 @@ mod reminders;
 mod rich;
 mod rich_editor;
 mod rules;
-mod send_guard;
-mod server_rules;
 mod search;
-#[cfg(test)]
-mod fuzz_corpus_tests;
-#[cfg(test)]
-mod local_items_tests;
 #[cfg(test)]
 mod sec09_corpus_tests;
 #[cfg(test)]
 mod sec_b5_review_tests;
 mod security;
+mod send_guard;
+mod server_rules;
 mod shared_look;
 mod shortcuts;
 mod signature;
-mod spellcheck;
 #[cfg(windows)]
 mod snap;
+mod spellcheck;
+mod spool;
 mod store;
+#[cfg(windows)]
+mod system_libraries;
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
-mod undo_send_tests;
 mod timed;
 #[cfg(windows)]
 mod tray;
+#[cfg(test)]
+mod undo_send_tests;
 #[cfg(unix)]
 mod unix;
 mod update;
+mod vault;
 #[cfg(windows)]
 #[allow(dead_code)]
 mod verified_file;
-mod vault;
-mod spool;
 mod viewer_pane;
-mod message_window;
 mod viewers;
 mod window_theme;
 mod workspace;
@@ -103,9 +103,7 @@ use std::{
     time::Duration,
 };
 #[cfg(windows)]
-use windows_sys::Win32::{
-    UI::{Input::KeyboardAndMouse::ReleaseCapture, WindowsAndMessaging::*},
-};
+use windows_sys::Win32::UI::{Input::KeyboardAndMouse::ReleaseCapture, WindowsAndMessaging::*};
 use workspace::Workspace;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 // The generated window: src/fuzz_lib.rs compiles it, once for all that use it.
@@ -118,19 +116,31 @@ fn wide(s: &str) -> Vec<u16> {
 fn theme_hint(root: &std::path::Path) -> Option<String> {
     use std::io::Read;
     let path = root.join("theme.txt");
-    if !security::plain(root.parent()?, true).ok()? || !security::plain(root, true).ok()? || !security::plain(&path, false).ok()? {
+    if !security::plain(root.parent()?, true).ok()?
+        || !security::plain(root, true).ok()?
+        || !security::plain(&path, false).ok()?
+    {
         return None;
     }
     let mut mode = String::new();
     let mut options = std::fs::File::options();
     security::nofollow(options.read(true), &path).ok()?;
-    options.open(path).ok()?.take(7).read_to_string(&mut mode).ok()?;
+    options
+        .open(path)
+        .ok()?
+        .take(7)
+        .read_to_string(&mut mode)
+        .ok()?;
     matches!(mode.as_str(), "Light" | "Dark" | "System").then_some(mode)
 }
 
 fn save_theme_hint(root: &std::path::Path, mode: &str) -> Result<()> {
     use std::io::Write;
-    if security::plain(root, true)? && security::plain(root.parent().ok_or("Missing profile directory")?, true)? && matches!(mode, "Light" | "Dark" | "System") && theme_hint(root).as_deref() != Some(mode) {
+    if security::plain(root, true)?
+        && security::plain(root.parent().ok_or("Missing profile directory")?, true)?
+        && matches!(mode, "Light" | "Dark" | "System")
+        && theme_hint(root).as_deref() != Some(mode)
+    {
         let mut file = tempfile::NamedTempFile::new_in(root)?;
         file.write_all(mode.as_bytes())?;
         file.persist(root.join("theme.txt"))?;
@@ -147,9 +157,17 @@ fn first_frame(ui: &Desktop) -> (i32, i32, Vec<u32>) {
     // A hidden window may not have an allocated surface or a size yet.
     match frame {
         Some(frame) if frame.width() > 0 && frame.height() > 0 => {
-            let pixels = frame.as_slice().iter().map(|p| {
-                if p.a == 0 { paper } else { u32::from_le_bytes([p.b, p.g, p.r, 255]) }
-            }).collect::<Vec<_>>();
+            let pixels = frame
+                .as_slice()
+                .iter()
+                .map(|p| {
+                    if p.a == 0 {
+                        paper
+                    } else {
+                        u32::from_le_bytes([p.b, p.g, p.r, 255])
+                    }
+                })
+                .collect::<Vec<_>>();
             (frame.width() as i32, frame.height() as i32, pixels)
         }
         _ => (1, 1, vec![paper]),
@@ -162,8 +180,12 @@ fn first_frame(ui: &Desktop) -> (i32, i32, Vec<u32>) {
 fn present_first_frame(ui: &Desktop, (w, h, pixels): (i32, i32, Vec<u32>)) {
     use windows_sys::Win32::{Foundation::RECT, Graphics::Gdi::*};
     let binding = ui.window().window_handle();
-    let Ok(handle) = binding.window_handle() else { return };
-    let RawWindowHandle::Win32(handle) = handle.as_raw() else { return };
+    let Ok(handle) = binding.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+        return;
+    };
     let hwnd = handle.hwnd.get() as _;
     let mut info = BITMAPINFO::default();
     info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
@@ -175,11 +197,28 @@ fn present_first_frame(ui: &Desktop, (w, h, pixels): (i32, i32, Vec<u32>)) {
     // The window belongs to this thread. The top-down DIB has one u32 per
     // pixel and remains alive until the synchronous GDI operation completes.
     unsafe {
-        if GetClientRect(hwnd, &mut rect) == 0 { return; }
+        if GetClientRect(hwnd, &mut rect) == 0 {
+            return;
+        }
         let dc = GetDC(hwnd);
-        if dc.is_null() { return; }
-        StretchDIBits(dc, 0, 0, rect.right, rect.bottom, 0, 0, w, h,
-            pixels.as_ptr().cast(), &info, DIB_RGB_COLORS, SRCCOPY);
+        if dc.is_null() {
+            return;
+        }
+        StretchDIBits(
+            dc,
+            0,
+            0,
+            rect.right,
+            rect.bottom,
+            0,
+            0,
+            w,
+            h,
+            pixels.as_ptr().cast(),
+            &info,
+            DIB_RGB_COLORS,
+            SRCCOPY,
+        );
         GdiFlush();
         ReleaseDC(hwnd, dc);
     }
@@ -206,7 +245,10 @@ fn set_shortcut_help(ui: &Desktop) {
     ui.set_shortcut_help(slint::ModelRc::new(slint::VecModel::from(
         shortcuts::scheme_help(cfg!(target_os = "macos"), ui.get_shortcut_scheme())
             .into_iter()
-            .map(|(keys, action)| KeyHelp { keys: keys.into(), action: action.into() })
+            .map(|(keys, action)| KeyHelp {
+                keys: keys.into(),
+                action: action.into(),
+            })
             .collect::<Vec<_>>(),
     )));
 }
@@ -251,7 +293,8 @@ fn show_look(ui: &Desktop, look: &maktab_kit::settings::Look, cli_lang: Option<&
     if ui.get_theme_mode() != mode || ui.get_dark() != is_dark(mode) {
         apply_theme(ui, mode);
     }
-    let (pref, next, overridden) = i18n::select_language_pref(cli_lang, shared_look::language_pref(look.language));
+    let (pref, next, overridden) =
+        i18n::select_language_pref(cli_lang, shared_look::language_pref(look.language));
     ui.set_language_mode(pref.into());
     if overridden.is_some() || next == i18n::current_lang() {
         ui.set_language_override_note(i18n::override_note(cli_lang).into());
@@ -272,15 +315,25 @@ fn retranslate_when_free(ui: &Desktop) {
     }
 }
 /// Follow the shared theme and language, and keep a copy in the mailbox.
-fn follow_look(ui: &Desktop, shared: Option<maktab_kit::shared::Store>, kept: shared_look::Kept,
-    cli_lang: Option<String>, save: std::sync::Weak<SettingsSender>) {
+fn follow_look(
+    ui: &Desktop,
+    shared: Option<maktab_kit::shared::Store>,
+    kept: shared_look::Kept,
+    cli_lang: Option<String>,
+    save: std::sync::Weak<SettingsSender>,
+) {
     let weak = ui.as_weak();
     let kept = RefCell::new(kept);
     maktab_kit::settings::follow(move |look| {
-        let (Some(ui), Some(save)) = (weak.upgrade(), save.upgrade()) else { return false };
+        let (Some(ui), Some(save)) = (weak.upgrade(), save.upgrade()) else {
+            return false;
+        };
         show_look(&ui, look, cli_lang.as_deref());
         let mut kept = kept.borrow_mut();
-        let (theme, language) = (shared_look::theme_mode(look.theme), shared_look::language_pref(look.language));
+        let (theme, language) = (
+            shared_look::theme_mode(look.theme),
+            shared_look::language_pref(look.language),
+        );
         if kept.theme != theme {
             kept.theme = theme.into();
             let _ = save.send(theme.into());
@@ -298,9 +351,18 @@ fn follow_look(ui: &Desktop, shared: Option<maktab_kit::shared::Store>, kept: sh
     });
 }
 /// A choice made in Bareed's Settings, for every Maktab app.
-fn share(ui: &Desktop, shared: Option<&maktab_kit::shared::Store>, choice: maktab_kit::shared::Choices) {
+fn share(
+    ui: &Desktop,
+    shared: Option<&maktab_kit::shared::Store>,
+    choice: maktab_kit::shared::Choices,
+) {
     if !shared_look::choose(shared, choice) {
-        ui.set_status(i18n::tr("This choice could not be saved for the other Maktab apps. It applies in Bareed.").into());
+        ui.set_status(
+            i18n::tr(
+                "This choice could not be saved for the other Maktab apps. It applies in Bareed.",
+            )
+            .into(),
+        );
     }
 }
 #[cfg(windows)]
@@ -388,7 +450,9 @@ fn with_state(f: impl FnOnce(&mut Workspace)) {
             // server rules lists the Rules view queued to load by themselves.
             submit_server_rule_loads(w);
             // A file previewed in the reading pane goes with its message.
-            viewer_pane::follow_selection(|file| w.shows_message(&file.account, &file.kind, &file.id));
+            viewer_pane::follow_selection(|file| {
+                w.shows_message(&file.account, &file.kind, &file.id)
+            });
         }
     })
 }
@@ -427,7 +491,8 @@ fn submit_server_rule_loads(w: &mut Workspace) {
             }
         }
         if let Some(req) = w.take_pending_deferred_job() {
-            if let Some(ui) = RULES_UI.with(|c| c.borrow().as_ref().and_then(|weak| weak.upgrade())) {
+            if let Some(ui) = RULES_UI.with(|c| c.borrow().as_ref().and_then(|weak| weak.upgrade()))
+            {
                 dispatch(q, w, &ui, Ok(Some(req)));
             }
         }
@@ -441,7 +506,11 @@ fn submit_server_rule_loads(w: &mut Workspace) {
         {
             let account = {
                 let a = store::val(&req, "/account");
-                if a.is_empty() { w.current().id.clone() } else { a }
+                if a.is_empty() {
+                    w.current().id.clone()
+                } else {
+                    a
+                }
             };
             let provider = w
                 .accounts
@@ -501,31 +570,43 @@ fn submit_server_rule_loads(w: &mut Workspace) {
 static SAVE_FAILURES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static PENDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static UPDATING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-fn updating() -> bool { UPDATING.load(std::sync::atomic::Ordering::Acquire) }
+fn updating() -> bool {
+    UPDATING.load(std::sync::atomic::Ordering::Acquire)
+}
 
 /// Bareed is closing. Tests share one process, and one that closes Bareed must not stop
 /// the others.
 #[cfg(not(test))]
 static CLOSING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 #[cfg(not(test))]
-fn closing() -> bool { CLOSING.load(std::sync::atomic::Ordering::Acquire) }
+fn closing() -> bool {
+    CLOSING.load(std::sync::atomic::Ordering::Acquire)
+}
 #[cfg(not(test))]
-fn set_closing(on: bool) { CLOSING.store(on, std::sync::atomic::Ordering::Release) }
+fn set_closing(on: bool) {
+    CLOSING.store(on, std::sync::atomic::Ordering::Release)
+}
 #[cfg(test)]
 thread_local! {
     static CLOSING: RefCell<Arc<std::sync::atomic::AtomicBool>> = RefCell::default();
 }
 #[cfg(test)]
-fn closing() -> bool { CLOSING.with_borrow(|on| on.load(std::sync::atomic::Ordering::Acquire)) }
+fn closing() -> bool {
+    CLOSING.with_borrow(|on| on.load(std::sync::atomic::Ordering::Acquire))
+}
 #[cfg(test)]
 fn set_closing(on: bool) {
     CLOSING.with_borrow(|now| now.store(on, std::sync::atomic::Ordering::Release));
 }
 /// This thread closes when the test sets `on`, whatever it is doing.
 #[cfg(test)]
-fn closes_with(on: Arc<std::sync::atomic::AtomicBool>) { CLOSING.set(on) }
+fn closes_with(on: Arc<std::sync::atomic::AtomicBool>) {
+    CLOSING.set(on)
+}
 /// Bareed closes or restarts: background work gives up, and no new one starts.
-fn stopping() -> bool { updating() || closing() }
+fn stopping() -> bool {
+    updating() || closing()
+}
 
 /// The folder of the open profile.
 fn profile_root() -> Option<PathBuf> {
@@ -547,8 +628,8 @@ fn only_looks_up(request: &Value) -> bool {
     let body = &request["body"];
     match request["op"].as_str() {
         Some(
-            "autoconfig" | "detect-bridge" | "auto-replies-read" | "rule-preview" | "local-rule-preview"
-            | "sweep-preview" | "inspect-backup" | "recover-list",
+            "autoconfig" | "detect-bridge" | "auto-replies-read" | "rule-preview"
+            | "local-rule-preview" | "sweep-preview" | "inspect-backup" | "recover-list",
         ) => true,
         // A sign-in in the browser has its own way to stop.
         Some("account") => body["google"] != true && body["provider"] != "outlook",
@@ -560,12 +641,34 @@ fn only_looks_up(request: &Value) -> bool {
     }
 }
 
-fn mutates(op:&str) -> bool {
-    !matches!(op, "sync" | "organizer-periodic" | "calendar-master" | "calendar-range" | "refresh-organizer" | "categories-sync" | "auto-replies-read"
-        | "check-invitation" | "autoconfig" | "detect-bridge" | "download-attachments" | "open-attachment"
-        | "message-source" | "message-details" | "sweep-preview" | "local-rule-preview" | "rule-check"
-        | "save-attachment" | "print-message" | "print-conversation" | "print-calendar" | "export-markdown" | "folder-check"
-        | "folder-properties")
+fn mutates(op: &str) -> bool {
+    !matches!(
+        op,
+        "sync"
+            | "organizer-periodic"
+            | "calendar-master"
+            | "calendar-range"
+            | "refresh-organizer"
+            | "categories-sync"
+            | "auto-replies-read"
+            | "check-invitation"
+            | "autoconfig"
+            | "detect-bridge"
+            | "download-attachments"
+            | "open-attachment"
+            | "message-source"
+            | "message-details"
+            | "sweep-preview"
+            | "local-rule-preview"
+            | "rule-check"
+            | "save-attachment"
+            | "print-message"
+            | "print-conversation"
+            | "print-calendar"
+            | "export-markdown"
+            | "folder-check"
+            | "folder-properties"
+    )
 }
 /// Whether the server rules are only listed, without anybody waiting for that.
 fn refreshes_server_rules(request: &Value) -> bool {
@@ -615,7 +718,9 @@ struct ComposeDone {
 static COMPOSE_DONE: Mutex<std::collections::VecDeque<ComposeDone>> =
     Mutex::new(std::collections::VecDeque::new());
 fn compose_done() -> std::sync::MutexGuard<'static, std::collections::VecDeque<ComposeDone>> {
-    COMPOSE_DONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    COMPOSE_DONE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 /// The window has gone, and the last save of the drafts is over: nobody hears of a job now.
 static NOBODY_HEARS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -645,7 +750,10 @@ fn compose_runner(ui: &Desktop) -> compose_pane::JobRunner {
             let _held = files;
             let _hold = store.holders.hold(holders::Holder::BackgroundTask);
             let result = run_job(&op, || jobs::execute(&store, &account, req)).map_err(|e| {
-                compose_pane::note(&format!("a save or send failed: {}", failure_kind(e.as_ref())));
+                compose_pane::note(&format!(
+                    "a save or send failed: {}",
+                    failure_kind(e.as_ref())
+                ));
                 e.to_string()
             });
             compose_done().push_back(ComposeDone {
@@ -659,7 +767,9 @@ fn compose_runner(ui: &Desktop) -> compose_pane::JobRunner {
             drop(running);
             // Usually told by the event loop. At the end of the session it
             // stands still or is over, and `keep_drafts_now` tells it instead.
-            if weak.upgrade_in_event_loop(|ui| tell_compose_done(&ui)).is_err()
+            if weak
+                .upgrade_in_event_loop(|ui| tell_compose_done(&ui))
+                .is_err()
                 && NOBODY_HEARS.load(std::sync::atomic::Ordering::Acquire)
             {
                 compose_done().clear();
@@ -705,7 +815,15 @@ fn tell_compose_done(ui: &Desktop) {
     loop {
         // The lock is not held while the window is told: that can start the next job.
         let next = compose_done().pop_front();
-        let Some(ComposeDone { session_id, op, account, autosave, result, pending }) = next else {
+        let Some(ComposeDone {
+            session_id,
+            op,
+            account,
+            autosave,
+            result,
+            pending,
+        }) = next
+        else {
             return;
         };
         if result.as_ref().map_or(true, |v| v["error"].is_string()) {
@@ -829,33 +947,67 @@ impl WorkQueues {
     fn submit(&self, mut work: Work, provider: &str) -> bool {
         // All queues, including the scheduler and follow-up moves, converge here.
         work.pending = mutates_request(&work.request).then(Pending::new);
-        if work.pending.is_none() && stopping() { return false; }
+        if work.pending.is_none() && stopping() {
+            return false;
+        }
         // It changes nothing in the mailbox, but closing now would lose the file.
         work.saving = (work.request["op"] == "save-attachment").then(leaving::FileSave::writing);
         if work.request["op"] == "send" && work.request["body"]["afterReply"].is_object() {
             work.request["replyOrder"] = json!(store::undo_order());
         }
-        if work.cancel.is_none() && matches!(work.request["op"].as_str(), Some("sync" | "refresh-organizer")) {
+        if work.cancel.is_none()
+            && matches!(
+                work.request["op"].as_str(),
+                Some("sync" | "refresh-organizer")
+            )
+        {
             work.cancel = profile_root().map(|root| jobs::sync_token(&root, &work.account));
         }
         if work.sign_in.is_some() {
             return self.sign_in.try_send(work).is_ok();
         }
         // Sending takes the network, however long: it must not hold up clicks.
-        let sends = work.request["op"] == "run-rule-now" && work.request["body"]["confirmSends"] == true;
+        let sends =
+            work.request["op"] == "run-rule-now" && work.request["body"]["confirmSends"] == true;
         // Preserve click order even when provider workers finish out of order.
-        if !sends && (work.category_toggle.is_some() || matches!(work.request["op"].as_str(), Some("mail" | "conversation" | "selection" | "undo-mail" | "sweep" | "cleanup-folder" | "run-rule-now" | "ignore-conversation" | "run-step"))) {
+        if !sends
+            && (work.category_toggle.is_some()
+                || matches!(
+                    work.request["op"].as_str(),
+                    Some(
+                        "mail"
+                            | "conversation"
+                            | "selection"
+                            | "undo-mail"
+                            | "sweep"
+                            | "cleanup-folder"
+                            | "run-rule-now"
+                            | "ignore-conversation"
+                            | "run-step"
+                    )
+                ))
+        {
             return self.toggles.try_send(work).is_ok();
         }
-        if matches!(work.request["op"].as_str(), Some("message-source" | "message-details")) {
+        if matches!(
+            work.request["op"].as_str(),
+            Some("message-source" | "message-details")
+        ) {
             return self.inspect.try_send(work).is_ok();
         }
         let network = match work.request["op"].as_str() {
             Some("organizer-periodic") => true,
-            Some("organizer-tools") => matches!(work.request["body"]["action"].as_str(), Some("import" | "sync-notes" | "transfer")),
+            Some("organizer-tools") => matches!(
+                work.request["body"]["action"].as_str(),
+                Some("import" | "sync-notes" | "transfer")
+            ),
             Some(
-                "flush-moves" | "archive-inbox" | "due" | "undo-send-commit" | "schedule-change" | "outbox-retry" | "outbox-edit" | "account" | "autoconfig" | "detect-bridge" | "sync" | "refresh-organizer" | "calendar-source" | "exchange" | "resolve-conflict"
-                | "server-rules" | "server-rules-batch" | "sweep-server" | "undo-server-rule" | "run-rule-now" | "rule-check" | "check-invitation" | "auto-replies-read" | "auto-replies",
+                "flush-moves" | "archive-inbox" | "due" | "undo-send-commit" | "schedule-change"
+                | "outbox-retry" | "outbox-edit" | "account" | "autoconfig" | "detect-bridge"
+                | "sync" | "refresh-organizer" | "calendar-source" | "exchange"
+                | "resolve-conflict" | "server-rules" | "server-rules-batch" | "sweep-server"
+                | "undo-server-rule" | "run-rule-now" | "rule-check" | "check-invitation"
+                | "auto-replies-read" | "auto-replies",
             ) => true,
             // Copying server rules reads them from the server again first.
             Some("import-server-rules") => true,
@@ -865,12 +1017,30 @@ impl WorkQueues {
                 "categories-create" | "categories-recolor" | "categories-rename"
                 | "categories-delete" | "categories-sync" | "event-categories",
             ) => provider == "outlook",
-            Some("copy-message" | "proton-purge" | "ribbon-delete" | "remove-account" | "backup-and-remove-account" | "backup-account" | "inspect-backup" | "restore-backup" | "report-phishing"
-                | "mark-folder-read" | "recover-deleted" | "recover-list") => true,
-            Some("folder-rename" | "folder-delete" | "folder-move" | "folder-copy") => provider != "local",
-            Some("draft" | "print-message" | "print-conversation" | "export-markdown") => provider == "proton-native",
+            Some(
+                "copy-message"
+                | "proton-purge"
+                | "ribbon-delete"
+                | "remove-account"
+                | "backup-and-remove-account"
+                | "backup-account"
+                | "inspect-backup"
+                | "restore-backup"
+                | "report-phishing"
+                | "mark-folder-read"
+                | "recover-deleted"
+                | "recover-list",
+            ) => true,
+            Some("folder-rename" | "folder-delete" | "folder-move" | "folder-copy") => {
+                provider != "local"
+            }
+            Some("draft" | "print-message" | "print-conversation" | "export-markdown") => {
+                provider == "proton-native"
+            }
             Some("classification-override") => provider == "outlook",
-            Some("send" | "folder" | "item" | "remove-item" | "download-attachments" | "rsvp") => provider != "local",
+            Some("send" | "folder" | "item" | "remove-item" | "download-attachments" | "rsvp") => {
+                provider != "local"
+            }
             _ => false,
         };
         if work.request["op"] == "due" {
@@ -891,7 +1061,13 @@ impl WorkQueues {
         }
         let background = matches!(
             work.request["op"].as_str(),
-            Some("sync" | "refresh-organizer" | "organizer-periodic" | "flush-moves" | "check-invitation")
+            Some(
+                "sync"
+                    | "refresh-organizer"
+                    | "organizer-periodic"
+                    | "flush-moves"
+                    | "check-invitation"
+            )
         ) || refreshes_server_rules(&work.request)
             || network && work.view == u64::MAX && work.pending.is_none();
         let queue = if background {
@@ -976,7 +1152,8 @@ fn schedule_reconcile_timeout(ui: &Desktop, account: String, token: u64) {
         }
     });
 }
-const SERVER_RULE_STAYS: &str = "The messages are back, but the rule on the server stays on. Delete it in Rules.";
+const SERVER_RULE_STAYS: &str =
+    "The messages are back, but the rule on the server stays on. Delete it in Rules.";
 fn dispatch_server_refresh(
     ui: &Desktop,
     account: String,
@@ -1028,7 +1205,11 @@ fn reschedule_rule_check(ui: &Desktop, form: u64, delay: Duration) {
 }
 pub(crate) fn update_sign_in_countdown(ui: &Desktop, seconds: u64) {
     ui.set_sign_in_status(
-        i18n::tr1("Browser sign-in received. Checking your mailbox... {}s", &seconds).into(),
+        i18n::tr1(
+            "Browser sign-in received. Checking your mailbox... {}s",
+            &seconds,
+        )
+        .into(),
     );
     let once = i18n::tr("Browser sign-in received. Checking your mailbox...");
     if ui.get_sign_in_announcement().as_str() != once {
@@ -1045,8 +1226,11 @@ fn form_hint(ui: &Desktop, editor: &'static str, sign_in: &'static str) {
 }
 
 fn close_hint(ui: &Desktop) {
-    form_hint(ui, "Bareed is still saving the open form. Wait a moment.",
-        "Choose Cancel to close the sign-in form before closing Bareed.");
+    form_hint(
+        ui,
+        "Bareed is still saving the open form. Wait a moment.",
+        "Choose Cancel to close the sign-in form before closing Bareed.",
+    );
 }
 
 /// Quit in the app menu of macOS closes the main window as its close button
@@ -1103,8 +1287,11 @@ fn bring_forward(ui: &Desktop) {
 }
 
 fn setup_hint(ui: &Desktop) {
-    form_hint(ui, "Bareed Setup is waiting to update. Save or cancel the open editor.",
-        "Bareed Setup is waiting to update. Finish sign-in or choose Cancel.");
+    form_hint(
+        ui,
+        "Bareed Setup is waiting to update. Save or cancel the open editor.",
+        "Bareed Setup is waiting to update. Finish sign-in or choose Cancel.",
+    );
 }
 
 fn automatic_read(id: &str) -> Value {
@@ -1142,7 +1329,12 @@ fn dispatch_held_invite_rsvp(
     }
 }
 
-fn finish_exit_after_save(ui: &Desktop, way: workspace::Leave, failures: usize, started: std::time::Instant) {
+fn finish_exit_after_save(
+    ui: &Desktop,
+    way: workspace::Leave,
+    failures: usize,
+    started: std::time::Instant,
+) {
     if leaving::waits() {
         // Closed once more meanwhile: that waits for the same, and goes on.
         leaving::stays();
@@ -1198,7 +1390,11 @@ fn choose_bridge_certificate(ui: &Desktop) {
     std::thread::spawn(move || {
         let file = attachments::block_on(dialog);
         panel.picked();
-        tracing::info!(event = "bridge.certificate.choose", chosen = file.is_some(), "Certificate file window closed");
+        tracing::info!(
+            event = "bridge.certificate.choose",
+            chosen = file.is_some(),
+            "Certificate file window closed"
+        );
         let Some(file) = file else { return };
         let path = file.path().display().to_string();
         let _ = weak.upgrade_in_event_loop(move |ui| {
@@ -1271,7 +1467,10 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
                 return;
             }
             let form = w.form_version;
-            let writes = matches!(request["op"].as_str(), Some("send" | "draft" | "schedule-change" | "outbox-edit" | "outbox-retry"));
+            let writes = matches!(
+                request["op"].as_str(),
+                Some("send" | "draft" | "schedule-change" | "outbox-edit" | "outbox-retry")
+            );
             let saving_junk = request["op"] == "junk-senders";
             let saving_aliases = request["op"] == "aliases";
             let account = request["account"]
@@ -1279,7 +1478,9 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
                 .map(str::to_owned)
                 .unwrap_or_else(|| w.current().id.clone());
             if saving_junk && w.junk_saving.contains(&account) {
-                ui.set_status(i18n::tr("Wait for the previous Junk email settings save to finish.").into());
+                ui.set_status(
+                    i18n::tr("Wait for the previous Junk email settings save to finish.").into(),
+                );
                 return;
             }
             if saving_aliases && w.alias_saving.contains_key(&account) {
@@ -1304,28 +1505,34 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
                 view: w.view_version,
                 form,
                 category_toggle: category_toggle.clone(),
-                cancel: (!ui.get_form().is_empty() && only_looks_up(&request)).then(|| w.form_job()),
+                cancel: (!ui.get_form().is_empty() && only_looks_up(&request))
+                    .then(|| w.form_job()),
                 sync_gen: w.sync_generation(&account),
                 _files: if writes { w.held_files() } else { vec![] },
                 request,
             };
-            let category_account = work.request["op"].as_str().is_some_and(|op| op.starts_with("categories-"))
+            let category_account = work.request["op"]
+                .as_str()
+                .is_some_and(|op| op.starts_with("categories-"))
                 .then(|| work.account.clone());
             let (sync_account, syncs) = (work.account.clone(), work.request["op"] == "sync");
             let cancelable = work.cancel.is_some();
             let bg_server_refresh = refreshes_server_rules(&work.request);
             let reconcile_token = work.request["reconcileToken"].as_u64();
             let resolves = work.request["op"] == "resolve-conflict";
-            let server_list = work.request["op"] == "server-rules"
-                && work.request["change"]["kind"] == "list";
+            let server_list =
+                work.request["op"] == "server-rules" && work.request["change"]["kind"] == "list";
             let list_gen = work.request["listGen"].as_u64();
             let lock_dismiss = (work.request["op"] == "exchange"
-                && matches!(work.request["body"]["action"].as_str(), Some("send" | "addEvent" | "share" | "mount" | "unmount")))
-                || work.request["op"] == "server-rules"
                 && matches!(
-                    work.request["change"]["kind"].as_str(),
-                    Some("deactivate-and-delete" | "delete" | "toggle")
-                );
+                    work.request["body"]["action"].as_str(),
+                    Some("send" | "addEvent" | "share" | "mount" | "unmount")
+                ))
+                || work.request["op"] == "server-rules"
+                    && matches!(
+                        work.request["change"]["kind"].as_str(),
+                        Some("deactivate-and-delete" | "delete" | "toggle")
+                    );
             let target_provider = w
                 .accounts
                 .iter()
@@ -1333,7 +1540,9 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
                 .map(|a| a.provider.clone())
                 .unwrap_or_else(|| w.current().provider.clone());
             let mut work = work;
-            if (work.request["op"].as_str().is_some_and(store::is_durable_action)
+            if (work.request["op"]
+                .as_str()
+                .is_some_and(store::is_durable_action)
                 || (work.request["op"] == "item" && work.request["kind"] == "calendar"))
                 && work.request.get("_durableId").is_none()
             {
@@ -1363,7 +1572,8 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
                 work.request["op"].as_str(),
                 Some("remove-account" | "backup-and-remove-account")
             );
-            let queued_calendar = work.request["kind"] == "calendar" && work.request["_durableId"].is_string();
+            let queued_calendar =
+                work.request["kind"] == "calendar" && work.request["_durableId"].is_string();
             if !sender.submit(work, &target_provider) {
                 if queued_calendar {
                     w.close_form(ui);
@@ -1395,7 +1605,9 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
                     if resolves {
                         ui.set_sync_resolving("".into());
                     }
-                    ui.set_status(i18n::tr("Background workers are busy. Try again shortly.").into());
+                    ui.set_status(
+                        i18n::tr("Background workers are busy. Try again shortly.").into(),
+                    );
                 }
             } else {
                 if let Some(toggle) = category_toggle {
@@ -1447,7 +1659,10 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
 }
 // One bounded job per account per turn. A restart picks up committed master
 // edits even for local calendars and accounts without automatic sync.
-fn rename_retry(error: &(dyn std::error::Error + 'static), attempts: u32) -> Option<std::time::Duration> {
+fn rename_retry(
+    error: &(dyn std::error::Error + 'static),
+    attempts: u32,
+) -> Option<std::time::Duration> {
     if error.downcast_ref::<store::TerminalError>().is_some() {
         return None;
     }
@@ -1458,25 +1673,42 @@ fn rename_retry(error: &(dyn std::error::Error + 'static), attempts: u32) -> Opt
 fn rename_retry_is_bounded_and_stops_for_removed_accounts() {
     let transient: Box<dyn std::error::Error> = "busy".into();
     assert!(rename_retry(transient.as_ref(), 0) < rename_retry(transient.as_ref(), 1));
-    assert_eq!(rename_retry(transient.as_ref(), 7), rename_retry(transient.as_ref(), u32::MAX));
-    for error in ["Account not found", categories::NEEDS_CONSENT, provider::oauth::EXPIRED] {
+    assert_eq!(
+        rename_retry(transient.as_ref(), 7),
+        rename_retry(transient.as_ref(), u32::MAX)
+    );
+    for error in [
+        "Account not found",
+        categories::NEEDS_CONSENT,
+        provider::oauth::EXPIRED,
+    ] {
         let err = store::terminal_err(error);
         assert!(rename_retry(err.as_ref(), 0).is_none());
     }
 }
 
-fn wake_rename(pending: &mut std::collections::VecDeque<(String, std::time::Instant, u32)>, account: String) {
+fn wake_rename(
+    pending: &mut std::collections::VecDeque<(String, std::time::Instant, u32)>,
+    account: String,
+) {
     pending.retain(|(a, _, _)| a != &account);
     pending.push_back((account, std::time::Instant::now(), 0));
 }
 
 #[test]
 fn rename_trigger_wakes_backoff_without_duplicates() {
-    let mut pending = std::collections::VecDeque::from([("a".into(), std::time::Instant::now() + std::time::Duration::from_secs(30), 7)]);
+    let mut pending = std::collections::VecDeque::from([(
+        "a".into(),
+        std::time::Instant::now() + std::time::Duration::from_secs(30),
+        7,
+    )]);
     let connected = json!({"account":"a"});
     assert_eq!(reconnect_target("sync", &connected), None);
     assert_eq!(reconnect_target("account", &Value::Null), None);
-    wake_rename(&mut pending, reconnect_target("account", &connected).unwrap().into());
+    wake_rename(
+        &mut pending,
+        reconnect_target("account", &connected).unwrap().into(),
+    );
     assert_eq!(pending.len(), 1);
     assert!(pending[0].1 <= std::time::Instant::now());
     assert_eq!(pending[0].2, 0);
@@ -1514,11 +1746,13 @@ fn rename_worker(store: Arc<store::Store>, weak: slint::Weak<Desktop>) -> mpsc::
             let _hold = store.holders.hold(holders::Holder::CategoryRename);
             let _pending = Pending::new();
             if stopping() {
-                pending.push_back((account,Instant::now()+Duration::from_secs(1),attempts));
+                pending.push_back((account, Instant::now() + Duration::from_secs(1), attempts));
                 continue;
             }
             let result = jobs::execute(&store, &account, json!({"op":"continue-rename"}));
-            if result.is_err() { SAVE_FAILURES.fetch_add(1,std::sync::atomic::Ordering::Release); }
+            if result.is_err() {
+                SAVE_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Release);
+            }
             let (status, done) = match result {
                 Ok(v) if v.is_null() => continue,
                 Ok(v) => {
@@ -1548,26 +1782,43 @@ fn rename_worker(store: Arc<store::Store>, weak: slint::Weak<Desktop>) -> mpsc::
                     let active = !matches!(store.category_rename_migration(&account), Ok(None));
                     let retry = active.then(|| rename_retry(e.as_ref(), attempts)).flatten();
                     if let Some(delay) = retry {
-                        pending.push_back((account.clone(), Instant::now() + delay, attempts.saturating_add(1)));
+                        pending.push_back((
+                            account.clone(),
+                            Instant::now() + delay,
+                            attempts.saturating_add(1),
+                        ));
                     }
-                    (if active { i18n::tr1("Category rename paused. {}", &e) } else { e.to_string() }, retry.is_none())
+                    (
+                        if active {
+                            i18n::tr1("Category rename paused. {}", &e)
+                        } else {
+                            e.to_string()
+                        },
+                        retry.is_none(),
+                    )
                 }
             };
-            let _ = weak.upgrade_in_event_loop(move |ui| with_state(|w| {
-                if w.current().id == account && ui.get_form().is_empty() {
-                    if done {
-                        let _ = w.refresh(&ui);
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                with_state(|w| {
+                    if w.current().id == account && ui.get_form().is_empty() {
+                        if done {
+                            let _ = w.refresh(&ui);
+                        }
+                        ui.set_status(status.into());
                     }
-                    ui.set_status(status.into());
-                }
-            }));
+                })
+            });
         }
     });
     tx
 }
 
 fn reconnect_target<'a>(op: &str, result: &'a Value) -> Option<&'a str> {
-    if op == "account" { result["account"].as_str() } else { None }
+    if op == "account" {
+        result["account"].as_str()
+    } else {
+        None
+    }
 }
 
 /// Parses a completed `"aliases"` worker reply into `(saved_aliases_and_version, error_message)`
@@ -1597,7 +1848,13 @@ pub(crate) fn alias_save_outcome(
     (saved, err_msg)
 }
 // Account-scoped because removal can switch the visible mailbox mid-request.
-fn finish_category_op(w: &mut Workspace, ui: &Desktop, account: &str, op: &str, failed: bool) -> bool {
+fn finish_category_op(
+    w: &mut Workspace,
+    ui: &Desktop,
+    account: &str,
+    op: &str,
+    failed: bool,
+) -> bool {
     if !op.starts_with("categories-") {
         return !ui.get_cat_manage_open();
     }
@@ -1621,11 +1878,20 @@ fn category_dialog_ready(ui: &Desktop) -> bool {
     ui.get_cat_manage_open() && !ui.get_busy()
 }
 
-fn finish_inspection(w: &Workspace, ui: &Desktop, account: &str, view: u64, form: u64,
-    result: std::result::Result<Value, String>, source: Option<message_view::Source>) {
-    if w.current().id != account || w.view_version != view || w.form_version != form { return; }
+fn finish_inspection(
+    w: &Workspace,
+    ui: &Desktop,
+    account: &str,
+    view: u64,
+    form: u64,
+    result: std::result::Result<Value, String>,
+    source: Option<message_view::Source>,
+) {
+    if w.current().id != account || w.view_version != view || w.form_version != form {
+        return;
+    }
     ui.set_busy(false);
-    match (result,source) {
+    match (result, source) {
         (Err(e), _) => ui.set_status(e.into()),
         (Ok(_), Some(source)) => {
             source.show(ui);
@@ -1737,7 +2003,9 @@ fn workers(
             let scope = jobs::JobScope::enter(work.cancel.take());
             let op = store::val(&work.request, "/op");
             let request_id = store::val(&work.request, "/id");
-            let reader_token = work.request.as_object_mut()
+            let reader_token = work
+                .request
+                .as_object_mut()
                 .and_then(|fields| fields.remove("_readerToken"))
                 .and_then(|token| token.as_u64());
             let auto_read_id = (op == "mail" && work.request["automatic"] == true)
@@ -1770,41 +2038,64 @@ fn workers(
                     list_gen: work.request["listGen"].as_u64(),
                 }
             });
-            let archive = work.request["body"]["archiveAll"] == true || work.request["body"]["action"]["archiveAll"] == true;
+            let archive = work.request["body"]["archiveAll"] == true
+                || work.request["body"]["action"]["archiveAll"] == true;
             let checked_message = store::val(&work.request, "/body/message");
             let range_request = (op == "calendar-range").then(|| work.request.clone());
             let calendar_save = op == "item" && work.request["kind"] == "calendar";
-            let cancelled_meeting = op == "remove-item" && work.request["body"]["cancelNote"].is_string();
+            let cancelled_meeting =
+                op == "remove-item" && work.request["body"]["cancelNote"].is_string();
             let calendar_refresh = op == "refresh-organizer" && work.request["kind"] == "calendar";
-            let people_change = matches!(op.as_str(), "import-contacts" | "item" | "remove-item" | "refresh-organizer")
-                && work.request["kind"] == "people";
+            let people_change = matches!(
+                op.as_str(),
+                "import-contacts" | "item" | "remove-item" | "refresh-organizer"
+            ) && work.request["kind"] == "people";
             // A panicking job still reports back, so its in-flight marks
             // (due timers, pending draft writes) are always released.
             let mut source = None;
             let result = run_job(&op, || {
                 if op == "message-source" {
-                    source = Some(jobs::message_source(&store, &work.account, &store::val(&work.request, "/id"))?);
+                    source = Some(jobs::message_source(
+                        &store,
+                        &work.account,
+                        &store::val(&work.request, "/id"),
+                    )?);
                     return Ok(Value::Null);
                 }
                 if let Some(attempt) = &work.sign_in {
                     let form = work.form;
-                    return jobs::browser_connect(&store, work.request["body"].take(), attempt, |seconds| {
-                        let _ = weak.upgrade_in_event_loop(move |ui| with_state(|w| {
-                            if w.form_version == form && w.sign_in.is_some() {
-                                update_sign_in_countdown(&ui, seconds);
-                            }
-                        }));
-                    });
+                    return jobs::browser_connect(
+                        &store,
+                        work.request["body"].take(),
+                        attempt,
+                        |seconds| {
+                            let _ = weak.upgrade_in_event_loop(move |ui| {
+                                with_state(|w| {
+                                    if w.form_version == form && w.sign_in.is_some() {
+                                        update_sign_in_countdown(&ui, seconds);
+                                    }
+                                })
+                            });
+                        },
+                    );
                 }
                 jobs::execute(&store, &work.account, work.request)
             });
             // Nothing is left to stop.
             drop(scope);
-            let cancelled = result.as_ref().is_err_and(|e| e.is::<jobs::SyncCancelled>());
+            let cancelled = result
+                .as_ref()
+                .is_err_and(|e| e.is::<jobs::SyncCancelled>());
             let resume = (op == "sync" || op.starts_with("categories-"))
-                && store.category_rename_migration(&work.account).ok().flatten().is_some();
+                && store
+                    .category_rename_migration(&work.account)
+                    .ok()
+                    .flatten()
+                    .is_some();
             let reconnect = result.as_ref().ok().and_then(|v| reconnect_target(&op, v));
-            let resume_account = reconnect.map(str::to_owned).or_else(|| resume.then(|| work.account.clone()));
+            let resume_account = reconnect
+                .map(str::to_owned)
+                .or_else(|| resume.then(|| work.account.clone()));
             // The job is done with the picked files, and with the file it wrote.
             drop(work._files);
             if let Some(saving) = work.saving {
@@ -1816,10 +2107,14 @@ fn workers(
             let failing: Option<Vec<String>> = match &result {
                 _ if !calendar_refresh => None,
                 Ok(_) => Some(vec![]),
-                Err(e) => e.downcast_ref::<jobs::CalendarsFailed>().map(|f| f.ids.clone()),
+                Err(e) => e
+                    .downcast_ref::<jobs::CalendarsFailed>()
+                    .map(|f| f.ids.clone()),
             };
             let sync_busy = op == "sync"
-                && (result.as_ref().is_err_and(|e| e.downcast_ref::<jobs::SyncBusy>().is_some())
+                && (result
+                    .as_ref()
+                    .is_err_and(|e| e.downcast_ref::<jobs::SyncBusy>().is_some())
                     || result.as_ref().is_ok_and(|v| v["busy"] == true));
             #[cfg(windows)]
             if matches!(
@@ -1849,7 +2144,8 @@ fn workers(
                 SyncEnding::Done
             };
             let result = result.map_err(|e| e.to_string());
-            let (account, view, form, category_toggle) = (work.account, work.view, work.form, work.category_toggle);
+            let (account, view, form, category_toggle) =
+                (work.account, work.view, work.form, work.category_toggle);
             let _ = weak.upgrade_in_event_loop(move |ui| {
                 if work.pending.is_some() && !cancelled && result.as_ref().map_or(true, |v| v["error"].is_string()) {
                     SAVE_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -2282,6 +2578,14 @@ fn workers(
                             }
                         }
                     }
+                    // Google may have taken the permission back since the sign-in was
+                    // stored: only its answer tells, and only Reconnect helps.
+                    if matches!(op.as_str(), "auto-replies" | "auto-replies-read")
+                        && result.as_ref().is_err_and(|e| e == i18n::tr(autoreply::GMAIL_NEEDS_CONSENT))
+                    {
+                        w.offer_gmail_auto_replies_reconnect(&account, &ui);
+                        return;
+                    }
                     // Read before the form opens, so it shows the current setting.
                     if op == "auto-replies-read" {
                         match result {
@@ -2292,6 +2596,10 @@ fn workers(
                     }
                     match result {
                         Err(e) => {
+                            if op == "refresh-organizer" {
+                                // What could be read was saved all the same.
+                                let _ = w.refresh(&ui);
+                            }
                             ui.set_status(e.into());
                         }
                         Ok(v) if v["error"].is_string() => {
@@ -2580,7 +2888,11 @@ pub(crate) fn dispatch_for_test(
         toggles: toggles_tx,
     };
     dispatch(&queues, w, ui, req);
-    provider_rx.try_recv().or_else(|_| background_rx.try_recv()).ok().map(|work| work.request)
+    provider_rx
+        .try_recv()
+        .or_else(|_| background_rx.try_recv())
+        .ok()
+        .map(|work| work.request)
 }
 fn shortcut_ignores_busy(ui: &Desktop, command: &str) -> bool {
     if !ui.get_busy() {
@@ -2636,7 +2948,17 @@ pub(crate) fn handle_shortcut(
         help: ui.get_help_open(),
         mac: cfg!(target_os = "macos"),
     };
-    let Some(command) = shortcuts::for_scheme(ui.get_shortcut_scheme(), shortcuts::Press { text, ctrl, shift, alt }, &context, reading) else {
+    let Some(command) = shortcuts::for_scheme(
+        ui.get_shortcut_scheme(),
+        shortcuts::Press {
+            text,
+            ctrl,
+            shift,
+            alt,
+        },
+        &context,
+        reading,
+    ) else {
         return "".into();
     };
     // The draft pane keeps such keys itself. This holds when one gets past it.
@@ -2666,7 +2988,10 @@ pub(crate) fn handle_shortcut(
         // The window moves the focus to the search box, and opens its own account list.
         "Search" | "Switch account" => {}
         "Next pane" | "Previous pane" => {
-            tracing::debug!(event = "a11y.pane_focus", reverse = command == "Previous pane");
+            tracing::debug!(
+                event = "a11y.pane_focus",
+                reverse = command == "Previous pane"
+            );
         }
         // A dialog busy with its last action ignores the keys, as its buttons do.
         // In Rules mode, and while the form only looks something up, Cancel remains
@@ -2679,12 +3004,22 @@ pub(crate) fn handle_shortcut(
 }
 /// Tells the user about new mail when Bareed is not the window they are using.
 fn announce(ui: &Desktop, w: &Workspace, account: &str, fresh: &Value) {
-    let Some(fresh) = fresh.as_array().filter(|f| !f.is_empty()) else { return };
-    let focused = ui.window().with_winit_window(|win| win.has_focus()).unwrap_or(false);
+    let Some(fresh) = fresh.as_array().filter(|f| !f.is_empty()) else {
+        return;
+    };
+    let focused = ui
+        .window()
+        .with_winit_window(|win| win.has_focus())
+        .unwrap_or(false);
     if focused && !ui.window().is_minimized() {
         return;
     }
-    let mailbox = w.accounts.iter().find(|a| a.id == account).map(|a| a.email.clone()).unwrap_or_default();
+    let mailbox = w
+        .accounts
+        .iter()
+        .find(|a| a.id == account)
+        .map(|a| a.email.clone())
+        .unwrap_or_default();
     let weak = ui.as_weak();
     let account = account.to_owned();
     let fresh = fresh.clone();
@@ -2721,10 +3056,15 @@ fn announce(ui: &Desktop, w: &Workspace, account: &str, fresh: &Value) {
 const REMINDER_ACK: Duration = Duration::from_secs(5);
 /// The window's reminder banners: one per reminder, oldest first, each
 /// dismissed on its own (or all at once). Runs `f` on the list, on the UI thread.
-fn with_banners<R>(ui: &Desktop, f: impl FnOnce(&slint::VecModel<ReminderBanner>) -> R) -> Option<R> {
+fn with_banners<R>(
+    ui: &Desktop,
+    f: impl FnOnce(&slint::VecModel<ReminderBanner>) -> R,
+) -> Option<R> {
     use slint::Model;
     let list = ui.get_reminders();
-    list.as_any().downcast_ref::<slint::VecModel<ReminderBanner>>().map(f)
+    list.as_any()
+        .downcast_ref::<slint::VecModel<ReminderBanner>>()
+        .map(f)
 }
 /// Retry the same delivery in place, even if its relative time changed.
 fn queue_banner(list: &slint::VecModel<ReminderBanner>, banner: ReminderBanner) {
@@ -2737,7 +3077,10 @@ fn queue_banner(list: &slint::VecModel<ReminderBanner>, banner: ReminderBanner) 
 /// Dismisses one banner; an index no longer shown changes nothing.
 fn dismiss_banner(list: &slint::VecModel<ReminderBanner>, index: i32) {
     use slint::Model;
-    if let Some(i) = usize::try_from(index).ok().filter(|i| *i < list.row_count()) {
+    if let Some(i) = usize::try_from(index)
+        .ok()
+        .filter(|i| *i < list.row_count())
+    {
         list.remove(i);
     }
 }
@@ -2749,7 +3092,12 @@ fn dismiss_banners(list: &slint::VecModel<ReminderBanner>) {
 /// open editors and dialogs, and returns only once the UI thread has added it
 /// to the list (or false when the window is gone or did not answer within
 /// `wait`). Call from a background thread: it waits for the UI thread.
-fn show_reminder(ui: &slint::Weak<Desktop>, due: &reminders::Due, line: String, wait: Duration) -> bool {
+fn show_reminder(
+    ui: &slint::Weak<Desktop>,
+    due: &reminders::Due,
+    line: String,
+    wait: Duration,
+) -> bool {
     let due = due.clone();
     let (shown, ack) = mpsc::sync_channel(1);
     if ui
@@ -2759,7 +3107,12 @@ fn show_reminder(ui: &slint::Weak<Desktop>, due: &reminders::Due, line: String, 
                 key: due.key.into(),
                 account: due.account.into(),
                 event_id: due.event_id.into(),
-                date: due.start.with_timezone(&chrono::Local).date_naive().to_string().into(),
+                date: due
+                    .start
+                    .with_timezone(&chrono::Local)
+                    .date_naive()
+                    .to_string()
+                    .into(),
                 link: due.link.into(),
             };
             if with_banners(&ui, |list| queue_banner(list, banner)).is_some() {
@@ -2795,16 +3148,26 @@ fn background_work(
     last_calendar.retain(|id, _| accounts.iter().any(|(a, _)| a == id));
     let mut work = vec![];
     if mail {
-        work.extend(accounts.iter().map(|(id, _)| (id.clone(), json!({"op":"sync"}))));
+        work.extend(
+            accounts
+                .iter()
+                .map(|(id, _)| (id.clone(), json!({"op":"sync"}))),
+        );
     }
-    for (id, _) in accounts.iter().filter(|(_, provider)| provider == "outlook") {
+    for (id, _) in accounts
+        .iter()
+        .filter(|(_, provider)| provider == "outlook")
+    {
         let due = match last_calendar.get(id) {
             None => true,
             Some(&last) => mail && clock.wrapping_sub(last) >= CALENDAR_TICKS,
         };
         if due {
             last_calendar.insert(id.clone(), clock);
-            work.push((id.clone(), json!({"op":"refresh-organizer","kind":"calendar"})));
+            work.push((
+                id.clone(),
+                json!({"op":"refresh-organizer","kind":"calendar"}),
+            ));
         }
     }
     work
@@ -2964,7 +3327,8 @@ fn launch_options(
     while let Some(arg) = args.next() {
         if arg == "--open-mail" {
             let value = args.next().ok_or(crate::i18n::tr("Missing mail request"))?;
-            if args.next().is_some() || target.is_some() || value.to_string_lossy().starts_with('-') {
+            if args.next().is_some() || target.is_some() || value.to_string_lossy().starts_with('-')
+            {
                 return Err(crate::i18n::tr("Invalid mail request").into());
             }
             target = launch_options(PathBuf::new(), std::iter::once(value))?.4;
@@ -2984,7 +3348,9 @@ fn launch_options(
         } else if let Some(v) = arg.to_str().and_then(|s| s.strip_prefix("--lang=")) {
             cli_lang = Some(v.to_owned());
         } else {
-            let value = arg.to_str().ok_or(crate::i18n::tr("Invalid mail request"))?;
+            let value = arg
+                .to_str()
+                .ok_or(crate::i18n::tr("Invalid mail request"))?;
             if target.is_some() || value.starts_with('-') || value.len() > 65536 {
                 return Err(crate::i18n::tr("Invalid mail request").into());
             }
@@ -2998,7 +3364,9 @@ fn launch_options(
                 {
                     return Err(crate::i18n::tr("Invalid mail request").into());
                 }
-                path.to_str().ok_or(crate::i18n::tr("Invalid mail file"))?.to_owned()
+                path.to_str()
+                    .ok_or(crate::i18n::tr("Invalid mail file"))?
+                    .to_owned()
             });
         }
     }
@@ -3007,13 +3375,19 @@ fn launch_options(
 
 #[test]
 fn update_failure_flag_is_not_a_profile_or_a_command() {
-    let parse = |args: &[&str]| launch_options(PathBuf::new(), args.iter().map(std::ffi::OsString::from));
-    assert_eq!(parse(&["--update-failed", "--data-dir", "test", "--lang=ar"]).unwrap(),
-               (PathBuf::from("test"), true, Some("ar".into()), true, None));
+    let parse =
+        |args: &[&str]| launch_options(PathBuf::new(), args.iter().map(std::ffi::OsString::from));
+    assert_eq!(
+        parse(&["--update-failed", "--data-dir", "test", "--lang=ar"]).unwrap(),
+        (PathBuf::from("test"), true, Some("ar".into()), true, None)
+    );
     assert!(!parse(&["--data-dir", "--update-failed"]).unwrap().3);
     assert!(parse(&["--update"]).is_err());
     assert_eq!(
-        parse(&["--open-mail", "MAILTO:x@example.org"]).unwrap().4.as_deref(),
+        parse(&["--open-mail", "MAILTO:x@example.org"])
+            .unwrap()
+            .4
+            .as_deref(),
         Some("MAILTO:x@example.org")
     );
     assert!(parse(&["--open-mail", "--viewer"]).is_err());
@@ -3035,19 +3409,30 @@ fn theme_hint_is_bounded_and_profile_specific() {
     assert_eq!(theme_hint(root), None);
 }
 
-fn open_after_update(root: &std::path::Path, custom: bool, failed: bool) -> Result<(PathBuf, Arc<store::Store>)> {
+fn open_after_update(
+    root: &std::path::Path,
+    custom: bool,
+    failed: bool,
+) -> Result<(PathBuf, Arc<store::Store>)> {
     let started = std::time::Instant::now();
     loop {
         match open_profile(root, custom) {
-            Err(e) if failed && started.elapsed() < Duration::from_secs(6)
-                && e.is::<rocksdb::Error>() && e.to_string().to_ascii_lowercase().contains("lock") =>
-                std::thread::sleep(Duration::from_millis(100)),
+            Err(e)
+                if failed
+                    && started.elapsed() < Duration::from_secs(6)
+                    && e.is::<rocksdb::Error>()
+                    && e.to_string().to_ascii_lowercase().contains("lock") =>
+            {
+                std::thread::sleep(Duration::from_millis(100))
+            }
             result => return result,
         }
     }
 }
 
-fn guard_open<T>(open: impl FnOnce() -> Result<T> + std::panic::UnwindSafe) -> std::result::Result<T, &'static str> {
+fn guard_open<T>(
+    open: impl FnOnce() -> Result<T> + std::panic::UnwindSafe,
+) -> std::result::Result<T, &'static str> {
     std::panic::catch_unwind(open)
         .map_err(|_| i18n::tr("Cannot open the mailbox database."))?
         .map_err(|e| {
@@ -3058,7 +3443,9 @@ fn guard_open<T>(open: impl FnOnce() -> Result<T> + std::panic::UnwindSafe) -> s
 }
 
 fn reveal_profile(ui: &Desktop) {
-    if ui.window().is_visible() { return; }
+    if ui.window().is_visible() {
+        return;
+    }
     #[cfg(windows)]
     let frame = first_frame(ui);
     if ui.show().is_err() {
@@ -3108,16 +3495,23 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     let inbox = inbox.ok().flatten();
     let shared = shared_look::store(custom);
     let (shared_for_theme, shared_for_language) = (shared.clone(), shared.clone());
-    let chosen = shared.as_ref().and_then(|s| s.read().ok()).unwrap_or_default();
+    let chosen = shared
+        .as_ref()
+        .and_then(|s| s.read().ok())
+        .unwrap_or_default();
     let pref = chosen.language.map_or("system", shared_look::language_pref);
     i18n::set_lang(i18n::resolve_lang_with_pref(cli_lang.as_deref(), pref));
     maktab_kit::settings::start_in(shared.clone(), Default::default());
     let dark = window_theme::system_dark();
     SYSTEM_DARK.with(|c| c.set(dark));
-    let hint = chosen.theme.map(|t| shared_look::theme_mode(t).to_owned()).or_else(|| theme_hint(&root));
+    let hint = chosen
+        .theme
+        .map(|t| shared_look::theme_mode(t).to_owned())
+        .or_else(|| theme_hint(&root));
     // Existing profiles from before the hint was introduced may override
     // the system. Keep the window hidden until their first store read.
-    let defer_show = hint.is_none() && matches!(security::plain(&root.join("vault"), false), Ok(true));
+    let defer_show =
+        hint.is_none() && matches!(security::plain(&root.join("vault"), false), Ok(true));
     let initial = hint.as_deref().unwrap_or("System");
     window_theme::select(is_dark(initial)).map_err(|_| "Cannot initialize display")?;
     i18n::register_bundled_fonts();
@@ -3128,7 +3522,9 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         Err(_) if update_failed => {
             let mut guard = install_paths::installed_lock();
             for _ in 0..50 {
-                if guard.is_ok() { break; }
+                if guard.is_ok() {
+                    break;
+                }
                 std::thread::sleep(Duration::from_millis(100));
                 guard = install_paths::installed_lock();
             }
@@ -3156,13 +3552,16 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     ui.global::<Toolbar>().set_mac(cfg!(target_os = "macos"));
     wire_quit(&ui);
     ui.set_color_presets(workspace::color_presets());
-    ui.set_reminders(slint::ModelRc::new(slint::VecModel::<ReminderBanner>::default()));
+    ui.set_reminders(slint::ModelRc::new(
+        slint::VecModel::<ReminderBanner>::default(),
+    ));
     ui.on_join_meeting({
         let weak = ui.as_weak();
         move |raw| {
             let Some(ui) = weak.upgrade() else { return };
-            let opened =
-                calendar::meeting_url(&raw).is_some_and(|link| provider::net::open_link(&link, provider::net::open_browser).is_ok());
+            let opened = calendar::meeting_url(&raw).is_some_and(|link| {
+                provider::net::open_link(&link, provider::net::open_browser).is_ok()
+            });
             tracing::debug!(opened, "Meeting link launch");
             ui.set_status(
                 if opened {
@@ -3183,7 +3582,9 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 return;
             }
             with_state(|w| {
-                if w.open_reminder(&row.account, &row.event_id, &row.date, &ui).is_err() {
+                if w.open_reminder(&row.account, &row.event_id, &row.date, &ui)
+                    .is_err()
+                {
                     ui.set_status(i18n::tr("This event is no longer available.").into());
                 }
             });
@@ -3198,9 +3599,15 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 return;
             };
             with_banners(&ui, |list| {
-                let Some(row) = list.row_data(i as usize) else { return };
+                let Some(row) = list.row_data(i as usize) else {
+                    return;
+                };
                 let at = chrono::Utc::now() + chrono::Duration::minutes(minutes);
-                let saved = DB.with(|db| db.borrow().as_ref().is_some_and(|s| s.snooze(&row.account, &row.key, at).is_ok()));
+                let saved = DB.with(|db| {
+                    db.borrow()
+                        .as_ref()
+                        .is_some_and(|s| s.snooze(&row.account, &row.key, at).is_ok())
+                });
                 tracing::debug!(saved, minutes, "Reminder snooze");
                 if saved {
                     dismiss_banner(list, i);
@@ -3234,7 +3641,14 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     // Browser waits never occupy mail workers or queue behind a long sync.
     let (sign_in, sign_in_rx) = mpsc::sync_channel::<Work>(16);
     let (inspect, inspect_rx) = mpsc::sync_channel::<Work>(2);
-    let send = WorkQueues { local, provider, background, toggles, sign_in, inspect };
+    let send = WorkQueues {
+        local,
+        provider,
+        background,
+        toggles,
+        sign_in,
+        inspect,
+    };
     QUEUES.with(|q| *q.borrow_mut() = Some(send.clone()));
     let (theme_tx, theme_rx) = mpsc::channel();
     let theme_tx = SettingsSender(theme_tx);
@@ -3255,7 +3669,10 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     if defer_show {
         let fallback = ui.as_weak();
         Timer::single_shot(Duration::from_secs(2), move || {
-            if let Some(ui) = fallback.upgrade().filter(|u| !u.get_profile_loaded() && u.get_profile_error().is_empty()) {
+            if let Some(ui) = fallback
+                .upgrade()
+                .filter(|u| !u.get_profile_loaded() && u.get_profile_error().is_empty())
+            {
                 reveal_profile(&ui);
             }
         });
@@ -3295,14 +3712,32 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             );
             let conversations = store.conversations_view()?;
             let focused = store.focused_inbox()?;
-            let recent_searches: std::collections::HashMap<_, _> =
-                accounts.iter().filter_map(|a| Some((a.id.clone(), store.recent_searches(&a.id).ok()?))).collect();
-            let saved_searches: std::collections::HashMap<_, _> =
-                accounts.iter().filter_map(|a| Some((a.id.clone(), store.saved_searches(&a.id).ok()?))).collect();
-            let folder_mail_sorts: std::collections::HashMap<_, _> =
-                accounts.iter().filter_map(|a| Some((a.id.clone(), store.folder_mail_sorts(&a.id).ok()?))).collect();
+            let recent_searches: std::collections::HashMap<_, _> = accounts
+                .iter()
+                .filter_map(|a| Some((a.id.clone(), store.recent_searches(&a.id).ok()?)))
+                .collect();
+            let saved_searches: std::collections::HashMap<_, _> = accounts
+                .iter()
+                .filter_map(|a| Some((a.id.clone(), store.saved_searches(&a.id).ok()?)))
+                .collect();
+            let folder_mail_sorts: std::collections::HashMap<_, _> = accounts
+                .iter()
+                .filter_map(|a| Some((a.id.clone(), store.folder_mail_sorts(&a.id).ok()?)))
+                .collect();
             calendar::editor::apply(store.calendar_preferences()?);
-            let cal_view = (store.calendar_view()?, store.classic_ribbon()?, store.ribbon_hidden()?, store.mail_zoom()?, store.shortcut_scheme()?, (store.mail_sort()?, folder_mail_sorts, recent_searches, saved_searches));
+            let cal_view = (
+                store.calendar_view()?,
+                store.classic_ribbon()?,
+                store.ribbon_hidden()?,
+                store.mail_zoom()?,
+                store.shortcut_scheme()?,
+                (
+                    store.mail_sort()?,
+                    folder_mail_sorts,
+                    recent_searches,
+                    saved_searches,
+                ),
+            );
             let show_contact_photos = store.show_contact_photos()?;
             let language = (store.language()?, seen);
             let hijri = store.hijri_dates()?;
@@ -3356,7 +3791,9 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             ))
         });
         let reveal = move |ui: &Desktop| {
-            if defer_show { reveal_profile(ui); }
+            if defer_show {
+                reveal_profile(ui);
+            }
         };
         let _ = weak.upgrade_in_event_loop(move |ui| match open {
             Err(e) => {
@@ -3936,7 +4373,9 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         let weak = ui.as_weak();
         move |on| {
             if let Some(ui) = weak.upgrade() {
-                if !workspace_available(&ui) { return; }
+                if !workspace_available(&ui) {
+                    return;
+                }
                 ui.set_adapt_mail(on);
                 let _ = theme_tx.send(format!("adapt-mail:{}", u8::from(on)));
             }
@@ -3947,9 +4386,14 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         let theme_tx = theme_tx.clone();
         let weak = ui.as_weak();
         move |key, value| {
-            let Some(ui) = weak.upgrade().filter(workspace_available) else { return };
+            let Some(ui) = weak.upgrade().filter(workspace_available) else {
+                return;
+            };
             let writing = changed_writing(compose_pane::signing::writing(), &key, &value);
-            let _ = theme_tx.send(format!("writing:{}", serde_json::to_string(&writing).unwrap_or_default()));
+            let _ = theme_tx.send(format!(
+                "writing:{}",
+                serde_json::to_string(&writing).unwrap_or_default()
+            ));
             show_writing(&ui, writing);
             with_state(|w| {
                 // The toolbar offers the chosen way to reply first.
@@ -4127,7 +4571,9 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         let weak = ui.as_weak();
         move |n| {
             if let Some(ui) = weak.upgrade() {
-                if !workspace_available(&ui) { return; }
+                if !workspace_available(&ui) {
+                    return;
+                }
                 ui.set_sync_minutes(n);
                 let _ = theme_tx.send(format!("sync:{n}"));
             }
@@ -4138,10 +4584,16 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         let weak = ui.as_weak();
         move |on| {
             if let Some(ui) = weak.upgrade() {
-                if !workspace_available(&ui) { return; }
+                if !workspace_available(&ui) {
+                    return;
+                }
                 ui.set_ask_before_pictures(on);
-                let rev = DB.with(|db| db.borrow().as_ref()
-                    .map(|store| store.publish_ask_before_pictures(on)).unwrap_or(0));
+                let rev = DB.with(|db| {
+                    db.borrow()
+                        .as_ref()
+                        .map(|store| store.publish_ask_before_pictures(on))
+                        .unwrap_or(0)
+                });
                 if on {
                     with_state(|w| w.cancel_pending_pictures());
                 }
@@ -4155,10 +4607,16 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         let weak = ui.as_weak();
         move |on| {
             if let Some(ui) = weak.upgrade() {
-                if !workspace_available(&ui) { return; }
+                if !workspace_available(&ui) {
+                    return;
+                }
                 ui.set_ask_unknown_pictures(on);
-                let rev = DB.with(|db| db.borrow().as_ref()
-                    .map(|store| store.publish_ask_pictures_unknown_senders(on)).unwrap_or(0));
+                let rev = DB.with(|db| {
+                    db.borrow()
+                        .as_ref()
+                        .map(|store| store.publish_ask_pictures_unknown_senders(on))
+                        .unwrap_or(0)
+                });
                 if on {
                     with_state(|w| w.cancel_pending_pictures());
                 }
@@ -4171,10 +4629,16 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         let weak = ui.as_weak();
         move |on| {
             if let Some(ui) = weak.upgrade() {
-                if !workspace_available(&ui) { return; }
+                if !workspace_available(&ui) {
+                    return;
+                }
                 ui.set_block_tracking_pictures(on);
-                let rev = DB.with(|db| db.borrow().as_ref()
-                    .map(|store| store.publish_block_tracking_pictures(on)).unwrap_or(0));
+                let rev = DB.with(|db| {
+                    db.borrow()
+                        .as_ref()
+                        .map(|store| store.publish_block_tracking_pictures(on))
+                        .unwrap_or(0)
+                });
                 if on {
                     with_state(|w| w.cancel_pending_pictures());
                 }
@@ -4188,7 +4652,9 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         let weak = ui.as_weak();
         move |raw| {
             if let Some(ui) = weak.upgrade() {
-                if !workspace_available(&ui) { return; }
+                if !workspace_available(&ui) {
+                    return;
+                }
                 let published = DB.with(|db| {
                     db.borrow()
                         .as_ref()
@@ -4221,7 +4687,9 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         move |event_id, response| {
             leaving::person_works();
             if let Some(ui) = weak.upgrade() {
-                if !workspace_available(&ui) { return; }
+                if !workspace_available(&ui) {
+                    return;
+                }
                 let id = event_id.to_string();
                 let resp = response.to_string();
                 with_state(|w| dispatch_held_invite_rsvp(&send, w, &ui, &id, &resp));
@@ -4233,10 +4701,16 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         let weak = ui.as_weak();
         move |on| {
             if let Some(ui) = weak.upgrade() {
-                if !workspace_available(&ui) { return; }
+                if !workspace_available(&ui) {
+                    return;
+                }
                 ui.set_show_sender_logos(on);
-                let rev = DB.with(|db| db.borrow().as_ref()
-                    .map(|store| store.publish_show_sender_logos(on)).unwrap_or(0));
+                let rev = DB.with(|db| {
+                    db.borrow()
+                        .as_ref()
+                        .map(|store| store.publish_show_sender_logos(on))
+                        .unwrap_or(0)
+                });
                 with_state(|w| w.set_show_sender_logos(on, &ui));
                 let _ = theme_tx.send(format!("sender-logos:{}:{rev}", u8::from(on)));
             }
@@ -4247,10 +4721,16 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         let weak = ui.as_weak();
         move |on| {
             if let Some(ui) = weak.upgrade() {
-                if !workspace_available(&ui) { return; }
+                if !workspace_available(&ui) {
+                    return;
+                }
                 ui.set_bimi_use_doh(on);
-                let rev = DB.with(|db| db.borrow().as_ref()
-                    .map(|store| store.publish_bimi_use_doh(on)).unwrap_or(0));
+                let rev = DB.with(|db| {
+                    db.borrow()
+                        .as_ref()
+                        .map(|store| store.publish_bimi_use_doh(on))
+                        .unwrap_or(0)
+                });
                 let _ = theme_tx.send(format!("bimi-doh:{}:{rev}", u8::from(on)));
             }
         }
@@ -4260,7 +4740,9 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         let weak = ui.as_weak();
         move |on| {
             if let Some(ui) = weak.upgrade() {
-                if !workspace_available(&ui) { return; }
+                if !workspace_available(&ui) {
+                    return;
+                }
                 ui.set_conversations(on);
                 with_state(|w| {
                     if let Err(e) = w.show_conversations(on, &ui) {
@@ -4310,8 +4792,17 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         move |s| {
             let _owner = &look_tx;
             if let Some(ui) = weak.upgrade() {
-                if !workspace_available(&ui) { return; }
-                share(&ui, shared.as_ref(), maktab_kit::shared::Choices { theme: Some(shared_look::theme(&s)), ..Default::default() });
+                if !workspace_available(&ui) {
+                    return;
+                }
+                share(
+                    &ui,
+                    shared.as_ref(),
+                    maktab_kit::shared::Choices {
+                        theme: Some(shared_look::theme(&s)),
+                        ..Default::default()
+                    },
+                );
             }
         }
     });
@@ -4452,7 +4943,9 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             with_edit(|w| {
                 pick_token = w.begin_contact_photo_pick(&ui);
             });
-            let Some((form_ver, photo_gen)) = pick_token else { return };
+            let Some((form_ver, photo_gen)) = pick_token else {
+                return;
+            };
             let dialog = rfd::AsyncFileDialog::new()
                 .set_title(i18n::tr("Choose contact photo"))
                 .add_filter("Images", &["png", "jpg", "jpeg"])
@@ -4473,16 +4966,14 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                     return;
                 };
                 let mut bytes = Vec::new();
-                let encoded = std::fs::File::open(file.path())
-                    .ok()
-                    .and_then(|f| {
-                        f.take((avatar::MAX_PHOTO_BYTES + 1) as u64)
-                            .read_to_end(&mut bytes)
-                            .ok()?;
-                        let decoded = avatar::decode_photo(&bytes).ok()?;
-                        let png = avatar::encode_png(&decoded).ok()?;
-                        Some(base64::engine::general_purpose::STANDARD.encode(png))
-                    });
+                let encoded = std::fs::File::open(file.path()).ok().and_then(|f| {
+                    f.take((avatar::MAX_PHOTO_BYTES + 1) as u64)
+                        .read_to_end(&mut bytes)
+                        .ok()?;
+                    let decoded = avatar::decode_photo(&bytes).ok()?;
+                    let png = avatar::encode_png(&decoded).ok()?;
+                    Some(base64::engine::general_purpose::STANDARD.encode(png))
+                });
                 let _ = weak.upgrade_in_event_loop(move |ui| {
                     with_state(|w| {
                         w.finish_contact_photo_pick(form_ver, photo_gen, encoded, &ui);
@@ -4512,7 +5003,9 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         let theme_tx = theme_tx.clone();
         move |on| {
             if let Some(ui) = weak.upgrade() {
-                if !workspace_available(&ui) { return; }
+                if !workspace_available(&ui) {
+                    return;
+                }
                 with_state(|w| w.set_hijri_dates(on, &ui));
                 let _ = theme_tx.send(format!("hijri:{}", if on { "1" } else { "0" }));
             }
@@ -4571,13 +5064,23 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             }
         }
     });
-    ui.on_highlight_sieve(|s|server_rules::highlight(&s));
-    ui.on_rule_suggestions(|values,query| {
+    ui.on_highlight_sieve(|s| server_rules::highlight(&s));
+    ui.on_rule_suggestions(|values, query| {
         use slint::Model;
-        let (prefix,tail) = query.rsplit_once(';').map_or((String::new(),query.as_str()),|(prefix,s)|(format!("{prefix}; "),s));
+        let (prefix, tail) = query
+            .rsplit_once(';')
+            .map_or((String::new(), query.as_str()), |(prefix, s)| {
+                (format!("{prefix}; "), s)
+            });
         let q = tail.trim().to_lowercase();
-        workspace::model(values.iter().filter(|v|v.to_lowercase().contains(&q)).take(4)
-            .map(|v|format!("{prefix}{v}").into()).collect())
+        workspace::model(
+            values
+                .iter()
+                .filter(|v| v.to_lowercase().contains(&q))
+                .take(4)
+                .map(|v| format!("{prefix}{v}").into())
+                .collect(),
+        )
     });
     // Provider settings are fixed destinations selected by the account editor.
     // Keep the modal open so unsaved list edits survive switching to webmail.
@@ -4597,7 +5100,9 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     });
     let link_ui = ui.as_weak();
     ui.on_open_link(move |url| {
-        let Some(ui) = link_ui.upgrade().filter(workspace_available) else { return };
+        let Some(ui) = link_ui.upgrade().filter(workspace_available) else {
+            return;
+        };
         if mail_files::is_link(&url) {
             with_state(|w| {
                 if w.mail_link(&url, &ui).is_err() {
@@ -4623,123 +5128,143 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         }
     });
     viewer_pane::install(&ui, send.clone());
-    ui.global::<Keys>().on_latin(|text| keyboard_layout::normalize_shortcut_key(&text).into());
-    compose_pane::install(&ui, compose_pane::ComposeHostCallbacks {
-        run_job: compose_runner(&ui),
-        submit_autocomplete: Rc::new(move |session_id, acct, field, query| {
-            LAST_COMPOSE_AC_SESSION.with(|c| c.set(Some(session_id)));
-            AUTOCOMPLETE.with(|c| c.borrow().as_ref().map(|worker| worker.submit(acct, field, query)))
-        }),
-        cancel_autocomplete: Rc::new(move |session_id| {
-            let should_clear = LAST_COMPOSE_AC_SESSION.with(|c| {
-                if c.get() == Some(session_id) {
-                    c.set(None);
-                    true
-                } else {
-                    false
-                }
-            });
-            if should_clear {
+    ui.global::<Keys>()
+        .on_latin(|text| keyboard_layout::normalize_shortcut_key(&text).into());
+    compose_pane::install(
+        &ui,
+        compose_pane::ComposeHostCallbacks {
+            run_job: compose_runner(&ui),
+            submit_autocomplete: Rc::new(move |session_id, acct, field, query| {
+                LAST_COMPOSE_AC_SESSION.with(|c| c.set(Some(session_id)));
                 AUTOCOMPLETE.with(|c| {
-                    if let Some(worker) = c.borrow().as_ref() {
-                        worker.clear();
+                    c.borrow()
+                        .as_ref()
+                        .map(|worker| worker.submit(acct, field, query))
+                })
+            }),
+            cancel_autocomplete: Rc::new(move |session_id| {
+                let should_clear = LAST_COMPOSE_AC_SESSION.with(|c| {
+                    if c.get() == Some(session_id) {
+                        c.set(None);
+                        true
+                    } else {
+                        false
                     }
                 });
-            }
-        }),
-        resolve_avatar: Rc::new(move |account, name, addr, policy| {
-            STATE.with(|cell| {
-                cell.try_borrow()
-                    .ok()
-                    .and_then(|b| b.as_ref().map(|w| w.resolve_ui_avatar(account, name, addr, policy)))
-                    .unwrap_or_else(|| avatar::ResolvedAvatar::initials_only(name, addr))
-            })
-        }),
-        resolve_policy: Rc::new(move |account, recipients, field_opt, addr, eligible| {
-            STATE.with(|cell| {
-                cell.try_borrow()
-                    .ok()
-                    .and_then(|b| {
-                        b.as_ref().map(|w| match field_opt {
-                            Some(fi) => recipients.recipient_chip_avatar_policy(account, fi, addr, w),
-                            None => recipients.autocomplete_avatar_policy(account, addr, eligible, w),
-                        })
-                    })
-                    .unwrap_or_else(avatar::AvatarPolicy::trusted_surface)
-            })
-        }),
-        request_visible_avatars: Rc::new(move || {
-            STATE.with(|cell| {
-                if let Ok(b) = cell.try_borrow() {
-                    if let Some(w) = b.as_ref() {
-                        w.request_visible_avatars();
-                    }
-                }
-            });
-        }),
-        load_saved_pictures: Rc::new(move |session_id, account, draft_id, pic_ids| {
-            let Some(store) = DB.with(|db| db.borrow().clone()) else {
-                return;
-            };
-            std::thread::spawn(move || {
-                use base64::Engine;
-                let Ok(rec) = store.record(&account, "drafts", &draft_id) else {
-                    return;
-                };
-                let mut decoded = Vec::new();
-                for att in rec["attachments"].as_array().into_iter().flatten() {
-                    let fid = store::val(att, "/fileId");
-                    if !pic_ids.iter().any(|p| p == &fid) {
-                        continue;
-                    }
-                    let Some(b64) = att["contentBytes"].as_str().filter(|s| !s.is_empty()) else {
-                        continue;
-                    };
-                    let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64) else {
-                        continue;
-                    };
-                    let Ok(img) = image::load_from_memory(&raw) else {
-                        continue;
-                    };
-                    let rgba = img.into_rgba8();
-                    let (w, h) = (rgba.width(), rgba.height());
-                    decoded.push((fid, rgba.into_raw(), w, h, raw));
-                }
-                if !decoded.is_empty() {
-                    let _ = slint::invoke_from_event_loop(move || {
-                        compose_pane::apply_saved_picture_previews(session_id, decoded);
+                if should_clear {
+                    AUTOCOMPLETE.with(|c| {
+                        if let Some(worker) = c.borrow().as_ref() {
+                            worker.clear();
+                        }
                     });
                 }
-            });
-        }),
-        notify_status: {
-            let weak = ui.as_weak();
-            Rc::new(move |msg, undoable| {
-                if let Some(ui) = weak.upgrade() {
-                    if undoable {
-                        ui.set_show_undo(true);
+            }),
+            resolve_avatar: Rc::new(move |account, name, addr, policy| {
+                STATE.with(|cell| {
+                    cell.try_borrow()
+                        .ok()
+                        .and_then(|b| {
+                            b.as_ref()
+                                .map(|w| w.resolve_ui_avatar(account, name, addr, policy))
+                        })
+                        .unwrap_or_else(|| avatar::ResolvedAvatar::initials_only(name, addr))
+                })
+            }),
+            resolve_policy: Rc::new(move |account, recipients, field_opt, addr, eligible| {
+                STATE.with(|cell| {
+                    cell.try_borrow()
+                        .ok()
+                        .and_then(|b| {
+                            b.as_ref().map(|w| match field_opt {
+                                Some(fi) => {
+                                    recipients.recipient_chip_avatar_policy(account, fi, addr, w)
+                                }
+                                None => recipients
+                                    .autocomplete_avatar_policy(account, addr, eligible, w),
+                            })
+                        })
+                        .unwrap_or_else(avatar::AvatarPolicy::trusted_surface)
+                })
+            }),
+            request_visible_avatars: Rc::new(move || {
+                STATE.with(|cell| {
+                    if let Ok(b) = cell.try_borrow() {
+                        if let Some(w) = b.as_ref() {
+                            w.request_visible_avatars();
+                        }
                     }
-                    if !msg.is_empty() {
-                        ui.set_status(msg.into());
+                });
+            }),
+            load_saved_pictures: Rc::new(move |session_id, account, draft_id, pic_ids| {
+                let Some(store) = DB.with(|db| db.borrow().clone()) else {
+                    return;
+                };
+                std::thread::spawn(move || {
+                    use base64::Engine;
+                    let Ok(rec) = store.record(&account, "drafts", &draft_id) else {
+                        return;
+                    };
+                    let mut decoded = Vec::new();
+                    for att in rec["attachments"].as_array().into_iter().flatten() {
+                        let fid = store::val(att, "/fileId");
+                        if !pic_ids.iter().any(|p| p == &fid) {
+                            continue;
+                        }
+                        let Some(b64) = att["contentBytes"].as_str().filter(|s| !s.is_empty())
+                        else {
+                            continue;
+                        };
+                        let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64) else {
+                            continue;
+                        };
+                        let Ok(img) = image::load_from_memory(&raw) else {
+                            continue;
+                        };
+                        let rgba = img.into_rgba8();
+                        let (w, h) = (rgba.width(), rgba.height());
+                        decoded.push((fid, rgba.into_raw(), w, h, raw));
                     }
-                }
-            })
+                    if !decoded.is_empty() {
+                        let _ = slint::invoke_from_event_loop(move || {
+                            compose_pane::apply_saved_picture_previews(session_id, decoded);
+                        });
+                    }
+                });
+            }),
+            notify_status: {
+                let weak = ui.as_weak();
+                Rc::new(move |msg, undoable| {
+                    if let Some(ui) = weak.upgrade() {
+                        if undoable {
+                            ui.set_show_undo(true);
+                        }
+                        if !msg.is_empty() {
+                            ui.set_status(msg.into());
+                        }
+                    }
+                })
+            },
+            check_names: Rc::new(move |account, token| {
+                DB.with(|cell| {
+                    cell.borrow()
+                        .as_ref()
+                        .and_then(|s| {
+                            s.autocomplete_people_with_eligibility(account, token, 10)
+                                .ok()
+                        })
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(
+                            |(display_name, email, _eligible)| send_guard::NameCandidate {
+                                display_name,
+                                email,
+                            },
+                        )
+                        .collect()
+                })
+            }),
         },
-        check_names: Rc::new(move |account, token| {
-            DB.with(|cell| {
-                cell.borrow()
-                    .as_ref()
-                    .and_then(|s| s.autocomplete_people_with_eligibility(account, token, 10).ok())
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|(display_name, email, _eligible)| send_guard::NameCandidate {
-                        display_name,
-                        email,
-                    })
-                    .collect()
-            })
-        }),
-    });
+    );
     ui.on_compose_show_inline(|| {
         leaving::person_works();
         compose_pane::show_inline_drafts()
@@ -4755,7 +5280,10 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             }
             let i = i.max(0) as usize;
             // What Bareed does with the file itself: show it, print it, copy it, save them all.
-            if matches!(action.as_str(), "Preview" | "Quick print" | "Print" | "Copy" | "Save all") {
+            if matches!(
+                action.as_str(),
+                "Preview" | "Quick print" | "Print" | "Copy" | "Save all"
+            ) {
                 let mut file = None;
                 let mut files = Vec::new();
                 with_state(|w| {
@@ -4781,18 +5309,24 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                         viewer_pane::open_message(file);
                         return;
                     }
-                    let job = w.attachment_job(i, None).ok_or(i18n::tr("Select an attachment."));
+                    let job = w
+                        .attachment_job(i, None)
+                        .ok_or(i18n::tr("Select an attachment."));
                     dispatch(&send, w, &ui, job.map(Some).map_err(Into::into));
                     return;
                 }
-                let Some(name) = w.attachment_name(i) else { return };
+                let Some(name) = w.attachment_name(i) else {
+                    return;
+                };
                 // Said before asking for a place; the job refuses it too.
                 if let Some(why) = attachments::unsafe_to_save(&name) {
                     ui.set_status(why.into());
                     return;
                 }
                 // The job names the file by id now, so the dialog saves this file.
-                let Some(mut job) = w.attachment_job(i, Some(String::new())) else { return };
+                let Some(mut job) = w.attachment_job(i, Some(String::new())) else {
+                    return;
+                };
                 // The dialog is started here, on the UI thread (macOS needs that),
                 // and awaited on another thread so the window keeps responding.
                 let dialog = rfd::AsyncFileDialog::new()
@@ -4805,7 +5339,9 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 let (view, id) = (w.view_version, w.selected_id());
                 let saving = leaving::FileSave::begin();
                 std::thread::spawn(move || {
-                    let Some(file) = attachments::block_on(dialog) else { return };
+                    let Some(file) = attachments::block_on(dialog) else {
+                        return;
+                    };
                     let path = file.path().to_string_lossy().into_owned();
                     let _ = weak.upgrade_in_event_loop(move |ui| {
                         // Until the job in the queue counts by itself.
@@ -4816,7 +5352,12 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                                 return;
                             }
                             if w.view_version != view || w.selected_id() != id {
-                                ui.set_status(i18n::tr("The message changed before the file was saved. Try again.").into());
+                                ui.set_status(
+                                    i18n::tr(
+                                        "The message changed before the file was saved. Try again.",
+                                    )
+                                    .into(),
+                                );
                                 return;
                             }
                             job["path"] = path.into();
@@ -4827,21 +5368,30 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             })
         }
     });
-    wire_formatting(&ui,||DB.with(|db| db.borrow().clone()));
+    wire_formatting(&ui, || DB.with(|db| db.borrow().clone()));
     ui.on_picture({
         let weak = ui.as_weak();
         move |paste, at| {
             let Some(ui) = weak.upgrade() else { return };
             with_state(|w| {
-                if ui.get_busy() || w.attaching > 0 {return}
-                let dialog = (!paste).then(|| rfd::AsyncFileDialog::new()
-                    .set_title(i18n::tr("Insert picture"))
-                    .add_filter(i18n::tr("Pictures"), &["png","jpg","jpeg","gif","webp"])
-                    .set_parent(&ui.window().window_handle()).pick_file());
+                if ui.get_busy() || w.attaching > 0 {
+                    return;
+                }
+                let dialog = (!paste).then(|| {
+                    rfd::AsyncFileDialog::new()
+                        .set_title(i18n::tr("Insert picture"))
+                        .add_filter(i18n::tr("Pictures"), &["png", "jpg", "jpeg", "gif", "webp"])
+                        .set_parent(&ui.window().window_handle())
+                        .pick_file()
+                });
                 let form = w.form_version;
                 w.attaching += 1;
                 let weak = ui.as_weak();
-                let panel = if paste { leaving::FileSave::begin() } else { leaving::FileSave::opening() };
+                let panel = if paste {
+                    leaving::FileSave::begin()
+                } else {
+                    leaving::FileSave::opening()
+                };
                 std::thread::spawn(move || {
                     let mut panel = panel;
                     let result = pictures::guard_insert(|| match dialog {
@@ -4849,7 +5399,8 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                         Some(dialog) => {
                             let file = attachments::block_on(dialog);
                             panel.picked();
-                            file.map(|file| pictures::insert(Some(file.path().to_owned()))).transpose()
+                            file.map(|file| pictures::insert(Some(file.path().to_owned())))
+                                .transpose()
                         }
                     });
                     let _ = weak.upgrade_in_event_loop(move |ui| {
@@ -4927,8 +5478,8 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             if let Some(ui) = weak.upgrade() {
                 with_state(|w| {
                     if workspace_available(&ui) {
-                        let result = w.drag_server_rule(index as usize,delta as isize);
-                        dispatch(&send,w,&ui,result);
+                        let result = w.drag_server_rule(index as usize, delta as isize);
+                        dispatch(&send, w, &ui, result);
                     }
                 });
             }
@@ -5082,8 +5633,13 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                     return;
                 }
                 with_state(|w| {
-                    let retry = w.sign_in.is_some() && matches!(s.as_str(), "Sign in with Google" | "Continue");
-                    if !ui.get_cat_manage_open() && (!ui.get_busy() || (s == "Cancel" && !ui.get_form_lock_dismiss()) || retry) {
+                    let retry = w.sign_in.is_some()
+                        && matches!(s.as_str(), "Sign in with Google" | "Continue");
+                    if !ui.get_cat_manage_open()
+                        && (!ui.get_busy()
+                            || (s == "Cancel" && !ui.get_form_lock_dismiss())
+                            || retry)
+                    {
                         w.form_submitted(&s);
                         let result = w.submit(&s, &ui);
                         dispatch(&send, w, &ui, result);
@@ -5209,8 +5765,13 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         }
     });
     // The folder pane's menus, keys and drops (see workspace::folders).
-    fn folder_outcome(send: &WorkQueues, theme_tx: &SettingsSender, w: &mut Workspace, ui: &Desktop,
-        result: Result<workspace::FolderOutcome>) {
+    fn folder_outcome(
+        send: &WorkQueues,
+        theme_tx: &SettingsSender,
+        w: &mut Workspace,
+        ui: &Desktop,
+        result: Result<workspace::FolderOutcome>,
+    ) {
         match result {
             Ok(out) => {
                 if let Some(save) = out.save {
@@ -5462,7 +6023,9 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             if let Some(ui) = weak.upgrade() {
                 if workspace_available(&ui) {
                     with_state(|w| {
-                        if let Err(e) = w.create_event_at(col.max(0) as usize, hour.max(0) as u32, &ui) {
+                        if let Err(e) =
+                            w.create_event_at(col.max(0) as usize, hour.max(0) as u32, &ui)
+                        {
                             ui.set_status(e.to_string().into());
                         }
                     });
@@ -5681,7 +6244,9 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         let weak = ui.as_weak();
         move |_| {
             leaving::person_works();
-            if !weak.upgrade().is_some_and(|ui| workspace_available(&ui)) { return; }
+            if !weak.upgrade().is_some_and(|ui| workspace_available(&ui)) {
+                return;
+            }
             // The rows shown stop being actionable at once; the search
             // itself waits for a pause in typing, and for a dialog open
             // then to close (see `Workspace::search_due`).
@@ -5710,7 +6275,10 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         let theme_tx = theme_tx.clone();
         move |classic| {
             tracing::info!(classic = classic, "Ribbon layout changed");
-            if theme_tx.send(format!("classic-ribbon:{}", u8::from(classic))).is_err() {
+            if theme_tx
+                .send(format!("classic-ribbon:{}", u8::from(classic)))
+                .is_err()
+            {
                 if let Some(ui) = weak.upgrade() {
                     ui.set_status(i18n::tr("Could not save the ribbon layout.").into());
                 }
@@ -5746,7 +6314,9 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         let send = send.clone();
         let theme_tx = theme_tx.clone();
         move |text, ctrl, shift, alt, typing| {
-            let Some(ui) = weak.upgrade() else { return "".into() };
+            let Some(ui) = weak.upgrade() else {
+                return "".into();
+            };
             let out = handle_shortcut(
                 &ui,
                 &text,
@@ -5769,7 +6339,11 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                     });
                     if matches!(
                         command,
-                        "Calendar day" | "Calendar work week" | "Calendar week" | "Calendar month" | "Calendar agenda"
+                        "Calendar day"
+                            | "Calendar work week"
+                            | "Calendar week"
+                            | "Calendar month"
+                            | "Calendar agenda"
                     ) {
                         let _ = theme_tx.send(format!("cal-view:{}", ui.get_cal_view()));
                     }
@@ -5881,7 +6455,9 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                 DB.with(|d| {
                     let db = d.borrow();
                     let Some(store) = db.as_ref() else { return };
-                    if stopping() { return; }
+                    if stopping() {
+                        return;
+                    }
                     let revision = store.revision.load(std::sync::atomic::Ordering::Acquire);
                     let clock = tick.get();
                     tick.set(clock.wrapping_add(1));
@@ -5903,9 +6479,15 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                                         .folders
                                         .iter()
                                         .find(|f| &f.0 == folder)
-                                        .map(|f| bidi::safe_identity(&i18n::format_folder_name(&f.0, &f.1, &f.2)))
+                                        .map(|f| {
+                                            bidi::safe_identity(&i18n::format_folder_name(
+                                                &f.0, &f.1, &f.2,
+                                            ))
+                                        })
                                         .unwrap_or_else(|| i18n::tr("mail").to_owned());
-                                    ui.set_sync_state(i18n::tr2("Syncing {}… {} messages", &name, count).into());
+                                    ui.set_sync_state(
+                                        i18n::tr2("Syncing {}… {} messages", &name, count).into(),
+                                    );
                                 }
                             }
                         }
@@ -5920,15 +6502,30 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                         }
                         // The timer ticks every 2 s; 0 minutes means sync only on Refresh.
                         let every = ui.get_sync_minutes().max(0) as u32 * 30;
-                        let accounts: Vec<(String, String)> =
-                            w.accounts.iter().filter(|a| a.provider != "local").map(|a| (a.id.clone(), a.provider.clone())).collect();
+                        let accounts: Vec<(String, String)> = w
+                            .accounts
+                            .iter()
+                            .filter(|a| a.provider != "local")
+                            .map(|a| (a.id.clone(), a.provider.clone()))
+                            .collect();
                         let idle = queue.is_empty();
                         let resumed = reconnect.replace(false);
                         if resumed || clock % 150 == 0 {
-                            for id in std::iter::once(calendar::LOCAL).chain(accounts.iter().map(|(a,_)|a.as_str()).filter(|a|*a!=calendar::LOCAL)) {
+                            for id in std::iter::once(calendar::LOCAL).chain(
+                                accounts
+                                    .iter()
+                                    .map(|(a, _)| a.as_str())
+                                    .filter(|a| *a != calendar::LOCAL),
+                            ) {
                                 if (id != calendar::LOCAL || resumed || clock % 1800 == 0)
-                                    && !queue.iter().any(|(a,r)|a==id && r["op"]=="organizer-periodic") {
-                                    queue.push_back((id.to_owned(), json!({"op":"organizer-periodic"})));
+                                    && !queue
+                                        .iter()
+                                        .any(|(a, r)| a == id && r["op"] == "organizer-periodic")
+                                {
+                                    queue.push_back((
+                                        id.to_owned(),
+                                        json!({"op":"organizer-periodic"}),
+                                    ));
                                 }
                             }
                         }
@@ -5948,14 +6545,25 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                         // mailbox. Keep it across full channels and coalesce ticks.
                         if clock % 5 == 0 {
                             for (id, _) in &accounts {
-                                if id != calendar::LOCAL && !queue.iter().any(|(a, r)| a == id && r["op"] == "due") {
+                                if id != calendar::LOCAL
+                                    && !queue.iter().any(|(a, r)| a == id && r["op"] == "due")
+                                {
                                     queue.push_back((id.clone(), json!({"op":"due"})));
                                 }
                             }
                         }
                         if idle {
-                            queue.extend(background_work(&accounts, clock, every, &mut last_calendar.borrow_mut()));
-                            queue.extend(autoreply::checks(&accounts, clock, &mut last_auto_reply.borrow_mut()));
+                            queue.extend(background_work(
+                                &accounts,
+                                clock,
+                                every,
+                                &mut last_calendar.borrow_mut(),
+                            ));
+                            queue.extend(autoreply::checks(
+                                &accounts,
+                                clock,
+                                &mut last_auto_reply.borrow_mut(),
+                            ));
                         }
                         LIVE_WATCHERS.with(|live| {
                             live.borrow_mut()
@@ -6029,9 +6637,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             match tray::Tray::install(&ui) {
                 Ok(icon) => *slot.borrow_mut() = Some(icon),
                 Err(_) if attempts.get() < 50 => return,
-                Err(error) => {
-                    ui.set_status(i18n::tr1("Tray unavailable: {}", &error).into())
-                }
+                Err(error) => ui.set_status(i18n::tr1("Tray unavailable: {}", &error).into()),
             }
             if let Some(timer) = timer.upgrade() {
                 timer.stop();
@@ -6100,7 +6706,7 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     // window and tray go away.
     if let Some(store) = stop_background() {
         if ran.is_ok() && !updating() && store.cleanup_exit().is_err() {
-            tracing::warn!(event="retention.exit_failed");
+            tracing::warn!(event = "retention.exit_failed");
         }
         // Syncs give up within a moment, and end the mail processes that they started. A
         // sign-in that is being renewed is saved first, and what a rule sends goes out.
@@ -6197,7 +6803,22 @@ fn setup_waiting(request: &std::path::Path) -> bool {
 pub(crate) fn background(account: &str, request: Value) -> bool {
     QUEUES.with(|q| {
         q.borrow().as_ref().is_some_and(|q| {
-            q.submit(Work { pending: None, saving: None, sign_in: None, account: account.to_owned(), view: u64::MAX, form: u64::MAX, request, category_toggle: None, cancel: None, sync_gen: 0, _files: vec![] }, "outlook")
+            q.submit(
+                Work {
+                    pending: None,
+                    saving: None,
+                    sign_in: None,
+                    account: account.to_owned(),
+                    view: u64::MAX,
+                    form: u64::MAX,
+                    request,
+                    category_toggle: None,
+                    cancel: None,
+                    sync_gen: 0,
+                    _files: vec![],
+                },
+                "outlook",
+            )
         })
     })
 }
@@ -6250,13 +6871,14 @@ pub(crate) fn format_submit_status(op: &str, provider: &str, v: &Value) -> Strin
 }
 
 fn submission_status(v: &Value) -> String {
-    let status = v["note"].as_str().filter(|text| !text.is_empty()).unwrap_or(
-        if v["cancelled"] == true {
+    let status = v["note"]
+        .as_str()
+        .filter(|text| !text.is_empty())
+        .unwrap_or(if v["cancelled"] == true {
             i18n::tr("Returned to Drafts.")
         } else {
             i18n::tr("Message submitted.")
-        },
-    );
+        });
     match v["notice"].as_str().filter(|text| !text.is_empty()) {
         Some(note) => format!("{status} {note}"),
         None => status.into(),
@@ -6353,8 +6975,9 @@ fn profile_message(error: &(dyn std::error::Error + 'static)) -> &'static str {
         Some("Bareed E_KEY") => i18n::tr("Cannot unlock the mailbox key."),
         Some("Bareed E_DATABASE") => i18n::tr("Cannot open the mailbox database."),
         Some("Bareed E_DIRECTORY") => i18n::tr("Choose a dedicated empty profile directory."),
-        Some("Bareed E_PATH" | "Bareed E_OWNER" | "Bareed E_PRIVATE") =>
-            i18n::tr("Check the profile folder and its permissions."),
+        Some("Bareed E_PATH" | "Bareed E_OWNER" | "Bareed E_PRIVATE") => {
+            i18n::tr("Check the profile folder and its permissions.")
+        }
         _ => diagnostic,
     }
 }
@@ -6399,7 +7022,9 @@ fn startup_message(error: &(dyn std::error::Error + 'static)) -> &'static str {
         | "Invalid storage root"
         | "Invalid storage path" => "Bareed E_PATH: Unsafe storage path.",
         _ if error.is::<rocksdb::Error>() => "Bareed E_DATABASE: Cannot open the mailbox database.",
-        _ if error.is::<std::io::Error>() || error.is::<tempfile::PersistError>() => "Bareed E_IO: Cannot access local storage.",
+        _ if error.is::<std::io::Error>() || error.is::<tempfile::PersistError>() => {
+            "Bareed E_IO: Cannot access local storage."
+        }
         _ => "Bareed E_START: Unable to start the application.",
     }
 }
@@ -6563,7 +7188,8 @@ fn main() {
     unix::start_without_reopen_question();
     #[cfg(target_os = "linux")]
     if env::args_os().nth(1).is_some_and(|mode| mode == "--launch") {
-        let result = install_paths::destination().map_err(Into::into)
+        let result = install_paths::destination()
+            .map_err(Into::into)
             .and_then(|dir| install_paths::launch_managed(&dir));
         if let Err(error) = result {
             fatal(error.as_ref());

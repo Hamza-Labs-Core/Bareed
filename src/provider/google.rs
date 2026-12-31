@@ -87,7 +87,10 @@ fn people_warmed() -> &'static std::sync::Mutex<std::collections::HashSet<String
 
 #[cfg(test)]
 pub fn clear_warmup_cache_for_test() {
-    people_warmed().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    people_warmed()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
 }
 
 const PEOPLE_WARMUP_TTL_SECS: i64 = 86_400;
@@ -177,7 +180,12 @@ pub fn contact_photo(
         if !(200..300).contains(&status) {
             return Err(format!("Google People API returned HTTP {status}.").into());
         }
-        let Ok(raw_body) = resp.body_mut().with_config().limit(1024 * 1024).read_to_vec() else {
+        let Ok(raw_body) = resp
+            .body_mut()
+            .with_config()
+            .limit(1024 * 1024)
+            .read_to_vec()
+        else {
             return Ok(PhotoLookup::Malformed);
         };
         let Ok(body) = serde_json::from_slice::<Value>(&raw_body) else {
@@ -305,7 +313,11 @@ fn token(env: &Env, params: &[(&str, &str)]) -> Result<Value> {
 }
 
 #[cfg(test)]
-pub(super) fn authorize(env: &Env, hint: &str, cancelled: impl Fn() -> bool) -> Result<oauth::Grant> {
+pub(super) fn authorize(
+    env: &Env,
+    hint: &str,
+    cancelled: impl Fn() -> bool,
+) -> Result<oauth::Grant> {
     authorize_with(env, hint, false, false, cancelled)
 }
 
@@ -346,7 +358,8 @@ pub fn sign_in(env: &Env, grant: oauth::Grant) -> Result<Value> {
 pub fn sign_in_with(env: &Env, grant: oauth::Grant, request: &Value) -> Result<Value> {
     let config = sign_in_grant(env, grant)?;
     let expected = val(request, "/expectedEmail");
-    if !expected.trim().is_empty() && !val(&config, "/email").eq_ignore_ascii_case(expected.trim()) {
+    if !expected.trim().is_empty() && !val(&config, "/email").eq_ignore_ascii_case(expected.trim())
+    {
         return Err(crate::i18n::tr(
             "Sign-in matched a different account. Sign in with the original account.",
         )
@@ -360,7 +373,11 @@ pub fn sign_in_with(env: &Env, grant: oauth::Grant, request: &Value) -> Result<V
 
 fn sign_in_grant(env: &Env, grant: oauth::Grant) -> Result<Value> {
     let (id, _) = client(env)?;
-    let oauth::Grant { code, redirect, verifier } = grant;
+    let oauth::Grant {
+        code,
+        redirect,
+        verifier,
+    } = grant;
     let reply = token(
         env,
         &[

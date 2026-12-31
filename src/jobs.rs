@@ -1,8 +1,3 @@
-#[cfg(all(windows, not(test)))]
-use std::os::windows::{
-    io::{AsRawHandle, FromRawHandle, OwnedHandle},
-    process::CommandExt,
-};
 use crate::{
     message_view::{Cancellation, Watched},
     provider::bridge,
@@ -11,6 +6,13 @@ use crate::{
 };
 use chrono::{DateTime, NaiveDate, Utc};
 use serde_json::{json, Value};
+#[cfg(all(windows, not(test)))]
+use std::os::windows::{
+    io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    process::CommandExt,
+};
+#[cfg(not(test))]
+use std::process::{Child, Command, Stdio};
 use std::{
     collections::{HashMap, HashSet},
     io::{BufRead, BufReader, Write},
@@ -20,25 +22,24 @@ use std::{
     },
     time::{Duration, Instant},
 };
-#[cfg(not(test))]
-use std::process::{Child, Command, Stdio};
 
+pub(crate) mod caldav;
 mod copy;
 pub(crate) mod live;
-mod rule_effects;
 /// Meetings by mail: invitations, answers and the user's own meetings.
 pub(crate) mod meetings;
-pub(crate) mod caldav;
 mod organizer;
 mod organizer_queue;
+mod rule_effects;
 mod shared_mailboxes;
 
 /// The mailboxes that are taken, each with what can stop the job that took it.
 static ACTIVE: LazyLock<Mutex<HashMap<String, Option<Watched>>>> = LazyLock::new(Default::default);
 /// One lifecycle lock per mailbox. Every job for an account holds it shared;
 /// removal holds it exclusively, so no write can land after the account is gone.
-static LIFECYCLE: LazyLock<Mutex<std::collections::HashMap<String, std::sync::Arc<std::sync::RwLock<()>>>>> =
-    LazyLock::new(Default::default);
+static LIFECYCLE: LazyLock<
+    Mutex<std::collections::HashMap<String, std::sync::Arc<std::sync::RwLock<()>>>>,
+> = LazyLock::new(Default::default);
 fn lifecycle(account: &str) -> std::sync::Arc<std::sync::RwLock<()>> {
     LIFECYCLE
         .lock()
@@ -49,7 +50,10 @@ fn lifecycle(account: &str) -> std::sync::Arc<std::sync::RwLock<()>> {
 }
 /// Returns the per-profile, per-account lifecycle RwLock shared with
 /// `remove-account` so background indexers cannot race account deletion.
-pub fn account_lock(root: &std::path::Path, account: &str) -> std::sync::Arc<std::sync::RwLock<()>> {
+pub fn account_lock(
+    root: &std::path::Path,
+    account: &str,
+) -> std::sync::Arc<std::sync::RwLock<()>> {
     lifecycle(&format!("{}\0{account}", root.display()))
 }
 /// Returned when a mailbox already has an active sync in progress.
@@ -57,7 +61,9 @@ pub fn account_lock(root: &std::path::Path, account: &str) -> std::sync::Arc<std
 pub struct SyncBusy;
 impl std::fmt::Display for SyncBusy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(crate::i18n::tr("This mailbox already has a sync in progress."))
+        f.write_str(crate::i18n::tr(
+            "This mailbox already has a sync in progress.",
+        ))
     }
 }
 impl std::error::Error for SyncBusy {}
@@ -119,7 +125,11 @@ impl Unstopped {
         // What starts offline stays offline.
         let online = !crate::connectivity::POLICY.paused();
         STAYS_ONLINE.set(STAYS_ONLINE.get() + usize::from(online));
-        Self { _job: JobScope::enter(None), refresh: REFRESH_WORKER.replace(false), online }
+        Self {
+            _job: JobScope::enter(None),
+            refresh: REFRESH_WORKER.replace(false),
+            online,
+        }
     }
 }
 impl Drop for Unstopped {
@@ -204,7 +214,10 @@ impl Claimed {
     fn enter() -> Self {
         let _hold = ExitHold::enter();
         CLAIMED.set(CLAIMED.get() + 1);
-        Self { _unstopped: Unstopped::enter(), _hold }
+        Self {
+            _unstopped: Unstopped::enter(),
+            _hold,
+        }
     }
 }
 impl Drop for Claimed {
@@ -215,8 +228,7 @@ impl Drop for Claimed {
 /// Whether this thread takes nothing more off a list, because Bareed closes. An update
 /// first waits for what the user asked for, and what was taken runs to its end.
 fn takes_no_more() -> bool {
-    CLAIMED.get() == 0
-        && crate::stopping() && (REFRESH_WORKER.get() || !crate::updating())
+    CLAIMED.get() == 0 && crate::stopping() && (REFRESH_WORKER.get() || !crate::updating())
 }
 /// Something runs that must not be cut off in the middle, also when Bareed closes.
 pub(crate) fn must_finish() -> bool {
@@ -260,7 +272,12 @@ fn cancel_syncs(all: bool, which: impl Fn(&str) -> bool) -> usize {
         .for_each(|(_, list)| syncs += list.iter().filter(|sync| sync.cancel()).count());
     drop(all_syncs);
     if syncs > 0 {
-        tracing::info!(event = "sync.cancel_requested", syncs, all, "Stopping mailbox syncs");
+        tracing::info!(
+            event = "sync.cancel_requested",
+            syncs,
+            all,
+            "Stopping mailbox syncs"
+        );
     }
     syncs
 }
@@ -313,7 +330,10 @@ impl AccountSync {
 }
 impl Drop for AccountSync {
     fn drop(&mut self) {
-        ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+        ACTIVE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
     }
 }
 thread_local! {
@@ -339,12 +359,18 @@ impl TimedClaim {
     /// `None` while another worker holds it.
     fn try_enter(s: &Store, account: &str) -> Option<Self> {
         if Self::is_held(s, account) {
-            return Some(Self { key: None, _guard: None });
+            return Some(Self {
+                key: None,
+                _guard: None,
+            });
         }
         let guard = AccountSync::claim(s, &format!("timed/{account}")).ok()?;
         let key = Self::key(s, account);
         TIMED_HELD.with_borrow_mut(|held| held.insert(key.clone()));
-        Some(Self { key: Some(key), _guard: Some(guard) })
+        Some(Self {
+            key: Some(key),
+            _guard: Some(guard),
+        })
     }
     /// Waits up to 3 seconds for another worker, then fails with `busy`, already translated.
     fn wait(s: &Store, account: &str, busy: &'static str) -> Result<Self> {
@@ -379,17 +405,26 @@ impl TimedWaiter {
     }
     fn enter(s: &Store, account: &str, did: &str) -> Self {
         let key = Self::key(s, account, did);
-        TIMED_WAITERS.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone());
+        TIMED_WAITERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone());
         Self(key)
     }
     pub(crate) fn is_waiting(s: &Store, account: &str, did: &str) -> bool {
         let key = Self::key(s, account, did);
-        TIMED_WAITERS.lock().unwrap_or_else(|e| e.into_inner()).contains(&key)
+        TIMED_WAITERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&key)
     }
 }
 impl Drop for TimedWaiter {
     fn drop(&mut self) {
-        TIMED_WAITERS.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+        TIMED_WAITERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
     }
 }
 /// Default per-reply deadline for provider IPC reads so a stalled worker
@@ -489,13 +524,19 @@ fn provider_wait_preserves_cancel_and_refresh_polling() {
 }
 
 fn provider_wait(remaining: Duration, cancelable: bool, interruptible: bool) -> Duration {
-    if cancelable { remaining.min(Duration::from_millis(100)) }
-    else if interruptible { remaining.min(Duration::from_millis(200)) }
-    else { remaining }
+    if cancelable {
+        remaining.min(Duration::from_millis(100))
+    } else if interruptible {
+        remaining.min(Duration::from_millis(200))
+    } else {
+        remaining
+    }
 }
 
 thread_local! { static REFRESH_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
-pub(crate) fn set_refresh_worker(refresh:bool) { REFRESH_WORKER.set(refresh); }
+pub(crate) fn set_refresh_worker(refresh: bool) {
+    REFRESH_WORKER.set(refresh);
+}
 
 /// A running provider job speaking newline-delimited JSON.
 struct Transport<'a> {
@@ -564,7 +605,9 @@ impl Drop for ProviderRequest<'_> {
 /// What stops a job while it waits for the mail process. An update alone must not interrupt
 /// a change that the user made.
 fn goes_on(cancel: Option<&Cancellation>) -> Result<()> {
-    if let Some(token) = cancel { token.check()?; }
+    if let Some(token) = cancel {
+        token.check()?;
+    }
     if REFRESH_WORKER.get() && crate::updating() {
         return Err(crate::i18n::tr("Closing Bareed to finish the update...").into());
     }
@@ -580,7 +623,11 @@ impl<'a> Transport<'a> {
         Self::open_request(store, config, ProviderRequest(&mut request))
     }
     #[cfg(not(test))]
-    fn open_request(store: &'a Store, config: &Value, request: ProviderRequest<'_>) -> Result<Self> {
+    fn open_request(
+        store: &'a Store,
+        config: &Value,
+        request: ProviderRequest<'_>,
+    ) -> Result<Self> {
         require_connection()?;
         checkpoint()?;
         let exe = std::env::current_exe()?;
@@ -610,8 +657,16 @@ impl<'a> Transport<'a> {
             let _ = child.wait();
             return Err(error.into());
         }
-        let reader = BufReader::new(child.stdout.take().ok_or(crate::i18n::tr("Missing provider output"))?);
-        let input = child.stdin.take().ok_or(crate::i18n::tr("Missing provider input"))?;
+        let reader = BufReader::new(
+            child
+                .stdout
+                .take()
+                .ok_or(crate::i18n::tr("Missing provider output"))?,
+        );
+        let input = child
+            .stdin
+            .take()
+            .ok_or(crate::i18n::tr("Missing provider input"))?;
         let read_timeout = ipc_read_timeout(config, request.0);
         let mut io = Self {
             store,
@@ -628,7 +683,11 @@ impl<'a> Transport<'a> {
         Ok(io)
     }
     #[cfg(test)]
-    fn open_request(store: &'a Store, config: &Value, request: ProviderRequest<'_>) -> Result<Self> {
+    fn open_request(
+        store: &'a Store,
+        config: &Value,
+        request: ProviderRequest<'_>,
+    ) -> Result<Self> {
         require_connection()?;
         checkpoint()?;
         if config["testOffline"] == true {
@@ -672,7 +731,10 @@ impl<'a> Transport<'a> {
                 }
             }
         }
-        self.refresh = config["oauth"]["refreshToken"].as_str().filter(|t| !t.is_empty()).map(str::to_owned);
+        self.refresh = config["oauth"]["refreshToken"]
+            .as_str()
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned);
         request["coordinateRefresh"] = json!(!self.account.is_empty() && self.refresh.is_some());
         request["config"] = config;
         self.write(request)
@@ -705,31 +767,45 @@ impl<'a> Transport<'a> {
         let deadline = Instant::now() + self.read_timeout;
         // Separate from the lifecycle lock: only the token exchange and its
         // commit are exclusive. Mail I/O can continue on other workers.
-        let lock = lifecycle(&format!("{}\0{}\0oauth", self.store.root.display(), self.account));
+        let lock = lifecycle(&format!(
+            "{}\0{}\0oauth",
+            self.store.root.display(),
+            self.account
+        ));
         let mut refresh_guard = None;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(lost(crate::i18n::tr("The mail provider took too long to respond.")));
+                return Err(lost(crate::i18n::tr(
+                    "The mail provider took too long to respond.",
+                )));
             }
             // Nothing interrupts an in-flight token exchange and commit: not Cancel, not
             // Work offline, not the end of Bareed. The old token works no more.
-            if refresh_guard.is_none() { goes_on(cancel)?; }
+            if refresh_guard.is_none() {
+                goes_on(cancel)?;
+            }
             let cancelable = cancel.is_some() || JOB.with_borrow(Option::is_some);
             let wait = provider_wait(remaining, cancelable, REFRESH_WORKER.get())
                 .min(Duration::from_millis(200));
             let buf = match self.lines.recv_timeout(wait) {
                 Ok(IpcLine::Line(buf)) => buf,
                 Ok(IpcLine::Eof) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err(lost(crate::i18n::tr("The mail provider process ended before confirming the operation.")));
+                    return Err(lost(crate::i18n::tr(
+                        "The mail provider process ended before confirming the operation.",
+                    )));
                 }
                 Ok(IpcLine::Oversized) => {
-                    return Err(lost(crate::i18n::tr("The mail provider sent an oversized IPC response.")));
+                    return Err(lost(crate::i18n::tr(
+                        "The mail provider sent an oversized IPC response.",
+                    )));
                 }
                 Ok(IpcLine::Err(e)) => return Err(lost(e)),
                 Err(mpsc::RecvTimeoutError::Timeout) if wait < remaining => continue,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    return Err(lost(crate::i18n::tr("The mail provider took too long to respond.")));
+                    return Err(lost(crate::i18n::tr(
+                        "The mail provider took too long to respond.",
+                    )));
                 }
             };
             let event: Value = serde_json::from_slice(&buf).map_err(lost)?;
@@ -748,7 +824,9 @@ impl<'a> Transport<'a> {
                 let next = match renewed {
                     Ok(next) => next,
                     Err(e) => {
-                        self.write(&json!({"error":e.to_string(),"unreachable":e.is::<Offline>()}))?;
+                        self.write(
+                            &json!({"error":e.to_string(),"unreachable":e.is::<Offline>()}),
+                        )?;
                         continue;
                     }
                 };
@@ -775,7 +853,11 @@ impl<'a> Transport<'a> {
             // Rotated sign-in tokens are saved before anything that depends on them.
             if let Some(patch) = event.get("credentials") {
                 if !self.account.is_empty()
-                    && self.store.merge_credentials(&self.account, patch, self.refresh.as_deref())?
+                    && self.store.merge_credentials(
+                        &self.account,
+                        patch,
+                        self.refresh.as_deref(),
+                    )?
                 {
                     if let Some(next) = patch["oauth"]["refreshToken"].as_str() {
                         self.refresh = Some(next.to_owned());
@@ -786,7 +868,9 @@ impl<'a> Transport<'a> {
                     );
                 }
                 refresh_guard = None;
-                if event["ok"] == true { return Ok(event); }
+                if event["ok"] == true {
+                    return Ok(event);
+                }
                 continue;
             }
             return Ok(event);
@@ -855,7 +939,10 @@ pub fn microsoft_client_id() -> Result<String> {
         .unwrap_or_else(|| MICROSOFT_CLIENT_ID.to_owned());
     let id = id.trim();
     if uuid::Uuid::parse_str(id).is_err() {
-        return Err(crate::i18n::tr("Microsoft sign-in isn't available in this build of Bareed yet.").into());
+        return Err(crate::i18n::tr(
+            "Microsoft sign-in isn't available in this build of Bareed yet.",
+        )
+        .into());
     }
     Ok(id.to_owned())
 }
@@ -913,7 +1000,8 @@ fn proton_body_locked(
     if outdated(selection) {
         return Err(crate::i18n::tr("Selection changed.").into());
     }
-    let mut transport = Transport::open(s, &s.config(account)?, json!({"op":"body","remote":remote}))?;
+    let mut transport =
+        Transport::open(s, &s.config(account)?, json!({"op":"body","remote":remote}))?;
     let patch = transport.read_selected(selection)?;
     *record = s.cache_proton_body(account, &required(record, "/id")?, &remote, &patch)?;
     Ok(())
@@ -930,7 +1018,9 @@ impl SignIn {
 
     fn transition(&self, state: u8) -> bool {
         use std::sync::atomic::Ordering::SeqCst;
-        self.0.compare_exchange(Self::ACTIVE, state, SeqCst, SeqCst).is_ok()
+        self.0
+            .compare_exchange(Self::ACTIVE, state, SeqCst, SeqCst)
+            .is_ok()
     }
 
     pub fn cancel(&self) -> bool {
@@ -964,13 +1054,23 @@ impl SignIn {
 /// The desktop owns the listener and launches the browser outside the
 /// provider's Windows kill-on-close job. Only the short-lived grant crosses
 /// the pipe. Exchange, identity checks and folder discovery stay isolated.
-pub fn browser_connect(s: &Store, mut config: Value, attempt: &SignIn, mut progress: impl FnMut(u64)) -> Result<Value> {
+pub fn browser_connect(
+    s: &Store,
+    mut config: Value,
+    attempt: &SignIn,
+    mut progress: impl FnMut(u64),
+) -> Result<Value> {
     require_connection()?;
     let expected_account = take_expected_account(&mut config);
     if config["provider"] == "outlook" {
         config["clientId"] = json!(microsoft_client_id()?);
         // Shared mailboxes stay open through a reconnect.
-        if let Some(before) = expected_account.as_deref().map(|id| s.try_config(id)).transpose()?.flatten() {
+        if let Some(before) = expected_account
+            .as_deref()
+            .map(|id| s.try_config(id))
+            .transpose()?
+            .flatten()
+        {
             config["priorScope"] = before["oauth"]["scope"].clone();
         }
     }
@@ -978,7 +1078,9 @@ pub fn browser_connect(s: &Store, mut config: Value, attempt: &SignIn, mut progr
     let env = crate::provider::Env::for_tests(&json!({"config":config}));
     #[cfg(not(test))]
     let env = crate::provider::Env::default();
-    let grant = crate::provider::oauth::browser_grant(&config, &env, || attempt.cancelled() || crate::connectivity::POLICY.paused())?;
+    let grant = crate::provider::oauth::browser_grant(&config, &env, || {
+        attempt.cancelled() || crate::connectivity::POLICY.paused()
+    })?;
     if attempt.cancelled() {
         return Err(crate::i18n::tr("Sign-in was cancelled.").into());
     }
@@ -1027,7 +1129,9 @@ fn sign_in_reply(
                 break;
             }
             Ok(IpcLine::Oversized) => {
-                return Err(crate::i18n::tr("The mail provider sent an oversized IPC response.").into());
+                return Err(
+                    crate::i18n::tr("The mail provider sent an oversized IPC response.").into(),
+                );
             }
             Ok(IpcLine::Err(e)) => return Err(e.into()),
             Ok(IpcLine::Eof) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -1044,7 +1148,10 @@ fn handoff_grant_is_wiped_when_provider_cannot_start() {
     let mut request = json!({"op":"connect","grant":{"code":"abc","verifier":"xyz","redirect":"http://localhost"}});
     let config = json!({"testOffline":true});
     assert!(Transport::open_request(&store, &config, ProviderRequest(&mut request)).is_err());
-    assert_eq!(request["grant"], json!({"code":"","verifier":"","redirect":""}));
+    assert_eq!(
+        request["grant"],
+        json!({"code":"","verifier":"","redirect":""})
+    );
 }
 
 #[test]
@@ -1056,7 +1163,10 @@ fn handoff_saving_wins_against_late_cancel() {
     let added = attempt.save(&store, account).unwrap();
     assert!(!attempt.cancel());
     assert!(!attempt.cancelled());
-    assert_eq!(store.accounts().unwrap()[0].id, added["account"].as_str().unwrap());
+    assert_eq!(
+        store.accounts().unwrap()[0].id,
+        added["account"].as_str().unwrap()
+    );
 }
 
 #[test]
@@ -1069,7 +1179,8 @@ fn handoff_cancel_during_provider_wait() {
         assert!(seconds >= 1);
         cancelled = Some(Instant::now());
         assert!(attempt.cancel());
-    }).unwrap_err();
+    })
+    .unwrap_err();
     assert!(error.to_string().contains("cancelled"));
     assert!(cancelled.unwrap().elapsed() < Duration::from_secs(1));
 }
@@ -1148,7 +1259,10 @@ fn ipc_connect_timeout_keeps_660s_for_non_grant_and_90s_for_oauth_grant() {
         Duration::from_secs(90),
     );
     assert_eq!(
-        ipc_read_timeout(&json!({"provider":"proton-native"}), &json!({"op":"connect"})),
+        ipc_read_timeout(
+            &json!({"provider":"proton-native"}),
+            &json!({"op":"connect"})
+        ),
         Duration::from_secs(660),
     );
     assert_eq!(
@@ -1156,7 +1270,10 @@ fn ipc_connect_timeout_keeps_660s_for_non_grant_and_90s_for_oauth_grant() {
         Duration::from_secs(660),
     );
     assert_eq!(
-        ipc_read_timeout(&json!({"provider":"imap"}), &json!({"op":"connect","grant":null})),
+        ipc_read_timeout(
+            &json!({"provider":"imap"}),
+            &json!({"op":"connect","grant":null})
+        ),
         Duration::from_secs(660),
     );
     // Ungranted OAuth and Proton Bridge connects must keep the long timeout
@@ -1166,7 +1283,10 @@ fn ipc_connect_timeout_keeps_660s_for_non_grant_and_90s_for_oauth_grant() {
         Duration::from_secs(660),
     );
     assert_eq!(
-        ipc_read_timeout(&json!({"provider":"imap","google":true}), &json!({"op":"connect"})),
+        ipc_read_timeout(
+            &json!({"provider":"imap","google":true}),
+            &json!({"op":"connect"})
+        ),
         Duration::from_secs(660),
     );
     assert_eq!(
@@ -1201,27 +1321,50 @@ fn reconstructed_details(message: &Value, config: &Value) -> Result<Value> {
     Ok(details)
 }
 
-fn read_source(s: &Store, config: &Value, remote: &str, cancel: Option<&crate::message_view::Cancellation>, out: &mut impl Write) -> Result<bool> {
+fn read_source(
+    s: &Store,
+    config: &Value,
+    remote: &str,
+    cancel: Option<&crate::message_view::Cancellation>,
+    out: &mut impl Write,
+) -> Result<bool> {
     let export = cancel.is_some();
     use base64::Engine;
-    let mut transport = Transport::open(s, config, json!({"op":"message-source","remote":remote,"export":export}))?;
+    let mut transport = Transport::open(
+        s,
+        config,
+        json!({"op":"message-source","remote":remote,"export":export}),
+    )?;
     let mut count = 0u64;
     loop {
         let event = checked(transport.read_cancelable(cancel)?)?;
-        if event["tooLarge"] == true && !export { return Ok(false); }
+        if event["tooLarge"] == true && !export {
+            return Ok(false);
+        }
         if let Some(done) = event["done"].as_u64() {
-            if count != done { return Err(crate::i18n::tr("Incomplete message source.").into()); }
+            if count != done {
+                return Err(crate::i18n::tr("Incomplete message source.").into());
+            }
             return Ok(true);
         }
-        let data = event["source"].as_str().ok_or(crate::i18n::tr("Missing message source."))?;
+        let data = event["source"]
+            .as_str()
+            .ok_or(crate::i18n::tr("Missing message source."))?;
         let chunk = base64::engine::general_purpose::STANDARD.decode(data)?;
         count += chunk.len() as u64;
-        if !export && count > crate::provider::SOURCE_LIMIT as u64 { return Ok(false); }
+        if !export && count > crate::provider::SOURCE_LIMIT as u64 {
+            return Ok(false);
+        }
         out.write_all(&chunk)?;
     }
 }
 
-pub(crate) fn import_mail(s: &Store, account: &str, folder: &str, path: &std::path::Path) -> Result<()> {
+pub(crate) fn import_mail(
+    s: &Store,
+    account: &str,
+    folder: &str,
+    path: &std::path::Path,
+) -> Result<()> {
     use base64::Engine as _;
     let bytes = crate::mail_files::read(path)?;
     let parsed = mail_parser::MessageParser::default()
@@ -1257,14 +1400,20 @@ pub(crate) fn import_mail(s: &Store, account: &str, folder: &str, path: &std::pa
     Ok(())
 }
 
-pub fn message_source(s: &std::sync::Arc<Store>, account: &str, id: &str) -> Result<crate::message_view::Source> {
+pub fn message_source(
+    s: &std::sync::Arc<Store>,
+    account: &str,
+    id: &str,
+) -> Result<crate::message_view::Source> {
     use crate::message_view::Source;
     let lock = lifecycle(&format!("{}\0{account}", s.root.display()));
     let _shared = lock.read().unwrap_or_else(|e| e.into_inner());
     let message = s.record(account, "Mail", id)?;
     if let Some(raw) = message["importedSource"].as_str() {
         use base64::Engine as _;
-        return Ok(Source::new(base64::engine::general_purpose::STANDARD.decode(raw)?));
+        return Ok(Source::new(
+            base64::engine::general_purpose::STANDARD.decode(raw)?,
+        ));
     }
     let config = s.config(account)?;
     let remote = val(&message, "/remote");
@@ -1272,20 +1421,35 @@ pub fn message_source(s: &std::sync::Arc<Store>, account: &str, id: &str) -> Res
         return Source::reconstructed(&message);
     }
     let mut bytes = Vec::new();
-    let source = if message["size"].as_u64().is_some_and(|n| n > crate::provider::SOURCE_LIMIT as u64)
-        || !read_source(s, &config, &remote, None, &mut bytes)? {
+    let source = if message["size"]
+        .as_u64()
+        .is_some_and(|n| n > crate::provider::SOURCE_LIMIT as u64)
+        || !read_source(s, &config, &remote, None, &mut bytes)?
+    {
         Source::remote(s.clone(), account, id, remote)
     } else {
         let protection = if matches!(config["provider"].as_str(), Some("imap" | "outlook")) {
-            crate::provider::protection::inspect(&bytes, &val(&config, "/email"), &s.protection_keys(account)?.0)
-        } else { None };
+            crate::provider::protection::inspect(
+                &bytes,
+                &val(&config, "/email"),
+                &s.protection_keys(account)?.0,
+            )
+        } else {
+            None
+        };
         Source::new(bytes).with_protection(protection)
     };
     Ok(source.for_provider(&val(&config, "/provider")))
 }
 
-pub fn save_message_source(s: &Store, account: &str, id: &str, remote: &str, path: &std::path::Path,
-    cancel: &crate::message_view::Cancellation) -> Result<()> {
+pub fn save_message_source(
+    s: &Store,
+    account: &str,
+    id: &str,
+    remote: &str,
+    path: &std::path::Path,
+    cancel: &crate::message_view::Cancellation,
+) -> Result<()> {
     let lock = lifecycle(&format!("{}\0{account}", s.root.display()));
     let _shared = lock.read().unwrap_or_else(|e| e.into_inner());
     if s.record(account, "Mail", id)?["remote"] != remote {
@@ -1373,7 +1537,10 @@ fn folder_change(s: &Store, account: &str, op: &str, b: &Value) -> Result<Value>
     if op != "folder" {
         required(b, "/id")?;
     }
-    if [&id, &val(b, "/parent")].into_iter().any(|f| crate::store::mailboxes::owner(f).is_some()) {
+    if [&id, &val(b, "/parent")]
+        .into_iter()
+        .any(|f| crate::store::mailboxes::owner(f).is_some())
+    {
         return Err(crate::i18n::tr(crate::workspace::folders::SHARED_FOLDER).into());
     }
     if matches!(op, "folder" | "folder-rename") && required(b, "/name")?.trim().is_empty() {
@@ -1387,20 +1554,28 @@ fn folder_change(s: &Store, account: &str, op: &str, b: &Value) -> Result<Value>
     if b["undoing"] == true {
         if let Some(expected) = b["expectedId"].as_str() {
             if expected != id {
-                return Err(crate::i18n::tr("This folder has changed, so the undo was skipped.").into());
+                return Err(
+                    crate::i18n::tr("This folder has changed, so the undo was skipped.").into(),
+                );
             }
         }
         if !before.iter().any(|f| f == &id) {
-            return Err(crate::i18n::tr("This folder has changed, so the undo was skipped.").into());
+            return Err(
+                crate::i18n::tr("This folder has changed, so the undo was skipped.").into(),
+            );
         }
         if let Some(expected_token) = b["expectedToken"].as_u64() {
             if s.folder_instance_token(account, &id)? != Some(expected_token) {
-                return Err(crate::i18n::tr("This folder has changed, so the undo was skipped.").into());
+                return Err(
+                    crate::i18n::tr("This folder has changed, so the undo was skipped.").into(),
+                );
             }
         }
         if let Some(expected_validity) = b["expectedValidity"].as_u64() {
             if s.folder_cursor_validity(account, &id)? != Some(expected_validity) {
-                return Err(crate::i18n::tr("This folder has changed, so the undo was skipped.").into());
+                return Err(
+                    crate::i18n::tr("This folder has changed, so the undo was skipped.").into(),
+                );
             }
         }
     }
@@ -1414,7 +1589,9 @@ fn folder_change(s: &Store, account: &str, op: &str, b: &Value) -> Result<Value>
             .into());
         }
         if !s.folder_message_ids(account, &id)?.is_empty()
-            || before.iter().any(|f| f != &id && has_hierarchy_prefix(f, &id, ""))
+            || before
+                .iter()
+                .any(|f| f != &id && has_hierarchy_prefix(f, &id, ""))
         {
             return Err(crate::i18n::tr("Mail is in this folder now, so it was kept.").into());
         }
@@ -1428,8 +1605,13 @@ fn folder_change(s: &Store, account: &str, op: &str, b: &Value) -> Result<Value>
             req["permanent"] = json!(true);
         } else if op == "folder-delete" {
             // Deleted into Deleted Items: the provider needs to know which.
-            req["trash"] = json!(config["folders"].as_array().into_iter().flatten()
-                .find(|f| f["role"] == "trash").map(|f| val(f, "/id")).unwrap_or_default());
+            req["trash"] = json!(config["folders"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|f| f["role"] == "trash")
+                .map(|f| val(f, "/id"))
+                .unwrap_or_default());
         }
         if b["ifEmpty"] == true {
             req["ifEmpty"] = json!(true);
@@ -1522,7 +1704,11 @@ fn folder_change(s: &Store, account: &str, op: &str, b: &Value) -> Result<Value>
         }
     }
     if b["undoing"] != true {
-        let moved_ids = if op == "folder-delete" { &trashed } else { &renamed };
+        let moved_ids = if op == "folder-delete" {
+            &trashed
+        } else {
+            &renamed
+        };
         if let Some(mut inverse) = folder_inverse(
             &provider,
             op,
@@ -1610,8 +1796,12 @@ fn folder_name_changes(
     after: &Value,
     renamed: &std::collections::HashMap<String, String>,
 ) -> Vec<(String, String)> {
-    let now: std::collections::HashMap<String, String> =
-        after.as_array().into_iter().flatten().map(|f| (val(f, "/id"), val(f, "/name"))).collect();
+    let now: std::collections::HashMap<String, String> = after
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|f| (val(f, "/id"), val(f, "/name")))
+        .collect();
     let mut out = vec![];
     for f in before {
         let (id, name) = (val(f, "/id"), val(f, "/name"));
@@ -1633,7 +1823,11 @@ fn server_rule_folders(s: &Store, config: &Value, names: &[(String, String)]) ->
     {
         return ServerRuleSync::default();
     }
-    let list = match call(s, config, json!({"op":"server-rules","change":{"kind":"list"}})) {
+    let list = match call(
+        s,
+        config,
+        json!({"op":"server-rules","change":{"kind":"list"}}),
+    ) {
         Ok(list) => list,
         Err(_) => {
             return ServerRuleSync {
@@ -1660,11 +1854,24 @@ fn server_rule_folders(s: &Store, config: &Value, names: &[(String, String)]) ->
             (None, Some(x)) => ("Sieve", x),
             _ => continue,
         };
-        let Some(new) = crate::server_rules::rename_fileinto(script, names) else { continue };
+        let Some(new) = crate::server_rules::rename_fileinto(script, names) else {
+            continue;
+        };
         let mut patch = json!({});
         patch[field] = json!(new);
-        match call(s, config, json!({"op":"server-rules","change":{"kind":"update","before":rule,"patch":patch}})) {
-            Ok(v) if v["notApplied"] != true && v["outcomeUnknown"] != true && v["conflict"] != true && v["unsupported"] != true => updated += 1,
+        match call(
+            s,
+            config,
+            json!({"op":"server-rules","change":{"kind":"update","before":rule,"patch":patch}}),
+        ) {
+            Ok(v)
+                if v["notApplied"] != true
+                    && v["outcomeUnknown"] != true
+                    && v["conflict"] != true
+                    && v["unsupported"] != true =>
+            {
+                updated += 1
+            }
             _ => failed += 1,
         }
     }
@@ -1690,7 +1897,9 @@ fn renamed_folders_checked(
     }
     if let Some((old, new, delim)) = authoritative {
         if old != id || new.is_empty() || !after.contains(new) {
-            return Err(crate::i18n::tr("The mail server returned an unexpected renamed folder.").into());
+            return Err(
+                crate::i18n::tr("The mail server returned an unexpected renamed folder.").into(),
+            );
         }
         out.insert(id.to_owned(), new.to_owned());
         if !delim.is_empty() {
@@ -1698,7 +1907,10 @@ fn renamed_folders_checked(
                 if f != id && has_hierarchy_prefix(f, id, delim) && !after.contains(f) {
                     let mapped = format!("{new}{}", &f[id.len()..]);
                     if !after.contains(&mapped) {
-                        return Err(crate::i18n::tr("The mail server returned an unexpected renamed folder.").into());
+                        return Err(crate::i18n::tr(
+                            "The mail server returned an unexpected renamed folder.",
+                        )
+                        .into());
                     }
                     out.insert(f.clone(), mapped);
                 }
@@ -1735,10 +1947,19 @@ fn sample_folders(config: &Value, op: &str, b: &Value) -> Result<SampleFolderOut
     let mut rows: Vec<Value> = config["folders"].as_array().cloned().unwrap_or_default();
     let id = val(b, "/id");
     let parent = val(b, "/parent");
-    let under = |p: &str, name: &str| if p.is_empty() { name.to_owned() } else { format!("{p} / {name}") };
+    let under = |p: &str, name: &str| {
+        if p.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{p} / {name}")
+        }
+    };
     let inside = |f: &str, root: &str| f == root || f.starts_with(&format!("{root} / "));
     let own = |f: &str| f.rsplit(" / ").next().unwrap_or(f).to_owned();
-    let exists = |rows: &[Value], name: &str| rows.iter().any(|f| val(f, "/id").eq_ignore_ascii_case(name));
+    let exists = |rows: &[Value], name: &str| {
+        rows.iter()
+            .any(|f| val(f, "/id").eq_ignore_ascii_case(name))
+    };
     let mut created_id = None;
     let mut renamed = None;
     match op {
@@ -1751,10 +1972,12 @@ fn sample_folders(config: &Value, op: &str, b: &Value) -> Result<SampleFolderOut
             created_id = Some(name);
         }
         "folder-delete" => {
-            if b["ifEmpty"] == true && rows.iter().any(|f| {
-                let fid = val(f, "/id");
-                fid != id && inside(&fid, &id)
-            }) {
+            if b["ifEmpty"] == true
+                && rows.iter().any(|f| {
+                    let fid = val(f, "/id");
+                    fid != id && inside(&fid, &id)
+                })
+            {
                 return Err(crate::i18n::tr("Mail is in this folder now, so it was kept.").into());
             }
             rows.retain(|f| !inside(&val(f, "/id"), &id));
@@ -1764,7 +1987,10 @@ fn sample_folders(config: &Value, op: &str, b: &Value) -> Result<SampleFolderOut
                 return Err(crate::i18n::tr("A folder can't go inside itself.").into());
             }
             let base = match op {
-                "folder-rename" => under(id.rsplit_once(" / ").map(|p| p.0).unwrap_or(""), &required(b, "/name")?),
+                "folder-rename" => under(
+                    id.rsplit_once(" / ").map(|p| p.0).unwrap_or(""),
+                    &required(b, "/name")?,
+                ),
                 _ => under(&parent, &own(&id)),
             };
             if exists(&rows, &base) {
@@ -1850,7 +2076,11 @@ fn call_value(s: &Store, c: &Value, req: Value) -> Result<Value> {
 /// Bareed rules.
 #[cfg(not(test))]
 fn fresh_server_rules(s: &Store, config: &Value, _req: &Value) -> Result<Value> {
-    call(s, config, json!({"op":"server-rules","change":{"kind":"list"}}))
+    call(
+        s,
+        config,
+        json!({"op":"server-rules","change":{"kind":"list"}}),
+    )
 }
 /// There is no server in tests: it lists the rules the request holds.
 #[cfg(test)]
@@ -1975,9 +2205,10 @@ pub(crate) fn link_server_rules(
             let same: Option<&to_local::Copy> = flag
                 .and_then(|f| f.to.as_ref())
                 .and_then(|to| {
-                    planned.iter().flatten().find(|c| {
-                        c.server_id == linked::server_id(r) && &c.fingerprint == to
-                    })
+                    planned
+                        .iter()
+                        .flatten()
+                        .find(|c| c.server_id == linked::server_id(r) && &c.fingerprint == to)
                 })
                 .filter(|c| linked::same_work(r, *c));
             let turned_off = flag.is_some_and(|f| f.drift == linked::Drift::Changed)
@@ -1994,9 +2225,7 @@ pub(crate) fn link_server_rules(
                 };
                 // Never double-forward when a server rule is re-enabled while its
                 // linked Bareed send copy is on.
-                if server_on
-                    && rule["enabled"] == true
-                    && crate::rules::rule_has_send_action(rule)
+                if server_on && rule["enabled"] == true && crate::rules::rule_has_send_action(rule)
                 {
                     rule["enabled"] = json!(false);
                     let sf = to_local::server_forwards_gap();
@@ -2133,7 +2362,9 @@ fn apply_batch_ack(
         for (idx, (k, gid, _, _)) in group.into_iter().enumerate() {
             let Some(item) = results.get(idx) else {
                 failed.insert(gid);
-                first_error.get_or_insert_with(|| crate::i18n::tr("Incomplete batch response from provider.").into());
+                first_error.get_or_insert_with(|| {
+                    crate::i18n::tr("Incomplete batch response from provider.").into()
+                });
                 continue;
             };
             if let Some(raw) = item["error"].as_str() {
@@ -2148,7 +2379,9 @@ fn apply_batch_ack(
                 } else if item["refused"] == true {
                     s.unqueue(account, &gid, &k, true)?;
                     unplaced.insert(gid);
-                    first_error.get_or_insert_with(|| crate::i18n::tr1("The server refused a change: {}.", &error));
+                    first_error.get_or_insert_with(|| {
+                        crate::i18n::tr1("The server refused a change: {}.", &error)
+                    });
                 } else {
                     failed.insert(gid);
                     first_error.get_or_insert_with(|| raw.to_owned());
@@ -2189,7 +2422,9 @@ fn apply_batch_ack(
         for (_, gid, _, _) in group {
             failed.insert(gid);
         }
-        first_error.get_or_insert_with(|| crate::i18n::tr("Incomplete batch response from provider.").into());
+        first_error.get_or_insert_with(|| {
+            crate::i18n::tr("Incomplete batch response from provider.").into()
+        });
     }
     Ok(())
 }
@@ -2369,7 +2604,9 @@ fn drain_tracking(
                         }
                         if items[0]["localDiscard"] != true {
                             open(s, config, &mut transport)?;
-                            let t = transport.as_mut().ok_or(crate::i18n::tr("Provider unavailable"))?;
+                            let t = transport
+                                .as_mut()
+                                .ok_or(crate::i18n::tr("Provider unavailable"))?;
                             items = s.dispatch_folder(account, &pending, now, |bulk| {
                                 t.write(&json!({"bulk":bulk}))
                             })?;
@@ -2401,7 +2638,12 @@ fn drain_tracking(
                             drop(transport.take());
                             for p in pending {
                                 if items.iter().any(|v| v["sequence"] == p["sequence"]) {
-                                    s.delay_folder(account, p, now, &json!({"error":e.to_string()}))?;
+                                    s.delay_folder(
+                                        account,
+                                        p,
+                                        now,
+                                        &json!({"error":e.to_string()}),
+                                    )?;
                                 }
                             }
                             return Err(e);
@@ -2469,10 +2711,15 @@ fn drain_tracking(
                 }
                 let action_type = val(&job["action"], "/type");
                 let provider = val(config, "/provider");
-                let local_only_category = matches!(action_type.as_str(), "categorize" | "uncategorize")
-                    && (provider == "proton"
-                        || (provider == "imap"
-                            && crate::provider::mime::category_flag_checked(&val(&job["action"], "/value")).is_none()));
+                let local_only_category =
+                    matches!(action_type.as_str(), "categorize" | "uncategorize")
+                        && (provider == "proton"
+                            || (provider == "imap"
+                                && crate::provider::mime::category_flag_checked(&val(
+                                    &job["action"],
+                                    "/value",
+                                ))
+                                .is_none()));
                 if local_only_category {
                     let remote = s
                         .mail_record(account, &id)?
@@ -2567,7 +2814,10 @@ fn drain_tracking(
                     open(s, config, &mut transport)?;
                     if group.len() == 1 {
                         let (k, gid, action, m) = group.into_iter().next().unwrap();
-                        let ack = send_and_read(&mut transport, &json!({"remote":m["remote"],"action":action}));
+                        let ack = send_and_read(
+                            &mut transport,
+                            &json!({"remote":m["remote"],"action":action}),
+                        );
                         if let Some(raw) = ack["error"].as_str() {
                             let error = raw.trim().trim_end_matches('.');
                             if ack["throttled"] == true || is_throttle_error(raw) {
@@ -2586,7 +2836,9 @@ fn drain_tracking(
                             } else if ack["refused"] == true {
                                 s.unqueue(account, &gid, &k, true)?;
                                 unplaced.insert(gid);
-                                first_error.get_or_insert_with(|| crate::i18n::tr1("The server refused a change: {}.", &error));
+                                first_error.get_or_insert_with(|| {
+                                    crate::i18n::tr1("The server refused a change: {}.", &error)
+                                });
                             } else {
                                 failed.insert(gid);
                                 first_error.get_or_insert_with(|| raw.to_owned());
@@ -2594,7 +2846,9 @@ fn drain_tracking(
                         } else {
                             let remote = required(&ack, "/remote")?;
                             let folder = ack["folder"].as_str();
-                            match s.ack_with_folder_outcome(account, &gid, &k, &remote, folder, None)? {
+                            match s
+                                .ack_with_folder_outcome(account, &gid, &k, &remote, folder, None)?
+                            {
                                 AckOutcome::Applied => {}
                                 AckOutcome::Deferred {
                                     owner,
@@ -2654,15 +2908,23 @@ fn drain_tracking(
                     continue;
                 }
                 let resolve = || -> Result<String> {
-                    if let Some(folder) = crate::timed::folder(&s.config(account)?, "name", "Snoozed") {
+                    if let Some(folder) =
+                        crate::timed::folder(&s.config(account)?, "name", "Snoozed")
+                    {
                         return Ok(folder);
                     }
-                    let response = call(s, config, json!({"op":"folder","name":"Snoozed","ensure":true}))?;
+                    let response = call(
+                        s,
+                        config,
+                        json!({"op":"folder","name":"Snoozed","ensure":true}),
+                    )?;
                     s.change_folders(account, Some(&response["folders"]), None)?;
                     crate::timed::folder(&s.config(account)?, "name", "Snoozed")
                         .ok_or_else(|| crate::i18n::tr("Cannot find Snoozed folder").into())
                 };
-                if (is_move && job["action"]["value"] == "@snoozed") || job["action"]["source"] == "@snoozed" {
+                if (is_move && job["action"]["value"] == "@snoozed")
+                    || job["action"]["source"] == "@snoozed"
+                {
                     let target = match resolve() {
                         Ok(target) => target,
                         Err(e) => {
@@ -2710,7 +2972,10 @@ fn drain_tracking(
                     }
                 }
                 // Send only the remote ID and action — never the full Mail record.
-                let mut ack = send_and_read(&mut transport, &json!({"remote":m["remote"],"action":action}));
+                let mut ack = send_and_read(
+                    &mut transport,
+                    &json!({"remote":m["remote"],"action":action}),
+                );
                 let mut aborted_missing = false;
                 loop {
                     if let Some(folder) = ack["cursor"].as_str() {
@@ -2753,9 +3018,16 @@ fn drain_tracking(
                 if ack["queueRefusal"] == true && config["provider"] == "proton-native" {
                     let attempts = s.count_queue_refusal(&key)?;
                     tracing::warn!(attempts, "Proton refused a queued change");
-                    if attempts == 0 { continue; }
+                    if attempts == 0 {
+                        continue;
+                    }
                     if attempts < 3 {
-                        first_error.get_or_insert_with(|| crate::i18n::tr("Proton refused a change. Bareed will try again on the next sync.").to_owned());
+                        first_error.get_or_insert_with(|| {
+                            crate::i18n::tr(
+                                "Proton refused a change. Bareed will try again on the next sync.",
+                            )
+                            .to_owned()
+                        });
                         // A session-wide 403 must not consume every waiting job's budget.
                         stop_queue = true;
                         break;
@@ -2763,7 +3035,11 @@ fn drain_tracking(
                     ack["refused"] = json!(true);
                 }
                 let Some(raw) = ack["error"].as_str() else {
-                    let remote = if archive && ack["gone"] == true { String::new() } else { required(&ack, "/remote")? };
+                    let remote = if archive && ack["gone"] == true {
+                        String::new()
+                    } else {
+                        required(&ack, "/remote")?
+                    };
                     let folder = ack["folder"].as_str();
                     let outcome = if archive {
                         s.ack_with_flags(account, &id, &key, &remote, &ack["flags"])?
@@ -2831,14 +3107,20 @@ fn drain_tracking(
                     // and mark recheck (with destination) atomically.
                     s.unqueue(account, &id, &key, true)?;
                     unplaced.insert(id.clone());
-                    let line = crate::i18n::tr2("The server refused to move a message to {}: {}.", &target, &error);
+                    let line = crate::i18n::tr2(
+                        "The server refused to move a message to {}: {}.",
+                        &target,
+                        &error,
+                    );
                     notes.push((id, target, line));
                 } else if ack["refused"] == true {
                     // Reconcile refused non-move ops on both Graph and IMAP so
                     // Graph's delta sync doesn't leave local flags stuck stale.
                     s.unqueue(account, &id, &key, true)?;
                     unplaced.insert(id.clone());
-                    first_error.get_or_insert_with(|| crate::i18n::tr1("The server refused a change: {}.", &error));
+                    first_error.get_or_insert_with(|| {
+                        crate::i18n::tr1("The server refused a change: {}.", &error)
+                    });
                 } else {
                     failed.insert(id);
                     first_error.get_or_insert_with(|| raw.to_owned());
@@ -2848,7 +3130,8 @@ fn drain_tracking(
                 break;
             }
         }
-        let mut resolved_deferred = retry_deferred(&mut deferred_acks, &mut deferred_ids, &mut unplaced)?;
+        let mut resolved_deferred =
+            retry_deferred(&mut deferred_acks, &mut deferred_ids, &mut unplaced)?;
         if stop_queue {
             break;
         }
@@ -2907,7 +3190,10 @@ fn drain_tracking(
                 stop_queue = true;
                 break;
             }
-            let note = notes.iter().position(|n| n.0 == id).map(|i| notes.remove(i));
+            let note = notes
+                .iter()
+                .position(|n| n.0 == id)
+                .map(|i| notes.remove(i));
             let unsure = place["unsure"].as_str().or(place["error"].as_str());
             if let Some(why) = unsure {
                 // Located next time; the mark and the waiting changes stay.
@@ -2954,7 +3240,8 @@ fn drain_tracking(
                 }
                 Err(e) => {
                     let why = e.to_string();
-                    let unsure_server = e.downcast_ref::<crate::store::IncompleteAnswer>().is_some();
+                    let unsure_server =
+                        e.downcast_ref::<crate::store::IncompleteAnswer>().is_some();
                     looked.insert(id.clone());
                     if discarded {
                         let _ = s.backoff_discarded(account, &id, &why, now, unsure_server);
@@ -2979,7 +3266,10 @@ fn drain_tracking(
                 }
                 continue;
             };
-            let has_later_move = !gone && s.queued_actions(account, &id)?.iter().any(|a| a["type"] == "move");
+            let has_later_move = !gone
+                && s.queued_actions(account, &id)?
+                    .iter()
+                    .any(|a| a["type"] == "move");
             let folder = folder_name(config, &val(&place, "/folder"));
             if refused.is_empty() {
                 // The message moved or vanished on the server first.
@@ -2996,7 +3286,10 @@ fn drain_tracking(
                     ));
                 }
             } else if gone {
-                lines.push(crate::i18n::tr1("{} It's no longer on the server.", &refused));
+                lines.push(crate::i18n::tr1(
+                    "{} It's no longer on the server.",
+                    &refused,
+                ));
             } else if has_later_move {
                 lines.push(refused);
             } else {
@@ -3012,7 +3305,8 @@ fn drain_tracking(
     }
     if !deferred_acks.is_empty() {
         first_error.get_or_insert_with(|| {
-            crate::i18n::tr("A message change is waiting for another copy to finish syncing.").into()
+            crate::i18n::tr("A message change is waiting for another copy to finish syncing.")
+                .into()
         });
     }
     // Refused moves whose message wasn't located.
@@ -3029,9 +3323,13 @@ fn drain_tracking(
 }
 /// Sends what waits for a mailbox's calendars, contacts and tasks. Changes that
 /// can't go now wait on without a word; a category change that was refused is
-/// told, as its rename was.
+/// told, as its rename was, and so are refused steps of a task.
 pub(crate) fn drain_calendar_queue(s: &Store, account: &str, config: &Value) -> Result<()> {
-    match organizer_queue::drain(s, account, &crate::store::organizer_queue::OrganizerKind::ALL) {
+    match organizer_queue::drain(
+        s,
+        account,
+        &crate::store::organizer_queue::OrganizerKind::ALL,
+    ) {
         Ok(None) => Ok(()),
         Ok(Some(refused)) => Err(refused.into()),
         Err(_) => {
@@ -3044,8 +3342,14 @@ pub(crate) fn drain_calendar_queue(s: &Store, account: &str, config: &Value) -> 
 /// Caller must hold `s.begin_category_change(account)`.
 fn remote_categories(s: &Store, account: &str) -> Result<Vec<crate::categories::Category>> {
     let answer = call(s, &s.config(account)?, json!({"op":"categories"}))?;
-    Ok(answer["categories"].as_array().ok_or(crate::i18n::tr("Microsoft didn't return the category list."))?
-        .iter().filter_map(crate::categories::from_graph).collect())
+    Ok(answer["categories"]
+        .as_array()
+        .ok_or(crate::i18n::tr(
+            "Microsoft didn't return the category list.",
+        ))?
+        .iter()
+        .filter_map(crate::categories::from_graph)
+        .collect())
 }
 
 // The provider marks failures after submission as uncertain. A broken pipe
@@ -3064,16 +3368,26 @@ fn rename_write(s: &Store, account: &str, request: Value) -> Result<Value> {
 }
 
 fn refused(response: &Value) -> bool {
-    response["status"].as_u64().is_some_and(|code| (400..500).contains(&code) && !matches!(code, 401 | 403 | 408 | 429))
+    response["status"]
+        .as_u64()
+        .is_some_and(|code| (400..500).contains(&code) && !matches!(code, 401 | 403 | 408 | 429))
         && response["error"] != crate::categories::NEEDS_CONSENT
 }
 
 fn reconcile_deleted(
-    s: &Store, account: &str, m: &mut crate::store::CategoryRenameMigration,
+    s: &Store,
+    account: &str,
+    m: &mut crate::store::CategoryRenameMigration,
 ) -> Result<()> {
-    let Some(original) = s.categories(account)?.into_iter().find(|c| c.id == m.old_id) else {
+    let Some(original) = s
+        .categories(account)?
+        .into_iter()
+        .find(|c| c.id == m.old_id)
+    else {
         s.clear_category_rename_migration(account)?;
-        return Err(crate::store::terminal_err(crate::i18n::tr("Category not found.")));
+        return Err(crate::store::terminal_err(crate::i18n::tr(
+            "Category not found.",
+        )));
     };
     let matches = |c: &&crate::categories::Category| {
         !c.id.is_empty() && crate::categories::same_name(&c.name, &original.name)
@@ -3082,9 +3396,13 @@ fn reconcile_deleted(
     let recovered = if let Some(c) = list.iter().find(matches) {
         c.clone()
     } else {
-        let response = rename_write(s, account, json!({
-            "op":"category-create","name":original.name,"color":original.color
-        }))?;
+        let response = rename_write(
+            s,
+            account,
+            json!({
+                "op":"category-create","name":original.name,"color":original.color
+            }),
+        )?;
         if refused(&response) {
             // A concurrent creator can win between the list and restore.
             let fresh = remote_categories(s, account)?;
@@ -3113,7 +3431,10 @@ fn reconcile_deleted(
     s.apply_rename_master_step(account, m)?;
     s.apply_rename_batches(account, m, crate::store::CATEGORY_RENAME_BATCH, 2)?;
     if restored {
-        Err(crate::i18n::tr("Microsoft refused the rename. The original category was restored.").into())
+        Err(
+            crate::i18n::tr("Microsoft refused the rename. The original category was restored.")
+                .into(),
+        )
     } else {
         Err(crate::i18n::tr1(
             "Microsoft refused the rename. Adopted the server copy of {}.",
@@ -3123,11 +3444,18 @@ fn reconcile_deleted(
     }
 }
 
-fn rename_on_graph(s: &Store, account: &str, m: &mut crate::store::CategoryRenameMigration) -> Result<()> {
+fn rename_on_graph(
+    s: &Store,
+    account: &str,
+    m: &mut crate::store::CategoryRenameMigration,
+) -> Result<()> {
     let case_only = crate::categories::same_name(&m.old_name, &m.new_name);
     if case_only && !m.remote_deleted && !m.remote_created {
         // Recover a lost DELETE response before interpreting any later refusal.
-        let still_exists = !m.delete_attempted || remote_categories(s, account)?.iter().any(|c| c.id == m.old_id);
+        let still_exists = !m.delete_attempted
+            || remote_categories(s, account)?
+                .iter()
+                .any(|c| c.id == m.old_id);
         if still_exists && !m.old_id.is_empty() {
             m.delete_attempted = true;
             s.save_category_rename_migration(account, m)?;
@@ -3146,11 +3474,17 @@ fn rename_on_graph(s: &Store, account: &str, m: &mut crate::store::CategoryRenam
     }
     if !m.remote_created && m.remote_attempted {
         let list = remote_categories(s, account)?;
-        if let Some(c) = list.iter().find(|c| c.id != m.old_id && crate::categories::same_name(&c.name, &m.new_name)) {
+        if let Some(c) = list
+            .iter()
+            .find(|c| c.id != m.old_id && crate::categories::same_name(&c.name, &m.new_name))
+        {
             if c.id.is_empty() || c.name != m.new_name || c.color != m.color {
                 if !m.remote_deleted {
                     s.clear_category_rename_migration(account)?;
-                    return Err(crate::i18n::tr("A different category already exists with that name.").into());
+                    return Err(crate::i18n::tr(
+                        "A different category already exists with that name.",
+                    )
+                    .into());
                 }
                 m.restoring = true;
                 s.save_category_rename_migration(account, m)?;
@@ -3165,7 +3499,11 @@ fn rename_on_graph(s: &Store, account: &str, m: &mut crate::store::CategoryRenam
     if !m.remote_created {
         m.remote_attempted = true;
         s.save_category_rename_migration(account, m)?;
-        let response = rename_write(s, account, json!({"op":"category-create","name":m.new_name,"color":m.color}))?;
+        let response = rename_write(
+            s,
+            account,
+            json!({"op":"category-create","name":m.new_name,"color":m.color}),
+        )?;
         let restore = refused(&response);
         match checked(response) {
             Ok(answer) => {
@@ -3192,7 +3530,11 @@ fn rename_on_graph(s: &Store, account: &str, m: &mut crate::store::CategoryRenam
     }
     if !m.remote_deleted {
         if !m.old_id.is_empty() && m.new_id.as_deref() != Some(m.old_id.as_str()) {
-            checked(rename_write(s, account, json!({"op":"category-delete","id":m.old_id}))?)?;
+            checked(rename_write(
+                s,
+                account,
+                json!({"op":"category-delete","id":m.old_id}),
+            )?)?;
         }
         m.remote_deleted = true;
         s.save_category_rename_migration(account, m)?;
@@ -3266,18 +3608,25 @@ pub(crate) fn reconcile_schedule(s: &Store, account: &str, mut d: Value) -> Resu
         }
         // An interrupted Send now has no deferred time. Keep checking the
         // Outbox until it leaves, without ever submitting the draft again.
-        Some("pending") if !d["sendAt"].is_number() || !crate::timed::checking(&d) => return Ok(None),
+        Some("pending") if !d["sendAt"].is_number() || !crate::timed::checking(&d) => {
+            return Ok(None)
+        }
         Some("pending") => (),
         _ => {
             for field in ["sendAt", "serverSchedule"] {
-                d.as_object_mut().ok_or(crate::i18n::tr("Invalid draft"))?.remove(field);
+                d.as_object_mut()
+                    .ok_or(crate::i18n::tr("Invalid draft"))?
+                    .remove(field);
             }
-            d["deliveryNote"] = json!("Delivery unconfirmed. Check Outlook and Sent before resending.");
+            d["deliveryNote"] =
+                json!("Delivery unconfirmed. Check Outlook and Sent before resending.");
         }
     }
     let note = d["deliveryNote"].as_str().map(str::to_owned);
     for field in ["cancelling", "recovering"] {
-        d.as_object_mut().ok_or(crate::i18n::tr("Invalid draft"))?.remove(field);
+        d.as_object_mut()
+            .ok_or(crate::i18n::tr("Invalid draft"))?
+            .remove(field);
     }
     s.store_item(account, "drafts", d, false)?;
     Ok(note)
@@ -3307,9 +3656,12 @@ fn sync(s: &Store, account: &str, now: DateTime<Utc>) -> Result<Value> {
     checkpoint()?;
     if s.dav_settings(account)?.is_some() && refresh_organizer(s, account, "calendar").is_err() {
         checkpoint()?;
-        tracing::warn!(provider="caldav","Background calendar refresh failed");
+        tracing::warn!(provider = "caldav", "Background calendar refresh failed");
         if synced.is_ok() {
-            return Err(crate::i18n::tr("Mail synced. CalDAV refresh failed. Check the calendar connection.").into());
+            return Err(crate::i18n::tr(
+                "Mail synced. CalDAV refresh failed. Check the calendar connection.",
+            )
+            .into());
         }
     }
     synced
@@ -3330,7 +3682,12 @@ fn read_sizes(s: &Store, account: &str) -> Result<()> {
     let told = call(s, &config, json!({"op":"message-sizes","remotes":remotes}))?;
     let sizes: Vec<_> = waiting
         .into_iter()
-        .filter_map(|(id, remote)| told["sizes"].get(&remote).map(Value::as_u64).map(|size| (id, remote, size)))
+        .filter_map(|(id, remote)| {
+            told["sizes"]
+                .get(&remote)
+                .map(Value::as_u64)
+                .map(|size| (id, remote, size))
+        })
         .collect();
     s.save_sizes(account, &sizes)
 }
@@ -3392,24 +3749,34 @@ impl Snapshot<'_> {
     fn mark(&mut self, id: String) -> Result<()> {
         if self.full {
             self.pending.push(id);
-            if self.pending.len() >= 128 { self.flush()?; }
+            if self.pending.len() >= 128 {
+                self.flush()?;
+            }
         }
         Ok(())
     }
     fn flush(&mut self) -> Result<()> {
-        self.store.mark_seen(self.account, &self.scope, &self.pending)?;
+        self.store
+            .mark_seen(self.account, &self.scope, &self.pending)?;
         self.pending.clear();
         Ok(())
     }
     fn progress(&mut self, count: u64) {
         self.count = count;
-        self.store.sync_progress.lock().unwrap_or_else(|e| e.into_inner())
+        self.store
+            .sync_progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(self.account.to_owned(), (self.scope.clone(), count));
     }
 }
 impl Drop for Snapshot<'_> {
     fn drop(&mut self) {
-        self.store.sync_progress.lock().unwrap_or_else(|e| e.into_inner()).remove(self.account);
+        self.store
+            .sync_progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(self.account);
     }
 }
 /// New mail of a sync that rules may still send. It is stored by now and never counts as
@@ -3473,7 +3840,10 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
     }
     crate::diagnostics::set_job_stage("category_rename");
     let mut rename_error = None;
-    if config["provider"] == "outlook" && config["categoryConsentMissing"] != true && s.category_rename_migration(account)?.is_some() {
+    if config["provider"] == "outlook"
+        && config["categoryConsentMissing"] != true
+        && s.category_rename_migration(account)?.is_some()
+    {
         if let Some(_edit) = s.try_begin_category_change(account) {
             if let Err(error) = resume_category_rename(s, account, Some(&config)) {
                 // Keep syncing mail, but report a refused rename to the caller.
@@ -3503,7 +3873,12 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
         pending: Vec::with_capacity(128),
     };
     let mut fresh = vec![];
-    let mut new_inbox = NewInbox { store: s, account, ids: vec![], hold: None };
+    let mut new_inbox = NewInbox {
+        store: s,
+        account,
+        ids: vec![],
+        hold: None,
+    };
     let (mut cursors, mut scan_gens) = s.cursors_with_scan_gens(account)?;
     if refresh_rights && config["provider"] == "imap" {
         for cursor in cursors
@@ -3569,7 +3944,11 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
     let mut skip = std::collections::HashMap::<String, u64>::new();
     let mut restarts = 0;
     crate::diagnostics::set_job_stage("transport_open");
-    let mut t = open(&cursors, recover_images && !pending_headers.is_empty(), &skip)?;
+    let mut t = open(
+        &cursors,
+        recover_images && !pending_headers.is_empty(),
+        &skip,
+    )?;
     loop {
         let event = match t.read() {
             Err(e) if e.is::<WorkerLost>() && restarts < MAX_RESTARTS && reading.is_some() => {
@@ -3586,7 +3965,11 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
                 begun.clear();
                 (cursors, scan_gens) = s.cursors_with_scan_gens(account)?;
                 crate::diagnostics::set_job_stage("transport_open");
-                t = open(&cursors, recover_images && !pending_headers.is_empty(), &skip)?;
+                t = open(
+                    &cursors,
+                    recover_images && !pending_headers.is_empty(),
+                    &skip,
+                )?;
                 continue;
             }
             event => event?,
@@ -3678,12 +4061,18 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
                 s.finish_bridge_label(account, fid, &bridge_generation)?;
             }
             s.set_cursor(account, fid, &event["value"])?;
-            if event["value"].is_string() && (begun.contains(fid) || config["provider"] == "proton-native") {
+            if event["value"].is_string()
+                && (begun.contains(fid) || config["provider"] == "proton-native")
+            {
                 // A completed delta can also retire MOVE receipts.
                 s.clear_seen(account, fid)?;
                 snapshot.full = false;
                 if config["provider"] == "outlook" {
-                    s.folder_coverage(account,fid,&json!({"read":true,"move":true,"purge":true,"writable":true}))?;
+                    s.folder_coverage(
+                        account,
+                        fid,
+                        &json!({"read":true,"move":true,"purge":true,"writable":true}),
+                    )?;
                 }
             }
         } else if event["protonSnapshotComplete"] == true && config["provider"] == "proton-native" {
@@ -3708,21 +4097,25 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
             s.clear_bridge_members(account, fid)?;
         } else if let Some(fid) = event["labelHeads"].as_str() {
             crate::diagnostics::set_job_stage("event_labels");
-            let ids = event["uids"].as_array().ok_or(crate::i18n::tr("Missing Bridge UIDs"))?;
+            let ids = event["uids"]
+                .as_array()
+                .ok_or(crate::i18n::tr("Missing Bridge UIDs"))?;
             t.write(&s.bridge_keys(account, fid, &event["validity"], ids)?)?;
         } else if let Some(fid) = event["labelKeys"].as_str() {
             crate::diagnostics::set_job_stage("event_labels");
             s.bridge_page(account, fid, &event, &bridge_generation)?;
-            snapshot.progress(snapshot.count + event["keys"].as_object().map_or(0, |m| m.len() as u64));
-        } else if let Some(fid)=event["begin"].as_str() {
+            snapshot
+                .progress(snapshot.count + event["keys"].as_object().map_or(0, |m| m.len() as u64));
+        } else if let Some(fid) = event["begin"].as_str() {
             crate::diagnostics::set_job_stage("event_begin");
             let restarted = !begun.insert(fid.to_owned());
             snapshot.scope = fid.to_owned();
             snapshot.pending.clear();
             let saved = &cursors[fid];
             let graph_page = !restarted && saved["next"].is_string();
-            snapshot.full = restarted || event["full"] == true ||
-                (!saved.is_string() && (!graph_page || saved["full"] == true));
+            snapshot.full = restarted
+                || event["full"] == true
+                || (!saved.is_string() && (!graph_page || saved["full"] == true));
             if snapshot.full {
                 if !graph_page && event["resume"] != true {
                     // Invalidate the continuation before deleting its marks.
@@ -3741,9 +4134,16 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
                     // Resumes retain theirs, and later receipts mark this pass.
                     s.clear_seen(account, fid)?;
                 }
-                s.folder_coverage(account,fid,&Value::Null)?;
+                s.folder_coverage(account, fid, &Value::Null)?;
             }
-            snapshot.progress(if graph_page { saved["count"].as_u64() } else { event["count"].as_u64() }.unwrap_or_default());
+            snapshot.progress(
+                if graph_page {
+                    saved["count"].as_u64()
+                } else {
+                    event["count"].as_u64()
+                }
+                .unwrap_or_default(),
+            );
         } else if let Some(heads) = event["heads"].as_array() {
             crate::diagnostics::set_job_stage("event_heads");
             let mut need = vec![];
@@ -3764,7 +4164,8 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
                                 need.push(remote);
                                 continue;
                             };
-                            patch["categories"] = s.bridge_categories(account, &bridge_label_folders, key)?;
+                            patch["categories"] =
+                                s.bridge_categories(account, &bridge_label_folders, key)?;
                         }
                         if recover_images
                             && old["policyEvidenceVersion"].as_u64()
@@ -3778,7 +4179,14 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
                             need_headers.push(remote.clone());
                         }
                     }
-                    let id = s.merge_synced(account, &remote, &patch, &[], &bridge_label_folders, &meta)?;
+                    let id = s.merge_synced(
+                        account,
+                        &remote,
+                        &patch,
+                        &[],
+                        &bridge_label_folders,
+                        &meta,
+                    )?;
                     snapshot.mark(id)?;
                 } else {
                     need.push(remote);
@@ -3817,7 +4225,11 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
         } else if let Some(msg) = event.get_mut("message") {
             crate::diagnostics::set_job_stage("event_message");
             if bridge {
-                msg["categories"] = s.bridge_categories(account, &bridge_label_folders, &required(msg, "/bridgeKey")?)?;
+                msg["categories"] = s.bridge_categories(
+                    account,
+                    &bridge_label_folders,
+                    &required(msg, "/bridgeKey")?,
+                )?;
             }
             let remote = required(msg, "/remote")?;
             if crate::connectivity::outside_history(msg, now, months)
@@ -3854,14 +4266,7 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
                     &meta,
                 )?
             } else {
-                s.merge_synced(
-                    account,
-                    &remote,
-                    msg,
-                    &[],
-                    &bridge_label_folders,
-                    &meta,
-                )?
+                s.merge_synced(account, &remote, msg, &[], &bridge_label_folders, &meta)?
             };
             if for_rules {
                 new_inbox.ids.push(id.clone());
@@ -3898,7 +4303,9 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
                 )?;
                 s.clear_seen(account, fid)?;
             }
-            if event["coverage"].is_object() { s.folder_coverage(account,fid,&event["coverage"])?; }
+            if event["coverage"].is_object() {
+                s.folder_coverage(account, fid, &event["coverage"])?;
+            }
         } else if let Some(listed) = event["conversations"].as_array() {
             crate::diagnostics::set_job_stage("event_conversations");
             s.set_conversation_ids(account, listed)?;
@@ -3932,7 +4339,16 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
         let inbox_folder = new_inbox.folder()?;
         // From here on `send_for_rules` puts off what it does not get to.
         let (new_inbox_ids, _hold) = new_inbox.take();
-        send_for_rules(s, account, &new_inbox_ids, SendFor::Folder(inbox_folder.as_deref()), now, false, false).unwrap_or_else(|e| {
+        send_for_rules(
+            s,
+            account,
+            &new_inbox_ids,
+            SendFor::Folder(inbox_folder.as_deref()),
+            now,
+            false,
+            false,
+        )
+        .unwrap_or_else(|e| {
             tracing::warn!(account, error = %e, "rule send execution failed after sync");
             RuleSendReport::default()
         })
@@ -4048,7 +4464,8 @@ fn placement(s: &Store, account: &str, b: &Value) -> Result<Value> {
             ),
         }
     } else if s.retry_placement(account, &id)? {
-        crate::i18n::tr("Bareed looks for this message on the server again at the next sync.").to_owned()
+        crate::i18n::tr("Bareed looks for this message on the server again at the next sync.")
+            .to_owned()
     } else {
         crate::i18n::tr("This message isn't waiting to be found on the server.").to_owned()
     };
@@ -4109,14 +4526,10 @@ fn junk_sender(s: &Store, account: &str, b: &Value) -> Result<Value> {
     let requested_folder = val(b, "/folder");
     if block
         && (requested_folder == "@star"
-            || config["folders"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|f| {
-                    f["id"] == requested_folder
-                        && matches!(val(f, "/role").as_str(), "label" | "starred" | "all")
-                }))
+            || config["folders"].as_array().into_iter().flatten().any(|f| {
+                f["id"] == requested_folder
+                    && matches!(val(f, "/role").as_str(), "label" | "starred" | "all")
+            }))
     {
         return Err(crate::i18n::tr("Block sender isn't available in Starred or label views (including All Mail). Open the message's folder first.").into());
     }
@@ -4150,14 +4563,23 @@ fn junk_sender(s: &Store, account: &str, b: &Value) -> Result<Value> {
             .replace("{addr}", &shown_addr),
         }
     } else {
-        let ids: Vec<String> = b["messages"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+        let ids: Vec<String> = b["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
         let mut moved = s.move_sender_mail_raw(account, raw, &ids, &junk, &inbox, false)?;
         // Rescue messages still sitting under Graph's well-known "junkemail" alias.
         if config["provider"] == "outlook" && !junk.eq_ignore_ascii_case("junkemail") {
             moved += s.move_sender_mail_raw(account, raw, &ids, "junkemail", &inbox, false)?;
         }
         if moved > 0 {
-            crate::i18n::tr1("Bareed won't move mail from {} to Junk. Moved back to the inbox.", &shown_addr)
+            crate::i18n::tr1(
+                "Bareed won't move mail from {} to Junk. Moved back to the inbox.",
+                &shown_addr,
+            )
         } else {
             crate::i18n::tr1("Bareed won't move mail from {} to Junk.", &shown_addr)
         }
@@ -4168,11 +4590,18 @@ fn junk_sender(s: &Store, account: &str, b: &Value) -> Result<Value> {
 /// The calendar a new event goes to when none was picked: the default one,
 /// or the only one that takes new events. Empty when the list doesn't say.
 pub fn default_calendar(list: &[Value]) -> String {
-    let writable: Vec<&Value> = list.iter().filter(|c| c["canEdit"] != false && !val(c, "/id").is_empty()).collect();
+    let writable: Vec<&Value> = list
+        .iter()
+        .filter(|c| c["canEdit"] != false && !val(c, "/id").is_empty())
+        .collect();
     writable
         .iter()
         .find(|c| c["isDefaultCalendar"] == true)
-        .or(if writable.len() == 1 { writable.first() } else { None })
+        .or(if writable.len() == 1 {
+            writable.first()
+        } else {
+            None
+        })
         .map(|c| val(c, "/id"))
         .unwrap_or_default()
 }
@@ -4224,7 +4653,12 @@ fn refresh_organizer(s: &Store, account: &str, kind: &str) -> Result<()> {
     refresh_organizer_range(s, account, kind, None)
 }
 
-fn refresh_organizer_range(s: &Store, account: &str, kind: &str, range: Option<&Value>) -> Result<()> {
+fn refresh_organizer_range(
+    s: &Store,
+    account: &str,
+    kind: &str,
+    range: Option<&Value>,
+) -> Result<()> {
     if !matches!(kind, "calendar" | "people" | "tasks") {
         return Err(crate::i18n::tr("Unknown collection.").into());
     }
@@ -4233,22 +4667,32 @@ fn refresh_organizer_range(s: &Store, account: &str, kind: &str, range: Option<&
     if kind == "calendar" && config["provider"] != "outlook" {
         if let Some(settings) = s.dav_settings(account)? {
             // What waits goes first, so the list has it.
-            let _ = organizer_queue::drain(s, account, &[crate::store::organizer_queue::OrganizerKind::Calendar]);
+            let _ = organizer_queue::drain(
+                s,
+                account,
+                &[crate::store::organizer_queue::OrganizerKind::Calendar],
+            );
             return caldav::refresh(s, account, &settings);
         }
         return Ok(());
     }
     let dav = kind == "people" && crate::contacts::dav(&config);
     if kind == "people" && !dav && config["provider"] != "outlook" {
-        return Err(crate::i18n::tr("Configure a CardDAV address book or use a Microsoft account.").into());
+        return Err(crate::i18n::tr(
+            "Configure a CardDAV address book or use a Microsoft account.",
+        )
+        .into());
     }
     let cal_queue_result = if kind == "calendar" {
         drain_calendar_queue(s, account, &config)
     } else {
-        if let Some(queued) = crate::store::organizer_queue::OrganizerKind::parse(kind) {
-            let _ = organizer_queue::drain(s, account, &[queued]);
+        // Steps of a task that were refused are told once the list is read.
+        match crate::store::organizer_queue::OrganizerKind::parse(kind)
+            .map(|queued| organizer_queue::drain(s, account, &[queued]))
+        {
+            Some(Ok(Some(refused))) => Err(refused.into()),
+            _ => Ok(()),
         }
-        Ok(())
     };
     let version = s.organizer_version(account, kind)?;
     let mut seen = HashSet::new();
@@ -4266,10 +4710,16 @@ fn refresh_organizer_range(s: &Store, account: &str, kind: &str, range: Option<&
         if end <= start {
             return Err(crate::i18n::tr("Invalid calendar range.").into());
         }
-        tracing::debug!(days = (end - start).num_days(), "Loading visible calendar range");
+        tracing::debug!(
+            days = (end - start).num_days(),
+            "Loading visible calendar range"
+        );
         // Pad UTC midnight boundaries for viewers on either side of UTC.
         let midnight = |d: NaiveDate| d.and_time(chrono::NaiveTime::MIN).and_utc();
-        (midnight(start) - chrono::Duration::days(1), midnight(end) + chrono::Duration::days(1))
+        (
+            midnight(start) - chrono::Duration::days(1),
+            midnight(end) + chrono::Duration::days(1),
+        )
     } else {
         (
             now - chrono::Duration::days(crate::calendar::SYNC_WINDOW_BACK_DAYS),
@@ -4305,7 +4755,14 @@ fn refresh_organizer_range(s: &Store, account: &str, kind: &str, range: Option<&
         }
         if let Some(id) = event["calendarFailed"].as_str() {
             batch.flush();
-            failed.push((id.to_owned(), format!("{} ({})", val(&event, "/name"), val(&event, "/reason").trim_end_matches('.'))));
+            failed.push((
+                id.to_owned(),
+                format!(
+                    "{} ({})",
+                    val(&event, "/name"),
+                    val(&event, "/reason").trim_end_matches('.')
+                ),
+            ));
             continue;
         }
         let item = &event["item"];
@@ -4317,8 +4774,19 @@ fn refresh_organizer_range(s: &Store, account: &str, kind: &str, range: Option<&
     let in_window = |v: &Value| {
         crate::calendar::event_in(&Utc, v.clone()).is_some_and(|e| {
             let (start, end) = (e.start.and_utc(), e.end.and_utc());
-            end > window.0.date_naive().and_hms_opt(0, 0, 0).unwrap().and_utc()
-                && start < window.1.date_naive().and_hms_opt(0, 0, 0).unwrap().and_utc()
+            end > window
+                .0
+                .date_naive()
+                .and_hms_opt(0, 0, 0)
+                .unwrap()
+                .and_utc()
+                && start
+                    < window
+                        .1
+                        .date_naive()
+                        .and_hms_opt(0, 0, 0)
+                        .unwrap()
+                        .and_utc()
         })
     };
     let covered = |v: &Value| {
@@ -4345,7 +4813,10 @@ fn refresh_organizer_range(s: &Store, account: &str, kind: &str, range: Option<&
         let text: Vec<&str> = failed.iter().map(|f| f.1.as_str()).collect();
         return Err(Box::new(CalendarsFailed {
             ids: failed.iter().map(|f| f.0.clone()).collect(),
-            message: crate::i18n::tr1("Some calendars couldn't be refreshed: {}.", &text.join("; ")),
+            message: crate::i18n::tr1(
+                "Some calendars couldn't be refreshed: {}.",
+                &text.join("; "),
+            ),
         }));
     }
     cal_queue_result?;
@@ -4357,7 +4828,10 @@ fn refresh_organizer_range(s: &Store, account: &str, kind: &str, range: Option<&
 /// first; only then does the local copy change. A failure changes nothing.
 fn respond(s: &Store, account: &str, b: &Value) -> Result<Value> {
     let response = val(b, "/response");
-    if !matches!(response.as_str(), "accept" | "tentativelyAccept" | "decline" | "remove") {
+    if !matches!(
+        response.as_str(),
+        "accept" | "tentativelyAccept" | "decline" | "remove"
+    ) {
         return Err(crate::i18n::tr("Unknown meeting response.").into());
     }
     if account == crate::calendar::LOCAL {
@@ -4392,7 +4866,9 @@ fn respond(s: &Store, account: &str, b: &Value) -> Result<Value> {
             continue;
         }
         let _guard = s.lock_event(account, &id);
-        let Some(mut stored) = s.record_if_present(account, "calendar", &id)? else { continue };
+        let Some(mut stored) = s.record_if_present(account, "calendar", &id)? else {
+            continue;
+        };
         if id != event && val(&stored, "/seriesMasterId") != event {
             continue;
         }
@@ -4401,7 +4877,11 @@ fn respond(s: &Store, account: &str, b: &Value) -> Result<Value> {
             // Microsoft takes a declined meeting off the calendar.
             s.remove(account, "calendar", &id)?;
         } else {
-            let status = if response == "accept" { "accepted" } else { "tentativelyAccepted" };
+            let status = if response == "accept" {
+                "accepted"
+            } else {
+                "tentativelyAccepted"
+            };
             stored["responseStatus"] = json!({"response":status,"time":Utc::now().to_rfc3339()});
             s.save_item(account, "calendar", stored)?;
         }
@@ -4432,7 +4912,11 @@ fn worth_notifying(stored: &Value, synced: &Value, now: chrono::DateTime<chrono:
 }
 
 fn first_text(v: &Value, pointers: &[&str]) -> String {
-    pointers.iter().map(|p| val(v, p)).find(|t| !t.trim().is_empty()).unwrap_or_default()
+    pointers
+        .iter()
+        .map(|p| val(v, p))
+        .find(|t| !t.trim().is_empty())
+        .unwrap_or_default()
 }
 // Cache a bounded set of message-local CID collections. Never mark ordinary
 // attachments downloaded when Graph only returned related parts.
@@ -4444,7 +4928,10 @@ impl InlineCache {
     }
     #[cfg(test)]
     pub(crate) fn insert_for_test(&mut self, account: &str, id: &str, remote: &str, files: Value) {
-        self.0.push_back(((account.to_owned(), id.to_owned(), remote.to_owned()), files));
+        self.0.push_back((
+            (account.to_owned(), id.to_owned(), remote.to_owned()),
+            files,
+        ));
     }
     #[cfg(test)]
     pub(crate) fn has_account(&self, account: &str) -> bool {
@@ -4483,7 +4970,10 @@ fn watch_selection(
 #[cfg(test)]
 #[test]
 fn selection_cancels_only_its_own_pending_download() {
-    use std::sync::{atomic::{AtomicU64, Ordering}, mpsc, Arc};
+    use std::sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc, Arc,
+    };
     let epoch = Arc::new(AtomicU64::new(1));
     let (tx, rx) = mpsc::channel();
     let _watch = watch_selection((&epoch, 1), move || tx.send(()).unwrap()).unwrap();
@@ -4491,9 +4981,17 @@ fn selection_cancels_only_its_own_pending_download() {
     drop(watch_selection((&epoch, 1), move || done.send(()).unwrap()).unwrap());
     epoch.store(2, Ordering::Release);
     rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
-    assert_eq!(other.recv_timeout(std::time::Duration::from_secs(3)), Err(mpsc::RecvTimeoutError::Disconnected));
+    assert_eq!(
+        other.recv_timeout(std::time::Duration::from_secs(3)),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    );
 }
-pub fn inline_pictures(s: &Store, account: &str, id: &str, selection: Selection<'_>) -> Result<Value> {
+pub fn inline_pictures(
+    s: &Store,
+    account: &str,
+    id: &str,
+    selection: Selection<'_>,
+) -> Result<Value> {
     let lock = lifecycle(&format!("{}\0{account}", s.root.display()));
     let _shared = lock.read().unwrap_or_else(|e| e.into_inner());
     inline_locked(s, account, id, Some(selection))
@@ -4502,7 +5000,12 @@ pub fn inline_pictures(s: &Store, account: &str, id: &str, selection: Selection<
 /// `Integer 0x4076` SCL, `internetMessageHeaders`) on demand for an Outlook/Graph
 /// message whose cached record lacks current policy evidence, and persists only
 /// the bounded evidence back to RocksDB.
-pub fn policy_headers(s: &Store, account: &str, id: &str, selection: Selection<'_>) -> Result<Value> {
+pub fn policy_headers(
+    s: &Store,
+    account: &str,
+    id: &str,
+    selection: Selection<'_>,
+) -> Result<Value> {
     let lock = lifecycle(&format!("{}\0{account}", s.root.display()));
     let _shared = lock.read().unwrap_or_else(|e| e.into_inner());
     policy_headers_locked(s, account, id, Some(selection), None, false)
@@ -4534,9 +5037,12 @@ fn policy_headers_locked(
     // Details already fetched the outer Header. Cache the same evidence without
     // retrieving the encrypted body a second time, or unlocking any keys.
     if let Some((expected, raw)) = fetched_headers {
-        if expected != remote { return Err(crate::i18n::tr("The message moved while reading headers.").into()); }
+        if expected != remote {
+            return Err(crate::i18n::tr("The message moved while reading headers.").into());
+        }
         let mut patch = json!({});
-        let parsed = mail_parser::MessageParser::default().parse_headers(crate::provider::mime::within(raw.as_bytes()));
+        let parsed = mail_parser::MessageParser::default()
+            .parse_headers(crate::provider::mime::within(raw.as_bytes()));
         let pairs: Vec<(&str, &str)> = parsed.iter().flat_map(|m| m.headers_raw()).collect();
         crate::pictures::apply_policy_headers(&mut patch, pairs.iter().copied());
         if !pairs.is_empty() {
@@ -4561,11 +5067,18 @@ fn policy_headers_locked(
         &found["policy"]
     };
     if !policy.is_object() {
-        return Err(crate::i18n::tr("The mail provider did not return message policy headers.").into());
+        return Err(
+            crate::i18n::tr("The mail provider did not return message policy headers.").into(),
+        );
     }
     s.cache_policy_headers(account, id, &remote, policy)
 }
-fn inline_locked(s: &Store, account: &str, id: &str, selection: Option<Selection<'_>>) -> Result<Value> {
+fn inline_locked(
+    s: &Store,
+    account: &str,
+    id: &str,
+    selection: Option<Selection<'_>>,
+) -> Result<Value> {
     let config = s.config(account)?;
     if config["provider"] != "outlook" {
         return Ok(Value::Null);
@@ -4585,7 +5098,9 @@ fn inline_locked(s: &Store, account: &str, id: &str, selection: Option<Selection
     if selection.is_some() && !crate::connectivity::POLICY.optional_downloads() {
         return Ok(Value::Null);
     }
-    if outdated(selection) { return Err(crate::i18n::tr("Selection changed.").into()); }
+    if outdated(selection) {
+        return Err(crate::i18n::tr("Selection changed.").into());
+    }
     let mut transport = Transport::open(
         s,
         &config,
@@ -4641,25 +5156,53 @@ fn build_attached_eml(s: &Store, account: &str, source: &str) -> Result<(Vec<u8>
     if original["hasAttachments"] == true && !original["attachments"].is_array() {
         return Err(NOT_DOWNLOADED.into());
     }
-    if original["attachmentsSkipped"].as_array().is_some_and(|a| !a.is_empty()) {
-        return Err(crate::i18n::tr("Some original files are unavailable. Cannot attach the full message.").into());
+    if original["attachmentsSkipped"]
+        .as_array()
+        .is_some_and(|a| !a.is_empty())
+    {
+        return Err(crate::i18n::tr(
+            "Some original files are unavailable. Cannot attach the full message.",
+        )
+        .into());
     }
-    let addresses = |key: &str| original[key].as_array().into_iter().flatten()
-        .map(|r| val(r, "/emailAddress/address")).collect::<Vec<_>>().join(", ");
+    let addresses = |key: &str| {
+        original[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|r| val(r, "/emailAddress/address"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     let sender = required(&original, "/from/emailAddress/address")?;
-    if sender.contains(['\r', '\n']) { return Err(crate::i18n::tr("Invalid original sender.").into()); }
-    let bytes = crate::provider::mime::build(&sender, &json!({
-        "to":addresses("toRecipients"), "cc":addresses("ccRecipients"),
-        "subject":original["subject"], "body":original["body"]["content"],
-        "html":original["html"], "attachments":original["attachments"],
-        "originalDate":original["receivedDateTime"], "originalId":original["internetMessageId"]
-    }))?;
+    if sender.contains(['\r', '\n']) {
+        return Err(crate::i18n::tr("Invalid original sender.").into());
+    }
+    let bytes = crate::provider::mime::build(
+        &sender,
+        &json!({
+            "to":addresses("toRecipients"), "cc":addresses("ccRecipients"),
+            "subject":original["subject"], "body":original["body"]["content"],
+            "html":original["html"], "attachments":original["attachments"],
+            "originalDate":original["receivedDateTime"], "originalId":original["internetMessageId"]
+        }),
+    )?;
     Ok((bytes, val(&original, "/subject")))
 }
-fn safe_eml_filename(subject: &str, fallback_idx: usize, used: &mut std::collections::HashSet<String>) -> String {
+fn safe_eml_filename(
+    subject: &str,
+    fallback_idx: usize,
+    used: &mut std::collections::HashSet<String>,
+) -> String {
     let cleaned: String = subject
         .chars()
-        .map(|c| if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c })
+        .map(|c| {
+            if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
         .collect::<String>()
         .trim()
         .chars()
@@ -4679,15 +5222,23 @@ fn safe_eml_filename(subject: &str, fallback_idx: usize, used: &mut std::collect
     candidate
 }
 fn prepare_source(s: &Store, account: &str, draft: &mut Value) -> Result<Vec<Value>> {
-    if let Some(Value::Array(sources)) = draft.as_object_mut().and_then(|obj| obj.remove("attachedMessages")) {
+    if let Some(Value::Array(sources)) = draft
+        .as_object_mut()
+        .and_then(|obj| obj.remove("attachedMessages"))
+    {
         use base64::Engine;
         let mut out = Vec::new();
         let mut total_bytes: u64 = 0;
         let mut used = std::collections::HashSet::new();
         for (idx, item) in sources.into_iter().enumerate() {
-            let Some(source) = item.as_str() else { continue };
+            let Some(source) = item.as_str() else {
+                continue;
+            };
             let file_id = format!("original-eml-{idx}");
-            if !draft["attachmentPlan"].as_array().is_some_and(|plan| plan.iter().any(|e| e["keep"] == file_id)) {
+            if !draft["attachmentPlan"]
+                .as_array()
+                .is_some_and(|plan| plan.iter().any(|e| e["keep"] == file_id))
+            {
                 continue;
             }
             let (bytes, subject) = build_attached_eml(s, account, source)?;
@@ -4705,15 +5256,25 @@ fn prepare_source(s: &Store, account: &str, draft: &mut Value) -> Result<Vec<Val
         }
         return Ok(out);
     }
-    if let Some(Value::String(source)) = draft.as_object_mut().and_then(|obj| obj.remove("attachedMessage")) {
+    if let Some(Value::String(source)) = draft
+        .as_object_mut()
+        .and_then(|obj| obj.remove("attachedMessage"))
+    {
         use base64::Engine;
-        if !draft["attachmentPlan"].as_array().is_some_and(|plan| plan.iter().any(|e| e["keep"] == "original-eml")) {
+        if !draft["attachmentPlan"]
+            .as_array()
+            .is_some_and(|plan| plan.iter().any(|e| e["keep"] == "original-eml"))
+        {
             return Ok(vec![]);
         }
         let (bytes, _) = build_attached_eml(s, account, &source)?;
-        if bytes.len() as u64 > crate::attachments::SEND_LIMIT { return Err(crate::i18n::tr("Attached message exceeds the size limit.").into()); }
-        return Ok(vec![json!({"name":"Original message.eml", "fileId":"original-eml",
-            "contentType":"message/rfc822","contentBytes":base64::engine::general_purpose::STANDARD.encode(bytes)})]);
+        if bytes.len() as u64 > crate::attachments::SEND_LIMIT {
+            return Err(crate::i18n::tr("Attached message exceeds the size limit.").into());
+        }
+        return Ok(vec![
+            json!({"name":"Original message.eml", "fileId":"original-eml",
+            "contentType":"message/rfc822","contentBytes":base64::engine::general_purpose::STANDARD.encode(bytes)}),
+        ]);
     }
     let forward = draft["forwardSource"].is_string();
     let quoted = draft["quoted"] == true;
@@ -4729,14 +5290,22 @@ fn prepare_source(s: &Store, account: &str, draft: &mut Value) -> Result<Vec<Val
             proton_body_locked(s, account, &mut original, None)?;
             if original["protonBody"] == true {
                 draft["protonParent"] = original["remote"].clone();
-                draft["protonAction"] = json!(if forward { 2 } else if draft["replyMethod"] == "replyAll" { 1 } else { 0 });
+                draft["protonAction"] = json!(if forward {
+                    2
+                } else if draft["replyMethod"] == "replyAll" {
+                    1
+                } else {
+                    0
+                });
             }
             if forward && original["hasAttachments"] == true && !original["attachments"].is_array()
             {
                 return Err(NOT_DOWNLOADED.into());
             }
             if forward && quoted {
-                let mut missing = crate::pictures::outgoing_references(original["pictureHtml"].as_str().unwrap_or(""));
+                let mut missing = crate::pictures::outgoing_references(
+                    original["pictureHtml"].as_str().unwrap_or(""),
+                );
                 if let Some(files) = original["attachments"].as_array() {
                     for cid in files.iter().filter_map(crate::pictures::inline_id) {
                         missing.remove(&cid.to_ascii_lowercase());
@@ -4750,8 +5319,12 @@ fn prepare_source(s: &Store, account: &str, draft: &mut Value) -> Result<Vec<Val
                         };
                         crate::attachments::ensure_ids(&mut files);
                         for mut image in recovered {
-                            let Some(cid) = crate::pictures::inline_id(&image) else { continue };
-                            if !missing.remove(&cid.to_ascii_lowercase()) { continue; }
+                            let Some(cid) = crate::pictures::inline_id(&image) else {
+                                continue;
+                            };
+                            if !missing.remove(&cid.to_ascii_lowercase()) {
+                                continue;
+                            }
                             // Legacy Graph records have no remote attachment ID. Match
                             // the payload as well as the name to preserve the form's ID.
                             if let Some(old) = files.iter_mut().find(|f| {
@@ -4764,7 +5337,8 @@ fn prepare_source(s: &Store, account: &str, draft: &mut Value) -> Result<Vec<Val
                                 old["contentId"] = image["contentId"].take();
                                 old["isInline"] = json!(true);
                             } else {
-                                image["fileId"] = json!(crate::attachments::file_id(&image, files.len()));
+                                image["fileId"] =
+                                    json!(crate::attachments::file_id(&image, files.len()));
                                 image["fetchedInline"] = json!(true);
                                 fetched.push(json!({"keep":image["fileId"]}));
                                 files.push(image);
@@ -4785,7 +5359,10 @@ fn prepare_source(s: &Store, account: &str, draft: &mut Value) -> Result<Vec<Val
                         val(&original, "/body/content")
                     ));
                 }
-                if let Some(plan) = draft.get_mut("attachmentPlan").and_then(Value::as_array_mut) {
+                if let Some(plan) = draft
+                    .get_mut("attachmentPlan")
+                    .and_then(Value::as_array_mut)
+                {
                     for entry in fetched {
                         if !plan.iter().any(|item| item["keep"] == entry["keep"]) {
                             plan.push(entry);
@@ -4808,10 +5385,15 @@ const NOT_DOWNLOADED: &str = "Download this message's attachments before forward
 fn download_attachments(s: &Store, account: &str, id: &str) -> Result<Value> {
     let message = s.record(account, "Mail", id)?;
     if message["attachments"].is_array() {
-        return Ok(json!({"message": crate::i18n::tr("Attachments are already on this computer.")}));
+        return Ok(
+            json!({"message": crate::i18n::tr("Attachments are already on this computer.")}),
+        );
     }
     let config = s.config(account)?;
-    if !matches!(config["provider"].as_str(), Some("outlook" | "proton-native")) {
+    if !matches!(
+        config["provider"].as_str(),
+        Some("outlook" | "proton-native")
+    ) {
         return Err(crate::i18n::tr("This message has no attachments to download.").into());
     }
     let remote = required(&message, "/remote")?;
@@ -4835,27 +5417,54 @@ fn download_attachments(s: &Store, account: &str, id: &str) -> Result<Value> {
     if searched && policy_headers_locked(s, account, id, None, None, false).is_err() {
         tracing::info!("the headers of a message were not fetched with its files");
     }
-    let mut note = crate::i18n::tr_n("Downloaded {} attachment.", "Downloaded {} attachments.", count as i64);
-    for status in found["verification"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+    let mut note = crate::i18n::tr_n(
+        "Downloaded {} attachment.",
+        "Downloaded {} attachments.",
+        count as i64,
+    );
+    for status in found["verification"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
         note.push(' ');
         note.push_str(status);
     }
     for skip in &skipped {
         note.push(' ');
-        note.push_str(&crate::bidi::strip_bidi_controls(skip.as_str().unwrap_or("")));
+        note.push_str(&crate::bidi::strip_bidi_controls(
+            skip.as_str().unwrap_or(""),
+        ));
     }
     Ok(json!({"message":note}))
 }
-pub(crate) fn reply_step_result(id: &str, revision: &Value, notice: &Value, step: &Value, filed: Result<bool>) -> Value {
-    let mut outcome = json!({"ok":true,"id":id,"revision":revision,"notice":notice,"undoable":false});
+pub(crate) fn reply_step_result(
+    id: &str,
+    revision: &Value,
+    notice: &Value,
+    step: &Value,
+    filed: Result<bool>,
+) -> Value {
+    let mut outcome =
+        json!({"ok":true,"id":id,"revision":revision,"notice":notice,"undoable":false});
     match filed {
         Ok(true) => {
             outcome["undoable"] = json!(true);
             outcome["movedTo"] = step["destination"].clone();
             outcome["note"] = json!(crate::i18n::tr("Reply sent and original filed."));
         }
-        Ok(false) => outcome["note"] = json!(crate::i18n::tr("Reply sent. The original was already in the destination folder.")),
-        Err(e) => outcome["note"] = json!(crate::i18n::tr1("Reply sent. Could not file the original: {}", &e)),
+        Ok(false) => {
+            outcome["note"] = json!(crate::i18n::tr(
+                "Reply sent. The original was already in the destination folder."
+            ))
+        }
+        Err(e) => {
+            outcome["note"] = json!(crate::i18n::tr1(
+                "Reply sent. Could not file the original: {}",
+                &e
+            ))
+        }
     }
     outcome
 }
@@ -4876,11 +5485,20 @@ fn archive_inbox(s: &Store, account: &str, req: &Value) -> Result<Value> {
     let mut covered = 0;
     let mut lookup_failed = false;
     // Rows picked together say where they were: one moved since stays there.
-    let picked = req["folder"].is_string().then(|| crate::store::PickedIn::of(req));
-    for id in req["messages"].as_array().ok_or(crate::i18n::tr("Select a message first."))? {
+    let picked = req["folder"]
+        .is_string()
+        .then(|| crate::store::PickedIn::of(req));
+    for id in req["messages"]
+        .as_array()
+        .ok_or(crate::i18n::tr("Select a message first."))?
+    {
         let id = id.as_str().ok_or(crate::i18n::tr("Invalid selection"))?;
-        let Some(msg) = s.record_if_present(account, "Mail", id)? else { continue };
-        if msg["pendingPurge"].is_string() || picked.as_ref().is_some_and(|p| !p.still_holds(id, &msg)) {
+        let Some(msg) = s.record_if_present(account, "Mail", id)? else {
+            continue;
+        };
+        if msg["pendingPurge"].is_string()
+            || picked.as_ref().is_some_and(|p| !p.still_holds(id, &msg))
+        {
             continue;
         }
         if msg["folder"] == inbox {
@@ -4906,7 +5524,9 @@ fn archive_inbox(s: &Store, account: &str, req: &Value) -> Result<Value> {
             lookup_failed = true;
             continue;
         };
-        if found["gone"] == true { continue; }
+        if found["gone"] == true {
+            continue;
+        }
         let remote = required(&found, "/remote")?;
         if s.archive_inbox_copy(account, &remote, &msg, &action)? {
             covered += 1;
@@ -4970,14 +5590,23 @@ fn execute_now(s: &Store, account: &str, req: Value) -> Result<Value> {
         return run_durable(s, account, req, &Utc::now);
     }
     let op = val(&req, "/op");
-    if matches!(op.as_str(), "theme" | "account" | "autoconfig" | "detect-bridge" | "inspect-backup" | "restore-backup") || account == crate::calendar::LOCAL {
+    if matches!(
+        op.as_str(),
+        "theme" | "account" | "autoconfig" | "detect-bridge" | "inspect-backup" | "restore-backup"
+    ) || account == crate::calendar::LOCAL
+    {
         return run(s, account, req);
     }
     let lock = lifecycle(&format!("{}\0{account}", s.root.display()));
     if matches!(op.as_str(), "remove-account" | "backup-and-remove-account") {
         // Its sync has nothing left to do, and ends in a moment.
         let stopped = cancel_sync(&s.root, account) > 0 || sync_ends(&s.root, account);
-        let until = Instant::now() + if stopped { SYNC_ENDS_WITHIN } else { Duration::ZERO };
+        let until = Instant::now()
+            + if stopped {
+                SYNC_ENDS_WITHIN
+            } else {
+                Duration::ZERO
+            };
         // The lock guards no data, so a panic that poisoned it leaves nothing to repair.
         let _only = loop {
             match lock.try_write() {
@@ -4990,11 +5619,17 @@ fn execute_now(s: &Store, account: &str, req: Value) -> Result<Value> {
                     std::thread::sleep(Duration::from_millis(20));
                 }
                 Err(std::sync::TryLockError::WouldBlock) => {
-                    return Err(crate::i18n::tr("Wait for this mailbox to finish its current work, then try again.").into());
+                    return Err(crate::i18n::tr(
+                        "Wait for this mailbox to finish its current work, then try again.",
+                    )
+                    .into());
                 }
             }
         };
-        s.inline_cache.lock().unwrap_or_else(|e| e.into_inner()).forget(account);
+        s.inline_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .forget(account);
         return run(s, account, req);
     }
     let _shared = lock.read().unwrap_or_else(|e| e.into_inner());
@@ -5003,7 +5638,9 @@ fn execute_now(s: &Store, account: &str, req: Value) -> Result<Value> {
         if op == "due" {
             return Ok(json!({}));
         }
-        return Err(crate::store::terminal_err(crate::i18n::tr("Account not found")));
+        return Err(crate::store::terminal_err(crate::i18n::tr(
+            "Account not found",
+        )));
     }
     let result = run_durable(s, account, req, &Utc::now)?;
     if matches!(op.as_str(), "run-rule-now" | "run" | "rule" | "sync") {
@@ -5041,8 +5678,12 @@ fn run_durable(
         };
         connected()?;
         let busy = match op.as_str() {
-            "schedule-change" => Some(crate::i18n::tr("Scheduled mail is still being processed. Try the change again shortly.")),
-            "outbox-retry" => Some(crate::i18n::tr("The Outbox is busy sending. Try again shortly.")),
+            "schedule-change" => Some(crate::i18n::tr(
+                "Scheduled mail is still being processed. Try the change again shortly.",
+            )),
+            "outbox-retry" => Some(crate::i18n::tr(
+                "The Outbox is busy sending. Try again shortly.",
+            )),
             _ => None,
         };
         // Taken off the list only with the timed mail in hand. A timer pass that has it would
@@ -5104,8 +5745,10 @@ pub(crate) fn needs_connection(s: &Store, account: &str, req: &Value) -> Result<
             !matches!(provider()?.as_str(), "local" | "sample")
         }
         Some("rule-effect") => {
-            matches!(req["body"]["type"].as_str(), Some("copy" | "purge" | "send"))
-                && !matches!(provider()?.as_str(), "local" | "sample")
+            matches!(
+                req["body"]["type"].as_str(),
+                Some("copy" | "purge" | "send")
+            ) && !matches!(provider()?.as_str(), "local" | "sample")
         }
         // Other mailboxes answer by mail, which waits in the Outbox.
         Some("rsvp") => provider()? == "outlook",
@@ -5174,7 +5817,10 @@ fn drain_pending_actions(
         ran += 1;
         // It failed before it was taken off the list, so it is still to run.
         if timed && failed {
-            timed_busy |= s.list_queued_pending_actions(account)?.iter().any(|(left, _)| *left == id);
+            timed_busy |= s
+                .list_queued_pending_actions(account)?
+                .iter()
+                .any(|(left, _)| *left == id);
         }
     }
     Ok((ran, timed_busy))
@@ -5199,7 +5845,9 @@ pub(crate) fn run_with_clock(
     match op.as_str() {
         "move-draft" => {
             let target = required(&req, "/target")?;
-            let revision = req["revision"].as_u64().ok_or_else(|| crate::i18n::tr(crate::store::STALE_DRAFT))?;
+            let revision = req["revision"]
+                .as_u64()
+                .ok_or_else(|| crate::i18n::tr(crate::store::STALE_DRAFT))?;
             let next = s.move_local_draft(account, &target, &id, revision)?;
             return Ok(json!({"id":id,"revision":next}));
         }
@@ -5264,14 +5912,30 @@ pub(crate) fn run_with_clock(
                 return Ok(Value::Null);
             };
             if !migration.master_updated {
-                let config = if account == crate::calendar::LOCAL { None } else { Some(s.config(account)?) };
-                if config.as_ref().is_some_and(|c| c["categoryConsentMissing"] == true) {
-                    return Err(crate::store::terminal_err(crate::i18n::tr(crate::categories::NEEDS_CONSENT)));
+                let config = if account == crate::calendar::LOCAL {
+                    None
+                } else {
+                    Some(s.config(account)?)
+                };
+                if config
+                    .as_ref()
+                    .is_some_and(|c| c["categoryConsentMissing"] == true)
+                {
+                    return Err(crate::store::terminal_err(crate::i18n::tr(
+                        crate::categories::NEEDS_CONSENT,
+                    )));
                 }
                 let (_, affected) = resume_category_rename(s, account, config.as_ref())?;
-                return Ok(json!({"done":s.category_rename_migration(account)?.is_none(),"affected":affected}));
+                return Ok(
+                    json!({"done":s.category_rename_migration(account)?.is_none(),"affected":affected}),
+                );
             }
-            let done = s.apply_rename_batches(account, &mut migration, crate::store::CATEGORY_RENAME_BATCH, 2)?;
+            let done = s.apply_rename_batches(
+                account,
+                &mut migration,
+                crate::store::CATEGORY_RENAME_BATCH,
+                2,
+            )?;
             return Ok(json!({"done":done,"affected":migration.affected_messages}));
         }
         "theme" => s.set_theme(&required(b, "/value")?)?,
@@ -5285,12 +5949,20 @@ pub(crate) fn run_with_clock(
             let expected_account = take_expected_account(&mut c);
             if c["provider"] == "proton" {
                 let saved = match &expected_account {
-                    Some(id) => s.try_config(id)?.filter(|old| old["provider"] == "proton")
-                        .map(|old| val(&old, "/certificate")).filter(|pem| !pem.is_empty()),
+                    Some(id) => s
+                        .try_config(id)?
+                        .filter(|old| old["provider"] == "proton")
+                        .map(|old| val(&old, "/certificate"))
+                        .filter(|pem| !pem.is_empty()),
                     None => None,
                 };
                 let look = |server: &Value| call(s, server, json!({"op":"inspect-bridge"}));
-                if let Some(question) = bridge::settle(&mut c, saved.as_deref(), || bridge::Computer::this(true), look)? {
+                if let Some(question) = bridge::settle(
+                    &mut c,
+                    saved.as_deref(),
+                    || bridge::Computer::this(true),
+                    look,
+                )? {
                     return Ok(question);
                 }
             }
@@ -5307,7 +5979,9 @@ pub(crate) fn run_with_clock(
                 .iter()
                 .map(|k| AccountSync::claim(s, &format!("{account}{k}")))
                 .collect::<Result<Vec<_>>>()
-                .map_err(|_| crate::i18n::tr("Wait for this mailbox to finish syncing, then try again."))?;
+                .map_err(|_| {
+                    crate::i18n::tr("Wait for this mailbox to finish syncing, then try again.")
+                })?;
             let path = required(b, "/path")?;
             let passphrase = required(b, "/passphrase")?;
             let summary = crate::backup::export_account_to_path(
@@ -5323,7 +5997,9 @@ pub(crate) fn run_with_clock(
                 .iter()
                 .map(|k| AccountSync::claim(s, &format!("{account}{k}")))
                 .collect::<Result<Vec<_>>>()
-                .map_err(|_| crate::i18n::tr("Wait for this mailbox to finish syncing, then try again."))?;
+                .map_err(|_| {
+                    crate::i18n::tr("Wait for this mailbox to finish syncing, then try again.")
+                })?;
             let _outbox = claim_outbox(s, account)?;
             let unsent = s.unsent_count(account) as u64;
             if req["outbox"].as_u64().is_some_and(|shown| shown != unsent) {
@@ -5339,11 +6015,17 @@ pub(crate) fn run_with_clock(
             )?;
             let config = s.config(account)?;
             let kept = s.remove_account(account)?;
-            if config["provider"] == "proton-native" && call(s, &config, json!({"op":"revoke"})).is_err() {
-                return Ok(json!({"kept": kept, "backup": summary, "notice": crate::i18n::tr("Backup verified and mailbox removed. Revoke Bareed’s session in Proton account settings.")}));
+            if config["provider"] == "proton-native"
+                && call(s, &config, json!({"op":"revoke"})).is_err()
+            {
+                return Ok(
+                    json!({"kept": kept, "backup": summary, "notice": crate::i18n::tr("Backup verified and mailbox removed. Revoke Bareed’s session in Proton account settings.")}),
+                );
             }
             if config["google"] == true {
-                let _ = std::thread::Builder::new().name("google-revoke".into()).spawn(move || crate::provider::google::revoke(&config));
+                let _ = std::thread::Builder::new()
+                    .name("google-revoke".into())
+                    .spawn(move || crate::provider::google::revoke(&config));
             }
             return Ok(json!({"kept": kept, "backup": summary}));
         }
@@ -5357,12 +6039,8 @@ pub(crate) fn run_with_clock(
             let path = required(b, "/path")?;
             let passphrase = required(b, "/passphrase")?;
             let target = b["targetAccount"].as_str().filter(|t| !t.is_empty());
-            let summary = crate::backup::restore_backup(
-                s,
-                std::path::Path::new(&path),
-                &passphrase,
-                target,
-            )?;
+            let summary =
+                crate::backup::restore_backup(s, std::path::Path::new(&path), &passphrase, target)?;
             return Ok(serde_json::to_value(summary)?);
         }
         "remove-account" => {
@@ -5371,7 +6049,9 @@ pub(crate) fn run_with_clock(
                 .iter()
                 .map(|k| AccountSync::claim(s, &format!("{account}{k}")))
                 .collect::<Result<Vec<_>>>()
-                .map_err(|_| crate::i18n::tr("Wait for this mailbox to finish syncing, then try again."))?;
+                .map_err(|_| {
+                    crate::i18n::tr("Wait for this mailbox to finish syncing, then try again.")
+                })?;
             // No timer send starts meanwhile, and the warning said what goes.
             let _outbox = claim_outbox(s, account)?;
             let unsent = s.unsent_count(account) as u64;
@@ -5380,12 +6060,18 @@ pub(crate) fn run_with_clock(
             }
             let config = s.config(account)?;
             let kept = s.remove_account(account)?;
-            if config["provider"] == "proton-native" && call(s, &config, json!({"op":"revoke"})).is_err() {
-                return Ok(json!({"kept": kept, "notice": crate::i18n::tr("Mailbox removed. Revoke Bareed’s session in Proton account settings.")}));
+            if config["provider"] == "proton-native"
+                && call(s, &config, json!({"op":"revoke"})).is_err()
+            {
+                return Ok(
+                    json!({"kept": kept, "notice": crate::i18n::tr("Mailbox removed. Revoke Bareed’s session in Proton account settings.")}),
+                );
             }
             // Revocation is best effort and must not delay the removal response.
             if config["google"] == true {
-                let _ = std::thread::Builder::new().name("google-revoke".into()).spawn(move || crate::provider::google::revoke(&config));
+                let _ = std::thread::Builder::new()
+                    .name("google-revoke".into())
+                    .spawn(move || crate::provider::google::revoke(&config));
             }
             return Ok(json!({"kept": kept}));
         }
@@ -5419,38 +6105,64 @@ pub(crate) fn run_with_clock(
             } else {
                 let list = s.calendars(account)?;
                 let existing = list.iter().find(|c| c["id"] == id);
-                if action != "create" && existing.is_none_or(|c| c["canEdit"] != true || (action == "remove" && c["isDefaultCalendar"] == true)) {
+                if action != "create"
+                    && existing.is_none_or(|c| {
+                        c["canEdit"] != true
+                            || (action == "remove" && c["isDefaultCalendar"] == true)
+                    })
+                {
                     return Err(crate::i18n::tr("This calendar cannot be changed.").into());
                 }
                 let props = &req["properties"];
-                if req["confirmed"] != true || !matches!(action.as_str(), "create" | "update" | "remove")
-                    || (action != "remove" && val(props,"/name").trim().is_empty() && crate::calendar::color(&val(props,"/color"),"").is_none()) {
+                if req["confirmed"] != true
+                    || !matches!(action.as_str(), "create" | "update" | "remove")
+                    || (action != "remove"
+                        && val(props, "/name").trim().is_empty()
+                        && crate::calendar::color(&val(props, "/color"), "").is_none())
+                {
                     return Err(crate::i18n::tr("Confirm the calendar change.").into());
                 }
                 if graph {
-                    call(s, &config, json!({"op":"calendar-source","id":id,"action":action,"properties":props}))?;
+                    call(
+                        s,
+                        &config,
+                        json!({"op":"calendar-source","id":id,"action":action,"properties":props}),
+                    )?;
                 } else {
-                    let settings = s.dav_settings(account)?.ok_or(crate::i18n::tr("Connect CalDAV first."))?;
-                    caldav::change(&settings,&id,&action,props)?;
+                    let settings = s
+                        .dav_settings(account)?
+                        .ok_or(crate::i18n::tr("Connect CalDAV first."))?;
+                    caldav::change(&settings, &id, &action, props)?;
                 }
                 tracing::info!(graph, "Calendar source changed");
                 if refresh_organizer(s, account, "calendar").is_err() {
-                    return Ok(json!({"note":crate::i18n::tr("Calendar changed. Refresh to reload your calendars.")}));
+                    return Ok(
+                        json!({"note":crate::i18n::tr("Calendar changed. Refresh to reload your calendars.")}),
+                    );
                 }
             }
             return Ok(json!({"note":crate::i18n::tr("Calendars refreshed.")}));
         }
         "calendar-range" => refresh_organizer_range(s, account, "calendar", Some(&req))?,
         "calendar-master" => return calendar_master(s, account, &id, &req["calendar"]),
-        "import-contacts" | "export-csv" | "export-vcf" => return crate::contacts::transfer(s, account, &op),
-        "people-directory" => return crate::contacts::show_directory(s, account, &val(&req, "/query")),
+        "import-contacts" | "export-csv" | "export-vcf" => {
+            return crate::contacts::transfer(s, account, &op)
+        }
+        "people-directory" => {
+            return crate::contacts::show_directory(s, account, &val(&req, "/query"))
+        }
         "refresh-organizer" => refresh_organizer(s, account, &kind)?,
         "sync" => return sync(s, account, now),
         "save-step" => {
             let name = required(b, "/name")?;
-            if name.trim().is_empty() { return Err(crate::i18n::tr("Name the quick step.").into()); }
+            if name.trim().is_empty() {
+                return Err(crate::i18n::tr("Name the quick step.").into());
+            }
             s.validate_step(account, b)?;
-            if s.quick_steps(account)?.iter().any(|step| step["id"] != b["id"] && val(step, "/name").eq_ignore_ascii_case(&name)) {
+            if s.quick_steps(account)?
+                .iter()
+                .any(|step| step["id"] != b["id"] && val(step, "/name").eq_ignore_ascii_case(&name))
+            {
                 return Err(crate::i18n::tr("A quick step with this name already exists.").into());
             }
             s.save_item(account, "QuickSteps", b.clone())?;
@@ -5459,9 +6171,13 @@ pub(crate) fn run_with_clock(
         "run-step" => {
             let recorded = match b["messages"].as_array() {
                 Some(list) => {
-                    let ids: Vec<String> = list.iter().filter_map(|m| m.as_str().map(str::to_owned)).collect();
+                    let ids: Vec<String> = list
+                        .iter()
+                        .filter_map(|m| m.as_str().map(str::to_owned))
+                        .collect();
                     let picked = crate::store::PickedIn::of(b);
-                    let (count, recorded) = s.run_step_on(account, &ids, Some(&picked), b, crate::store::undo_order())?;
+                    let (count, recorded) =
+                        s.run_step_on(account, &ids, Some(&picked), b, crate::store::undo_order())?;
                     return Ok(json!({"ok":true,"messages":count,"undoable":recorded,
                         "note":crate::i18n::tr_n("Changed {} message.", "Changed {} messages.", count as i64)}));
                 }
@@ -5475,7 +6191,10 @@ pub(crate) fn run_with_clock(
             let folder = required(b, "/folder")?;
             let items = s.redundant_messages(account, &folder)?;
             let note = if items.is_empty() {
-                crate::i18n::tr("Nothing to clean up: every message here has text no later reply quotes.").to_owned()
+                crate::i18n::tr(
+                    "Nothing to clean up: every message here has text no later reply quotes.",
+                )
+                .to_owned()
             } else {
                 crate::i18n::tr_n(
                     "{} message is quoted whole in a later reply. It goes to Deleted Items, not away.",
@@ -5486,13 +6205,21 @@ pub(crate) fn run_with_clock(
             return Ok(json!({"ok":true,"folder":folder,"items":items,"note":note}));
         }
         "cleanup-folder" => {
-            let ids: Vec<String> = b["ids"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+            let ids: Vec<String> = b["ids"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
             let count = s.clean_up(account, &required(b, "/folder")?, &ids)?;
-            return Ok(json!({"ok":true,"undoable":count > 0,"note":crate::i18n::tr_n(
-                "Moved {} redundant message to Deleted Items.",
-                "Moved {} redundant messages to Deleted Items.",
-                count as i64,
-            )}));
+            return Ok(
+                json!({"ok":true,"undoable":count > 0,"note":crate::i18n::tr_n(
+                    "Moved {} redundant message to Deleted Items.",
+                    "Moved {} redundant messages to Deleted Items.",
+                    count as i64,
+                )}),
+            );
         }
         "sweep" => {
             let count = s.sweep(account, b, now.timestamp_micros())?;
@@ -5571,7 +6298,12 @@ pub(crate) fn run_with_clock(
             return Ok(json!({"ok": true, "changed": changed}));
         }
         "ignore-conversation" => {
-            let count = s.ignore_conversation(account, &required(b, "/folder")?, &id, &required(b, "/trash")?)?;
+            let count = s.ignore_conversation(
+                account,
+                &required(b, "/folder")?,
+                &id,
+                &required(b, "/trash")?,
+            )?;
             return Ok(json!({"ok":true,"undoable":true,"note":crate::i18n::tr_n(
                 "Moved {} message. Manage future replies in Rules.",
                 "Moved {} messages. Manage future replies in Rules.",
@@ -5583,13 +6315,19 @@ pub(crate) fn run_with_clock(
                 // Stage the purge atomically with the move. The durable effect
                 // waits for the new remote identity and rechecks Trash membership.
                 let trash = required(b, "/trash")?;
-                if crate::timed::folder(&s.config(account)?, "role", "trash").as_deref() != Some(trash.as_str()) {
+                if crate::timed::folder(&s.config(account)?, "role", "trash").as_deref()
+                    != Some(trash.as_str())
+                {
                     return Err(crate::i18n::tr("Folder is no longer available.").into());
                 }
-                s.mail_action(account, &required(&req, "/id")?, json!({
-                    "type":"move", "value":trash, "purgeAfterMove":true,
-                    "originalFolder":required(b, "/folder")?
-                }))?;
+                s.mail_action(
+                    account,
+                    &required(&req, "/id")?,
+                    json!({
+                        "type":"move", "value":trash, "purgeAfterMove":true,
+                        "originalFolder":required(b, "/folder")?
+                    }),
+                )?;
                 return Ok(json!({"ok":true}));
             }
             // The prompt explicitly covers the current cached folder. Do
@@ -5599,7 +6337,7 @@ pub(crate) fn run_with_clock(
                 "incarnation":snapshot["incarnation"],"revision":snapshot["revision"],"offline":true,
                 "expectedMode":if b["purge"] == true {"purge"} else {"move"}});
             if b["empty"] != true {
-                check["onlyMessage"] = json!(required(&req,"/id")?);
+                check["onlyMessage"] = json!(required(&req, "/id")?);
             }
             let mut event = s.start_folder(account, &check, false, || true)?;
             if event["phase"] == "confirm" {
@@ -5626,9 +6364,16 @@ pub(crate) fn run_with_clock(
             let remote = if b["empty"] == true {
                 None
             } else {
-                Some(required(&s.record(account, "Mail", &required(&req, "/id")?)?, "/remote")?)
+                Some(required(
+                    &s.record(account, "Mail", &required(&req, "/id")?)?,
+                    "/remote",
+                )?)
             };
-            call(s, &config, json!({"op":"purge","remote":remote,"folder":folder}))?;
+            call(
+                s,
+                &config,
+                json!({"op":"purge","remote":remote,"folder":folder}),
+            )?;
             return sync(s, account, now);
         }
         "exchange" => {
@@ -5657,19 +6402,29 @@ pub(crate) fn run_with_clock(
             }
             let remote = required(&message, "/remote")?;
             let response = call(s, &config, json!({"op":"message-headers", "remote":remote}))?;
-            let headers = response["headers"].as_str().ok_or(crate::i18n::tr("Missing message headers."))?;
-            if response["size"].is_u64() { message["size"] = response["size"].clone(); }
-            if headers.trim().is_empty() { return reconstructed_details(&message, &config); }
+            let headers = response["headers"]
+                .as_str()
+                .ok_or(crate::i18n::tr("Missing message headers."))?;
+            if response["size"].is_u64() {
+                message["size"] = response["size"].clone();
+            }
+            if headers.trim().is_empty() {
+                return reconstructed_details(&message, &config);
+            }
             if config["provider"] == "proton-native"
                 && (message["policyEvidenceVersion"].as_u64()
                     != Some(crate::pictures::POLICY_EVIDENCE_VERSION)
-                    || message["loopHeaders"].as_u64()
-                        != Some(crate::rules::LOOP_HEADERS_VERSION))
+                    || message["loopHeaders"].as_u64() != Some(crate::rules::LOOP_HEADERS_VERSION))
             {
-                message = policy_headers_locked(s, account, &id, None, Some((&remote, headers)), true)?;
+                message =
+                    policy_headers_locked(s, account, &id, None, Some((&remote, headers)), true)?;
             }
-            return crate::message_view::details_with_host(headers.as_bytes(), &message, &config,
-                s.trusted_auth_host(account)?.as_deref());
+            return crate::message_view::details_with_host(
+                headers.as_bytes(),
+                &message,
+                &config,
+                s.trusted_auth_host(account)?.as_deref(),
+            );
         }
         "download-attachments" => return download_attachments(s, account, &id),
         "open-attachment" | "save-attachment" => {
@@ -5678,15 +6433,25 @@ pub(crate) fn run_with_clock(
             }
             let record = s.record(account, &kind, &id)?;
             // By id: the file the reading pane listed, never whatever is in its place now.
-            let file_id = required(&req, "/file").map_err(|_| crate::i18n::tr("Select an attachment."))?;
-            let file = crate::attachments::find(&record["attachments"], &file_id).ok_or(if record["attachments"].is_array() {
-                crate::i18n::tr("This attachment is no longer in the message. Select the message again.")
-            } else {
-                crate::i18n::tr("This attachment isn't on this computer. Download the attachments first.")
-            })?;
+            let file_id =
+                required(&req, "/file").map_err(|_| crate::i18n::tr("Select an attachment."))?;
+            let file = crate::attachments::find(&record["attachments"], &file_id).ok_or(
+                if record["attachments"].is_array() {
+                    crate::i18n::tr(
+                        "This attachment is no longer in the message. Select the message again.",
+                    )
+                } else {
+                    crate::i18n::tr(
+                        "This attachment isn't on this computer. Download the attachments first.",
+                    )
+                },
+            )?;
             if op == "open-attachment" {
                 let path = crate::attachments::open(file, &s.root, account)?;
-                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
                 let safe_name = crate::bidi::isolate_auto(&crate::bidi::strip_bidi_controls(&name));
                 return Ok(json!({"message": crate::i18n::tr1("Opened {}.", &safe_name)}));
             }
@@ -5716,21 +6481,27 @@ pub(crate) fn run_with_clock(
             // A cancellation that a worker kept waiting, or that was listed meanwhile, comes
             // before the message it cancels, which can be due. Unless none is left for sure,
             // nothing is sent.
-            if !matches!(drain_pending_actions(s, account, clock, true), Ok((_, false))) {
+            if !matches!(
+                drain_pending_actions(s, account, clock, true),
+                Ok((_, false))
+            ) {
                 return Ok(json!({}));
             }
             return crate::reminders::Clock::mail_due_with_clock(s, account, clock);
         }
         "snooze" | "wake" => {
             let config = s.config(account)?;
-            let inbox = crate::timed::folder(&config, "role", "inbox").ok_or(crate::i18n::tr("No Inbox for this account."))?;
+            let inbox = crate::timed::folder(&config, "role", "inbox")
+                .ok_or(crate::i18n::tr("No Inbox for this account."))?;
             let action = if op == "snooze" {
                 crate::timed::future(&req["at"], now)?;
-                if config["provider"] == "sample" && crate::timed::folder(&config, "name", "Snoozed").is_none() {
+                if config["provider"] == "sample"
+                    && crate::timed::folder(&config, "name", "Snoozed").is_none()
+                {
                     s.change_folders(account, None, Some("Snoozed"))?;
                 }
-                let target =
-                    crate::timed::folder(&s.config(account)?, "name", "Snoozed").unwrap_or_else(|| "@snoozed".into());
+                let target = crate::timed::folder(&s.config(account)?, "name", "Snoozed")
+                    .unwrap_or_else(|| "@snoozed".into());
                 json!({"type":"snooze","value":target,"at":req["at"],"inbox":inbox})
             } else {
                 json!({"type":"wake","at":req["at"],"inbox":inbox,"now":now.timestamp_micros()})
@@ -5756,7 +6527,9 @@ pub(crate) fn run_with_clock(
             // Only the provider worker waits. Re-read the revision and time
             // after a concurrent timer pass has had a chance to finish.
             let started = std::time::Instant::now();
-            let busy = crate::i18n::tr("Scheduled mail is still being processed. Try the change again shortly.");
+            let busy = crate::i18n::tr(
+                "Scheduled mail is still being processed. Try the change again shortly.",
+            );
             let _guard = TimedClaim::wait(s, account, busy)?;
             let mut draft = s.record(account, "drafts", &id)?;
             let now = now + started.elapsed();
@@ -5768,7 +6541,9 @@ pub(crate) fn run_with_clock(
             }
             let mut missing = false;
             if let Some(remote) = draft["serverSchedule"].as_str().map(str::to_owned) {
-                let at = draft["sendAt"].as_i64().ok_or(crate::i18n::tr("Invalid scheduled time"))?;
+                let at = draft["sendAt"]
+                    .as_i64()
+                    .ok_or(crate::i18n::tr("Invalid scheduled time"))?;
                 let remaining = at.saturating_sub(now.timestamp());
                 if remaining <= 60 {
                     return Err(crate::timed::TOO_CLOSE.into());
@@ -5776,7 +6551,11 @@ pub(crate) fn run_with_clock(
                 let deadline = Utc::now().timestamp().saturating_add(remaining - 60);
                 draft["cancelling"] = json!(true);
                 draft = s.store_item(account, "drafts", draft, false)?;
-                let result = call(s, &s.config(account)?, json!({"op":"cancel-schedule","remote":remote,"deadline":deadline}))?;
+                let result = call(
+                    s,
+                    &s.config(account)?,
+                    json!({"op":"cancel-schedule","remote":remote,"deadline":deadline}),
+                )?;
                 match result["state"].as_str() {
                     Some("sent") => {
                         s.expire_schedule(account, &id, &draft["revision"])?;
@@ -5786,43 +6565,79 @@ pub(crate) fn run_with_clock(
                         missing = true;
                     }
                     Some("cancelled") => (),
-                    _ => return Err(crate::i18n::tr("Could not verify cancellation. Check Outlook.").into()),
+                    _ => {
+                        return Err(crate::i18n::tr(
+                            "Could not verify cancellation. Check Outlook.",
+                        )
+                        .into())
+                    }
                 }
             }
             crate::timed::clear_schedule(&mut draft);
             if missing {
-                draft["deliveryNote"] = json!("Outlook schedule missing. Check Sent before resending.");
+                draft["deliveryNote"] =
+                    json!("Outlook schedule missing. Check Sent before resending.");
             }
             s.mail_retries.reset(account, &id);
             if req["cancel"] == true || s.config(account)?["provider"] == "outlook" {
                 draft = s.store_item(account, "drafts", draft, false)?;
             }
             if missing {
-                return Ok(json!({"cancelled":true,"notice":draft["deliveryNote"],"id":id,"revision":draft["revision"]}));
+                return Ok(
+                    json!({"cancelled":true,"notice":draft["deliveryNote"],"id":id,"revision":draft["revision"]}),
+                );
             }
             if req["cancel"] == true {
-                return Ok(json!({"cancelled":true,"edit":req["edit"],"id":id,"revision":draft["revision"]}));
+                return Ok(
+                    json!({"cancelled":true,"edit":req["edit"],"id":id,"revision":draft["revision"]}),
+                );
             }
             if req["at"].is_number() {
                 draft["sendAt"] = req["at"].clone();
             }
-            return run_with_clock(s, account, json!({"op":"send","body":draft,"replacement":true}), clock);
+            return run_with_clock(
+                s,
+                account,
+                json!({"op":"send","body":draft,"replacement":true}),
+                clock,
+            );
         }
         "copy-message" => {
             let (ids, picked) = match b["messages"].as_array() {
-                Some(list) => (list.iter().filter_map(|m| m.as_str().map(str::to_owned)).collect(), Some(crate::store::PickedIn::of(b))),
+                Some(list) => (
+                    list.iter()
+                        .filter_map(|m| m.as_str().map(str::to_owned))
+                        .collect(),
+                    Some(crate::store::PickedIn::of(b)),
+                ),
                 None => (vec![id.clone()], None),
             };
-            return copy::copy_messages(s, account, &ids, picked.as_ref(), &required(b, "/value")?, now);
+            return copy::copy_messages(
+                s,
+                account,
+                &ids,
+                picked.as_ref(),
+                &required(b, "/value")?,
+                now,
+            );
         }
         "report-phishing" => {
             let config = s.config(account)?;
             if config["provider"] != "outlook" {
-                return Err(crate::i18n::tr("This provider does not support Microsoft phishing reports.").into());
+                return Err(crate::i18n::tr(
+                    "This provider does not support Microsoft phishing reports.",
+                )
+                .into());
             }
             let mail = s.record(account, "Mail", &id)?;
-            let result = call(s, &config, json!({"op":"report-phishing","message":required(&mail, "/remote")?}))?;
-            if result["reported"] != true { return Err(crate::i18n::tr("Microsoft did not confirm the report.").into()); }
+            let result = call(
+                s,
+                &config,
+                json!({"op":"report-phishing","message":required(&mail, "/remote")?}),
+            )?;
+            if result["reported"] != true {
+                return Err(crate::i18n::tr("Microsoft did not confirm the report.").into());
+            }
             return Ok(result);
         }
         "undo-mail" => {
@@ -5851,7 +6666,9 @@ pub(crate) fn run_with_clock(
             let recorded = s.user_mail_action(account, &id, b)?;
             if val(b, "/type") == "categorize" && account != crate::calendar::LOCAL {
                 let name = crate::categories::clean_name(&val(b, "/value"))?;
-                if s.config(account).ok().is_some_and(|c| c["provider"] == "imap")
+                if s.config(account)
+                    .ok()
+                    .is_some_and(|c| c["provider"] == "imap")
                     && crate::provider::mime::category_flag_checked(&name).is_none()
                 {
                     return Ok(json!({
@@ -5861,7 +6678,9 @@ pub(crate) fn run_with_clock(
                 }
             }
             let mut result = json!({"ok":true,"undoable":recorded});
-            if recorded && b["type"] == "move" { result["movedTo"] = b["value"].clone(); }
+            if recorded && b["type"] == "move" {
+                result["movedTo"] = b["value"].clone();
+            }
             return Ok(result);
         }
         "classification-override" => {
@@ -5903,7 +6722,8 @@ pub(crate) fn run_with_clock(
                         .unwrap_or_else(|| "Inbox".into())
                 }
             };
-            let moved = s.reclassify_sender_in_inbox_raw(account, &inbox, raw_sender, tab, is_outlook)?;
+            let moved =
+                s.reclassify_sender_in_inbox_raw(account, &inbox, raw_sender, tab, is_outlook)?;
             return Ok(json!({"ok":true,"address":address,"classifyAs":tab,"moved":moved}));
         }
         "print-message" => {
@@ -5918,16 +6738,22 @@ pub(crate) fn run_with_clock(
             return Ok(json!({"message":note,"path":path.to_string_lossy()}));
         }
         "print-conversation" => {
-            let ids = req["messages"].as_array()
+            let ids = req["messages"]
+                .as_array()
                 .or_else(|| b["messages"].as_array())
                 .ok_or(crate::i18n::tr("Missing the conversation's messages."))?;
             if ids.len() > crate::print::MAX_CONVERSATION_MESSAGES {
-                return Err(crate::i18n::tr("Conversation too large to print. Select at most 500 messages.").into());
+                return Err(crate::i18n::tr(
+                    "Conversation too large to print. Select at most 500 messages.",
+                )
+                .into());
             }
             let mut seen = HashSet::new();
             let mut members = Vec::new();
             for item in ids {
-                let mid = item.as_str().ok_or(crate::i18n::tr("Invalid conversation message ID."))?;
+                let mid = item
+                    .as_str()
+                    .ok_or(crate::i18n::tr("Invalid conversation message ID."))?;
                 if seen.insert(mid) {
                     members.push(mid);
                 }
@@ -5947,14 +6773,19 @@ pub(crate) fn run_with_clock(
             return Ok(json!({"message":note,"path":path.to_string_lossy(),"count":count}));
         }
         "export-markdown" => {
-            let markdown = if let Some(ids) = req["messages"].as_array().or_else(|| b["messages"].as_array()) {
+            let markdown = if let Some(ids) = req["messages"]
+                .as_array()
+                .or_else(|| b["messages"].as_array())
+            {
                 if ids.len() > crate::print::MAX_CONVERSATION_MESSAGES {
                     return Err(crate::i18n::tr("Conversation too large to export.").into());
                 }
                 let mut seen = HashSet::new();
                 let mut records = Vec::new();
                 for item in ids {
-                    let mid = item.as_str().ok_or(crate::i18n::tr("Invalid conversation message ID."))?;
+                    let mid = item
+                        .as_str()
+                        .ok_or(crate::i18n::tr("Invalid conversation message ID."))?;
                     if seen.insert(mid) {
                         let mut m = s.record(account, "Mail", mid)?;
                         proton_body_locked(s, account, &mut m, None)?;
@@ -6030,7 +6861,12 @@ pub(crate) fn run_with_clock(
         // One change to the messages of picked rows (single-folder or across
         // physical folders in All folders search / virtual views).
         "selection" => {
-            let ids: Vec<String> = b["messages"].as_array().into_iter().flatten().filter_map(|m| m.as_str().map(str::to_owned)).collect();
+            let ids: Vec<String> = b["messages"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|m| m.as_str().map(str::to_owned))
+                .collect();
             let picked = crate::store::PickedIn::of(b);
             let (covered, recorded) = s.selection_action(
                 account,
@@ -6041,7 +6877,9 @@ pub(crate) fn run_with_clock(
             )?;
             let mut result = json!({"messages":covered, "undoable":recorded,
                 "note":crate::i18n::tr_n("Changed {} message.", "Changed {} messages.", covered as i64)});
-            if recorded && b["action"]["type"] == "move" { result["movedTo"] = b["action"]["value"].clone(); }
+            if recorded && b["action"]["type"] == "move" {
+                result["movedTo"] = b["action"]["value"].clone();
+            }
             return Ok(result);
         }
         "conversation" => {
@@ -6059,7 +6897,9 @@ pub(crate) fn run_with_clock(
                 &b["action"],
             )?;
             let mut result = json!({"messages":covered, "undoable":recorded});
-            if recorded && b["action"]["type"] == "move" { result["movedTo"] = b["action"]["value"].clone(); }
+            if recorded && b["action"]["type"] == "move" {
+                result["movedTo"] = b["action"]["value"].clone();
+            }
             return Ok(result);
         }
         "run" => {
@@ -6087,7 +6927,15 @@ pub(crate) fn run_with_clock(
             };
             let matched = s.run_rules(account, &folder)?;
             let report = if confirm_sends && !skip_sends {
-                send_for_rules(s, account, &ids, SendFor::Folder(Some(&folder)), now, true, resend)?
+                send_for_rules(
+                    s,
+                    account,
+                    &ids,
+                    SendFor::Folder(Some(&folder)),
+                    now,
+                    true,
+                    resend,
+                )?
             } else {
                 RuleSendReport::default()
             };
@@ -6128,9 +6976,18 @@ pub(crate) fn run_with_clock(
                     .filter(|cid| !cid.is_empty())
             };
             if b["undo"].is_object() {
-                let before: Vec<String> = config["folders"].as_array().into_iter().flatten().map(|f| val(f, "/id")).collect();
-                let after: std::collections::HashSet<String> =
-                    s.config(account)?["folders"].as_array().into_iter().flatten().map(|f| val(f, "/id")).collect();
+                let before: Vec<String> = config["folders"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|f| val(f, "/id"))
+                    .collect();
+                let after: std::collections::HashSet<String> = s.config(account)?["folders"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|f| val(f, "/id"))
+                    .collect();
                 if let Some(mut inverse) = folder_inverse(
                     &provider,
                     "folder",
@@ -6170,7 +7027,9 @@ pub(crate) fn run_with_clock(
                 return Err(crate::i18n::tr("This is a view, not a folder of its own.").into());
             }
             let name = meta
-                .map(|f| crate::i18n::format_folder_name(&folder, &val(f, "/name"), &val(f, "/role")))
+                .map(|f| {
+                    crate::i18n::format_folder_name(&folder, &val(f, "/name"), &val(f, "/role"))
+                })
                 .unwrap_or_else(|| crate::i18n::format_folder_name(&folder, &folder, ""));
             // The counts the store keeps: no message is opened.
             let (total, unread) = s.folder_totals(account, &folder)?;
@@ -6183,7 +7042,9 @@ pub(crate) fn run_with_clock(
         "recover-list" | "recover-deleted" => {
             let config = s.config(account)?;
             if config["provider"] != "outlook" {
-                return Err(crate::i18n::tr("Recovering deleted items needs a Microsoft account.").into());
+                return Err(
+                    crate::i18n::tr("Recovering deleted items needs a Microsoft account.").into(),
+                );
             }
             if op == "recover-list" {
                 let listed = call(s, &config, json!({"op":"recover-list"}))?;
@@ -6275,16 +7136,24 @@ pub(crate) fn run_with_clock(
                 s.check_destination(account, b)?;
             }
             required(b, "/name")?;
-            let conditions = b["conditions"].as_array().ok_or(crate::i18n::tr("Missing condition"))?;
+            let conditions = b["conditions"]
+                .as_array()
+                .ok_or(crate::i18n::tr("Missing condition"))?;
             // A rule that can't run as written can still be turned off.
             if b["enabled"] != false {
-                if crate::rules::aims_at_deleted(&s.config(account)?, &crate::rules::migrate_sweep_rule(b)) {
+                if crate::rules::aims_at_deleted(
+                    &s.config(account)?,
+                    &crate::rules::migrate_sweep_rule(b),
+                ) {
                     return Err(crate::i18n::tr(crate::rules::IN_DELETED).into());
                 }
                 for c in conditions {
                     required(c, "/value")?;
                 }
-                for c in conditions.iter().chain(b["exceptions"].as_array().into_iter().flatten()) {
+                for c in conditions
+                    .iter()
+                    .chain(b["exceptions"].as_array().into_iter().flatten())
+                {
                     if c["op"] == "regex" {
                         crate::rules::validate_regex(c["value"].as_str().unwrap_or(""))?;
                     }
@@ -6347,7 +7216,8 @@ pub(crate) fn run_with_clock(
                 }
             };
             if req["runNow"] == true {
-                let mut done = run_one_rule(s, account, &json!({"ruleId": saved_id, "saved": true}), now)?;
+                let mut done =
+                    run_one_rule(s, account, &json!({"ruleId": saved_id, "saved": true}), now)?;
                 done["ok"] = json!(true);
                 return Ok(done);
             }
@@ -6369,7 +7239,12 @@ pub(crate) fn run_with_clock(
             let action = val(&req, "/action");
             let mut done = 0;
             let mut failed = vec![];
-            for id in req["ids"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            for id in req["ids"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
                 let changed = (|| -> Result<()> {
                     match action.as_str() {
                         "toggle" => change_stored_rule(s, account, id, |rule| {
@@ -6392,7 +7267,11 @@ pub(crate) fn run_with_clock(
                             // one server rule has one linked copy.
                             crate::server_rules::linked::unlink(&mut rule);
                             crate::server_rules::linked::made(&mut rule, "new", now.timestamp());
-                            rule["name"] = json!(format!("{} ({})", val(&rule, "/name"), crate::i18n::tr("Copy")));
+                            rule["name"] = json!(format!(
+                                "{} ({})",
+                                val(&rule, "/name"),
+                                crate::i18n::tr("Copy")
+                            ));
                             s.save_item(account, "Rules", rule)?;
                         }
                         _ => return Err(crate::i18n::tr("Unknown rule change").into()),
@@ -6420,8 +7299,12 @@ pub(crate) fn run_with_clock(
                     Err(e) => failed.push(json!({"label": labels.get(k).cloned().unwrap_or_default(), "error": e.to_string()})),
                 }
             }
-            let mut result = call(s, &config, json!({"op":"server-rules","change":{"kind":"list"}}))
-                .unwrap_or_else(|e| json!({"listError": e.to_string()}));
+            let mut result = call(
+                s,
+                &config,
+                json!({"op":"server-rules","change":{"kind":"list"}}),
+            )
+            .unwrap_or_else(|e| json!({"listError": e.to_string()}));
             result["batch"] = json!({"done":done,"failed":failed});
             let _ = link_server_rules(s, account, &mut result, None);
             return Ok(result);
@@ -6500,7 +7383,8 @@ pub(crate) fn run_with_clock(
                 }
                 Err(crate::i18n::tr("Couldn't save the rule in order.").into())
             };
-            let mut outcome = to_local::copy_all(&rules, &names, fresh_now, &cx, &mut existing, &mut save);
+            let mut outcome =
+                to_local::copy_all(&rules, &names, fresh_now, &cx, &mut existing, &mut save);
             // The copies that are as their server rules are, before any
             // rule is turned off there.
             let settled: Vec<String> = {
@@ -6539,7 +7423,10 @@ pub(crate) fn run_with_clock(
             };
             if req["turnOff"] == true {
                 for &k in &outcome.shadowed {
-                    if asked.iter().any(|id| id.as_str() == to_local::rule_id(&rules[k])) {
+                    if asked
+                        .iter()
+                        .any(|id| id.as_str() == to_local::rule_id(&rules[k]))
+                    {
                         still_on.push(json!({"label": label(k), "problem": crate::i18n::tr("A Bareed rule before its copy stops the rules after it, so the server rule stays on.")}));
                     }
                 }
@@ -6569,13 +7456,19 @@ pub(crate) fn run_with_clock(
                         still_on.push(json!({"label": label(k), "problem": problem}));
                     }
                 } else {
-                    let problem = crate::i18n::tr("This server can't turn off one rule and leave the others on.");
+                    let problem = crate::i18n::tr(
+                        "This server can't turn off one rule and leave the others on.",
+                    );
                     for &k in &whole {
                         still_on.push(json!({"label": label(k), "problem": problem}));
                     }
                 }
-                result = call(s, &config, json!({"op":"server-rules","change":{"kind":"list"}}))
-                    .unwrap_or_else(|e| json!({"listError": e.to_string()}));
+                result = call(
+                    s,
+                    &config,
+                    json!({"op":"server-rules","change":{"kind":"list"}}),
+                )
+                .unwrap_or_else(|e| json!({"listError": e.to_string()}));
             }
             // Prevent double-forwarding: a copied rule with a send action is
             // only enabled if its active server rule was actually turned off;
@@ -6626,15 +7519,23 @@ pub(crate) fn run_with_clock(
                 // Every rule the question counted is turned off or told.
                 for (k, r) in rules.iter().enumerate() {
                     let counted = asked.iter().any(|id| id.as_str() == to_local::rule_id(r));
-                    if !counted || !to_local::is_on(r) || whole.contains(&k) || outcome.shadowed.contains(&k) {
+                    if !counted
+                        || !to_local::is_on(r)
+                        || whole.contains(&k)
+                        || outcome.shadowed.contains(&k)
+                    {
                         continue;
                     }
                     let problem = if outcome.edited.contains(&k) {
-                        crate::i18n::tr("Its copy was changed in Bareed, so the server rule stays on.")
+                        crate::i18n::tr(
+                            "Its copy was changed in Bareed, so the server rule stays on.",
+                        )
                     } else if outcome.fit.contains(&k) {
                         crate::i18n::tr("It stops the rules after it, and one of them is still on.")
                     } else {
-                        crate::i18n::tr("Its copy doesn't stand in for it, so the server rule stays on.")
+                        crate::i18n::tr(
+                            "Its copy doesn't stand in for it, so the server rule stays on.",
+                        )
                     };
                     still_on.push(json!({"label": label(k), "problem": problem}));
                 }
@@ -6644,7 +7545,12 @@ pub(crate) fn run_with_clock(
             // The copies are told how they stand with the server's rules
             // as listed last: after the turning off, or for the copy.
             if result["rules"].is_array() {
-                let _ = link_server_rules(s, account, &mut result, (turned_off > 0).then_some(settled.as_slice()));
+                let _ = link_server_rules(
+                    s,
+                    account,
+                    &mut result,
+                    (turned_off > 0).then_some(settled.as_slice()),
+                );
             } else {
                 let _ = link_server_rules(s, account, &mut json!({"rules": fresh_now}), None);
             }
@@ -6690,10 +7596,7 @@ pub(crate) fn run_with_clock(
                 return Err(crate::i18n::tr("This rule isn't linked to a server rule.").into());
             }
             let flags = linked::flags(account, &s.rules(account)?, &linked::listed(&now_rules));
-            let to = flags
-                .iter()
-                .find(|f| f.id == id)
-                .and_then(|f| f.to.clone());
+            let to = flags.iter().find(|f| f.id == id).and_then(|f| f.to.clone());
             let server_rule = now_rules
                 .iter()
                 .find(|r| to_local::rule_id(r) == linked::server_id(&rule));
@@ -6800,7 +7703,9 @@ pub(crate) fn run_with_clock(
                     // The copy that goes is the one the reader was shown.
                     let asked = val(&req, "/twin");
                     if asked.is_empty() || asked == id {
-                        return Err(crate::i18n::tr("This rule is no longer one of two copies.").into());
+                        return Err(
+                            crate::i18n::tr("This rule is no longer one of two copies.").into()
+                        );
                     }
                     // The check, the delete and the keep are one step, on
                     // both rules as they are stored at that moment.
@@ -6861,7 +7766,9 @@ pub(crate) fn run_with_clock(
                             None => Err(crate::i18n::tr("That version is no longer kept.").into()),
                         }
                     })?;
-                    crate::i18n::tr("Restored the version. The rule as it was is kept under Versions.")
+                    crate::i18n::tr(
+                        "Restored the version. The rule as it was is kept under Versions.",
+                    )
                 }
                 _ => return Err(crate::i18n::tr("Unknown rule change").into()),
             };
@@ -6871,7 +7778,9 @@ pub(crate) fn run_with_clock(
                 && linked::linked(&s.record(account, "Rules", &id)?);
             // The copies there are now: a rule unlinked or deleted is no
             // longer one a server rule can name.
-            return Ok(json!({"note": note, "reload": reload, "copies": linked_copies(s, account)?}));
+            return Ok(
+                json!({"note": note, "reload": reload, "copies": linked_copies(s, account)?}),
+            );
         }
         // A rule's row turns it on or off as Toggle does, whether or not
         // the rule has been read into the reading pane yet.
@@ -6884,8 +7793,12 @@ pub(crate) fn run_with_clock(
             }
             Ok(true)
         })?,
-        "calendar-visibility" => s.show_calendar(account, &required(b, "/id")?, b["shown"] != false)?,
-        "calendar-reminders" => s.remind_of_calendar(account, &required(b, "/id")?, b["on"] != false)?,
+        "calendar-visibility" => {
+            s.show_calendar(account, &required(b, "/id")?, b["shown"] != false)?
+        }
+        "calendar-reminders" => {
+            s.remind_of_calendar(account, &required(b, "/id")?, b["on"] != false)?
+        }
         "rsvp" => return respond(s, account, b),
         "categories-sync" => {
             if account != crate::calendar::LOCAL {
@@ -6898,11 +7811,13 @@ pub(crate) fn run_with_clock(
                     }
                     let version = s.category_version(account);
                     let answer = call(s, &config, json!({"op":"categories"}))?;
-                    let list = answer["categories"]
-                        .as_array()
-                        .ok_or(crate::i18n::tr("Microsoft didn't return the category list."))?;
-                    let cats: Vec<crate::categories::Category> =
-                        list.iter().filter_map(crate::categories::from_graph).collect();
+                    let list = answer["categories"].as_array().ok_or(crate::i18n::tr(
+                        "Microsoft didn't return the category list.",
+                    ))?;
+                    let cats: Vec<crate::categories::Category> = list
+                        .iter()
+                        .filter_map(crate::categories::from_graph)
+                        .collect();
                     s.store_synced_categories(account, &cats, version)?;
                 }
             }
@@ -6912,7 +7827,11 @@ pub(crate) fn run_with_clock(
             let name = crate::categories::clean_name(&val(b, "/name"))?;
             let color = crate::categories::normalize_color(&val(b, "/color"))?;
             let _edit = s.begin_category_change(account);
-            let config = if account != crate::calendar::LOCAL { Some(s.config(account)?) } else { None };
+            let config = if account != crate::calendar::LOCAL {
+                Some(s.config(account)?)
+            } else {
+                None
+            };
             if s.category_rename_migration(account)?.is_some() {
                 resume_category_rename(s, account, config.as_ref())?;
                 if s.category_rename_migration(account)?.is_some() {
@@ -6927,7 +7846,11 @@ pub(crate) fn run_with_clock(
             }
             let mut remote_id: Option<String> = None;
             if let Some(cfg) = config.as_ref().filter(|c| c["provider"] == "outlook") {
-                let answer = call(s, cfg, json!({"op":"category-create","name":name,"color":color}))?;
+                let answer = call(
+                    s,
+                    cfg,
+                    json!({"op":"category-create","name":name,"color":color}),
+                )?;
                 let cid = val(&answer, "/category/id");
                 if !cid.is_empty() {
                     remote_id = Some(cid);
@@ -6938,7 +7861,9 @@ pub(crate) fn run_with_clock(
             if config.as_ref().is_some_and(|c| c["provider"] == "imap")
                 && crate::provider::mime::category_flag_checked(&name).is_none()
             {
-                out["note"] = json!(crate::i18n::tr("Category created locally only: name is too long to sync as an IMAP keyword."));
+                out["note"] = json!(crate::i18n::tr(
+                    "Category created locally only: name is too long to sync as an IMAP keyword."
+                ));
             }
             return Ok(out);
         }
@@ -6946,7 +7871,11 @@ pub(crate) fn run_with_clock(
             let cid = required(b, "/id")?;
             let color = crate::categories::normalize_color(&val(b, "/color"))?;
             let _edit = s.begin_category_change(account);
-            let config = if account != crate::calendar::LOCAL { Some(s.config(account)?) } else { None };
+            let config = if account != crate::calendar::LOCAL {
+                Some(s.config(account)?)
+            } else {
+                None
+            };
             if s.category_rename_migration(account)?.is_some() {
                 resume_category_rename(s, account, config.as_ref())?;
                 if s.category_rename_migration(account)?.is_some() {
@@ -6954,10 +7883,16 @@ pub(crate) fn run_with_clock(
                 }
             }
             if !s.categories(account)?.iter().any(|c| c.id == cid) {
-                return Err(crate::store::terminal_err(crate::i18n::tr("Category not found.")));
+                return Err(crate::store::terminal_err(crate::i18n::tr(
+                    "Category not found.",
+                )));
             }
             if let Some(cfg) = config.as_ref().filter(|c| c["provider"] == "outlook") {
-                call(s, cfg, json!({"op":"category-recolor","id":cid,"color":color}))?;
+                call(
+                    s,
+                    cfg,
+                    json!({"op":"category-recolor","id":cid,"color":color}),
+                )?;
             }
             let updated = s.recolor_category(account, &cid, &color)?;
             return Ok(json!({"ok":true,"category":updated,"categories":s.categories(account)?}));
@@ -6966,9 +7901,14 @@ pub(crate) fn run_with_clock(
             let cid = required(b, "/id")?;
             let new_name = crate::categories::clean_name(&val(b, "/name"))?;
             let _edit = s.begin_category_change(account);
-            let config = if account != crate::calendar::LOCAL { Some(s.config(account)?) } else { None };
+            let config = if account != crate::calendar::LOCAL {
+                Some(s.config(account)?)
+            } else {
+                None
+            };
             if let Some(existing) = s.category_rename_migration(account)? {
-                let same_target = (existing.old_id == cid || existing.new_id.as_deref() == Some(cid.as_str()))
+                let same_target = (existing.old_id == cid
+                    || existing.new_id.as_deref() == Some(cid.as_str()))
                     && existing.new_name == new_name
                     && match b["color"].as_str().filter(|c| !c.trim().is_empty()) {
                         Some(color) => crate::categories::normalize_color(color)? == existing.color,
@@ -6993,7 +7933,9 @@ pub(crate) fn run_with_clock(
             }
             let list = s.categories(account)?;
             let Some(old) = list.iter().find(|c| c.id == cid).cloned() else {
-                return Err(crate::store::terminal_err(crate::i18n::tr("Category not found.")));
+                return Err(crate::store::terminal_err(crate::i18n::tr(
+                    "Category not found.",
+                )));
             };
             if list
                 .iter()
@@ -7009,10 +7951,16 @@ pub(crate) fn run_with_clock(
             if old.name == new_name {
                 if color != old.color {
                     if let Some(cfg) = config.as_ref().filter(|c| c["provider"] == "outlook") {
-                        call(s, cfg, json!({"op":"category-recolor","id":cid,"color":color}))?;
+                        call(
+                            s,
+                            cfg,
+                            json!({"op":"category-recolor","id":cid,"color":color}),
+                        )?;
                     }
                     let updated = s.recolor_category(account, &cid, &color)?;
-                    return Ok(json!({"ok":true,"category":updated,"affected":0,"categories":s.categories(account)?}));
+                    return Ok(
+                        json!({"ok":true,"category":updated,"affected":0,"categories":s.categories(account)?}),
+                    );
                 }
                 return Ok(json!({"ok":true,"category":old,"affected":0,"categories":list}));
             }
@@ -7039,14 +7987,20 @@ pub(crate) fn run_with_clock(
             if config.as_ref().is_some_and(|c| c["provider"] == "imap")
                 && crate::provider::mime::category_flag_checked(&new_name).is_none()
             {
-                out["note"] = json!(crate::i18n::tr("Category saved locally only: name is too long to sync as an IMAP keyword."));
+                out["note"] = json!(crate::i18n::tr(
+                    "Category saved locally only: name is too long to sync as an IMAP keyword."
+                ));
             }
             return Ok(out);
         }
         "categories-delete" => {
             let cid = required(b, "/id")?;
             let _edit = s.begin_category_change(account);
-            let config = if account != crate::calendar::LOCAL { Some(s.config(account)?) } else { None };
+            let config = if account != crate::calendar::LOCAL {
+                Some(s.config(account)?)
+            } else {
+                None
+            };
             if s.category_rename_migration(account)?.is_some() {
                 resume_category_rename(s, account, config.as_ref())?;
                 if s.category_rename_migration(account)?.is_some() {
@@ -7054,7 +8008,9 @@ pub(crate) fn run_with_clock(
                 }
             }
             if !s.categories(account)?.iter().any(|c| c.id == cid) {
-                return Err(crate::store::terminal_err(crate::i18n::tr("Category not found.")));
+                return Err(crate::store::terminal_err(crate::i18n::tr(
+                    "Category not found.",
+                )));
             }
             if let Some(cfg) = config.as_ref().filter(|c| c["provider"] == "outlook") {
                 call(s, cfg, json!({"op":"category-delete","id":cid}))?;
@@ -7098,10 +8054,15 @@ pub(crate) fn run_with_clock(
                     }
                     let queued = s.organizer_pending(account, "calendar", &eid)?;
                     let mut sent = !queued && !crate::connectivity::POLICY.paused();
-                    let answer = if queued { None } else {
+                    let answer = if queued {
+                        None
+                    } else {
                         match organizer_queue::ask_now(s, account, &config, request.clone()) {
                             Ok(answer) => Some(answer),
-                            Err(e) if organizer_queue::deferrable(b, &ev) && organizer_queue::may_wait(e.as_ref()) => {
+                            Err(e)
+                                if organizer_queue::deferrable(b, &ev)
+                                    && organizer_queue::may_wait(e.as_ref()) =>
+                            {
                                 sent = sent && organizer_queue::unsettles(e.as_ref());
                                 None
                             }
@@ -7109,7 +8070,8 @@ pub(crate) fn run_with_clock(
                         }
                     };
                     let Some(patched) = answer else {
-                        let change = organizer_queue::waiting(account, "calendar", &request, &ev, sent)?;
+                        let change =
+                            organizer_queue::waiting(account, "calendar", &request, &ev, sent)?;
                         let mut shown = ev.clone();
                         shown["categories"] = json!(cats);
                         s.queue_organizer(change, Some(shown))?;
@@ -7130,14 +8092,21 @@ pub(crate) fn run_with_clock(
             let mut signature = s.signature(account)?;
             let id = signature.change(b)?;
             s.set_signature(account, &signature)?;
-            return Ok(json!({"ok":true,"id":id,"removed":b["remove"].is_string(),"signature":signature}));
+            return Ok(
+                json!({"ok":true,"id":id,"removed":b["remove"].is_string(),"signature":signature}),
+            );
         }
         "mailbox-preferences" => {
             let prefs = s.change_mailbox(account, b)?;
             return Ok(json!({"ok":true,"mailboxes":prefs}));
         }
         "sender-identity" => {
-            let saved = s.save_identity(account, &val(b, "/name"), &val(b, "/replyTo"), &val(b, "/receiptPolicy"))?;
+            let saved = s.save_identity(
+                account,
+                &val(b, "/name"),
+                &val(b, "/replyTo"),
+                &val(b, "/receiptPolicy"),
+            )?;
             return Ok(json!({"ok":true,"identity":saved}));
         }
         "outbox-edit" => {
@@ -7259,7 +8228,12 @@ pub(crate) fn run_with_clock(
             let mut senders = if b["blocked"].is_array() || b["safe"].is_array() {
                 let text = |v: &Value| {
                     v.as_array()
-                        .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n"))
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(Value::as_str)
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        })
                         .unwrap_or_else(|| v.as_str().unwrap_or("").to_owned())
                 };
                 crate::junk::Senders::from_text(&text(&b["blocked"]), &text(&b["safe"]))
@@ -7276,7 +8250,9 @@ pub(crate) fn run_with_clock(
                 senders.policy = s.junk_senders(account)?.policy;
             }
             let version = s.set_junk_senders_checked(account, &senders, expected)?;
-            return Ok(json!({"ok":true,"junk":senders,"version":version,"status":crate::i18n::tr("Junk email settings saved.")}));
+            return Ok(
+                json!({"ok":true,"junk":senders,"version":version,"status":crate::i18n::tr("Junk email settings saved.")}),
+            );
         }
         "sender" => return junk_sender(s, account, b),
         "placement" => return placement(s, account, b),
@@ -7285,12 +8261,26 @@ pub(crate) fn run_with_clock(
         // and changes may run at once on different workers: a read that a
         // change overtook is not stored, and its answer says so ("stale"),
         // with the version the window uses to keep the newest answer.
-        "rule-check" => return call(s, &s.config(account)?, json!({"op":"server-rules","change":req["change"]})),
+        "rule-check" => {
+            return call(
+                s,
+                &s.config(account)?,
+                json!({"op":"server-rules","change":req["change"]}),
+            )
+        }
         "server-rules" => {
-            let mut result = call(s, &s.config(account)?, json!({"op":op,"change":req["change"]}))?;
+            let mut result = call(
+                s,
+                &s.config(account)?,
+                json!({"op":op,"change":req["change"]}),
+            )?;
             if result["rules"].is_array() {
-                let people = s.items(account,"people","",0,&||false)?;
-                result["contacts"] = json!(people.iter().map(|e|&e.subtitle).filter(|v|!v.is_empty()).collect::<Vec<_>>());
+                let people = s.items(account, "people", "", 0, &|| false)?;
+                result["contacts"] = json!(people
+                    .iter()
+                    .map(|e| &e.subtitle)
+                    .filter(|v| !v.is_empty())
+                    .collect::<Vec<_>>());
                 // A fresh list tells the linked copies how they stand.
                 let _ = link_server_rules(s, account, &mut result, None);
             }
@@ -7303,9 +8293,14 @@ pub(crate) fn run_with_clock(
             return Ok(result);
         }
         "rule-preview" => {
-            let config=s.config(account)?;
-            let inbox = config["folders"].as_array().and_then(|fs|fs.iter().find(|f| f["role"]=="inbox")).map(|f|val(f,"/id")).ok_or(crate::i18n::tr("Inbox missing"))?;
-            let recent = s.mail_from(account,&inbox,"",0.into(),false,false,None,&||false)?;
+            let config = s.config(account)?;
+            let inbox = config["folders"]
+                .as_array()
+                .and_then(|fs| fs.iter().find(|f| f["role"] == "inbox"))
+                .map(|f| val(f, "/id"))
+                .ok_or(crate::i18n::tr("Inbox missing"))?;
+            let recent =
+                s.mail_from(account, &inbox, "", 0.into(), false, false, None, &|| false)?;
             let mut matches = vec![];
             let mut needs_body = 0;
             let mut server_only = 0;
@@ -7314,15 +8309,15 @@ pub(crate) fn run_with_clock(
             match crate::server_rules::Evaluator::prepare(b) {
                 Ok(mut evaluator) => {
                     for row in recent.iter().take(50) {
-                        let mut mail = s.record(account,"Mail",&row.id)?;
-                        mail["ruleMailbox"]=config["email"].clone();
-                        mail["ruleFolders"]=config["folders"].clone();
+                        let mut mail = s.record(account, "Mail", &row.id)?;
+                        mail["ruleMailbox"] = config["email"].clone();
+                        mail["ruleFolders"] = config["folders"].clone();
                         match evaluator.outcome(&mail) {
-                            Ok(true)=>matches.push(row.title.clone()),
+                            Ok(true) => matches.push(row.title.clone()),
                             Err(reason) if reason == "body" => needs_body += 1,
                             Err(reason) if reason == "unsupported" => unsupported += 1,
-                            Err(_)=>server_only+=1,
-                            Ok(false)=>{}
+                            Err(_) => server_only += 1,
+                            Ok(false) => {}
                         }
                     }
                 }
@@ -7355,11 +8350,18 @@ pub(crate) fn run_with_clock(
                 return Ok(json!({"ok":true,"preview":result["preview"],"change":b}));
             }
             let (request, read_at) = if op == "auto-replies" {
-                crate::autoreply::to_graph(b)?;
+                if config["google"] == true {
+                    crate::autoreply::check_gmail(b)?;
+                } else {
+                    crate::autoreply::to_graph(b)?;
+                }
                 s.begin_auto_reply_change(account);
                 (json!({"op":"set-auto-replies","setting":b}), None)
             } else {
-                (json!({"op":"auto-replies"}), Some(s.auto_reply_version(account)))
+                (
+                    json!({"op":"auto-replies"}),
+                    Some(s.auto_reply_version(account)),
+                )
             };
             // The provider process has no log of its own.
             let google = config["google"] == true;
@@ -7370,15 +8372,27 @@ pub(crate) fn run_with_clock(
                     || text == crate::i18n::tr(crate::autoreply::GMAIL_NEEDS_CONSENT)
             });
             if answer.is_err() {
-                tracing::warn!(event = "auto_replies.failed", save = op == "auto-replies", google, consent);
+                tracing::warn!(
+                    event = "auto_replies.failed",
+                    save = op == "auto-replies",
+                    google,
+                    consent
+                );
             }
             let setting = answer?["autoReplies"].clone();
             if !setting.is_object() {
-                return Err(crate::i18n::tr("Microsoft didn't return the automatic replies setting.").into());
+                return Err(crate::i18n::tr(
+                    "Microsoft didn't return the automatic replies setting.",
+                )
+                .into());
             }
             let (stored, version) = s.store_auto_replies(account, &setting, read_at)?;
             tracing::info!(
-                event = if op == "auto-replies" { "auto_replies.saved" } else { "auto_replies.read" },
+                event = if op == "auto-replies" {
+                    "auto_replies.saved"
+                } else {
+                    "auto_replies.read"
+                },
                 google,
                 enabled = setting["status"] != "disabled",
                 stale = !stored
@@ -7395,7 +8409,8 @@ pub(crate) fn run_with_clock(
             }
             let remote = required(&s.record(account, "Mail", &message)?, "/remote")?;
             let answer = call(s, &config, json!({"op":"meeting","message":remote}))?;
-            let mut meeting = json!({"invitation":answer["invitation"] == true,"event":val(&answer, "/event")});
+            let mut meeting =
+                json!({"invitation":answer["invitation"] == true,"event":val(&answer, "/event")});
             // When, where and who, for the reading pane.
             for (field, value) in answer["details"].as_object().into_iter().flatten() {
                 meeting[field] = value.clone();
@@ -7407,27 +8422,39 @@ pub(crate) fn run_with_clock(
             // An open form may still name an item by the ID it had offline.
             let (followed, id) = organizer_queue::follow(s, account, &kind, b, &id)?;
             let b = &followed;
-            let task_id = if op == "item" { val(b, "/id") } else { id.clone() };
-            let source = task_id.strip_prefix(crate::store::tasks::FLAG).filter(|_| kind == "tasks");
+            let task_id = if op == "item" {
+                val(b, "/id")
+            } else {
+                id.clone()
+            };
+            let source = task_id
+                .strip_prefix(crate::store::tasks::FLAG)
+                .filter(|_| kind == "tasks");
             let previous_task = if kind != "tasks" || task_id.is_empty() {
                 Value::Null
             } else if source.is_some() {
                 s.flag_task(account, &task_id)?
             } else {
-                s.record_if_present(account, "tasks", &task_id)?.unwrap_or_default()
+                s.record_if_present(account, "tasks", &task_id)?
+                    .unwrap_or_default()
             };
             let mut v = b.clone();
             let existing_event_id = if kind == "calendar" {
-                if op == "item" { val(b, "/id") } else { id.clone() }
+                if op == "item" {
+                    val(b, "/id")
+                } else {
+                    id.clone()
+                }
             } else {
                 String::new()
             };
             // A merge changes both contacts, so neither may be on its way.
-            let merge_source_id = if kind == "people" && op == "item" && b["mergeSource"].is_object() {
-                s.organizer_id(account, "people", &val(b, "/mergeSource/id"))?
-            } else {
-                String::new()
-            };
+            let merge_source_id =
+                if kind == "people" && op == "item" && b["mergeSource"].is_object() {
+                    s.organizer_id(account, "people", &val(b, "/mergeSource/id"))?
+                } else {
+                    String::new()
+                };
             let (_ev_lock, _source_lock) = if !existing_event_id.is_empty() {
                 (Some(s.lock_event(account, &existing_event_id)), None)
             } else if matches!(kind.as_str(), "people" | "tasks") && !task_id.is_empty() {
@@ -7455,19 +8482,28 @@ pub(crate) fn run_with_clock(
                 {
                     match s.record_if_present(account, "calendar", &existing_event_id)? {
                         Some(item) => item,
-                        None => calendar_master(s, account, &val(b, "/seriesMasterId"), &b["calendar"])?,
+                        None => {
+                            calendar_master(s, account, &val(b, "/seriesMasterId"), &b["calendar"])?
+                        }
                     }
-                } else if op == "item" && b["previousStart"].is_object() && b["recurrence"].is_object() {
+                } else if op == "item"
+                    && b["previousStart"].is_object()
+                    && b["recurrence"].is_object()
+                {
                     calendar_master(s, account, &existing_event_id, &b["calendar"])?
                 } else {
                     s.record(account, "calendar", &existing_event_id)?
                 };
                 if b.get("etag").is_some() && b["etag"] != crate::calendar::revision(&old) {
-                    return Err(crate::i18n::tr("This event changed remotely. Refresh and reopen it before editing.").into());
+                    return Err(crate::i18n::tr(
+                        "This event changed remotely. Refresh and reopen it before editing.",
+                    )
+                    .into());
                 }
-                if old["davReadOnly"] == true || s.calendars(account)?
-                    .iter()
-                    .any(|c| c["id"] == old["calendarId"] && c["canEdit"] == false)
+                if old["davReadOnly"] == true
+                    || s.calendars(account)?
+                        .iter()
+                        .any(|c| c["id"] == old["calendarId"] && c["canEdit"] == false)
                     || (op == "item" || b["cancelNote"].is_string())
                         && (old["isOrganizer"] == false || old["isCancelled"] == true)
                 {
@@ -7488,11 +8524,17 @@ pub(crate) fn run_with_clock(
             } else {
                 None
             };
-            let outlook = provider.as_ref().is_some_and(|c| c["provider"] == "outlook");
+            let outlook = provider
+                .as_ref()
+                .is_some_and(|c| c["provider"] == "outlook");
             // An event is edited and deleted in the calendar that holds it; a
             // new one goes to the calendar the form picked.
             let calendar = if kind == "calendar" {
-                let existing = if op == "item" { val(b, "/id") } else { id.clone() };
+                let existing = if op == "item" {
+                    val(b, "/id")
+                } else {
+                    id.clone()
+                };
                 if existing.is_empty() {
                     // Without a choice (one writable calendar, no picker) the
                     // event goes to the default calendar, and is stored with its
@@ -7502,13 +8544,20 @@ pub(crate) fn run_with_clock(
                         let list = s.calendars(account)?;
                         picked = default_calendar(&list);
                         if !list.is_empty() && list.iter().all(|c| c["canEdit"] == false) {
-                            return Err(crate::i18n::tr("You can't add events to that calendar.").into());
+                            return Err(
+                                crate::i18n::tr("You can't add events to that calendar.").into()
+                            );
                         }
                     } else {
                         let list = s.calendars(account)?;
-                        let c = list.iter().find(|c| val(c, "/id") == picked).ok_or(crate::i18n::tr("That calendar is no longer available."))?;
+                        let c = list
+                            .iter()
+                            .find(|c| val(c, "/id") == picked)
+                            .ok_or(crate::i18n::tr("That calendar is no longer available."))?;
                         if c["canEdit"] == false {
-                            return Err(crate::i18n::tr("You can't add events to that calendar.").into());
+                            return Err(
+                                crate::i18n::tr("You can't add events to that calendar.").into()
+                            );
                         }
                     }
                     picked
@@ -7555,7 +8604,9 @@ pub(crate) fn run_with_clock(
                                     value[k] = field.clone();
                                 }
                             }
-                            if crate::store::tasks::date(&previous_task) == due && previous_task["dueDateTime"].is_object() {
+                            if crate::store::tasks::date(&previous_task) == due
+                                && previous_task["dueDateTime"].is_object()
+                            {
                                 value["dueDateTime"] = previous_task["dueDateTime"].clone();
                             }
                         }
@@ -7571,34 +8622,64 @@ pub(crate) fn run_with_clock(
                                     }
                                 }
                             }
-                            if value["status"] == "completed" && previous_task["status"] != "completed" {
+                            if value["status"] == "completed"
+                                && previous_task["status"] != "completed"
+                            {
                                 crate::store::tasks::advance(&mut value)?;
                             }
                         } else {
                             if b["details"].is_object() {
-                                if !task_id.is_empty() && val(b, "/details/listName") != val(&previous_task, "/listName") {
-                                    return Err(crate::i18n::tr("Choose a Microsoft list when creating a task.").into());
+                                if !task_id.is_empty()
+                                    && val(b, "/details/listName")
+                                        != val(&previous_task, "/listName")
+                                {
+                                    return Err(crate::i18n::tr(
+                                        "Choose a Microsoft list when creating a task.",
+                                    )
+                                    .into());
                                 }
                                 let repeat = val(b, "/details/repeat");
                                 if repeat == "Daily" || repeat == "Weekly" {
                                     let day = NaiveDate::parse_from_str(&due, "%Y-%m-%d")?;
-                                    let mut pattern = json!({"type":repeat.to_lowercase(),"interval":1});
+                                    let mut pattern =
+                                        json!({"type":repeat.to_lowercase(),"interval":1});
                                     if repeat == "Weekly" {
-                                        pattern["daysOfWeek"] = json!([day.format("%A").to_string().to_lowercase()]);
+                                        pattern["daysOfWeek"] =
+                                            json!([day.format("%A").to_string().to_lowercase()]);
                                         pattern["firstDayOfWeek"] = json!("sunday");
                                     }
                                     value["recurrence"] = json!({"pattern":pattern,"range":{"type":"noEnd","startDate":due}});
-                                } else if previous_task["repeat"] == "Weekly" || previous_task["repeat"] == "Daily" {
+                                } else if previous_task["repeat"] == "Weekly"
+                                    || previous_task["repeat"] == "Daily"
+                                {
                                     value["recurrence"] = Value::Null;
                                 }
                             }
                             crate::store::tasks::restore_local(
                                 &mut value,
-                                if b["details"].is_object() { &b["details"] } else { &previous_task },
+                                if b["details"].is_object() {
+                                    &b["details"]
+                                } else {
+                                    &previous_task
+                                },
                             );
                             if b["details"]["steps"].is_array() {
-                                // The form knows the steps by their text alone.
-                                value["steps"] = crate::store::tasks::identified(&value["steps"], &previous_task["steps"]);
+                                use crate::store::tasks::{
+                                    identified, rebased, recognized, REFUSED,
+                                };
+                                let now = &previous_task["steps"];
+                                // The form knows the steps by their text alone, and may have
+                                // been open for a while: what it did to the steps it showed is
+                                // done to those there are now.
+                                let shown = match &b["details"]["baseSteps"] {
+                                    Value::Null => now.clone(),
+                                    shown => recognized(shown, now),
+                                };
+                                value["steps"] =
+                                    rebased(&identified(&value["steps"], &shown), &shown, now);
+                                if previous_task[REFUSED].is_array() {
+                                    value[REFUSED] = previous_task[REFUSED].clone();
+                                }
                             }
                         }
                         value
@@ -7622,21 +8703,27 @@ pub(crate) fn run_with_clock(
                         for path in ["/title", "/start", "/end"] {
                             required(b, path)?;
                         }
-                        let mut value = crate::calendar::editor::patch(b, &previous_event, outlook)?;
+                        let mut value =
+                            crate::calendar::editor::patch(b, &previous_event, outlook)?;
                         if b["teams"] == true {
                             if !outlook
                                 || !val(b, "/id").is_empty()
-                                || !s
-                                    .calendars(account)?
-                                    .iter()
-                                    .any(|c| val(c, "/id") == calendar && crate::calendar::supports_teams(c))
+                                || !s.calendars(account)?.iter().any(|c| {
+                                    val(c, "/id") == calendar && crate::calendar::supports_teams(c)
+                                })
                             {
-                                return Err(crate::i18n::tr("Teams meetings are unavailable on this calendar.").into());
+                                return Err(crate::i18n::tr(
+                                    "Teams meetings are unavailable on this calendar.",
+                                )
+                                .into());
                             }
                             value["isOnlineMeeting"] = json!(true);
                             value["onlineMeetingProvider"] = json!("teamsForBusiness");
                         }
-                        if b["attendees"].is_string() && value["attendees"].as_array().is_some_and(|a| !a.is_empty()) && provider.is_none() {
+                        if b["attendees"].is_string()
+                            && value["attendees"].as_array().is_some_and(|a| !a.is_empty())
+                            && provider.is_none()
+                        {
                             return Err(crate::i18n::tr("Inviting people needs a connected mailbox to send the invitations from.").into());
                         }
                         value
@@ -7665,7 +8752,10 @@ pub(crate) fn run_with_clock(
                 )?;
                 if op == "item" && v["status"] != "completed" {
                     s.save_item(account, "flag-details", v)?;
-                } else if s.record_if_present(account, "flag-details", &task_id)?.is_some() {
+                } else if s
+                    .record_if_present(account, "flag-details", &task_id)?
+                    .is_some()
+                {
                     s.remove(account, "flag-details", &task_id)?;
                 }
                 if command != "Flag custom" || date != crate::store::tasks::date(&previous_task) {
@@ -7676,16 +8766,28 @@ pub(crate) fn run_with_clock(
             }
             let caldav_event = kind == "calendar" && !outlook && calendar.starts_with("dav:");
             if caldav_event {
-                s.dav_settings(account)?.ok_or(crate::i18n::tr("Connect CalDAV first."))?;
-                s.calendars(account)?.iter().find(|c| c["id"] == calendar && c["canEdit"] == true)
+                s.dav_settings(account)?
+                    .ok_or(crate::i18n::tr("Connect CalDAV first."))?;
+                s.calendars(account)?
+                    .iter()
+                    .find(|c| c["id"] == calendar && c["canEdit"] == true)
                     .ok_or(crate::i18n::tr("This calendar cannot be changed."))?;
             }
-            let contact_id = if op == "item" { val(&v, "/id") } else { id.clone() };
-            let carddav_contact = kind == "people" && provider.as_ref().is_some_and(crate::contacts::dav)
-                && (contact_id.is_empty() || contact_id.starts_with("dav:")
+            let contact_id = if op == "item" {
+                val(&v, "/id")
+            } else {
+                id.clone()
+            };
+            let carddav_contact = kind == "people"
+                && provider.as_ref().is_some_and(crate::contacts::dav)
+                && (contact_id.is_empty()
+                    || contact_id.starts_with("dav:")
                     || s.organizer_pending(account, "people", &contact_id)?);
             if kind == "people" && contact_id.starts_with("dav:") && !carddav_contact {
-                return Err(crate::i18n::tr("Configure a CardDAV address book or use a Microsoft account.").into());
+                return Err(crate::i18n::tr(
+                    "Configure a CardDAV address book or use a Microsoft account.",
+                )
+                .into());
             }
             let merging = kind == "people" && op == "item" && b["mergeSource"].is_object();
             // What the merged contact must hold, from both contacts in full.
@@ -7715,10 +8817,18 @@ pub(crate) fn run_with_clock(
             // Kept to be sent later, instead of an answer from the server.
             let mut deferred = None;
             let mut steps_note = None;
-            if let Some(c) = provider.as_ref().filter(|_| outlook || carddav_contact || caldav_event) {
-                let target = if op == "item" { val(&v, "/id") } else { id.clone() };
+            if let Some(c) = provider
+                .as_ref()
+                .filter(|_| outlook || carddav_contact || caldav_event)
+            {
+                let target = if op == "item" {
+                    val(&v, "/id")
+                } else {
+                    id.clone()
+                };
                 let queued = s.organizer_pending(account, &kind, &target)?
-                    || merging && s.organizer_pending(account, &kind, &val(b, "/mergeSource/id"))?;
+                    || merging
+                        && s.organizer_pending(account, &kind, &val(b, "/mergeSource/id"))?;
                 let mut request = json!({"op":"organizer","kind":kind,"id":if op=="item"{val(&v,"/id")}else{id.clone()},"remove":op=="remove-item","body":v});
                 if outlook && kind == "people" && op == "item" {
                     crate::contacts::fold_for_microsoft(&mut request["body"]);
@@ -7733,11 +8843,18 @@ pub(crate) fn run_with_clock(
                     request["calendar"] = json!(calendar);
                 }
                 if kind == "calendar" && b["room"].is_object() && op == "item" {
-                    request["roomCheck"] = json!({"address":b["room"]["address"],"start":b["start"],"end":b["end"]});
+                    request["roomCheck"] =
+                        json!({"address":b["room"]["address"],"start":b["start"],"end":b["end"]});
                 }
                 if kind == "calendar" && !previous_event.is_null() {
-                    if !queued && b.get("etag").is_some() && crate::calendar::revision(&previous_event).is_null() {
-                        return Err(crate::i18n::tr("This event changed remotely. Refresh and reopen it before editing.").into());
+                    if !queued
+                        && b.get("etag").is_some()
+                        && crate::calendar::revision(&previous_event).is_null()
+                    {
+                        return Err(crate::i18n::tr(
+                            "This event changed remotely. Refresh and reopen it before editing.",
+                        )
+                        .into());
                     }
                     request["etag"] = crate::calendar::revision(&previous_event);
                 }
@@ -7763,7 +8880,8 @@ pub(crate) fn run_with_clock(
                 // Patching the schedule or start unnecessarily can reset exceptions.
                 if kind == "calendar" && b["keepSchedule"] == true {
                     for (key, previous) in [("start", "previousStart"), ("end", "previousEnd")] {
-                        let instant = |time: &Value| crate::calendar::instants(&Utc, &json!({"start":time}));
+                        let instant =
+                            |time: &Value| crate::calendar::instants(&Utc, &json!({"start":time}));
                         if instant(&b[previous]).is_some_and(|old| Some(old) == instant(&v[key])) {
                             if let Some(body) = request["body"].as_object_mut() {
                                 body.remove(key);
@@ -7784,25 +8902,40 @@ pub(crate) fn run_with_clock(
                     }
                     if op == "item"
                         && b["details"]["steps"].is_array()
-                        && crate::store::tasks::steps_to_send(&v["steps"], &previous_task["steps"])
+                        && crate::store::tasks::steps_to_send(
+                            &v["steps"],
+                            crate::store::tasks::on_server(&previous_task),
+                        )
                     {
                         request["body"]["steps"] = v["steps"].clone();
-                        request["base"] = json!({"steps":previous_task["steps"]});
+                        request["base"] =
+                            json!({"steps":crate::store::tasks::on_server(&previous_task)});
                     }
                 }
-                let previous = if target.is_empty() { Value::Null } else { s.record_if_present(account, &kind, &target)?.unwrap_or_default() };
+                let previous = if target.is_empty() {
+                    Value::Null
+                } else {
+                    s.record_if_present(account, &kind, &target)?
+                        .unwrap_or_default()
+                };
                 // CalDAV takes no invitations from here: told now, not once it is sent.
-                let invites = caldav_event && v["attendees"].as_array().is_some_and(|a| !a.is_empty());
+                let invites =
+                    caldav_event && v["attendees"].as_array().is_some_and(|a| !a.is_empty());
                 let deferrable = !invites && organizer_queue::deferrable(b, &previous);
                 if queued && !deferrable {
-                    return Err(crate::i18n::tr("This item still waits to sync. Try again when it has synced.").into());
+                    return Err(crate::i18n::tr(
+                        "This item still waits to sync. Try again when it has synced.",
+                    )
+                    .into());
                 }
                 if (deferrable || caldav_event) && val(&request, "/id").is_empty() {
                     request["operation"] = json!(uuid::Uuid::new_v4().to_string());
                 }
                 // A change to an item that waits joins it, in order.
                 let mut sent = !queued && !crate::connectivity::POLICY.paused();
-                let answer = if queued { None } else {
+                let answer = if queued {
+                    None
+                } else {
                     match organizer_queue::ask_now(s, account, c, request.clone()) {
                         Ok(answer) => Some(answer),
                         Err(e) if deferrable && organizer_queue::may_wait(e.as_ref()) => {
@@ -7820,10 +8953,17 @@ pub(crate) fn run_with_clock(
                             request["verify"] = json!(true);
                             request["mergeExpected"] = request["body"].clone();
                         }
-                        deferred = Some(organizer_queue::waiting(account, &kind, &request, &previous, sent)?);
+                        deferred = Some(organizer_queue::waiting(
+                            account, &kind, &request, &previous, sent,
+                        )?);
                         // Shown as it will be once sent.
-                        let mut shown = if previous.is_object() { previous } else { json!({}) };
-                        if let (Some(shown), Some(changes)) = (shown.as_object_mut(), v.as_object()) {
+                        let mut shown = if previous.is_object() {
+                            previous
+                        } else {
+                            json!({})
+                        };
+                        if let (Some(shown), Some(changes)) = (shown.as_object_mut(), v.as_object())
+                        {
                             shown.extend(changes.clone());
                             // The card doesn't have the change yet, and would bring back what it took away.
                             shown.remove("davCard");
@@ -7833,30 +8973,42 @@ pub(crate) fn run_with_clock(
                     }
                 };
                 if kind == "tasks" && op == "item" {
+                    use crate::store::tasks::{on_server, restore_local, same_steps, REFUSED};
                     let sent = deferred.is_none() && request["body"]["steps"].is_array();
-                    let left = organizer_queue::take_steps_left(&mut result, sent);
+                    let mut steps = v["steps"].clone();
+                    let mut known = on_server(&previous_task).clone();
+                    let left =
+                        organizer_queue::take_steps_left(&mut result, &mut steps, &mut known, sent);
                     // As the server has them now, with those added elsewhere.
                     let theirs = result.get("steps").filter(|_| deferred.is_none()).cloned();
-                    crate::store::tasks::restore_local(&mut result, &v);
+                    restore_local(&mut result, &v);
                     if let Some(theirs) = theirs {
                         result["steps"] = theirs;
                     }
+                    if sent {
+                        // Taken now, or on their way: no longer only here.
+                        if let Some(fields) = result.as_object_mut() {
+                            fields.remove(REFUSED);
+                        }
+                    }
+                    if left.is_some() && steps.is_array() {
+                        result["steps"] = steps.clone();
+                    }
                     match left {
                         Some(organizer_queue::StepsLeft::Wait) => {
+                            let now = Utc::now().timestamp();
                             deferred = Some(organizer_queue::steps_later(
-                                account,
-                                &result,
-                                &v["steps"],
-                                &previous_task["steps"],
-                                Utc::now().timestamp(),
+                                account, &result, &steps, &known, now,
                             )?);
                         }
-                        Some(organizer_queue::StepsLeft::Refused)
-                            if !crate::store::tasks::same_steps(&v["steps"], &previous_task["steps"]) =>
-                        {
-                            steps_note = Some(crate::i18n::tr("Task saved, but Microsoft To Do didn't accept its steps. They stay on this computer.").to_owned());
+                        Some(organizer_queue::StepsLeft::Refused) => {
+                            // Kept as the user left them, however often the list is refreshed.
+                            result[REFUSED] = json!(known.as_array().cloned().unwrap_or_default());
+                            if !same_steps(&steps, &previous_task["steps"]) {
+                                steps_note = Some(organizer_queue::steps_refused());
+                            }
                         }
-                        _ => {}
+                        None => {}
                     }
                 }
                 v = result;
@@ -7869,7 +9021,9 @@ pub(crate) fn run_with_clock(
                             json!({"ok":true,"note":crate::i18n::tr("Series saved. Refresh to load the updated occurrences.")}),
                         );
                     }
-                    return Ok(json!({"ok":true,"note":crate::i18n::tr("Recurring series saved.")}));
+                    return Ok(
+                        json!({"ok":true,"note":crate::i18n::tr("Recurring series saved.")}),
+                    );
                 }
                 if kind == "calendar" && b["seriesMasterId"].is_string() {
                     v["seriesMasterId"] = b["seriesMasterId"].clone();
@@ -7889,14 +9043,36 @@ pub(crate) fn run_with_clock(
             }
             // Every other mailbox tells the people invited by mail.
             let mut warning = steps_note;
-            if let Some(c) = provider.as_ref().filter(|_| !outlook && !caldav_event && kind == "calendar") {
-                warning = meetings::organize(s, account, c, &if op == "item" { val(&v, "/id") } else { id.clone() }, op == "remove-item", &mut v)?;
+            if let Some(c) = provider
+                .as_ref()
+                .filter(|_| !outlook && !caldav_event && kind == "calendar")
+            {
+                warning = meetings::organize(
+                    s,
+                    account,
+                    c,
+                    &if op == "item" {
+                        val(&v, "/id")
+                    } else {
+                        id.clone()
+                    },
+                    op == "remove-item",
+                    &mut v,
+                )?;
             }
             // Microsoft names the calendar it chose when Bareed had none to name.
-            let calendar = if calendar.is_empty() { val(&v, "/calendarId") } else { calendar };
+            let calendar = if calendar.is_empty() {
+                val(&v, "/calendarId")
+            } else {
+                calendar
+            };
             if op == "item" && !calendar.is_empty() {
                 v["calendarId"] = json!(calendar);
-                if let Some(c) = s.calendars(account)?.iter().find(|c| val(c, "/id") == calendar) {
+                if let Some(c) = s
+                    .calendars(account)?
+                    .iter()
+                    .find(|c| val(c, "/id") == calendar)
+                {
                     v["calendarName"] = c["name"].clone();
                     let color = crate::calendar::color(&val(c, "/color"), &val(c, "/hexColor"));
                     v["calendarColor"] = json!(color.map(crate::calendar::hex).unwrap_or_default());
@@ -7909,7 +9085,9 @@ pub(crate) fn run_with_clock(
                 }
                 if let Some(change) = deferred.take() {
                     s.queue_organizer(change, None)?;
-                    return Ok(json!({"ok":true,"queued":true,"note":crate::i18n::tr("Saved on this computer. It will sync when you're back online.")}));
+                    return Ok(
+                        json!({"ok":true,"queued":true,"note":crate::i18n::tr("Saved on this computer. It will sync when you're back online.")}),
+                    );
                 }
                 if !(own && meetings::leave_empty(s, account, &id)?) {
                     s.remove(account, &kind, &id)?;
@@ -7925,7 +9103,8 @@ pub(crate) fn run_with_clock(
                         }
                     } else if let Some(cid) = b["id"].as_str().filter(|s| !s.is_empty()) {
                         if let Ok(existing) = s.record(account, "people", cid) {
-                            if let Some(p) = existing["photoPng"].as_str().filter(|p| !p.is_empty()) {
+                            if let Some(p) = existing["photoPng"].as_str().filter(|p| !p.is_empty())
+                            {
                                 v["photoPng"] = json!(p);
                             }
                             if let Some(vc) = existing["vcard"].as_str().filter(|p| !p.is_empty()) {
@@ -7936,7 +9115,8 @@ pub(crate) fn run_with_clock(
                 }
                 if let Some(change) = deferred.take_if(|_| merging) {
                     let source = &b["mergeSource"];
-                    let mut delete = json!({"id":required(source, "/id")?,"remove":true,"merged":true});
+                    let mut delete =
+                        json!({"id":required(source, "/id")?,"remove":true,"merged":true});
                     for field in ["davCard", "davEtag"] {
                         if !source[field].is_null() {
                             delete[field] = source[field].clone();
@@ -7945,7 +9125,9 @@ pub(crate) fn run_with_clock(
                     delete["provider"] = json!(change.provider);
                     let delete = organizer_queue::waiting(account, &kind, &delete, source, false)?;
                     s.queue_contact_merge(change, v, delete, source)?;
-                    return Ok(json!({"ok":true,"queued":true,"note":crate::i18n::tr("Saved on this computer. It will sync when you're back online.")}));
+                    return Ok(
+                        json!({"ok":true,"queued":true,"note":crate::i18n::tr("Saved on this computer. It will sync when you're back online.")}),
+                    );
                 }
                 if merging {
                     // Never remove a source if the provider dropped any email.
@@ -7954,22 +9136,31 @@ pub(crate) fn run_with_clock(
                     let source = &b["mergeSource"];
                     let source_id = required(source, "/id")?;
                     let saved = v["emailAddresses"].as_array().cloned().unwrap_or_default();
-                    let complete = b["contact"]["emailAddresses"].as_array().is_some_and(|emails| {
-                        emails.iter().all(|e| saved.iter().any(|a| {
-                            val(a, "/address").eq_ignore_ascii_case(&val(e, "/address"))
-                        }))
-                    }) && (!carddav_contact || {
-                        let stored = crate::contacts::Contact::from_item(&v);
-                        expected.kept_in(&stored)
-                            && crate::contacts::Contact::from_item(&b["contact"]).kept_in(&stored)
-                    });
+                    let complete =
+                        b["contact"]["emailAddresses"]
+                            .as_array()
+                            .is_some_and(|emails| {
+                                emails.iter().all(|e| {
+                                    saved.iter().any(|a| {
+                                        val(a, "/address").eq_ignore_ascii_case(&val(e, "/address"))
+                                    })
+                                })
+                            })
+                            && (!carddav_contact || {
+                                let stored = crate::contacts::Contact::from_item(&v);
+                                expected.kept_in(&stored)
+                                    && crate::contacts::Contact::from_item(&b["contact"])
+                                        .kept_in(&stored)
+                            });
                     s.save_item(account, &kind, v)?;
                     if !complete || s.record(account, "people", &source_id)? != *source {
                         tracing::warn!(
                             event = "contacts.merge_refused",
                             reason = if complete { "stale" } else { "incomplete" }
                         );
-                        return Err(crate::i18n::tr("Contact changed. Review duplicates again.").into());
+                        return Err(
+                            crate::i18n::tr("Contact changed. Review duplicates again.").into()
+                        );
                     }
                     // Left on the server, the next sync would bring it back.
                     let dav = source_id.starts_with("dav:");
@@ -8011,7 +9202,9 @@ pub(crate) fn run_with_clock(
                     tracing::info!(event = "contacts.merged", remote = owner.is_some(), dav);
                 } else if let Some(change) = deferred.take() {
                     s.queue_organizer(change, Some(v))?;
-                    return Ok(json!({"ok":true,"queued":true,"note":crate::i18n::tr("Saved on this computer. It will sync when you're back online.")}));
+                    return Ok(
+                        json!({"ok":true,"queued":true,"note":crate::i18n::tr("Saved on this computer. It will sync when you're back online.")}),
+                    );
                 } else {
                     s.save_item(account, &kind, v)?;
                 }
@@ -8024,7 +9217,9 @@ pub(crate) fn run_with_clock(
                     return Ok(json!({"ok":true,"note":crate::i18n::tr("Occurrence saved.")}));
                 }
                 if b["recurrence"].is_object() {
-                    return Ok(json!({"ok":true,"note":crate::i18n::tr("Recurring series saved.")}));
+                    return Ok(
+                        json!({"ok":true,"note":crate::i18n::tr("Recurring series saved.")}),
+                    );
                 }
             }
         }
@@ -8042,7 +9237,8 @@ pub(crate) fn run_with_clock(
             if op == "send" {
                 let to = required(&draft, "/to")?;
                 for field in ["to", "cc", "bcc"] {
-                    let addresses = crate::provider::mime::recipients(draft[field].as_str().unwrap_or(""))?;
+                    let addresses =
+                        crate::provider::mime::recipients(draft[field].as_str().unwrap_or(""))?;
                     if field == "to" && addresses.is_empty() {
                         return Err(crate::i18n::tr("Enter a recipient.").into());
                     }
@@ -8060,7 +9256,9 @@ pub(crate) fn run_with_clock(
             // original from its mailbox, but never reuse provider IDs across accounts.
             let source_account = req["sourceAccount"].as_str().unwrap_or(account);
             let mut base = prepare_source(s, source_account, &mut draft)?;
-            let fields = draft.as_object_mut().ok_or(crate::i18n::tr("Malformed draft."))?;
+            let fields = draft
+                .as_object_mut()
+                .ok_or(crate::i18n::tr("Malformed draft."))?;
             if source_account != account {
                 for key in ["protonParent", "protonAction", "replyRemote", "afterReply"] {
                     fields.remove(key);
@@ -8084,7 +9282,8 @@ pub(crate) fn run_with_clock(
             // on a server that keeps its own Sent copy, or explicitly confirmed otherwise.
             let again = req["sendAgain"] == true;
             let confirmed = req["confirmed"] == true;
-            const CHECK_SENT: &str = "Check Sent, then explicitly edit the draft before sending again.";
+            const CHECK_SENT: &str =
+                "Check Sent, then explicitly edit the draft before sending again.";
             let note_requires_edit =
                 |d: &Value| d["deliveryNote"].is_string() && d["deliveryNeverSent"] != true;
             if needs_edit && !again && note_requires_edit(&draft) {
@@ -8093,7 +9292,10 @@ pub(crate) fn run_with_clock(
             if draft["id"].is_string() {
                 let expected = draft["revision"].as_u64().unwrap_or(0);
                 draft["revision"] = json!(expected);
-                if let Some(saved) = draft["id"].as_str().and_then(|id| s.record(account, "drafts", id).ok()) {
+                if let Some(saved) = draft["id"]
+                    .as_str()
+                    .and_then(|id| s.record(account, "drafts", id).ok())
+                {
                     let allowed = again
                         && (send_again_offered(&saved, now.timestamp())
                             || (confirmed && send_again_needs_confirmation(&saved)));
@@ -8101,10 +9303,16 @@ pub(crate) fn run_with_clock(
                         return Err(CHECK_SENT.into());
                     }
                     if saved["serverSchedule"].is_string() {
-                        return Err(crate::i18n::tr("Check delivery in Scheduled before editing or resending.").into());
+                        return Err(crate::i18n::tr(
+                            "Check delivery in Scheduled before editing or resending.",
+                        )
+                        .into());
                     }
                     if saved["undoSend"] == true && req["bypassUndo"] != true {
-                        return Err(crate::i18n::tr("This message is waiting to send. Choose Undo to edit it.").into());
+                        return Err(crate::i18n::tr(
+                            "This message is waiting to send. Choose Undo to edit it.",
+                        )
+                        .into());
                     }
                     if op == "draft"
                         && req["autosave"] == true
@@ -8112,7 +9320,10 @@ pub(crate) fn run_with_clock(
                             || saved["outbox"] == true
                             || saved["sendAt"].is_number())
                     {
-                        return Err(crate::i18n::tr("This draft is already being sent or scheduled.").into());
+                        return Err(crate::i18n::tr(
+                            "This draft is already being sent or scheduled.",
+                        )
+                        .into());
                     }
                     if op != "keep" && saved["revision"].as_u64().unwrap_or(0) != expected {
                         return Err(crate::i18n::tr(crate::store::STALE_DRAFT).into());
@@ -8142,7 +9353,8 @@ pub(crate) fn run_with_clock(
                     // remains included, even if the original source message is gone.
                     if draft["quoted"] == true {
                         let _ = retry;
-                        let ids = crate::pictures::references(draft["quoteHtml"].as_str().unwrap_or(""));
+                        let ids =
+                            crate::pictures::references(draft["quoteHtml"].as_str().unwrap_or(""));
                         if let Some(entries) = plan.as_mut().and_then(Value::as_array_mut) {
                             for file in &base {
                                 if file["fetchedInline"] == true
@@ -8160,18 +9372,27 @@ pub(crate) fn run_with_clock(
                 fields.remove("revision");
             }
             if let Some(plan) = plan {
-                let plan = plan.as_array().ok_or(crate::i18n::tr("Malformed attachment list."))?;
+                let plan = plan
+                    .as_array()
+                    .ok_or(crate::i18n::tr("Malformed attachment list."))?;
                 draft["attachments"] = json!(crate::attachments::resolve(plan, base)?);
             } else if let Some(files) = draft.get_mut("attachments").and_then(Value::as_array_mut) {
                 crate::attachments::check_send_size(files)?;
                 crate::attachments::ensure_ids(files);
             }
             crate::compose::finish(&mut draft)?;
-            for field in ["moreText", "textPart", "attachmentsCached", "attachmentList"] {
+            for field in [
+                "moreText",
+                "textPart",
+                "attachmentsCached",
+                "attachmentList",
+            ] {
                 crate::store::remove_field(&mut draft, field);
             }
             let config = s.config(account)?;
-            if op == "send" { crate::provider::delivery::validate(&config, &draft)?; }
+            if op == "send" {
+                crate::provider::delivery::validate(&config, &draft)?;
+            }
             let due = req["due"] == true;
             if let Some(source) = draft["replySource"].as_str().filter(|_| !due) {
                 if let Ok(m) = s.record(source_account, "Mail", source) {
@@ -8179,7 +9400,11 @@ pub(crate) fn run_with_clock(
                         draft["replyRemote"] = m["remote"].clone();
                     }
                     draft["inReplyTo"] = m["internetMessageId"].clone();
-                    let refs = format!("{} {}", val(&m, "/references"), val(&m, "/internetMessageId"));
+                    let refs = format!(
+                        "{} {}",
+                        val(&m, "/references"),
+                        val(&m, "/internetMessageId")
+                    );
                     draft["references"] = json!(refs.trim());
                 }
             }
@@ -8200,8 +9425,15 @@ pub(crate) fn run_with_clock(
                 }
             }
             if op == "send" && !draft["messageId"].is_string() && !draft["rawMime"].is_string() {
-                let domain = val(&config, "/email").rsplit_once('@').map(|(_, d)| d.to_owned()).unwrap_or_default();
-                let domain = if domain.is_empty() || domain.contains(['<', '>', '\r', '\n', ' ']) { "bareed.localhost".to_owned() } else { domain };
+                let domain = val(&config, "/email")
+                    .rsplit_once('@')
+                    .map(|(_, d)| d.to_owned())
+                    .unwrap_or_default();
+                let domain = if domain.is_empty() || domain.contains(['<', '>', '\r', '\n', ' ']) {
+                    "bareed.localhost".to_owned()
+                } else {
+                    domain
+                };
                 draft["messageId"] = json!(format!("<{}@{}>", crate::store::uid(), domain));
             }
             if !due {
@@ -8218,9 +9450,16 @@ pub(crate) fn run_with_clock(
             if op == "send" && crate::provider::protection::requested(&draft) {
                 use base64::Engine;
                 if config["provider"] == "outlook" && (scheduled || req["replacement"] == true) {
-                    return Err(crate::i18n::tr("Send protected Microsoft mail now. Server scheduling is unavailable.").into());
+                    return Err(crate::i18n::tr(
+                        "Send protected Microsoft mail now. Server scheduling is unavailable.",
+                    )
+                    .into());
                 }
-                let wire = crate::provider::protection::protect(&config, &draft, &s.protection_keys(account)?.0)?;
+                let wire = crate::provider::protection::protect(
+                    &config,
+                    &draft,
+                    &s.protection_keys(account)?.0,
+                )?;
                 let encoded = base64::engine::general_purpose::STANDARD.encode(wire);
                 if config["provider"] == "outlook" {
                     crate::provider::graph::check_protected_size(&encoded)?;
@@ -8231,7 +9470,9 @@ pub(crate) fn run_with_clock(
             // before that, it certainly wasn't sent. Server-side scheduling
             // keeps its own checkpoint, while Outlook still checkpoints draft
             // tags and leftover server drafts on every send/schedule path.
-            let track_handover = op == "send" && !scheduled && config["provider"] != "sample"
+            let track_handover = op == "send"
+                && !scheduled
+                && config["provider"] != "sample"
                 && !(req["replacement"] == true && config["provider"] == "outlook");
             let steps = track_handover || (op == "send" && config["provider"] == "outlook");
             if let Some(fields) = draft.as_object_mut() {
@@ -8240,7 +9481,9 @@ pub(crate) fn run_with_clock(
                     fields.insert("handover".into(), json!(false));
                 }
             }
-            let reply_order = req["replyOrder"].as_u64().unwrap_or_else(crate::store::undo_order);
+            let reply_order = req["replyOrder"]
+                .as_u64()
+                .unwrap_or_else(crate::store::undo_order);
             if scheduled && draft["afterReply"].is_object() {
                 return Err(crate::i18n::tr("Quick step replies must be sent immediately.").into());
             }
@@ -8287,15 +9530,22 @@ pub(crate) fn run_with_clock(
             if op == "send" && !local_schedule {
                 draft["sendStartedAt"] = json!(started_at.timestamp());
             }
-            let copies: Vec<String> = req["copies"].as_array().into_iter().flatten()
-                .filter_map(Value::as_str).map(str::to_owned).collect();
+            let copies: Vec<String> = req["copies"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
             if op == "keep" {
                 s.keep_copy(account, &required(&req, "/copy")?, &copies, &draft)?;
                 return Ok(json!({"kept":true}));
             }
             let claim = op == "send" && !local_schedule;
             draft = match s.store_draft(account, draft, claim, &copies, req["byItself"].as_str()) {
-                Err(e) if e.to_string() == crate::store::unsaved_copy::HELD => return Ok(json!({"held":true})),
+                Err(e) if e.to_string() == crate::store::unsaved_copy::HELD => {
+                    return Ok(json!({"held":true}))
+                }
                 stored => stored?,
             };
             if local_schedule {
@@ -8310,7 +9560,9 @@ pub(crate) fn run_with_clock(
                 // As `Store::open` decides it: what never left goes again by itself.
                 let never_left = !scheduled
                     && s.record(account, "drafts", &id).is_ok_and(|d| {
-                        d["delivery"] == "sending" && d["handover"] == false && d["ruleSend"] != true
+                        d["delivery"] == "sending"
+                            && d["handover"] == false
+                            && d["ruleSend"] != true
                     });
                 let error = if scheduled {
                     crate::i18n::tr("This message may have been scheduled, but Bareed could not store the result. Check Drafts and Sent in Outlook before sending it again.")
@@ -8355,7 +9607,8 @@ pub(crate) fn run_with_clock(
             }
 
             let local = config["provider"] == "sample";
-            let accepted_proton_keys = crate::proton_keys::parse_accept_map(&req["acceptKeyChanges"]);
+            let accepted_proton_keys =
+                crate::proton_keys::parse_accept_map(&req["acceptKeyChanges"]);
             let mut proton_key_changes: Option<Vec<crate::proton_keys::KeyChange>> = None;
             let result = if local {
                 json!({"ok":true})
@@ -8381,7 +9634,8 @@ pub(crate) fn run_with_clock(
                             loop {
                                 let event = t.read()?;
                                 if let Some(observed_val) = event.get("checkProtonKeys") {
-                                    let observed = crate::proton_keys::parse_observed_map(observed_val);
+                                    let observed =
+                                        crate::proton_keys::parse_observed_map(observed_val);
                                     match s.check_and_save_proton_key_pins(
                                         account,
                                         &observed,
@@ -8451,7 +9705,11 @@ pub(crate) fn run_with_clock(
             // and server-scheduled sends keep their own retry paths.
             let transient = result["transient"] == true && result["permanent"] != true;
             let outbox_on_transient = req["outboxOnTransient"] == true;
-            let queue = (!due || outbox_on_transient) && !scheduled && !local && transient && draft["ruleSend"] != true;
+            let queue = (!due || outbox_on_transient)
+                && !scheduled
+                && !local
+                && transient
+                && draft["ruleSend"] != true;
             let status = if result["ok"] == true {
                 "ok"
             } else if result["uncertain"] == true {
@@ -8536,22 +9794,38 @@ pub(crate) fn run_with_clock(
                 return Ok(not_recorded());
             }
             if status == "ok" && result["ownSentCopy"].is_object() {
-                let _ = s.remember_sent_copy(account, &result["ownSentCopy"], finished_at.timestamp());
+                let _ =
+                    s.remember_sent_copy(account, &result["ownSentCopy"], finished_at.timestamp());
             }
             if status == "ok" {
                 let mut sent_to = vec![];
                 for field in ["to", "cc", "bcc"] {
-                    if let Ok(list) = crate::provider::mime::recipients(&val(&draft, &format!("/{field}"))) {
+                    if let Ok(list) =
+                        crate::provider::mime::recipients(&val(&draft, &format!("/{field}")))
+                    {
                         sent_to.extend(list.into_iter().map(|(_, addr)| addr));
                     }
                 }
-                let raw_sent: Vec<crate::junk::RawSender<'_>> =
-                    sent_to.iter().map(|a| crate::junk::RawSender::new(a)).collect();
+                let raw_sent: Vec<crate::junk::RawSender<'_>> = sent_to
+                    .iter()
+                    .map(|a| crate::junk::RawSender::new(a))
+                    .collect();
                 let _ = s.note_correspondents_raw(account, &raw_sent);
                 if draft["afterReply"].is_object() {
                     let step = &draft["afterReply"];
-                    let filed = s.run_ordered_step(account, &val(&draft, "/replySource"), step, reply_order);
-                    return Ok(reply_step_result(&id, &revision, &result["notice"], step, filed));
+                    let filed = s.run_ordered_step(
+                        account,
+                        &val(&draft, "/replySource"),
+                        step,
+                        reply_order,
+                    );
+                    return Ok(reply_step_result(
+                        &id,
+                        &revision,
+                        &result["notice"],
+                        step,
+                        filed,
+                    ));
                 }
             }
             if queue && status == "retry" {
@@ -8583,7 +9857,11 @@ pub(crate) fn run_with_clock(
 /// Holds the lock the timer pass sends under, so a message is never sent by
 /// the timer and by the user's own action at once.
 fn claim_outbox(s: &Store, account: &str) -> Result<TimedClaim> {
-    TimedClaim::wait(s, account, crate::i18n::tr("The Outbox is busy sending. Try again shortly."))
+    TimedClaim::wait(
+        s,
+        account,
+        crate::i18n::tr("The Outbox is busy sending. Try again shortly."),
+    )
 }
 
 /// A message that may have been sent and still isn't in Sent a day later
@@ -8592,7 +9870,9 @@ fn claim_outbox(s: &Store, account: &str) -> Result<TimedClaim> {
 /// Message-ID.
 pub(crate) fn send_again_offered(draft: &Value, now: i64) -> bool {
     draft["serverSent"] == true
-        && draft["uncertainAt"].as_i64().is_some_and(|at| now - at >= 86400)
+        && draft["uncertainAt"]
+            .as_i64()
+            .is_some_and(|at| now - at >= 86400)
 }
 /// Plain IMAP servers don't reliably keep their own Sent copy, so resending an
 /// uncertain Outbox message requires an explicit confirmation saying it may
@@ -8614,7 +9894,10 @@ pub(crate) fn outbox_retry_ready(draft: &Value, now: i64) -> Result<()> {
     if draft["delivery"].is_string() {
         return Err(crate::i18n::tr("Submission is in progress").into());
     }
-    if draft["deliveryNote"].is_string() && draft["deliveryNeverSent"] != true && !send_again_offered(draft, now) {
+    if draft["deliveryNote"].is_string()
+        && draft["deliveryNeverSent"] != true
+        && !send_again_offered(draft, now)
+    {
         return Err(crate::i18n::tr(
             "This message may have been sent. Check Sent, then choose Edit to send it again.",
         )
@@ -8683,11 +9966,15 @@ fn validate_and_prepare_rule(
         for action in actions.iter_mut() {
             match action["type"].as_str() {
                 Some("forward" | "forward as file" | "redirect") => {
-                    let targets = crate::rules::parse_target_addresses(&val(action, "/value"), &own)?;
+                    let targets =
+                        crate::rules::parse_target_addresses(&val(action, "/value"), &own)?;
                     action["value"] = json!(targets.join(", "));
                 }
                 Some("reply") => {
-                    if let Some(inline) = action.as_object_mut().and_then(|o| o.remove("inlineTemplate")) {
+                    if let Some(inline) = action
+                        .as_object_mut()
+                        .and_then(|o| o.remove("inlineTemplate"))
+                    {
                         let tmpl = validate_template(&inline)?;
                         let name = val(&tmpl, "/name");
                         let tid = s.save_item(account, "Templates", tmpl)?;
@@ -8698,9 +9985,9 @@ fn validate_and_prepare_rule(
                         if tid.is_empty() {
                             return Err(crate::i18n::tr("Choose a saved reply template.").into());
                         }
-                        let tmpl = s
-                            .record(account, "Templates", &tid)
-                            .map_err(|_| crate::i18n::tr("The selected reply template no longer exists."))?;
+                        let tmpl = s.record(account, "Templates", &tid).map_err(|_| {
+                            crate::i18n::tr("The selected reply template no longer exists.")
+                        })?;
                         action["value"] = json!(tid);
                         action["templateName"] = json!(val(&tmpl, "/name"));
                     }
@@ -8725,10 +10012,10 @@ fn reconstruct_eml(s: &Store, account: &str, msg: &mut Value) -> Result<Vec<u8>>
         .as_array()
         .is_some_and(|a| !a.is_empty())
     {
-        return Err(
-            crate::i18n::tr("Some original files are unavailable. Cannot attach the full message.")
-                .into(),
-        );
+        return Err(crate::i18n::tr(
+            "Some original files are unavailable. Cannot attach the full message.",
+        )
+        .into());
     }
     let addresses = |key: &str| {
         msg[key]
@@ -8824,9 +10111,12 @@ fn run_one_rule(s: &Store, account: &str, b: &Value, now: DateTime<Utc>) -> Resu
     let folder = b["folder"].as_str().filter(|f| !f.is_empty());
     let subfolders = b["includeSubfolders"].as_bool();
     let read = b["readFilter"].as_str().filter(|r| !r.is_empty());
-    let only = b["ids"]
-        .as_array()
-        .map(|ids| ids.iter().filter_map(Value::as_str).map(str::to_owned).collect());
+    let only = b["ids"].as_array().map(|ids| {
+        ids.iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect()
+    });
     let found = s.rule_matches(account, &rule, folder, subfolders, read, only, at)?;
     let ids: Vec<String> = found.iter().map(|f| f.id.clone()).collect();
     let source_folders: HashMap<String, String> =
@@ -8862,8 +10152,20 @@ fn run_one_rule(s: &Store, account: &str, b: &Value, now: DateTime<Utc>) -> Resu
     // the rule went through. What is sent is still read from the server,
     // which moves them only after this. Never send without confirmation or for
     // a message whose pre-move folder (e.g. Junk) blocked sending.
-    let (changed, acted) = s.run_rule_on(account, &rule, folder, subfolders, read, Some(ids.iter().cloned().collect()), at)?;
-    let only_sends = rule["actions"].as_array().into_iter().flatten().all(crate::rules::is_send_action);
+    let (changed, acted) = s.run_rule_on(
+        account,
+        &rule,
+        folder,
+        subfolders,
+        read,
+        Some(ids.iter().cloned().collect()),
+        at,
+    )?;
+    let only_sends = rule["actions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .all(crate::rules::is_send_action);
     let report = if sends && confirm_sends {
         let sent_for = if only_sends { &ids } else { &acted };
         send_for_rules(
@@ -8880,22 +10182,40 @@ fn run_one_rule(s: &Store, account: &str, b: &Value, now: DateTime<Utc>) -> Resu
     };
     let matched = changed.max(report.matched);
     let mut note = if b["saved"] == true {
-        crate::i18n::tr_n("Rule saved and ran on {} message.", "Rule saved and ran on {} messages.", matched as i64)
+        crate::i18n::tr_n(
+            "Rule saved and ran on {} message.",
+            "Rule saved and ran on {} messages.",
+            matched as i64,
+        )
     } else {
-        crate::i18n::tr_n("Rule ran on {} message.", "Rule ran on {} messages.", matched as i64)
+        crate::i18n::tr_n(
+            "Rule ran on {} message.",
+            "Rule ran on {} messages.",
+            matched as i64,
+        )
     };
     let mut add = |line: &str| {
         note.push(' ');
         note.push_str(line);
     };
     if report.sent > 0 {
-        add(&crate::i18n::tr_n("Sent {} message.", "Sent {} messages.", report.sent as i64));
+        add(&crate::i18n::tr_n(
+            "Sent {} message.",
+            "Sent {} messages.",
+            report.sent as i64,
+        ));
     }
     if report.paused > 0 {
-        add(crate::i18n::tr("A rule was paused after reaching the hourly send limit."));
+        add(crate::i18n::tr(
+            "A rule was paused after reaching the hourly send limit.",
+        ));
     }
     if report.skipped > 0 {
-        add(&crate::i18n::tr_n("{} rule send was skipped.", "{} rule sends were skipped.", report.skipped as i64));
+        add(&crate::i18n::tr_n(
+            "{} rule send was skipped.",
+            "{} rule sends were skipped.",
+            report.skipped as i64,
+        ));
     }
     if report.retrying > 0 {
         add(&crate::i18n::tr_n(
@@ -8914,17 +10234,31 @@ fn run_one_rule(s: &Store, account: &str, b: &Value, now: DateTime<Utc>) -> Resu
 }
 
 fn server_rule_id(rule: &Value) -> &str {
-    rule["id"].as_str().or_else(|| rule["ID"].as_str()).unwrap_or("")
+    rule["id"]
+        .as_str()
+        .or_else(|| rule["ID"].as_str())
+        .unwrap_or("")
 }
 
 /// Whether the server runs `rule`. Gmail has no switch: a filter there is on.
 fn server_rule_on(config: &Value, rule: &Value) -> bool {
-    config["google"] == true || rule["isEnabled"] == true || rule["enabled"] == true || rule["Status"] == 1
+    config["google"] == true
+        || rule["isEnabled"] == true
+        || rule["enabled"] == true
+        || rule["Status"] == 1
 }
 
 /// Why a change to the server's rules wasn't made, or wasn't seen to be.
 fn server_refused(res: &Value) -> bool {
-    ["needsConsent", "notApplied", "outcomeUnknown", "conflict", "unsupported"].iter().any(|k| res[*k] == true)
+    [
+        "needsConsent",
+        "notApplied",
+        "outcomeUnknown",
+        "conflict",
+        "unsupported",
+    ]
+    .iter()
+    .any(|k| res[*k] == true)
 }
 
 /// Saves a Sweep as a rule on the server, checks that the server runs it, and
@@ -8963,7 +10297,11 @@ fn sweep_on_server(s: &Store, account: &str, req: &Value, now: DateTime<Utc>) ->
             Ok(list) => return failed(&val(&list, "/detail"), list),
             Err(e) => return error(e),
         };
-        (change, activate) = crate::workspace::sweep::sieve_sweep_change(&val(b, "/sender"), &val(b, "/destination"), Some(&list))?;
+        (change, activate) = crate::workspace::sweep::sieve_sweep_change(
+            &val(b, "/sender"),
+            &val(b, "/destination"),
+            Some(&list),
+        )?;
     }
     let mut res = match ask(&change) {
         Ok(res) if server_refused(&res) => return failed(&val(&res, "/detail"), res),
@@ -8971,7 +10309,11 @@ fn sweep_on_server(s: &Store, account: &str, req: &Value, now: DateTime<Utc>) ->
         Err(e) => return error(e),
     };
     let created = change["kind"] == "create";
-    let mut id = if created { val(&res, "/createdId") } else { server_rule_id(&change["before"]).to_owned() };
+    let mut id = if created {
+        val(&res, "/createdId")
+    } else {
+        server_rule_id(&change["before"]).to_owned()
+    };
     let sender = val(b, "/sender").trim().to_lowercase();
     let find = |res: &Value, id: &str| -> Option<Value> {
         res["rules"]
@@ -8988,7 +10330,9 @@ fn sweep_on_server(s: &Store, account: &str, req: &Value, now: DateTime<Utc>) ->
         if let Some(found) = find(res, id) {
             return Some(found);
         }
-        let fresh = ask(&json!({"kind": "list"})).ok().filter(|l| !server_refused(l) && l["rules"].is_array())?;
+        let fresh = ask(&json!({"kind": "list"}))
+            .ok()
+            .filter(|l| !server_refused(l) && l["rules"].is_array())?;
         *res = fresh;
         find(res, id)
     };
@@ -8997,7 +10341,8 @@ fn sweep_on_server(s: &Store, account: &str, req: &Value, now: DateTime<Utc>) ->
         id = server_rule_id(made).to_owned();
     }
     if let Some(made) = rule.clone().filter(|_| activate) {
-        let on = ask(&json!({"kind": "toggle", "enabled": true, "before": made, "expectedActive": ""}));
+        let on =
+            ask(&json!({"kind": "toggle", "enabled": true, "before": made, "expectedActive": ""}));
         match on {
             Ok(on) if on["rules"].is_array() => res = on,
             // What happened isn't known from this answer: the list tells.
@@ -9035,14 +10380,23 @@ fn sweep_on_server(s: &Store, account: &str, req: &Value, now: DateTime<Utc>) ->
     spec["always"] = json!(false);
     spec["serverUndo"] = undo.clone();
     let (count, note) = match s.sweep(account, &spec, now.timestamp_micros()) {
-        Ok(count) => (count, crate::i18n::tr_n(
-            "Sweep moved {} message and saved the server rule.",
-            "Sweep moved {} messages and saved the server rule.",
-            count as i64,
-        )),
+        Ok(count) => (
+            count,
+            crate::i18n::tr_n(
+                "Sweep moved {} message and saved the server rule.",
+                "Sweep moved {} messages and saved the server rule.",
+                count as i64,
+            ),
+        ),
         Err(e) => {
             s.record_server_undo(account, undo);
-            (0, crate::i18n::tr1("The server rule is on, but the messages here weren't moved: {}", &e))
+            (
+                0,
+                crate::i18n::tr1(
+                    "The server rule is on, but the messages here weren't moved: {}",
+                    &e,
+                ),
+            )
         }
     };
     Ok(json!({
@@ -9067,7 +10421,9 @@ fn undo_server_rule(s: &Store, account: &str, change: &Value) -> Result<Value> {
             match script {
                 // The script stays, without what the Sweep added to it.
                 Some(script) => left.is_some_and(|r| {
-                    r["script"].as_str().is_some_and(|now| now.replace('\r', "").trim() == script.replace('\r', "").trim())
+                    r["script"].as_str().is_some_and(|now| {
+                        now.replace('\r', "").trim() == script.replace('\r', "").trim()
+                    })
                 }),
                 None => left.is_none(),
             }
@@ -9123,7 +10479,12 @@ pub(crate) fn send_redirect_attachment_fallback(
         match s.check_and_record_rule_send(account, &rule_id, now.timestamp())? {
             crate::rules::RateDecision::Allow => {}
             decision => {
-                tracing::warn!(account, rule_id, ?decision, "rule paused before redirect fallback send");
+                tracing::warn!(
+                    account,
+                    rule_id,
+                    ?decision,
+                    "rule paused before redirect fallback send"
+                );
                 return Ok(RedirectFallbackOutcome::Paused);
             }
         }
@@ -9203,12 +10564,8 @@ fn prepare_redirect_draft(
         && crate::rules::redirect_mode(config) == crate::rules::RedirectMode::Resent
         && raw_bytes.len() as u64 <= crate::attachments::SEND_LIMIT
     {
-        let resent = crate::rules::build_resent_raw(
-            raw_bytes,
-            &val(config, "/email"),
-            targets,
-            now,
-        )?;
+        let resent =
+            crate::rules::build_resent_raw(raw_bytes, &val(config, "/email"), targets, now)?;
         Ok((
             crate::rules::build_redirect_resent_draft(
                 &resent,
@@ -9248,7 +10605,15 @@ pub(crate) fn execute_rule_sends(
     confirmed_manual_run: bool,
     resend: bool,
 ) -> Result<RuleSendReport> {
-    send_for_rules(s, account, message_ids, SendFor::Folder(None), now, confirmed_manual_run, resend)
+    send_for_rules(
+        s,
+        account,
+        message_ids,
+        SendFor::Folder(None),
+        now,
+        confirmed_manual_run,
+        resend,
+    )
 }
 
 /// Which rules send, in [`send_for_rules`].
@@ -9273,7 +10638,9 @@ fn sends_by_itself(rule: &Value) -> bool {
 /// Leaves the automatic mail for these messages, which arrived in `folder`, on the durable
 /// list. What a rule sent for one of them already is not sent again.
 fn put_off_rule_sends(s: &Store, account: &str, ids: &[String], folder: Option<&str>) {
-    if s.rules(account).is_ok_and(|rules| !rules.iter().any(sends_by_itself)) {
+    if s.rules(account)
+        .is_ok_and(|rules| !rules.iter().any(sends_by_itself))
+    {
         return;
     }
     // Bareed does not end before they are saved.
@@ -9298,7 +10665,10 @@ fn send_for_rules(
     resend: bool,
 ) -> Result<RuleSendReport> {
     let current = || match send_for {
-        SendFor::Only(id, _) => Ok(s.record_if_present(account, "Rules", id)?.into_iter().collect()),
+        SendFor::Only(id, _) => Ok(s
+            .record_if_present(account, "Rules", id)?
+            .into_iter()
+            .collect()),
         SendFor::Folder(_) => s.rules(account),
     };
     let mut rules: Vec<Value> = current()?;
@@ -9325,7 +10695,9 @@ fn send_for_rules(
             || (!confirmed_manual_run && (job_cancelled() || require_connection().is_err()))
     };
     let put_off = |ids: &[String]| match send_for {
-        SendFor::Folder(folder) if !confirmed_manual_run => put_off_rule_sends(s, account, ids, folder),
+        SendFor::Folder(folder) if !confirmed_manual_run => {
+            put_off_rule_sends(s, account, ids, folder)
+        }
         _ => {}
     };
 
@@ -9350,7 +10722,11 @@ fn send_for_rules(
         let send_pairs: Vec<(Value, Value)> = match send_for {
             SendFor::Only(_, _) => rules
                 .iter()
-                .flat_map(|r| crate::rules::sends_of(r).into_iter().map(|a| (r.clone(), a)))
+                .flat_map(|r| {
+                    crate::rules::sends_of(r)
+                        .into_iter()
+                        .map(|a| (r.clone(), a))
+                })
                 .collect(),
             SendFor::Folder(folder) => {
                 let here = msg["folder"].take();
@@ -9376,10 +10752,12 @@ fn send_for_rules(
 
         // On Graph / native Proton, fetch full policy + loop headers before
         // deciding whether automatic send actions are safe to execute.
-        if matches!(config["provider"].as_str(), Some("outlook" | "proton-native"))
-            && (msg["policyEvidenceVersion"].as_u64()
-                != Some(crate::pictures::POLICY_EVIDENCE_VERSION)
-                || msg["loopHeaders"].as_u64() != Some(crate::rules::LOOP_HEADERS_VERSION))
+        if matches!(
+            config["provider"].as_str(),
+            Some("outlook" | "proton-native")
+        ) && (msg["policyEvidenceVersion"].as_u64()
+            != Some(crate::pictures::POLICY_EVIDENCE_VERSION)
+            || msg["loopHeaders"].as_u64() != Some(crate::rules::LOOP_HEADERS_VERSION))
             && !val(&msg, "/remote").is_empty()
         {
             match policy_headers_locked(s, account, msg_id, None, None, true) {
@@ -9435,12 +10813,19 @@ fn send_for_rules(
                 && !claimed_in_msg.contains(&rule_id)
                 && s.rule_has_sent(account, &rule_id, &msg_dedupe)?
             {
-                tracing::debug!(account, msg_id, rule_id, "skipping already-sent rule action for message");
+                tracing::debug!(
+                    account,
+                    msg_id,
+                    rule_id,
+                    "skipping already-sent rule action for message"
+                );
                 continue;
             }
             let pre_move_folder = match send_for {
                 SendFor::Folder(folder) => folder,
-                SendFor::Only(_, folders) => folders.and_then(|m| m.get(msg_id).map(String::as_str)),
+                SendFor::Only(_, folders) => {
+                    folders.and_then(|m| m.get(msg_id).map(String::as_str))
+                }
             };
             let safety = crate::rules::check_send_safety(
                 &action,
@@ -9491,7 +10876,12 @@ fn send_for_rules(
                 if s.rule_has_replied(account, &rule_id, &conv)?
                     || s.rule_has_replied_sender(account, &rule_id, &sender, now.timestamp())?
                 {
-                    tracing::debug!(account, msg_id, rule_id, "skipping duplicate reply for conversation or sender");
+                    tracing::debug!(
+                        account,
+                        msg_id,
+                        rule_id,
+                        "skipping duplicate reply for conversation or sender"
+                    );
                     continue;
                 }
                 Some((conv, sender))
@@ -9528,7 +10918,12 @@ fn send_for_rules(
                 if resend {
                     s.record_rule_send(account, &rule_id, &msg_dedupe, now.timestamp())?;
                 } else if !s.try_claim_rule_send(account, &rule_id, &msg_dedupe, now.timestamp())? {
-                    tracing::debug!(account, msg_id, rule_id, "concurrent duplicate rule send skipped");
+                    tracing::debug!(
+                        account,
+                        msg_id,
+                        rule_id,
+                        "concurrent duplicate rule send skipped"
+                    );
                     continue;
                 }
                 claimed_in_msg.insert(rule_id.clone());
@@ -9537,7 +10932,12 @@ fn send_for_rules(
             match s.check_and_record_rule_send(account, &rule_id, now.timestamp())? {
                 crate::rules::RateDecision::Allow => {}
                 decision => {
-                    tracing::warn!(account, rule_id, ?decision, "rule paused due to hourly send limit");
+                    tracing::warn!(
+                        account,
+                        rule_id,
+                        ?decision,
+                        "rule paused due to hourly send limit"
+                    );
                     report.paused += 1;
                     report.skipped += 1;
                     paused_in_msg.insert(rule_id);
@@ -9551,12 +10951,16 @@ fn send_for_rules(
                 "forward" => (|| {
                     if msg["hasAttachments"] == true
                         && !msg["attachments"].is_array()
-                        && matches!(config["provider"].as_str(), Some("outlook" | "proton-native"))
+                        && matches!(
+                            config["provider"].as_str(),
+                            Some("outlook" | "proton-native")
+                        )
                     {
                         download_attachments(s, account, msg_id)?;
                         msg = s.record(account, "Mail", msg_id)?;
                     }
-                    let targets = crate::rules::parse_target_addresses(&val(&action, "/value"), &own)?;
+                    let targets =
+                        crate::rules::parse_target_addresses(&val(&action, "/value"), &own)?;
                     Ok(crate::rules::build_forward_draft(
                         &msg,
                         &targets,
@@ -9581,17 +10985,11 @@ fn send_for_rules(
                     Ok(draft)
                 })(),
                 "redirect" => (|| {
-                    let targets = crate::rules::parse_target_addresses(&val(&action, "/value"), &own)?;
+                    let targets =
+                        crate::rules::parse_target_addresses(&val(&action, "/value"), &own)?;
                     let (raw_bytes, wire) = fetch_raw_message(s, account, &config, &mut msg)?;
                     let (draft, used_resent) = prepare_redirect_draft(
-                        &config,
-                        &msg,
-                        &raw_bytes,
-                        wire,
-                        &targets,
-                        &rule_id,
-                        &rule_name,
-                        now,
+                        &config, &msg, &raw_bytes, wire, &targets, &rule_id, &rule_name, now,
                     )?;
                     if used_resent {
                         fallback_raw = Some((raw_bytes, targets));
@@ -9770,20 +11168,65 @@ mod rule_send_tests {
     fn review_run_rule_now_sends_for_that_rule_only() {
         let (_tmp, s) = sample_store();
         let t0 = DateTime::from_timestamp(1_760_000_000, 0).unwrap();
-        let ts = DateTime::from_timestamp(1_760_000_000 - 300, 0).unwrap().to_rfc3339();
-        for (id, word, to) in [("r-bill", "bill", "acct@work.test"), ("r-party", "party", "pal@else.test")] {
+        let ts = DateTime::from_timestamp(1_760_000_000 - 300, 0)
+            .unwrap()
+            .to_rfc3339();
+        for (id, word, to) in [
+            ("r-bill", "bill", "acct@work.test"),
+            ("r-party", "party", "pal@else.test"),
+        ] {
             run_at(&s, "sample", json!({"op":"rule","body":{"id":id,"name":id,"enabled":true,"mode":"all","stop":false,
                 "conditions":[{"field":"subject","op":"contains","value":word}],"exceptions":[],
                 "actions":[{"type":"forward","value":to}]}}), t0).unwrap();
         }
-        add_inbox_msg(&s, "b1", "vendor@shop.test", "Old bill", &ts, json!({"isRead": false}));
-        add_inbox_msg(&s, "b2", "vendor@shop.test", "Read bill", &ts, json!({"isRead": true}));
-        add_inbox_msg(&s, "p1", "friend@shop.test", "Old party", &ts, json!({"isRead": false}));
-        let ids: Vec<String> = s.rules("sample").unwrap().iter().map(|r| format!("{}={}", val(r, "/name"), val(r, "/id"))).collect();
-        let bill = ids.iter().find_map(|x| x.strip_prefix("r-bill=")).unwrap().to_owned();
+        add_inbox_msg(
+            &s,
+            "b1",
+            "vendor@shop.test",
+            "Old bill",
+            &ts,
+            json!({"isRead": false}),
+        );
+        add_inbox_msg(
+            &s,
+            "b2",
+            "vendor@shop.test",
+            "Read bill",
+            &ts,
+            json!({"isRead": true}),
+        );
+        add_inbox_msg(
+            &s,
+            "p1",
+            "friend@shop.test",
+            "Old party",
+            &ts,
+            json!({"isRead": false}),
+        );
+        let ids: Vec<String> = s
+            .rules("sample")
+            .unwrap()
+            .iter()
+            .map(|r| format!("{}={}", val(r, "/name"), val(r, "/id")))
+            .collect();
+        let bill = ids
+            .iter()
+            .find_map(|x| x.strip_prefix("r-bill="))
+            .unwrap()
+            .to_owned();
         let body = json!({"ruleId":bill,"folder":"Inbox","includeSubfolders":false,"readFilter":"unread","confirmSends":true});
-        run_at(&s, "sample", json!({"op":"run-rule-now","body":body}), t0 + chrono::Duration::seconds(200)).unwrap();
-        let mut out: Vec<String> = sent_messages(&s).iter().map(|m| val(m, "/subject")).filter(|x| x.starts_with("Fwd:")).collect();
+        run_at(
+            &s,
+            "sample",
+            json!({"op":"run-rule-now","body":body}),
+            t0 + chrono::Duration::seconds(200),
+        )
+        .unwrap();
+        let mut out: Vec<String> = sent_messages(&s)
+            .iter()
+            .map(|m| val(m, "/subject"))
+            .filter(|x| x.starts_with("Fwd:"))
+            .collect();
         out.sort();
         assert_eq!(out, ["Fwd: Old bill"]);
     }
@@ -9795,21 +11238,49 @@ mod rule_send_tests {
     fn running_a_rule_sends_only_for_what_it_moved() {
         let (_tmp, s) = sample_store();
         let t0 = DateTime::from_timestamp(1_760_000_000, 0).unwrap();
-        let ts = DateTime::from_timestamp(1_760_000_000 - 300, 0).unwrap().to_rfc3339();
+        let ts = DateTime::from_timestamp(1_760_000_000 - 300, 0)
+            .unwrap()
+            .to_rfc3339();
         add_inbox_msg(&s, "b1", "vendor@shop.test", "One bill", &ts, json!({}));
         add_inbox_msg(&s, "b2", "vendor@shop.test", "Two bill", &ts, json!({}));
         s.save_item("sample", "Rules", json!({"id":"r","name":"bills","enabled":true,"mode":"all","stop":false,"exceptions":[],
             "conditions":[{"field":"subject","op":"contains","value":"bill"}],
             "actions":[{"type":"move","value":"Archive"},{"type":"forward","value":"acct@work.test"}]})).unwrap();
-        let asked = run_at(&s, "sample", json!({"op":"run-rule-now","body":{"ruleId":"r","folder":"Inbox"}}), t0).unwrap();
-        assert_eq!((&asked["sendCount"], &asked["ids"]), (&json!(2), &json!(["b2", "b1"])));
-        s.user_mail_action("sample", "b2", &json!({"type":"move","value":"Archive"})).unwrap();
+        let asked = run_at(
+            &s,
+            "sample",
+            json!({"op":"run-rule-now","body":{"ruleId":"r","folder":"Inbox"}}),
+            t0,
+        )
+        .unwrap();
+        assert_eq!(
+            (&asked["sendCount"], &asked["ids"]),
+            (&json!(2), &json!(["b2", "b1"]))
+        );
+        s.user_mail_action("sample", "b2", &json!({"type":"move","value":"Archive"}))
+            .unwrap();
         let mut body = asked.clone();
         body["confirmSends"] = json!(true);
-        let ran = run_at(&s, "sample", json!({"op":"run-rule-now","body":body}), t0 + chrono::Duration::seconds(60)).unwrap();
-        let forwarded: Vec<String> = sent_messages(&s).iter().map(|m| val(m, "/subject")).filter(|x| x.starts_with("Fwd:")).collect();
-        assert_eq!((forwarded, &ran["sent"]), (vec!["Fwd: One bill".to_owned()], &json!(1)));
-        assert_eq!(s.record("sample", "Mail", "b1").unwrap()["folder"], "Archive");
+        let ran = run_at(
+            &s,
+            "sample",
+            json!({"op":"run-rule-now","body":body}),
+            t0 + chrono::Duration::seconds(60),
+        )
+        .unwrap();
+        let forwarded: Vec<String> = sent_messages(&s)
+            .iter()
+            .map(|m| val(m, "/subject"))
+            .filter(|x| x.starts_with("Fwd:"))
+            .collect();
+        assert_eq!(
+            (forwarded, &ran["sent"]),
+            (vec!["Fwd: One bill".to_owned()], &json!(1))
+        );
+        assert_eq!(
+            s.record("sample", "Mail", "b1").unwrap()["folder"],
+            "Archive"
+        );
     }
 
     /// A move-from-Junk + forward/reply rule run on Junk must never send
@@ -9819,38 +11290,102 @@ mod rule_send_tests {
     fn move_from_junk_and_send_rule_never_sends_without_confirmation_or_from_junk() {
         let (_tmp, s) = sample_store();
         let mut cfg = s.config("sample").unwrap();
-        if !cfg["folders"].as_array().is_some_and(|fs| fs.iter().any(|f| f["id"] == "Junk")) {
-            cfg["folders"].as_array_mut().unwrap().push(json!({"id":"Junk","name":"Junk","role":"junk"}));
+        if !cfg["folders"]
+            .as_array()
+            .is_some_and(|fs| fs.iter().any(|f| f["id"] == "Junk"))
+        {
+            cfg["folders"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"id":"Junk","name":"Junk","role":"junk"}));
             s.save_config("sample", &cfg).unwrap();
         }
         let t0 = DateTime::from_timestamp(1_760_000_000, 0).unwrap();
-        let ts = DateTime::from_timestamp(1_760_000_000 - 300, 0).unwrap().to_rfc3339();
-        s.save_item("sample", "Templates", json!({"id":"t1","name":"Auto","subject":"Thanks","body":"Got it."})).unwrap();
+        let ts = DateTime::from_timestamp(1_760_000_000 - 300, 0)
+            .unwrap()
+            .to_rfc3339();
+        s.save_item(
+            "sample",
+            "Templates",
+            json!({"id":"t1","name":"Auto","subject":"Thanks","body":"Got it."}),
+        )
+        .unwrap();
         s.save_item("sample", "Rules", json!({"id":"r-junk-fwd","name":"Rescue and forward","enabled":true,"mode":"all","stop":false,"exceptions":[],
             "conditions":[{"field":"subject","op":"contains","value":"bill"}],
             "actions":[{"type":"move","value":"Inbox"},{"type":"forward","value":"acct@work.test"},{"type":"reply","value":"t1"}]})).unwrap();
 
         // Unconfirmed manual run on Junk: preview sees 0 sends (source is Junk),
         // execution moves the message out of Junk, and must NOT send anything.
-        add_inbox_msg(&s, "j1", "vendor@shop.test", "Junk bill 1", &ts, json!({"folder":"Junk"}));
-        let ran = run_at(&s, "sample", json!({"op":"run-rule-now","body":{"ruleId":"r-junk-fwd","folder":"Junk"}}), t0).unwrap();
-        assert_ne!(ran["confirmSends"], true, "preview must report 0 sends for Junk");
-        assert_eq!(ran["sent"], 0, "must not forward or reply without confirmation");
+        add_inbox_msg(
+            &s,
+            "j1",
+            "vendor@shop.test",
+            "Junk bill 1",
+            &ts,
+            json!({"folder":"Junk"}),
+        );
+        let ran = run_at(
+            &s,
+            "sample",
+            json!({"op":"run-rule-now","body":{"ruleId":"r-junk-fwd","folder":"Junk"}}),
+            t0,
+        )
+        .unwrap();
+        assert_ne!(
+            ran["confirmSends"], true,
+            "preview must report 0 sends for Junk"
+        );
+        assert_eq!(
+            ran["sent"], 0,
+            "must not forward or reply without confirmation"
+        );
         assert_eq!(s.record("sample", "Mail", "j1").unwrap()["folder"], "Inbox");
-        assert!(sent_messages(&s).iter().all(|m| !val(m, "/subject").starts_with("Fwd:") && val(m, "/subject") != "Re: Junk bill 1"));
+        assert!(sent_messages(&s)
+            .iter()
+            .all(|m| !val(m, "/subject").starts_with("Fwd:")
+                && val(m, "/subject") != "Re: Junk bill 1"));
 
         // Even with confirmSends=true, pre-move Junk eligibility blocks sends.
-        add_inbox_msg(&s, "j2", "vendor@shop.test", "Junk bill 2", &ts, json!({"folder":"Junk"}));
+        add_inbox_msg(
+            &s,
+            "j2",
+            "vendor@shop.test",
+            "Junk bill 2",
+            &ts,
+            json!({"folder":"Junk"}),
+        );
         let ran2 = run_at(&s, "sample", json!({"op":"run-rule-now","body":{"ruleId":"r-junk-fwd","folder":"Junk","confirmSends":true}}), t0 + chrono::Duration::seconds(30)).unwrap();
-        assert_eq!(ran2["sent"], 0, "confirmed run on Junk must still block sends for Junk source mail");
+        assert_eq!(
+            ran2["sent"], 0,
+            "confirmed run on Junk must still block sends for Junk source mail"
+        );
         assert_eq!(s.record("sample", "Mail", "j2").unwrap()["folder"], "Inbox");
-        assert!(sent_messages(&s).iter().all(|m| !val(m, "/subject").starts_with("Fwd:") && val(m, "/subject") != "Re: Junk bill 2"));
+        assert!(sent_messages(&s)
+            .iter()
+            .all(|m| !val(m, "/subject").starts_with("Fwd:")
+                && val(m, "/subject") != "Re: Junk bill 2"));
 
         // Running all rules on Junk with confirmSends=true also preserves pre-move Junk protection.
-        add_inbox_msg(&s, "j3", "vendor@shop.test", "Junk bill 3", &ts, json!({"folder":"Junk"}));
-        let ran3 = run_at(&s, "sample", json!({"op":"run","body":{"folder":"Junk","confirmSends":true}}), t0 + chrono::Duration::seconds(60)).unwrap();
+        add_inbox_msg(
+            &s,
+            "j3",
+            "vendor@shop.test",
+            "Junk bill 3",
+            &ts,
+            json!({"folder":"Junk"}),
+        );
+        let ran3 = run_at(
+            &s,
+            "sample",
+            json!({"op":"run","body":{"folder":"Junk","confirmSends":true}}),
+            t0 + chrono::Duration::seconds(60),
+        )
+        .unwrap();
         assert_eq!(ran3["sent"], 0);
-        assert!(sent_messages(&s).iter().all(|m| !val(m, "/subject").starts_with("Fwd:") && val(m, "/subject") != "Re: Junk bill 3"));
+        assert!(sent_messages(&s)
+            .iter()
+            .all(|m| !val(m, "/subject").starts_with("Fwd:")
+                && val(m, "/subject") != "Re: Junk bill 3"));
     }
 
     /// Nothing is saved or sent for a rule whose destination is gone: the mail
@@ -9859,7 +11394,9 @@ mod rule_send_tests {
     fn running_a_rule_whose_destination_is_gone_sends_nothing() {
         let (_tmp, s) = sample_store();
         let t0 = DateTime::from_timestamp(1_760_000_000, 0).unwrap();
-        let ts = DateTime::from_timestamp(1_760_000_000 - 300, 0).unwrap().to_rfc3339();
+        let ts = DateTime::from_timestamp(1_760_000_000 - 300, 0)
+            .unwrap()
+            .to_rfc3339();
         add_inbox_msg(&s, "b1", "vendor@shop.test", "One bill", &ts, json!({}));
         let rule = json!({"id":"r","name":"bills","enabled":true,"mode":"all","stop":false,"exceptions":[],
             "conditions":[{"field":"subject","op":"contains","value":"bill"}],
@@ -9867,13 +11404,21 @@ mod rule_send_tests {
         let before = s.rules("sample").unwrap().len();
         let mut new = rule.clone();
         new.as_object_mut().unwrap().remove("id");
-        assert!(run_at(&s, "sample", json!({"op":"rule","runNow":true,"body":new}), t0).is_err());
+        assert!(run_at(
+            &s,
+            "sample",
+            json!({"op":"rule","runNow":true,"body":new}),
+            t0
+        )
+        .is_err());
         assert_eq!(s.rules("sample").unwrap().len(), before);
         s.save_item("sample", "Rules", rule).unwrap();
         for confirm in [false, true] {
             assert!(run_at(&s, "sample", json!({"op":"run-rule-now","body":{"ruleId":"r","ids":["b1"],"confirmSends":confirm}}), t0).is_err());
         }
-        assert!(sent_messages(&s).iter().all(|m| !val(m, "/subject").starts_with("Fwd:")));
+        assert!(sent_messages(&s)
+            .iter()
+            .all(|m| !val(m, "/subject").starts_with("Fwd:")));
         assert_eq!(s.record("sample", "Mail", "b1").unwrap()["folder"], "Inbox");
     }
 
@@ -9883,24 +11428,48 @@ mod rule_send_tests {
     fn saving_and_running_a_rule_everywhere_counts_its_sends_first() {
         let (_tmp, s) = sample_store();
         let t0 = DateTime::from_timestamp(1_760_000_000, 0).unwrap();
-        let ts = DateTime::from_timestamp(1_760_000_000 - 300, 0).unwrap().to_rfc3339();
+        let ts = DateTime::from_timestamp(1_760_000_000 - 300, 0)
+            .unwrap()
+            .to_rfc3339();
         run_at(&s, "sample", json!({"op":"rule","body":{"name":"other","enabled":true,"mode":"all","stop":false,"exceptions":[],
             "conditions":[{"field":"subject","op":"contains","value":"bill"}],"actions":[{"type":"forward","value":"pal@else.test"}]}}), t0).unwrap();
         add_inbox_msg(&s, "b1", "vendor@shop.test", "One bill", &ts, json!({}));
         let asked = run_at(&s, "sample", json!({"op":"rule","runNow":true,"body":{"name":"bills","enabled":true,"folder":"*","mode":"all","stop":false,
             "exceptions":[],"conditions":[{"field":"subject","op":"contains","value":"bill"}],
             "actions":[{"type":"move","value":"Archive"},{"type":"forward","value":"acct@work.test"}]}}), t0).unwrap();
-        let forwards = |s: &Store| sent_messages(s).iter().filter(|m| val(m, "/subject").starts_with("Fwd:")).map(|m| val(m, "/to")).collect::<Vec<_>>();
-        assert_eq!((&asked["confirmSends"], &asked["sendCount"], &asked["ids"]), (&json!(true), &json!(1), &json!(["b1"])));
+        let forwards = |s: &Store| {
+            sent_messages(s)
+                .iter()
+                .filter(|m| val(m, "/subject").starts_with("Fwd:"))
+                .map(|m| val(m, "/to"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            (&asked["confirmSends"], &asked["sendCount"], &asked["ids"]),
+            (&json!(true), &json!(1), &json!(["b1"]))
+        );
         assert!(forwards(&s).is_empty());
-        assert_eq!(s.record("sample", "Mail", "b1").unwrap()["folder"], "Inbox", "nothing moves before the answer");
+        assert_eq!(
+            s.record("sample", "Mail", "b1").unwrap()["folder"],
+            "Inbox",
+            "nothing moves before the answer"
+        );
         add_inbox_msg(&s, "b2", "vendor@shop.test", "Two bill", &ts, json!({}));
         let mut body = asked.clone();
         body["confirmSends"] = json!(true);
-        let ran = run_at(&s, "sample", json!({"op":"run-rule-now","body":body}), t0 + chrono::Duration::seconds(60)).unwrap();
+        let ran = run_at(
+            &s,
+            "sample",
+            json!({"op":"run-rule-now","body":body}),
+            t0 + chrono::Duration::seconds(60),
+        )
+        .unwrap();
         assert_eq!((&ran["sent"], &ran["matched"]), (&json!(1), &json!(1)));
         assert_eq!(forwards(&s).len(), 1);
-        assert_eq!(s.record("sample", "Mail", "b1").unwrap()["folder"], "Archive");
+        assert_eq!(
+            s.record("sample", "Mail", "b1").unwrap()["folder"],
+            "Archive"
+        );
         assert_eq!(s.record("sample", "Mail", "b2").unwrap()["folder"], "Inbox");
     }
 
@@ -9910,22 +11479,48 @@ mod rule_send_tests {
     fn an_inbox_rule_that_moves_mail_still_sends_it() {
         let (_tmp, s) = sample_store();
         let t0 = DateTime::from_timestamp(1_760_000_000, 0).unwrap();
-        let ts = DateTime::from_timestamp(1_760_000_000 + 60, 0).unwrap().to_rfc3339();
+        let ts = DateTime::from_timestamp(1_760_000_000 + 60, 0)
+            .unwrap()
+            .to_rfc3339();
         run_at(&s, "sample", json!({"op":"rule","body":{"name":"bills","enabled":true,"folder":"Inbox","mode":"all","stop":false,"exceptions":[],
             "conditions":[{"field":"subject","op":"contains","value":"bill"}],
             "actions":[{"type":"move","value":"Archive"},{"type":"forward","value":"acct@work.test"}]}}), t0).unwrap();
-        add_inbox_msg(&s, "b", "vendor@shop.test", "One bill", &ts, json!({"folder":"Archive"}));
+        add_inbox_msg(
+            &s,
+            "b",
+            "vendor@shop.test",
+            "One bill",
+            &ts,
+            json!({"folder":"Archive"}),
+        );
         let ids = ["b".to_owned()];
         let now = t0 + chrono::Duration::seconds(90);
-        assert_eq!(send_for_rules(&s, "sample", &ids, SendFor::Folder(Some("Inbox")), now, false, false).unwrap().sent, 1);
+        assert_eq!(
+            send_for_rules(
+                &s,
+                "sample",
+                &ids,
+                SendFor::Folder(Some("Inbox")),
+                now,
+                false,
+                false
+            )
+            .unwrap()
+            .sent,
+            1
+        );
     }
 
     #[test]
     fn forward_rule_sends_new_mail_only_strips_trackers_and_preserves_attachments() {
         let (_tmp, s) = sample_store();
         let t0 = DateTime::from_timestamp(1_760_000_000, 0).unwrap();
-        let old_ts = DateTime::from_timestamp(1_760_000_000 - 300, 0).unwrap().to_rfc3339();
-        let new_ts = DateTime::from_timestamp(1_760_000_000 + 60, 0).unwrap().to_rfc3339();
+        let old_ts = DateTime::from_timestamp(1_760_000_000 - 300, 0)
+            .unwrap()
+            .to_rfc3339();
+        let new_ts = DateTime::from_timestamp(1_760_000_000 + 60, 0)
+            .unwrap()
+            .to_rfc3339();
 
         run_at(
             &s,
@@ -9946,7 +11541,14 @@ mod rule_send_tests {
         )
         .unwrap();
 
-        add_inbox_msg(&s, "old-bill", "vendor@shop.test", "Old bill", &old_ts, json!({}));
+        add_inbox_msg(
+            &s,
+            "old-bill",
+            "vendor@shop.test",
+            "Old bill",
+            &old_ts,
+            json!({}),
+        );
         add_inbox_msg(
             &s,
             "new-bill",
@@ -9973,23 +11575,35 @@ mod rule_send_tests {
             false,
         )
         .unwrap();
-        assert_eq!(rep.sent, 1, "must forward only mail arriving after activeSince");
+        assert_eq!(
+            rep.sent, 1,
+            "must forward only mail arriving after activeSince"
+        );
 
         let sent = sent_messages(&s);
         assert_eq!(sent.len(), before_sent + 1);
-        let fwd = sent.iter().find(|m| val(m, "/subject") == "Fwd: Monthly bill").unwrap();
+        let fwd = sent
+            .iter()
+            .find(|m| val(m, "/subject") == "Fwd: Monthly bill")
+            .unwrap();
         assert_eq!(fwd["autoSubmitted"], "auto-forwarded");
         assert_eq!(fwd["bareedAuto"], "rule-forward");
         assert_eq!(fwd["ruleAction"], "forward");
         assert_eq!(fwd["ruleSource"], "new-bill");
-        assert!(fwd.get("rawMime").is_none(), "Sent copy must not duplicate rawMime");
+        assert!(
+            fwd.get("rawMime").is_none(),
+            "Sent copy must not duplicate rawMime"
+        );
         assert_eq!(fwd["attachments"][0]["name"], "bill.pdf");
         assert!(
             val(fwd, "/html").contains("Body of Monthly bill"),
             "forwarded html must include original body: {}",
             val(fwd, "/html")
         );
-        assert!(!val(fwd, "/html").contains("tracker.evil"), "remote tracker must be stripped");
+        assert!(
+            !val(fwd, "/html").contains("tracker.evil"),
+            "remote tracker must be stripped"
+        );
 
         // Unconfirmed manual folder run must NOT send; excludes already-sent new-bill from sendCount
         // and reports it under alreadySent.
@@ -10001,7 +11615,10 @@ mod rule_send_tests {
         )
         .unwrap();
         assert_eq!(unconfirmed["needsConfirm"], true);
-        assert_eq!(unconfirmed["sendCount"], 1, "already-sent new-bill must be excluded from sendCount");
+        assert_eq!(
+            unconfirmed["sendCount"], 1,
+            "already-sent new-bill must be excluded from sendCount"
+        );
         assert_eq!(unconfirmed["alreadySent"], 1);
         assert_eq!(unconfirmed["sent"], 0);
 
@@ -10026,7 +11643,10 @@ mod rule_send_tests {
             t0 + chrono::Duration::seconds(200),
         )
         .unwrap();
-        assert_eq!(confirmed["sent"], 1, "manual run must skip already-claimed new-bill");
+        assert_eq!(
+            confirmed["sent"], 1,
+            "manual run must skip already-claimed new-bill"
+        );
 
         // Running again sees 0 new sends and 2 already-sent; normal confirmed run sends 0.
         let second_preview = s.count_rule_sends_detail("sample", "Inbox").unwrap();
@@ -10039,7 +11659,10 @@ mod rule_send_tests {
             t0 + chrono::Duration::seconds(210),
         )
         .unwrap();
-        assert_eq!(second_run["sent"], 0, "second manual run must not forward duplicates");
+        assert_eq!(
+            second_run["sent"], 0,
+            "second manual run must not forward duplicates"
+        );
 
         // Explicit "Send again" (resend: true) re-sends both claimed messages.
         let resent = run_at(
@@ -10049,14 +11672,19 @@ mod rule_send_tests {
             t0 + chrono::Duration::seconds(220),
         )
         .unwrap();
-        assert_eq!(resent["sent"], 2, "explicit resend must send both messages again");
+        assert_eq!(
+            resent["sent"], 2,
+            "explicit resend must send both messages again"
+        );
     }
 
     #[test]
     fn reply_template_enforces_per_conversation_and_per_sender_four_day_cooldown() {
         let (_tmp, s) = sample_store();
         let t0 = DateTime::from_timestamp(1_760_000_000, 0).unwrap();
-        let new_ts = DateTime::from_timestamp(1_760_000_000 + 60, 0).unwrap().to_rfc3339();
+        let new_ts = DateTime::from_timestamp(1_760_000_000 + 60, 0)
+            .unwrap()
+            .to_rfc3339();
 
         let tmpl = run_at(
             &s,
@@ -10087,8 +11715,22 @@ mod rule_send_tests {
         .unwrap();
 
         // Two distinct conversations from the same sender within 4 days -> only ONE reply.
-        add_inbox_msg(&s, "c-a", "repeat@client.test", "Need help A", &new_ts, json!({"conversationId": "conv-a"}));
-        add_inbox_msg(&s, "c-b", "repeat@client.test", "Need help B", &new_ts, json!({"conversationId": "conv-b"}));
+        add_inbox_msg(
+            &s,
+            "c-a",
+            "repeat@client.test",
+            "Need help A",
+            &new_ts,
+            json!({"conversationId": "conv-a"}),
+        );
+        add_inbox_msg(
+            &s,
+            "c-b",
+            "repeat@client.test",
+            "Need help B",
+            &new_ts,
+            json!({"conversationId": "conv-b"}),
+        );
 
         let rep1 = execute_rule_sends(
             &s,
@@ -10099,7 +11741,10 @@ mod rule_send_tests {
             false,
         )
         .unwrap();
-        assert_eq!(rep1.sent, 1, "two conversations from one sender within 4 days must send only one reply");
+        assert_eq!(
+            rep1.sent, 1,
+            "two conversations from one sender within 4 days must send only one reply"
+        );
 
         // After the 4-day cooldown expires, a third conversation from the same sender gets a reply.
         let later = t0 + chrono::Duration::seconds(crate::rules::REPLY_SENDER_COOLDOWN_SECS + 300);
@@ -10112,14 +11757,19 @@ mod rule_send_tests {
             json!({"conversationId": "conv-c"}),
         );
         let rep2 = execute_rule_sends(&s, "sample", &["c-c".into()], later, false, false).unwrap();
-        assert_eq!(rep2.sent, 1, "new conversation after 4-day sender cooldown must be allowed");
+        assert_eq!(
+            rep2.sent, 1,
+            "new conversation after 4-day sender cooldown must be allowed"
+        );
     }
 
     #[test]
     fn automatic_send_dedupes_across_uidvalidity_reset_and_cache_rebuild() {
         let (_tmp, s) = sample_store();
         let t0 = DateTime::from_timestamp(1_760_000_000, 0).unwrap();
-        let new_ts = DateTime::from_timestamp(1_760_000_000 + 60, 0).unwrap().to_rfc3339();
+        let new_ts = DateTime::from_timestamp(1_760_000_000 + 60, 0)
+            .unwrap()
+            .to_rfc3339();
 
         run_at(
             &s,
@@ -10179,7 +11829,10 @@ mod rule_send_tests {
             false,
         )
         .unwrap();
-        assert_eq!(second.sent, 0, "re-synced message with same internetMessageId must not re-send");
+        assert_eq!(
+            second.sent, 0,
+            "re-synced message with same internetMessageId must not re-send"
+        );
     }
 
     #[test]
@@ -10207,7 +11860,8 @@ mod rule_send_tests {
                 .unwrap();
             for i in 0..(crate::rules::RULE_HOURLY_LIMIT - 1) {
                 assert_eq!(
-                    s.check_and_record_rule_send("sample", &r, t0 + i as i64).unwrap(),
+                    s.check_and_record_rule_send("sample", &r, t0 + i as i64)
+                        .unwrap(),
                     crate::rules::RateDecision::Allow
                 );
             }
@@ -10217,11 +11871,13 @@ mod rule_send_tests {
         // Reopen the Store on the exact same directory: the recorded stamps must persist.
         let s2 = Store::open(tmp.path()).unwrap();
         assert_eq!(
-            s2.check_and_record_rule_send("sample", &rule_id, t0 + 100).unwrap(),
+            s2.check_and_record_rule_send("sample", &rule_id, t0 + 100)
+                .unwrap(),
             crate::rules::RateDecision::Allow
         );
         assert_eq!(
-            s2.check_and_record_rule_send("sample", &rule_id, t0 + 101).unwrap(),
+            s2.check_and_record_rule_send("sample", &rule_id, t0 + 101)
+                .unwrap(),
             crate::rules::RateDecision::RuleLimitReached
         );
         let rule = s2.record("sample", "Rules", &rule_id).unwrap();
@@ -10232,7 +11888,9 @@ mod rule_send_tests {
     fn reply_template_sends_once_per_conversation_and_blocks_lists_and_loops() {
         let (_tmp, s) = sample_store();
         let t0 = DateTime::from_timestamp(1_760_000_000, 0).unwrap();
-        let new_ts = DateTime::from_timestamp(1_760_000_000 + 60, 0).unwrap().to_rfc3339();
+        let new_ts = DateTime::from_timestamp(1_760_000_000 + 60, 0)
+            .unwrap()
+            .to_rfc3339();
 
         let tmpl = run_at(
             &s,
@@ -10262,10 +11920,38 @@ mod rule_send_tests {
         )
         .unwrap();
 
-        add_inbox_msg(&s, "h1", "cust@client.test", "Need help", &new_ts, json!({"conversationId": "c-same"}));
-        add_inbox_msg(&s, "h2", "cust@client.test", "Re: Need help", &new_ts, json!({"conversationId": "c-same"}));
-        add_inbox_msg(&s, "h-list", "list@lists.test", "Need help list", &new_ts, json!({"listId": true}));
-        add_inbox_msg(&s, "h-auto", "bot@svc.test", "Need help auto", &new_ts, json!({"autoSubmitted": "auto-generated"}));
+        add_inbox_msg(
+            &s,
+            "h1",
+            "cust@client.test",
+            "Need help",
+            &new_ts,
+            json!({"conversationId": "c-same"}),
+        );
+        add_inbox_msg(
+            &s,
+            "h2",
+            "cust@client.test",
+            "Re: Need help",
+            &new_ts,
+            json!({"conversationId": "c-same"}),
+        );
+        add_inbox_msg(
+            &s,
+            "h-list",
+            "list@lists.test",
+            "Need help list",
+            &new_ts,
+            json!({"listId": true}),
+        );
+        add_inbox_msg(
+            &s,
+            "h-auto",
+            "bot@svc.test",
+            "Need help auto",
+            &new_ts,
+            json!({"autoSubmitted": "auto-generated"}),
+        );
 
         let rep = execute_rule_sends(
             &s,
@@ -10276,10 +11962,16 @@ mod rule_send_tests {
             false,
         )
         .unwrap();
-        assert_eq!(rep.sent, 1, "must reply once per conversation and skip list/auto mail");
+        assert_eq!(
+            rep.sent, 1,
+            "must reply once per conversation and skip list/auto mail"
+        );
 
         let sent = sent_messages(&s);
-        let reply = sent.iter().find(|m| val(m, "/subject") == "Re: Need help").unwrap();
+        let reply = sent
+            .iter()
+            .find(|m| val(m, "/subject") == "Re: Need help")
+            .unwrap();
         assert_eq!(reply["autoSubmitted"], "auto-replied");
         assert_eq!(reply["bareedAuto"], "rule-reply");
         assert_eq!(reply["inReplyTo"], "<h1@sender.test>");
@@ -10289,7 +11981,9 @@ mod rule_send_tests {
     fn rate_limit_pauses_rule_and_resume_restores_it() {
         let (_tmp, s) = sample_store();
         let t0 = DateTime::from_timestamp(1_760_000_000, 0).unwrap();
-        let new_ts = DateTime::from_timestamp(1_760_000_000 + 60, 0).unwrap().to_rfc3339();
+        let new_ts = DateTime::from_timestamp(1_760_000_000 + 60, 0)
+            .unwrap()
+            .to_rfc3339();
 
         run_at(
             &s,
@@ -10313,7 +12007,14 @@ mod rule_send_tests {
         let mut ids = Vec::new();
         for i in 0..(crate::rules::RULE_HOURLY_LIMIT + 3) {
             let id = format!("p-{i}");
-            add_inbox_msg(&s, &id, "alice@sender.test", &format!("ping {i}"), &new_ts, json!({}));
+            add_inbox_msg(
+                &s,
+                &id,
+                "alice@sender.test",
+                &format!("ping {i}"),
+                &new_ts,
+                json!({}),
+            );
             ids.push(id);
         }
 
@@ -10328,10 +12029,16 @@ mod rule_send_tests {
         .unwrap();
         assert_eq!(rep.sent, crate::rules::RULE_HOURLY_LIMIT);
         assert_eq!(rep.paused, 1);
-        assert_eq!(rep.skipped, 1, "rate-limited drop must be reported as skipped");
+        assert_eq!(
+            rep.skipped, 1,
+            "rate-limited drop must be reported as skipped"
+        );
 
         let rules = s.rules("sample").unwrap();
-        let r = rules.iter().find(|r| val(r, "/name") == "Burst forward").unwrap();
+        let r = rules
+            .iter()
+            .find(|r| val(r, "/name") == "Burst forward")
+            .unwrap();
         assert_eq!(r["paused"], true);
         assert_eq!(r["pausedReason"], "rule-limit");
 
@@ -10388,7 +12095,9 @@ mod rule_send_tests {
     fn redirect_rule_uses_attachment_fallback_on_sample_and_resent_only_with_wire_bytes() {
         let (_tmp, s) = sample_store();
         let t0 = DateTime::from_timestamp(1_760_000_000, 0).unwrap();
-        let new_ts = DateTime::from_timestamp(1_760_000_000 + 60, 0).unwrap().to_rfc3339();
+        let new_ts = DateTime::from_timestamp(1_760_000_000 + 60, 0)
+            .unwrap()
+            .to_rfc3339();
 
         run_at(
             &s,
@@ -10409,7 +12118,14 @@ mod rule_send_tests {
         )
         .unwrap();
 
-        add_inbox_msg(&s, "c1", "partner@firm.test", "New contract", &new_ts, json!({}));
+        add_inbox_msg(
+            &s,
+            "c1",
+            "partner@firm.test",
+            "New contract",
+            &new_ts,
+            json!({}),
+        );
         let rep = execute_rule_sends(
             &s,
             "sample",
@@ -10431,7 +12147,10 @@ mod rule_send_tests {
         assert_eq!(redir["autoSubmitted"], "auto-forwarded");
         assert_eq!(redir["bareedAuto"], "rule-redirect");
         assert_eq!(redir["ruleSource"], "c1");
-        assert!(redir.get("rawMime").is_none(), "Sent copy must not store rawMime");
+        assert!(
+            redir.get("rawMime").is_none(),
+            "Sent copy must not store rawMime"
+        );
         let att = &redir["attachments"][0];
         assert_eq!(att["name"], "Original message.eml");
         assert_eq!(att["contentType"], "message/rfc822");
@@ -10439,7 +12158,10 @@ mod rule_send_tests {
             .decode(att["contentBytes"].as_str().unwrap())
             .unwrap();
         let parsed = crate::provider::mime::read(&eml_bytes, t0.fixed_offset());
-        assert_eq!(parsed["from"]["emailAddress"]["address"], "partner@firm.test");
+        assert_eq!(
+            parsed["from"]["emailAddress"]["address"],
+            "partner@firm.test"
+        );
         assert_eq!(parsed["subject"], "New contract");
 
         // With genuine verbatim wire bytes on a non-Gmail IMAP account, prepare_redirect_draft
@@ -10466,11 +12188,19 @@ Signed contract body.\r\n";
             t0,
         )
         .unwrap();
-        assert!(used_resent, "verbatim wire bytes on non-Gmail IMAP must use Resent-*");
+        assert!(
+            used_resent,
+            "verbatim wire bytes on non-Gmail IMAP must use Resent-*"
+        );
         assert_eq!(resent_draft["ruleSource"], "c1");
         let raw_b64 = resent_draft["rawMime"].as_str().unwrap();
-        let raw = base64::engine::general_purpose::STANDARD.decode(raw_b64).unwrap();
-        assert!(raw.ends_with(wire_msg), "original wire bytes including DKIM/ARC must be untouched");
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(raw_b64)
+            .unwrap();
+        assert!(
+            raw.ends_with(wire_msg),
+            "original wire bytes including DKIM/ARC must be untouched"
+        );
         let raw_text = String::from_utf8_lossy(&raw);
         assert!(raw_text.contains("Resent-From: me@imap.example\r\n"));
         assert!(raw_text.contains("Resent-To: legal@work.test\r\n"));
@@ -10487,9 +12217,15 @@ Signed contract body.\r\n";
             t0,
         )
         .unwrap();
-        assert!(!used_resent_no_wire, "reconstructed .eml (wire == false) must never send Resent-*");
+        assert!(
+            !used_resent_no_wire,
+            "reconstructed .eml (wire == false) must never send Resent-*"
+        );
         assert!(fallback_draft.get("rawMime").is_none());
-        assert_eq!(fallback_draft["attachments"][0]["name"], "Original message.eml");
+        assert_eq!(
+            fallback_draft["attachments"][0]["name"],
+            "Original message.eml"
+        );
 
         // Proton Bridge also uses the attachment fallback even when wire == true.
         let proton_cfg = json!({"provider": "proton", "email": "me@proton.me"});
@@ -10504,15 +12240,23 @@ Signed contract body.\r\n";
             t0,
         )
         .unwrap();
-        assert!(!used_resent_proton, "Proton Bridge must use attachment fallback");
-        assert_eq!(proton_draft["attachments"][0]["name"], "Original message.eml");
+        assert!(
+            !used_resent_proton,
+            "Proton Bridge must use attachment fallback"
+        );
+        assert_eq!(
+            proton_draft["attachments"][0]["name"],
+            "Original message.eml"
+        );
     }
 
     #[test]
     fn sync_mail_first_sync_never_triggers_rule_sends() {
         use crate::provider::fixtures::http;
         let t0 = DateTime::from_timestamp(1_760_000_000, 0).unwrap();
-        let msg_ts = DateTime::from_timestamp(1_760_000_000 + 60, 0).unwrap().to_rfc3339();
+        let msg_ts = DateTime::from_timestamp(1_760_000_000 + 60, 0)
+            .unwrap()
+            .to_rfc3339();
         let base = std::sync::Arc::new(std::sync::OnceLock::<String>::new());
         let base_for_http = base.clone();
         let msg_ts_http = msg_ts.clone();
@@ -10592,9 +12336,13 @@ Signed contract body.\r\n";
 
         let calls = log.lock().unwrap();
         assert!(
-            !calls.iter().any(|c| c.path.contains("sendMail") || (c.method == "POST" && c.path.contains("/messages"))),
+            !calls.iter().any(|c| c.path.contains("sendMail")
+                || (c.method == "POST" && c.path.contains("/messages"))),
             "first sync with no prior cursor must never send rule mail: {:?}",
-            calls.iter().map(|c| format!("{} {}", c.method, c.path)).collect::<Vec<_>>()
+            calls
+                .iter()
+                .map(|c| format!("{} {}", c.method, c.path))
+                .collect::<Vec<_>>()
         );
         assert!(s.folder_message_ids(&acct, "inbox-id").unwrap().len() == 1);
     }
@@ -10644,7 +12392,10 @@ Signed contract body.\r\n";
                         cur["isEnabled"] = json!(false);
                         (200, cur.to_string())
                     } else {
-                        (403, json!({"error": {"code": "ErrorAccessDenied"}}).to_string())
+                        (
+                            403,
+                            json!({"error": {"code": "ErrorAccessDenied"}}).to_string(),
+                        )
                     }
                 }
                 _ => (200, json!({}).to_string()),
@@ -10686,7 +12437,10 @@ Signed contract body.\r\n";
             .unwrap();
             let saved = s.rules(&acct).unwrap();
             assert_eq!(saved.len(), 1);
-            assert_eq!(saved[0]["enabled"], false, "must stay off while server rule stays on");
+            assert_eq!(
+                saved[0]["enabled"], false,
+                "must stay off while server rule stays on"
+            );
             let gaps = saved[0]["source"]["gaps"].as_array().unwrap();
             assert!(gaps.iter().any(|g| g["t"] == "server_forwards"));
             assert_eq!(
@@ -10718,7 +12472,10 @@ Signed contract body.\r\n";
             .unwrap();
             let saved = s.rules(&acct).unwrap();
             assert_eq!(saved.len(), 1);
-            assert_eq!(saved[0]["enabled"], false, "must stay off when turning off server rule fails");
+            assert_eq!(
+                saved[0]["enabled"], false,
+                "must stay off when turning off server rule fails"
+            );
             assert!(saved[0]["source"]["gaps"]
                 .as_array()
                 .unwrap()
@@ -10749,14 +12506,18 @@ Signed contract body.\r\n";
             .unwrap();
             let saved = s.rules(&acct).unwrap();
             assert_eq!(saved.len(), 1);
-            assert_eq!(saved[0]["enabled"], true, "enabled once server rule is confirmed off");
+            assert_eq!(
+                saved[0]["enabled"], true,
+                "enabled once server rule is confirmed off"
+            );
             assert!(saved[0]["source"]["gaps"]
                 .as_array()
                 .is_none_or(|g| g.is_empty()));
 
             // Linked forward copy tracks fingerprint drift when the server rule's target changes.
             let mut changed_srv = server_rule.clone();
-            changed_srv["actions"]["forwardTo"] = json!([{"emailAddress": {"address": "cfo@work.test"}}]);
+            changed_srv["actions"]["forwardTo"] =
+                json!([{"emailAddress": {"address": "cfo@work.test"}}]);
             let flags = crate::server_rules::linked::flags(
                 &acct,
                 &saved,
@@ -10773,8 +12534,7 @@ Signed contract body.\r\n";
             let after_reenable = s.rules(&acct).unwrap();
             assert_eq!(after_reenable.len(), 1);
             assert_eq!(
-                after_reenable[0]["enabled"],
-                false,
+                after_reenable[0]["enabled"], false,
                 "linked send copy must be turned off when its server rule is re-enabled"
             );
             assert!(
@@ -10824,12 +12584,35 @@ Signed contract body.\r\n";
             )
             .unwrap();
 
-        assert!(s.try_claim_rule_send("sample", &r1, "msgid:m1", t0).unwrap());
-        assert!(s.try_claim_rule_reply("sample", &r1, "conv:1", "a@b.test", t0).unwrap());
-        assert!(s.try_claim_rule_send("sample", &r2, "msgid:old", t0 - crate::rules::RULE_SENT_RETENTION_SECS - 60).unwrap());
-        assert!(s.try_claim_rule_send("sample", &r2, "msgid:recent", t0 - 3600).unwrap());
-        assert!(s.try_claim_rule_reply("sample", &r2, "conv:old", "old@b.test", t0 - crate::rules::RULE_SENT_RETENTION_SECS - 60).unwrap());
-        assert!(s.try_claim_rule_reply("sample", &r2, "conv:recent", "new@b.test", t0 - 3600).unwrap());
+        assert!(s
+            .try_claim_rule_send("sample", &r1, "msgid:m1", t0)
+            .unwrap());
+        assert!(s
+            .try_claim_rule_reply("sample", &r1, "conv:1", "a@b.test", t0)
+            .unwrap());
+        assert!(s
+            .try_claim_rule_send(
+                "sample",
+                &r2,
+                "msgid:old",
+                t0 - crate::rules::RULE_SENT_RETENTION_SECS - 60
+            )
+            .unwrap());
+        assert!(s
+            .try_claim_rule_send("sample", &r2, "msgid:recent", t0 - 3600)
+            .unwrap());
+        assert!(s
+            .try_claim_rule_reply(
+                "sample",
+                &r2,
+                "conv:old",
+                "old@b.test",
+                t0 - crate::rules::RULE_SENT_RETENTION_SECS - 60
+            )
+            .unwrap());
+        assert!(s
+            .try_claim_rule_reply("sample", &r2, "conv:recent", "new@b.test", t0 - 3600)
+            .unwrap());
 
         // Removing r1 deletes all r1 send/reply state without touching r2.
         remove_rule(&s, "sample", &r1).unwrap();
@@ -10841,7 +12624,10 @@ Signed contract body.\r\n";
         let pruned = s
             .prune_rule_send_state("sample", t0 - crate::rules::RULE_SENT_RETENTION_SECS)
             .unwrap();
-        assert!(pruned >= 2, "expected old sent + reply keys pruned, got {pruned}");
+        assert!(
+            pruned >= 2,
+            "expected old sent + reply keys pruned, got {pruned}"
+        );
         assert!(!s.rule_has_sent("sample", &r2, "msgid:old").unwrap());
         assert!(!s.rule_has_replied("sample", &r2, "conv:old").unwrap());
         assert!(s.rule_has_sent("sample", &r2, "msgid:recent").unwrap());
@@ -10929,7 +12715,10 @@ Contract terms.\r\n";
             "fallback success must not emit a rejection notice: {notice}"
         );
         let st = smtp_state.lock().unwrap();
-        assert_eq!(st.submissions, 2, "must try Resent-* first (554) and then .eml fallback (250)");
+        assert_eq!(
+            st.submissions, 2,
+            "must try Resent-* first (554) and then .eml fallback (250)"
+        );
         let last_sent = String::from_utf8_lossy(&st.message);
         assert!(
             last_sent.contains("Original message.eml") || last_sent.contains("message/rfc822"),
@@ -10972,7 +12761,8 @@ Contract terms.\r\n";
         s.save_config("imap-bad-tls", &config).unwrap();
 
         let t0 = DateTime::from_timestamp(1_760_000_000, 0).unwrap();
-        let wire_msg = b"From: partner@firm.test\r\nTo: me@imap.example\r\nSubject: Contract\r\n\r\nBody.\r\n";
+        let wire_msg =
+            b"From: partner@firm.test\r\nTo: me@imap.example\r\nSubject: Contract\r\n\r\nBody.\r\n";
         let resent_raw = crate::rules::build_resent_raw(
             wire_msg,
             "me@imap.example",
@@ -10990,10 +12780,13 @@ Contract terms.\r\n";
             t0.timestamp(),
         );
         draft["sendAt"] = json!(t0.timestamp() + 60);
-        let stored = s.store_item("imap-bad-tls", "drafts", draft, false).unwrap();
+        let stored = s
+            .store_item("imap-bad-tls", "drafts", draft, false)
+            .unwrap();
         let draft_id = val(&stored, "/id");
 
-        let notice = Clock::mail_due(&s, "imap-bad-tls", t0 + chrono::Duration::seconds(120)).unwrap();
+        let notice =
+            Clock::mail_due(&s, "imap-bad-tls", t0 + chrono::Duration::seconds(120)).unwrap();
         let text = val(&notice, "/notice");
         assert!(
             text.contains("Check the server certificate for 127.0.0.1"),
@@ -11004,12 +12797,15 @@ Contract terms.\r\n";
             "certificate failure must not be classified as a silent retry: {text}"
         );
         assert!(
-            s.due("imap-bad-tls", "outbox", i64::MAX).unwrap().is_empty(),
+            s.due("imap-bad-tls", "outbox", i64::MAX)
+                .unwrap()
+                .is_empty(),
             "draft must be removed from outbox instead of retrying forever"
         );
         let saved_draft = s.record("imap-bad-tls", "drafts", &draft_id).unwrap();
         assert!(
-            val(&saved_draft, "/deliveryNote").contains("Check the server certificate for 127.0.0.1"),
+            val(&saved_draft, "/deliveryNote")
+                .contains("Check the server certificate for 127.0.0.1"),
             "draft in Drafts must record the certificate error: {saved_draft}"
         );
         assert_eq!(
@@ -11025,9 +12821,12 @@ Contract terms.\r\n";
             "body": "Hello",
             "sendAt": t0.timestamp() + 180,
         });
-        let stored_normal = s.store_item("imap-bad-tls", "drafts", normal.clone(), false).unwrap();
+        let stored_normal = s
+            .store_item("imap-bad-tls", "drafts", normal.clone(), false)
+            .unwrap();
         let normal_id = val(&stored_normal, "/id");
-        let normal_notice = Clock::mail_due(&s, "imap-bad-tls", t0 + chrono::Duration::seconds(240)).unwrap();
+        let normal_notice =
+            Clock::mail_due(&s, "imap-bad-tls", t0 + chrono::Duration::seconds(240)).unwrap();
         let normal_text = val(&normal_notice, "/notice");
         assert!(
             normal_text.contains("Check the server certificate for 127.0.0.1"),
@@ -11037,9 +12836,13 @@ Contract terms.\r\n";
             !normal_text.contains("will retry") && !normal_text.contains("delayed"),
             "ordinary outbox send must not retry silently on bad cert: {normal_text}"
         );
-        assert!(s.due("imap-bad-tls", "outbox", i64::MAX).unwrap().is_empty());
+        assert!(s
+            .due("imap-bad-tls", "outbox", i64::MAX)
+            .unwrap()
+            .is_empty());
         let failed_normal = s.record("imap-bad-tls", "drafts", &normal_id).unwrap();
-        assert!(val(&failed_normal, "/deliveryNote").contains("Check the server certificate for 127.0.0.1"));
+        assert!(val(&failed_normal, "/deliveryNote")
+            .contains("Check the server certificate for 127.0.0.1"));
 
         // Once the certificate is trusted/fixed, retrying the draft succeeds.
         let mut fixed_cfg = s.config("imap-bad-tls").unwrap();
@@ -11054,7 +12857,10 @@ Contract terms.\r\n";
             t0 + chrono::Duration::seconds(300),
         )
         .unwrap();
-        assert_eq!(retry_res["ok"], true, "retrying draft after fixing cert must succeed: {retry_res}");
+        assert_eq!(
+            retry_res["ok"], true,
+            "retrying draft after fixing cert must succeed: {retry_res}"
+        );
         assert_eq!(smtp_state.lock().unwrap().submissions, 1);
     }
 }
@@ -11069,7 +12875,10 @@ mod reconnect_tests {
     fn reconnect_updates_the_expected_mailbox_and_refuses_another() {
         let mut request = json!({"provider":"imap","email":"me@x.test","expectedAccount":"a"});
         assert_eq!(take_expected_account(&mut request).as_deref(), Some("a"));
-        assert!(request.get("expectedAccount").is_none(), "the provider never sees it");
+        assert!(
+            request.get("expectedAccount").is_none(),
+            "the provider never sees it"
+        );
         let mut plain = json!({"provider":"imap","expectedAccount":""});
         assert_eq!(take_expected_account(&mut plain), None);
 
@@ -11082,13 +12891,19 @@ mod reconnect_tests {
         let id = s.connect_account(imap("me@x.test", "old")).unwrap();
         let other = s.connect_account(imap("other@x.test", "pw")).unwrap();
         // The same mailbox signs in again: updated in place, never duplicated.
-        let again = s.connect_account_matching(imap("me@x.test", "new"), Some(&id)).unwrap();
+        let again = s
+            .connect_account_matching(imap("me@x.test", "new"), Some(&id))
+            .unwrap();
         assert_eq!(again, id);
         assert_eq!(s.config(&id).unwrap()["password"], "new");
         assert_eq!(s.accounts().unwrap().len(), 2);
         // A different mailbox is refused and nothing changes.
-        assert!(s.connect_account_matching(imap("other@x.test", "x"), Some(&id)).is_err());
-        assert!(s.connect_account_matching(imap("third@x.test", "x"), Some(&id)).is_err());
+        assert!(s
+            .connect_account_matching(imap("other@x.test", "x"), Some(&id))
+            .is_err());
+        assert!(s
+            .connect_account_matching(imap("third@x.test", "x"), Some(&id))
+            .is_err());
         assert_eq!(s.config(&other).unwrap()["password"], "pw");
         assert_eq!(s.accounts().unwrap().len(), 2);
     }
@@ -11131,14 +12946,37 @@ mod notify_tests {
 
     #[test]
     fn only_recent_unread_mail_left_in_the_inbox_notifies() {
-        let now = chrono::DateTime::parse_from_rfc3339("2026-12-12T12:00:00Z").unwrap().to_utc();
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-12T12:00:00Z")
+            .unwrap()
+            .to_utc();
         let synced = json!({"folder":"inbox"});
         let mail = |folder: &str, read: bool, at: &str| json!({"folder":folder,"isRead":read,"receivedDateTime":at});
-        assert!(worth_notifying(&mail("inbox", false, "2026-12-12T11:30:00Z"), &synced, now));
-        assert!(!worth_notifying(&mail("inbox", true, "2026-12-12T11:30:00Z"), &synced, now), "a rule marked it read");
-        assert!(!worth_notifying(&mail("archive", false, "2026-12-12T11:30:00Z"), &synced, now), "a rule moved it");
-        assert!(!worth_notifying(&mail("inbox", false, "2026-12-12T09:00:00Z"), &synced, now), "old mail from a first sync");
-        assert!(!worth_notifying(&mail("inbox", false, "not a date"), &synced, now));
+        assert!(worth_notifying(
+            &mail("inbox", false, "2026-12-12T11:30:00Z"),
+            &synced,
+            now
+        ));
+        assert!(
+            !worth_notifying(&mail("inbox", true, "2026-12-12T11:30:00Z"), &synced, now),
+            "a rule marked it read"
+        );
+        assert!(
+            !worth_notifying(
+                &mail("archive", false, "2026-12-12T11:30:00Z"),
+                &synced,
+                now
+            ),
+            "a rule moved it"
+        );
+        assert!(
+            !worth_notifying(&mail("inbox", false, "2026-12-12T09:00:00Z"), &synced, now),
+            "old mail from a first sync"
+        );
+        assert!(!worth_notifying(
+            &mail("inbox", false, "not a date"),
+            &synced,
+            now
+        ));
     }
 
     #[test]
@@ -11146,7 +12984,9 @@ mod notify_tests {
         let tmp = tempfile::tempdir().unwrap();
         let s = crate::store::Store::open(tmp.path()).unwrap();
         let acct = s
-            .connect_account(json!({"provider":"outlook","homeId":"h-short","email":"o@x.test","folders":[]}))
+            .connect_account(
+                json!({"provider":"outlook","homeId":"h-short","email":"o@x.test","folders":[]}),
+            )
             .unwrap();
         let mut group = vec![];
         for i in 0..3u32 {
@@ -11168,9 +13008,13 @@ mod notify_tests {
             )
             .unwrap();
             let mid = s.remote_id(&acct, &remote).unwrap().unwrap();
-            s.mail_action(&acct, &mid, json!({"type":"classify","value":"other"})).unwrap();
+            s.mail_action(&acct, &mid, json!({"type":"classify","value":"other"}))
+                .unwrap();
             let pending = s.pending(&acct).unwrap();
-            let (k, job) = pending.into_iter().find(|(_, j)| j["message"] == mid).unwrap();
+            let (k, job) = pending
+                .into_iter()
+                .find(|(_, j)| j["message"] == mid)
+                .unwrap();
             let m = s.record(&acct, "Mail", &mid).unwrap();
             group.push((k, mid, job["action"].clone(), m));
             let _ = id;
@@ -11198,15 +13042,30 @@ mod notify_tests {
         )
         .unwrap();
         assert!(!failed.contains(&ids[0]), "item 0 succeeded and was acked");
-        assert!(failed.contains(&ids[1]), "missing item 1 must be marked failed");
-        assert!(failed.contains(&ids[2]), "missing item 2 must be marked failed");
-        assert_eq!(first_error.as_deref(), Some("Incomplete batch response from provider."));
+        assert!(
+            failed.contains(&ids[1]),
+            "missing item 1 must be marked failed"
+        );
+        assert!(
+            failed.contains(&ids[2]),
+            "missing item 2 must be marked failed"
+        );
+        assert_eq!(
+            first_error.as_deref(),
+            Some("Incomplete batch response from provider.")
+        );
         assert_eq!(s.pending(&acct).unwrap().len(), 2, "only item 0 was acked");
 
         // HTTP 503 trips classify_throttled just like HTTP 429.
-        assert!(super::is_throttle_error("Microsoft Graph returned HTTP 429. TooManyRequests"));
-        assert!(super::is_throttle_error("Microsoft Graph returned HTTP 503. ServiceUnavailable"));
-        assert!(!super::is_throttle_error("Microsoft Graph returned HTTP 400. BadRequest"));
+        assert!(super::is_throttle_error(
+            "Microsoft Graph returned HTTP 429. TooManyRequests"
+        ));
+        assert!(super::is_throttle_error(
+            "Microsoft Graph returned HTTP 503. ServiceUnavailable"
+        ));
+        assert!(!super::is_throttle_error(
+            "Microsoft Graph returned HTTP 400. BadRequest"
+        ));
     }
 }
 
@@ -11215,7 +13074,9 @@ fn only_definitive_category_refusals_can_abandon_restore() {
     for status in [401, 403, 408, 429, 500] {
         assert!(!refused(&json!({"status":status,"error":"try later"})));
     }
-    assert!(!refused(&json!({"status":400,"error":crate::categories::NEEDS_CONSENT})));
+    assert!(!refused(
+        &json!({"status":400,"error":crate::categories::NEEDS_CONSENT})
+    ));
     assert!(refused(&json!({"status":409,"error":"conflict"})));
 }
 
@@ -11224,12 +13085,21 @@ fn schedule_change_waits_for_a_timer_pass() {
     let tmp = tempfile::tempdir().unwrap();
     let s = Store::open(tmp.path()).unwrap();
     s.seed().unwrap();
-    let d = s.store_item("sample", "drafts", json!({"sendAt":1800000100}), false).unwrap();
+    let d = s
+        .store_item("sample", "drafts", json!({"sendAt":1800000100}), false)
+        .unwrap();
     let guard = AccountSync::claim(&s, "timed/sample").unwrap();
     std::thread::scope(|scope| {
         let change = scope.spawn(|| {
-            let req = json!({"op":"schedule-change","id":d["id"],"revision":d["revision"],"cancel":true});
-            run_at(&s, "sample", req, DateTime::from_timestamp(1800000000, 0).unwrap()).unwrap()
+            let req =
+                json!({"op":"schedule-change","id":d["id"],"revision":d["revision"],"cancel":true});
+            run_at(
+                &s,
+                "sample",
+                req,
+                DateTime::from_timestamp(1800000000, 0).unwrap(),
+            )
+            .unwrap()
         });
         std::thread::sleep(std::time::Duration::from_millis(100));
         drop(guard);
@@ -11247,23 +13117,59 @@ fn folder_inverse_never_records_undo_for_alreadyexists_unrelated_or_non_atomic_p
     let body = json!({"name":"Projects","undo":{}});
     // 1. ALREADYEXISTS (created_id = None) with an unrelated newly discovered folder: NO undo!
     assert!(
-        folder_inverse("sample", "folder", &body, &before, &after, &Default::default(), None).is_none(),
+        folder_inverse(
+            "sample",
+            "folder",
+            &body,
+            &before,
+            &after,
+            &Default::default(),
+            None
+        )
+        .is_none(),
         "ALREADYEXISTS + unrelated folder must never produce delete undo"
     );
     // 2. Preexisting folder passed as created_id: NO undo!
     assert!(
-        folder_inverse("sample", "folder", &body, &before, &after, &Default::default(), Some("Projects")).is_none(),
+        folder_inverse(
+            "sample",
+            "folder",
+            &body,
+            &before,
+            &after,
+            &Default::default(),
+            Some("Projects")
+        )
+        .is_none(),
         "preexisting folder must never produce delete undo"
     );
     // 3. Non-atomic providers (imap, outlook, proton-native) never get destructive creation undo.
     for provider in ["imap", "outlook", "proton-native"] {
         assert!(
-            folder_inverse(provider, "folder", &body, &before, &after, &Default::default(), Some("Unrelated")).is_none(),
+            folder_inverse(
+                provider,
+                "folder",
+                &body,
+                &before,
+                &after,
+                &Default::default(),
+                Some("Unrelated")
+            )
+            .is_none(),
             "{provider} must not offer non-atomic creation undo"
         );
     }
     // 4. Sample provider with confirmed new created_id gets undo with expectedId.
-    let inv = folder_inverse("sample", "folder", &body, &before, &after, &Default::default(), Some("Unrelated")).unwrap();
+    let inv = folder_inverse(
+        "sample",
+        "folder",
+        &body,
+        &before,
+        &after,
+        &Default::default(),
+        Some("Unrelated"),
+    )
+    .unwrap();
     assert_eq!(inv["op"], "folder-delete");
     assert_eq!(inv["body"]["id"], "Unrelated");
     assert_eq!(inv["body"]["expectedId"], "Unrelated");
@@ -11283,9 +13189,14 @@ fn renamed_folders_checked_requires_hierarchy_delimiters_and_rejects_ambiguity()
         .map(str::to_owned)
         .collect();
     // Authoritative rename maps Projects and Projects/2026, leaving sibling Projects2 untouched.
-    let mapped = renamed_folders_checked("Projects", &before, &after, Some(("Projects", "Work", "/"))).unwrap();
+    let mapped =
+        renamed_folders_checked("Projects", &before, &after, Some(("Projects", "Work", "/")))
+            .unwrap();
     assert_eq!(mapped.get("Projects").map(String::as_str), Some("Work"));
-    assert_eq!(mapped.get("Projects/2026").map(String::as_str), Some("Work/2026"));
+    assert_eq!(
+        mapped.get("Projects/2026").map(String::as_str),
+        Some("Work/2026")
+    );
     assert!(!mapped.contains_key("Projects2"));
 
     // Ambiguous fallback with two fresh compatible roots must be rejected instead of picking shortest.
@@ -11314,9 +13225,13 @@ fn folder_change_serializes_with_account_sync_and_validates_undo_identity() {
     .unwrap();
     // While AccountSync is held, folder changes serialize and time out cleanly rather than racing sync.
     let guard = AccountSync::claim(&s, "sample").unwrap();
-    let err = execute(&s, "sample", json!({"op":"folder-rename","body":{"id":"Projects","name":"Work"}}))
-        .unwrap_err()
-        .to_string();
+    let err = execute(
+        &s,
+        "sample",
+        json!({"op":"folder-rename","body":{"id":"Projects","name":"Work"}}),
+    )
+    .unwrap_err()
+    .to_string();
     assert!(err.contains("syncing"), "{err}");
     drop(guard);
 
@@ -11325,9 +13240,15 @@ fn folder_change_serializes_with_account_sync_and_validates_undo_identity() {
         "sample",
         json!({"op":"folder-delete","body":{"id":"Projects","permanent":true,"ifEmpty":true,"expectedId":"Other"}}),
     );
-    let err = execute(&s, "sample", json!({"op":"undo-mail"})).unwrap_err().to_string();
+    let err = execute(&s, "sample", json!({"op":"undo-mail"}))
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("changed"), "{err}");
-    assert!(s.config("sample").unwrap()["folders"].as_array().unwrap().iter().any(|f| f["id"] == "Projects"));
+    assert!(s.config("sample").unwrap()["folders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["id"] == "Projects"));
 }
 
 #[test]
@@ -11338,16 +13259,31 @@ fn server_rule_folders_distinguishes_unsupported_from_failed_lookup() {
     let names = vec![("Projects".to_owned(), "Work".to_owned())];
     assert_eq!(
         server_rule_folders(&s, &json!({"id":"a","provider":"outlook"}), &names),
-        ServerRuleSync { updated: 0, failed: 0, list_failed: false }
+        ServerRuleSync {
+            updated: 0,
+            failed: 0,
+            list_failed: false
+        }
     );
     assert_eq!(
-        server_rule_folders(&s, &json!({"id":"a","provider":"imap","google":true}), &names),
-        ServerRuleSync { updated: 0, failed: 0, list_failed: false }
+        server_rule_folders(
+            &s,
+            &json!({"id":"a","provider":"imap","google":true}),
+            &names
+        ),
+        ServerRuleSync {
+            updated: 0,
+            failed: 0,
+            list_failed: false
+        }
     );
     // Unreachable IMAP server-rules list surfaces list_failed = true instead of silent (0, 0).
     let broken_imap = json!({"id":"a","provider":"imap","imapHost":"127.0.0.1","imapPort":1,"smtpHost":"127.0.0.1","smtpPort":1,"email":"a@x.test","password":"p"});
     let res = server_rule_folders(&s, &broken_imap, &names);
-    assert!(res.list_failed, "failed server-rule lookup must be surfaced: {res:?}");
+    assert!(
+        res.list_failed,
+        "failed server-rule lookup must be surfaced: {res:?}"
+    );
 }
 
 #[test]
@@ -11414,19 +13350,37 @@ fn recover_deleted_partial_success_syncs_recovered_and_offers_only_failed_for_re
         .unwrap();
 
     // First attempt: gone-1 succeeds, gone-2 fails -> partial=true, sync ran, items=[gone-2].
-    let partial = execute(&s, &acct, json!({"op":"recover-deleted","body":{"ids":["gone-1","gone-2"]}})).unwrap();
+    let partial = execute(
+        &s,
+        &acct,
+        json!({"op":"recover-deleted","body":{"ids":["gone-1","gone-2"]}}),
+    )
+    .unwrap();
     assert_eq!(partial["partial"], true);
     assert_eq!(partial["recovered"], 1);
     assert_eq!(partial["recoveredIds"], json!(["gone-1"]));
     assert_eq!(partial["failedIds"], json!(["gone-2"]));
     assert_eq!(partial["items"].as_array().unwrap().len(), 1);
     assert_eq!(partial["items"][0]["id"], "gone-2");
-    assert!(sync_hits.load(Ordering::SeqCst) > 0, "sync must run after partial recovery");
+    assert!(
+        sync_hits.load(Ordering::SeqCst) > 0,
+        "sync must run after partial recovery"
+    );
 
     // Retry ONLY the failed item -> succeeds completely with no remaining failures.
-    let retry_ids: Vec<String> = partial["items"].as_array().unwrap().iter().map(|i| val(i, "/id")).collect();
+    let retry_ids: Vec<String> = partial["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| val(i, "/id"))
+        .collect();
     assert_eq!(retry_ids, ["gone-2"]);
-    let done = execute(&s, &acct, json!({"op":"recover-deleted","body":{"ids":retry_ids}})).unwrap();
+    let done = execute(
+        &s,
+        &acct,
+        json!({"op":"recover-deleted","body":{"ids":retry_ids}}),
+    )
+    .unwrap();
     assert_eq!(done["ok"], true);
     assert_eq!(done["recovered"], 1);
     assert_eq!(done["failed"], json!([]));
@@ -11445,17 +13399,35 @@ fn folder_undo_refuses_to_act_on_deleted_and_recreated_folder_at_same_path() {
     )
     .unwrap();
     // 1. Create folder "Temp" with undo recorded (captures instance token T1).
-    let made = execute(&s, "sample", json!({"op":"folder","body":{"name":"Temp","undo":{}}})).unwrap();
+    let made = execute(
+        &s,
+        "sample",
+        json!({"op":"folder","body":{"name":"Temp","undo":{}}}),
+    )
+    .unwrap();
     assert_eq!(made["undoable"], true);
     let token1 = s.folder_instance_token("sample", "Temp").unwrap().unwrap();
     // 2. Delete "Temp" permanently (no undo recorded) and recreate "Temp" at the same path (token T2 > T1).
-    execute(&s, "sample", json!({"op":"folder-delete","body":{"id":"Temp","permanent":true}})).unwrap();
+    execute(
+        &s,
+        "sample",
+        json!({"op":"folder-delete","body":{"id":"Temp","permanent":true}}),
+    )
+    .unwrap();
     execute(&s, "sample", json!({"op":"folder","body":{"name":"Temp"}})).unwrap();
     let token2 = s.folder_instance_token("sample", "Temp").unwrap().unwrap();
-    assert_ne!(token1, token2, "recreated folder at same path must get a new generation token");
+    assert_ne!(
+        token1, token2,
+        "recreated folder at same path must get a new generation token"
+    );
     // 3. Undo MUST refuse to delete the recreated "Temp" folder!
-    let err = execute(&s, "sample", json!({"op":"undo-mail"})).unwrap_err().to_string();
-    assert!(err.contains("changed"), "undo should refuse recreated folder: {err}");
+    let err = execute(&s, "sample", json!({"op":"undo-mail"}))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("changed"),
+        "undo should refuse recreated folder: {err}"
+    );
     assert!(
         s.config("sample").unwrap()["folders"]
             .as_array()
@@ -11473,10 +13445,20 @@ fn folder_undo_refuses_to_act_on_deleted_and_recreated_folder_at_same_path() {
     )
     .unwrap();
     assert_eq!(ren["undoable"], true);
-    execute(&s, "sample", json!({"op":"folder-delete","body":{"id":"Work","permanent":true}})).unwrap();
+    execute(
+        &s,
+        "sample",
+        json!({"op":"folder-delete","body":{"id":"Work","permanent":true}}),
+    )
+    .unwrap();
     execute(&s, "sample", json!({"op":"folder","body":{"name":"Work"}})).unwrap();
-    let err = execute(&s, "sample", json!({"op":"undo-mail"})).unwrap_err().to_string();
-    assert!(err.contains("changed"), "undo rename should refuse recreated folder: {err}");
+    let err = execute(&s, "sample", json!({"op":"undo-mail"}))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("changed"),
+        "undo rename should refuse recreated folder: {err}"
+    );
     assert!(
         s.config("sample").unwrap()["folders"]
             .as_array()
@@ -11564,7 +13546,10 @@ fn imap_post_mutation_malformed_list_refuses_to_prune_cached_folders() {
             .any(|f| f["id"] == "KeepMe"),
         "unrelated cached folder KeepMe must not be pruned on malformed post-mutation LIST"
     );
-    assert_eq!(s.record(&acct, "Mail", "m-keep").unwrap()["folder"], "KeepMe");
+    assert_eq!(
+        s.record(&acct, "Mail", "m-keep").unwrap()["folder"],
+        "KeepMe"
+    );
 }
 
 #[test]
@@ -11624,7 +13609,11 @@ fn recover_deleted_reports_missing_requested_ids_as_failed() {
     assert_eq!(res["failed"].as_array().unwrap().len(), 1);
     assert_eq!(res["failedIds"], json!(["gone-missing"]));
     assert_eq!(res["failed"][0]["missing"], true);
-    assert_eq!(res["items"], json!([]), "missing items are not offered in retry dialog");
+    assert_eq!(
+        res["items"],
+        json!([]),
+        "missing items are not offered in retry dialog"
+    );
 }
 
 #[test]
@@ -11694,9 +13683,16 @@ fn imap_folder_undo_stamps_cursor_validity_and_rejects_server_uidvalidity_change
     let acct = s.connect_account(cfg).unwrap();
 
     // Save IMAP cursor through the production Store::set_cursor API (nested under cursor["value"]["validity"]).
-    s.set_cursor(&acct, "Projects", &json!({"validity": 42, "keywords": true}))
-        .unwrap();
-    assert_eq!(s.folder_cursor_validity(&acct, "Projects").unwrap(), Some(42));
+    s.set_cursor(
+        &acct,
+        "Projects",
+        &json!({"validity": 42, "keywords": true}),
+    )
+    .unwrap();
+    assert_eq!(
+        s.folder_cursor_validity(&acct, "Projects").unwrap(),
+        Some(42)
+    );
 
     // Rename Projects -> Work with undo recorded; cursor migrates to Work and stamps expectedValidity=42.
     let ren = execute(
@@ -11709,7 +13705,9 @@ fn imap_folder_undo_stamps_cursor_validity_and_rejects_server_uidvalidity_change
     assert_eq!(s.folder_cursor_validity(&acct, "Work").unwrap(), Some(42));
 
     // Peek at recorded undo inverse to verify expectedValidity was stamped from the real nested cursor.
-    let recorded = s.take_folder_undo(&acct).expect("folder undo should be recorded");
+    let recorded = s
+        .take_folder_undo(&acct)
+        .expect("folder undo should be recorded");
     assert_eq!(recorded["body"]["expectedValidity"], 42);
     s.record_folder_undo(&acct, recorded);
 
@@ -11725,7 +13723,10 @@ fn imap_folder_undo_stamps_cursor_validity_and_rejects_server_uidvalidity_change
     let err = execute(&s, &acct, json!({"op":"undo-mail"}))
         .unwrap_err()
         .to_string();
-    assert!(err.contains("changed"), "undo must reject server UIDVALIDITY mismatch: {err}");
+    assert!(
+        err.contains("changed"),
+        "undo must reject server UIDVALIDITY mismatch: {err}"
+    );
     let renames_after = state
         .lock()
         .unwrap()
@@ -11733,7 +13734,10 @@ fn imap_folder_undo_stamps_cursor_validity_and_rejects_server_uidvalidity_change
         .iter()
         .filter(|c| c.starts_with("RENAME "))
         .count();
-    assert_eq!(renames_before, renames_after, "server must not execute RENAME when UIDVALIDITY changed");
+    assert_eq!(
+        renames_before, renames_after,
+        "server must not execute RENAME when UIDVALIDITY changed"
+    );
     assert!(
         s.config(&acct).unwrap()["folders"]
             .as_array()

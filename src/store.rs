@@ -1,6 +1,4 @@
 use crate::{vault, Result};
-#[cfg(windows)]
-use std::fs;
 use chrono::{DateTime, Utc};
 use fernet::Fernet;
 use rocksdb::{
@@ -9,6 +7,8 @@ use rocksdb::{
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+#[cfg(windows)]
+use std::fs;
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
@@ -173,9 +173,15 @@ impl Drop for EventLockGuard<'_> {
         let mut busy = self.state.busy.lock().unwrap_or_else(|e| e.into_inner());
         *busy = false;
         self.state.cv.notify_one();
-        let mut locks = self.store.event_locks.lock().unwrap_or_else(|e| e.into_inner());
+        let mut locks = self
+            .store
+            .event_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if std::sync::Arc::strong_count(&self.state) == 2
-            && locks.get(&self.key).is_some_and(|v| std::sync::Arc::ptr_eq(v, &self.state))
+            && locks
+                .get(&self.key)
+                .is_some_and(|v| std::sync::Arc::ptr_eq(v, &self.state))
         {
             locks.remove(&self.key);
         }
@@ -345,7 +351,11 @@ pub fn rule_line(v: &Value) -> String {
     let except = side("exceptions");
     if !except.is_empty() {
         let except = format!("{} {except}", crate::i18n::tr("Exceptions"));
-        when = if when.is_empty() { except } else { format!("{when}; {except}") };
+        when = if when.is_empty() {
+            except
+        } else {
+            format!("{when}; {except}")
+        };
     }
     let mut then_parts: Vec<String> = v["actions"]
         .as_array()
@@ -358,8 +368,16 @@ pub fn rule_line(v: &Value) -> String {
         then_parts.push(crate::i18n::tr("Stop processing more rules").to_owned());
     }
     let then = then_parts.join(", ");
-    let arrow = if crate::i18n::is_rtl() { " ← " } else { " → " };
-    [when, then].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(arrow)
+    let arrow = if crate::i18n::is_rtl() {
+        " ← "
+    } else {
+        " → "
+    };
+    [when, then]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(arrow)
 }
 /// What the last listing of the server's rules said of a linked copy, as
 /// its row says it. None for a rule with nothing to tell.
@@ -368,7 +386,11 @@ pub fn rule_drift_label(v: &Value) -> Option<&'static str> {
         "changed" => Some(crate::i18n::tr("Server rule changed")),
         // The rule is still on the server when the listing gave what it
         // is now: only the part this copy was made from is gone.
-        "deleted" if v["source"]["server"].as_str().is_some_and(|s| !s.is_empty()) => {
+        "deleted"
+            if v["source"]["server"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()) =>
+        {
             Some(crate::i18n::tr("Server rule part removed"))
         }
         "deleted" => Some(crate::i18n::tr("Server rule deleted")),
@@ -435,7 +457,11 @@ fn mail_preview(v: &Value) -> String {
     if v["pendingPurge"] == true {
         crate::i18n::tr("Waiting to delete").into()
     } else if v["wakeAt"].is_number() {
-        crate::i18n::tr2("Wakes {} - {}", &crate::timed::display(&v["wakeAt"]), &val(v, "/preview"))
+        crate::i18n::tr2(
+            "Wakes {} - {}",
+            &crate::timed::display(&v["wakeAt"]),
+            &val(v, "/preview"),
+        )
     } else {
         val(v, "/preview")
     }
@@ -464,7 +490,13 @@ fn recipients(msg: &Value) -> String {
         .as_array()
         .into_iter()
         .flatten()
-        .map(|r| format!("{} {}", val(r, "/emailAddress/name"), val(r, "/emailAddress/address")))
+        .map(|r| {
+            format!(
+                "{} {}",
+                val(r, "/emailAddress/name"),
+                val(r, "/emailAddress/address")
+            )
+        })
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -474,7 +506,13 @@ fn cc_recipients(msg: &Value) -> String {
         .as_array()
         .into_iter()
         .flatten()
-        .map(|r| format!("{} {}", val(r, "/emailAddress/name"), val(r, "/emailAddress/address")))
+        .map(|r| {
+            format!(
+                "{} {}",
+                val(r, "/emailAddress/name"),
+                val(r, "/emailAddress/address")
+            )
+        })
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -490,7 +528,11 @@ fn list_stamp(msg: &Value) -> i64 {
     let stamp = msg["wokeAt"].as_i64().map_or(received, |t| t.max(received));
     // Reserve a band above any RFC3339 timestamp without changing key
     // length or cursor ordering. Members retain their receipt timestamps.
-    if msg["pinned"] == true { (1_i64 << 62) | stamp.max(0) } else { stamp }
+    if msg["pinned"] == true {
+        (1_i64 << 62) | stamp.max(0)
+    } else {
+        stamp
+    }
 }
 /// Where a mail search looks.
 #[derive(Clone, Debug, PartialEq)]
@@ -525,7 +567,9 @@ fn received_micros(msg: &Value) -> i64 {
 /// the message wasn't delivered.
 pub(crate) fn server_keeps_sent(config: &Value) -> bool {
     let provider = val(config, "/provider");
-    if matches!(provider.as_str(), "outlook" | "proton" | "proton-native") || config["google"] == true {
+    if matches!(provider.as_str(), "outlook" | "proton" | "proton-native")
+        || config["google"] == true
+    {
         return true;
     }
     let host = val(config, "/smtpHost").to_ascii_lowercase();
@@ -542,12 +586,17 @@ pub(crate) fn server_keeps_sent(config: &Value) -> bool {
 /// identity (`Message-ID`, Outlook `sentAs`, or Proton draft ID).
 fn exact_sent_copy_of(d: &Value, local: &str, msg: &Value) -> bool {
     let own = message_ids(&val(d, "/messageId"));
-    if own.first().is_some_and(|m| message_ids(&val(msg, "/internetMessageId")).first() == Some(m)) {
+    if own
+        .first()
+        .is_some_and(|m| message_ids(&val(msg, "/internetMessageId")).first() == Some(m))
+    {
         return true;
     }
     for field in ["/sentAs", "/protonDraft"] {
         let remote = val(d, field);
-        if !remote.is_empty() && [local.to_owned(), val(msg, "/remote"), val(msg, "/id")].contains(&remote) {
+        if !remote.is_empty()
+            && [local.to_owned(), val(msg, "/remote"), val(msg, "/id")].contains(&remote)
+        {
             return true;
         }
     }
@@ -573,40 +622,57 @@ fn outlook_heuristic_sent_copy_of(d: &Value, msg: &Value, received: i64) -> bool
         return false;
     };
     let ended = ended.max(started);
-    let Some(lower) = started.checked_sub(CLOCK_SKEW_SECS).and_then(|s| s.checked_mul(1_000_000)) else {
+    let Some(lower) = started
+        .checked_sub(CLOCK_SKEW_SECS)
+        .and_then(|s| s.checked_mul(1_000_000))
+    else {
         return false;
     };
-    let Some(upper) = ended.checked_add(DELIVERY_WINDOW_SECS).and_then(|s| s.checked_mul(1_000_000)) else {
+    let Some(upper) = ended
+        .checked_add(DELIVERY_WINDOW_SECS)
+        .and_then(|s| s.checked_mul(1_000_000))
+    else {
         return false;
     };
-    if d["sentAs"].is_string()
-        || received <= 0
-        || received < lower
-        || received > upper
-    {
+    if d["sentAs"].is_string() || received <= 0 || received < lower || received > upper {
         return false;
     }
-    let drafted: BTreeSet<String> = ["to", "cc"].iter().flat_map(|f| draft_addresses(&d[*f])).collect();
+    let drafted: BTreeSet<String> = ["to", "cc"]
+        .iter()
+        .flat_map(|f| draft_addresses(&d[*f]))
+        .collect();
     let stored: BTreeSet<String> = ["toRecipients", "ccRecipients"]
         .iter()
         .flat_map(|f| msg[*f].as_array().cloned().unwrap_or_default())
         .map(|r| val(&r, "/emailAddress/address").trim().to_lowercase())
         .filter(|a| !a.is_empty())
         .collect();
-    !drafted.is_empty() && drafted == stored && val(d, "/subject").trim() == val(msg, "/subject").trim()
+    !drafted.is_empty()
+        && drafted == stored
+        && val(d, "/subject").trim() == val(msg, "/subject").trim()
 }
 /// The addresses in a draft's recipient field: text such as
 /// `Name <a@b>, c@d`, or a list of such.
 fn draft_addresses(field: &Value) -> Vec<String> {
     let text = match field {
-        Value::Array(list) => list.iter().map(|v| v.as_str().map(str::to_owned).unwrap_or_else(|| val(v, "/emailAddress/address")))
-            .collect::<Vec<_>>().join(","),
+        Value::Array(list) => list
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| val(v, "/emailAddress/address"))
+            })
+            .collect::<Vec<_>>()
+            .join(","),
         v => v.as_str().unwrap_or("").to_owned(),
     };
     text.split([',', ';'])
         .map(|part| {
             let part = part.trim();
-            let inner = part.rsplit_once('<').and_then(|(_, r)| r.split_once('>')).map_or(part, |(a, _)| a);
+            let inner = part
+                .rsplit_once('<')
+                .and_then(|(_, r)| r.split_once('>'))
+                .map_or(part, |(a, _)| a);
             inner.trim().trim_matches('"').to_lowercase()
         })
         .filter(|a| a.contains('@'))
@@ -629,20 +695,30 @@ pub fn message_ids(text: &str) -> Vec<String> {
 /// A subject without its reply and forward prefixes, in lowercase with
 /// single spaces, and whether it had such a prefix.
 pub fn topic(subject: &str) -> (String, bool) {
-    const PREFIXES: [&str; 12] = ["re", "fw", "fwd", "aw", "wg", "sv", "vs", "tr", "antw", "rif", "odp", "ref"];
+    const PREFIXES: [&str; 12] = [
+        "re", "fw", "fwd", "aw", "wg", "sv", "vs", "tr", "antw", "rif", "odp", "ref",
+    ];
     let mut rest = subject.trim();
     let mut reply = false;
     while let Some(colon) = rest.find(':').filter(|&c| c <= 10) {
         let head = rest[..colon].trim();
         let word = head.split(['[', '(']).next().unwrap_or("").trim();
-        let tail_ok = head[word.len()..].chars().all(|c| c.is_ascii_digit() || "[]() ".contains(c));
+        let tail_ok = head[word.len()..]
+            .chars()
+            .all(|c| c.is_ascii_digit() || "[]() ".contains(c));
         if !tail_ok || !PREFIXES.iter().any(|p| word.eq_ignore_ascii_case(p)) {
             break;
         }
         reply = true;
         rest = rest[colon + 1..].trim_start();
     }
-    (rest.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase(), reply)
+    (
+        rest.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase(),
+        reply,
+    )
 }
 /// A message's conversation: the one stored with it, or for a message
 /// stored before Bareed kept conversations, the one its headers name.
@@ -725,41 +801,74 @@ impl CompactSortKey {
             crate::list_sort::SortField::From => (0, crate::search::normalize(b.sender.trim())),
             crate::list_sort::SortField::To => (0, crate::search::normalize(b.to.trim())),
             crate::list_sort::SortField::Subject => (0, crate::search::normalize(b.title.trim())),
-            crate::list_sort::SortField::Size => (b.size.min(i64::MAX as u64) as i64, String::new()),
-            crate::list_sort::SortField::Importance => {
-                (crate::list_sort::parse_importance(&b.importance) as i64, String::new())
+            crate::list_sort::SortField::Size => {
+                (b.size.min(i64::MAX as u64) as i64, String::new())
             }
+            crate::list_sort::SortField::Importance => (
+                crate::list_sort::parse_importance(&b.importance) as i64,
+                String::new(),
+            ),
             crate::list_sort::SortField::Flagged => (i64::from(b.flagged), String::new()),
-            crate::list_sort::SortField::Category => (0, crate::search::normalize(first_cat.trim())),
+            crate::list_sort::SortField::Category => {
+                (0, crate::search::normalize(first_cat.trim()))
+            }
             crate::list_sort::SortField::Attachments => (i64::from(b.attach), String::new()),
             crate::list_sort::SortField::Read => (i64::from(!b.read), String::new()),
         };
-        Self { pinned: b.pinned, num, text, received, id: b.id.clone() }
+        Self {
+            pinned: b.pinned,
+            num,
+            text,
+            received,
+            id: b.id.clone(),
+        }
     }
 
     fn from_value(v: &Value, field: crate::list_sort::SortField, first_cat: String) -> Self {
         let received = crate::list_sort::parse_timestamp_micros(&val(v, "/date"));
         let (num, text) = match field {
             crate::list_sort::SortField::Date => (received, String::new()),
-            crate::list_sort::SortField::From => (0, crate::search::normalize(val(v, "/sender").trim())),
+            crate::list_sort::SortField::From => {
+                (0, crate::search::normalize(val(v, "/sender").trim()))
+            }
             crate::list_sort::SortField::To => (0, crate::search::normalize(val(v, "/to").trim())),
-            crate::list_sort::SortField::Subject => (0, crate::search::normalize(val(v, "/title").trim())),
-            crate::list_sort::SortField::Size => {
-                (v["size"].as_u64().unwrap_or(0).min(i64::MAX as u64) as i64, String::new())
+            crate::list_sort::SortField::Subject => {
+                (0, crate::search::normalize(val(v, "/title").trim()))
             }
-            crate::list_sort::SortField::Importance => {
-                (crate::list_sort::parse_importance(&val(v, "/importance")) as i64, String::new())
+            crate::list_sort::SortField::Size => (
+                v["size"].as_u64().unwrap_or(0).min(i64::MAX as u64) as i64,
+                String::new(),
+            ),
+            crate::list_sort::SortField::Importance => (
+                crate::list_sort::parse_importance(&val(v, "/importance")) as i64,
+                String::new(),
+            ),
+            crate::list_sort::SortField::Flagged => {
+                (i64::from(v["flagged"] == true), String::new())
             }
-            crate::list_sort::SortField::Flagged => (i64::from(v["flagged"] == true), String::new()),
-            crate::list_sort::SortField::Category => (0, crate::search::normalize(first_cat.trim())),
-            crate::list_sort::SortField::Attachments => (i64::from(v["attach"] == true), String::new()),
+            crate::list_sort::SortField::Category => {
+                (0, crate::search::normalize(first_cat.trim()))
+            }
+            crate::list_sort::SortField::Attachments => {
+                (i64::from(v["attach"] == true), String::new())
+            }
             crate::list_sort::SortField::Read => (i64::from(v["read"] != true), String::new()),
         };
-        Self { pinned: v["pinned"] == true, num, text, received, id: val(v, "/id") }
+        Self {
+            pinned: v["pinned"] == true,
+            num,
+            text,
+            received,
+            id: val(v, "/id"),
+        }
     }
 }
 
-fn compare_compact(a: &CompactSortKey, b: &CompactSortKey, sort: crate::list_sort::MailSort) -> std::cmp::Ordering {
+fn compare_compact(
+    a: &CompactSortKey,
+    b: &CompactSortKey,
+    sort: crate::list_sort::MailSort,
+) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     let pin = b.pinned.cmp(&a.pinned);
     if pin != Ordering::Equal {
@@ -1084,7 +1193,8 @@ pub fn remember_folders(known: &Value, folders: &Value, now: i64) -> Value {
         }
         let missing = note["missing"].as_u64().unwrap_or(0).saturating_add(1);
         let since = note["since"].as_i64().unwrap_or(now);
-        if missing >= FOLDER_MISSING_LISTINGS && now.saturating_sub(since) >= FOLDER_MISSING_SECONDS {
+        if missing >= FOLDER_MISSING_LISTINGS && now.saturating_sub(since) >= FOLDER_MISSING_SECONDS
+        {
             continue;
         }
         out.insert(name.clone(), json!({"missing":missing,"since":since}));
@@ -1102,7 +1212,10 @@ fn confirmed_folder(remote: &str) -> Option<String> {
     if parts.len() != 3 || !parts[1].is_u64() || !parts[2].is_u64() {
         return None;
     }
-    parts[0].as_str().filter(|f| !f.is_empty()).map(str::to_owned)
+    parts[0]
+        .as_str()
+        .filter(|f| !f.is_empty())
+        .map(str::to_owned)
 }
 pub fn val(v: &Value, path: &str) -> String {
     v.pointer(path)
@@ -1259,7 +1372,9 @@ impl UndoEdit {
     fn state(msg: &Value, field: &str) -> Value {
         match field {
             "pinned" | "flagged" => json!(msg[field] == true),
-            "flag" if !msg[field].is_object() => json!({"flagStatus": if msg["flagged"] == true {"flagged"} else {"notFlagged"}}),
+            "flag" if !msg[field].is_object() => {
+                json!({"flagStatus": if msg["flagged"] == true {"flagged"} else {"notFlagged"}})
+            }
             "categories" => json!(crate::categories::names_of(msg)),
             _ => msg[field].clone(),
         }
@@ -1300,7 +1415,10 @@ impl UndoEdit {
         };
         let expected = Self::state(after, field);
         (Self::state(before, field) != expected).then(|| Self {
-            id: id.to_owned(), field, expected, inverse,
+            id: id.to_owned(),
+            field,
+            expected,
+            inverse,
         })
     }
 }
@@ -1327,15 +1445,27 @@ impl UndoGroup {
     fn record(self, stack: &mut std::collections::VecDeque<Self>) {
         let index = stack.partition_point(|g| g.order < self.order);
         stack.insert(index, self);
-        if stack.len() > 32 { stack.pop_front(); }
+        if stack.len() > 32 {
+            stack.pop_front();
+        }
     }
     /// A copy that can't be undone. It holds its place, so Undo says so
     /// instead of taking back the change before it unasked.
     fn final_copy() -> Self {
-        Self { order: undo_order(), edits: vec![], rule: None, previous_rule: None, server: None, folder: None }
+        Self {
+            order: undo_order(),
+            edits: vec![],
+            rule: None,
+            previous_rule: None,
+            server: None,
+            folder: None,
+        }
     }
     fn is_final_copy(&self) -> bool {
-        self.edits.is_empty() && self.rule.is_none() && self.server.is_none() && self.folder.is_none()
+        self.edits.is_empty()
+            && self.rule.is_none()
+            && self.server.is_none()
+            && self.folder.is_none()
     }
 }
 type MailHistory = std::sync::Arc<Mutex<std::collections::VecDeque<UndoGroup>>>;
@@ -1343,8 +1473,12 @@ pub(crate) fn physical_folder(role: &str, virtual_folder: bool) -> bool {
     !virtual_folder && !matches!(role, "label" | "all" | "starred" | "search")
 }
 pub(crate) fn physical_id(config: &Value, id: &str) -> bool {
-    !id.is_empty() && config["folders"].as_array().is_some_and(|folders| folders.iter().any(|f|
-        f["id"] == id && physical_folder(&val(f, "/role"), f["virtual"] == true)))
+    !id.is_empty()
+        && config["folders"].as_array().is_some_and(|folders| {
+            folders
+                .iter()
+                .any(|f| f["id"] == id && physical_folder(&val(f, "/role"), f["virtual"] == true))
+        })
 }
 mod contacts;
 mod file_text;
@@ -1354,21 +1488,21 @@ pub mod local;
 mod mail_sorts;
 mod recents;
 pub use recents::SavedSearch;
-mod search_more;
-mod sizes;
+pub mod mailboxes;
 mod organizer;
 pub mod organizer_queue;
-pub mod mailboxes;
-mod storage;
 #[cfg(test)]
 mod organizer_tests;
+mod search_more;
+mod sizes;
+mod storage;
 pub mod tasks;
 pub mod unsaved_copy;
-use search_more::Told;
 pub use search_more::Missing;
+use search_more::Told;
 mod ribbon;
-pub(crate) use ribbon::PickedIn;
 pub use mail_sorts::FolderSorts;
+pub(crate) use ribbon::PickedIn;
 
 /// Keeps `Store::saving_sent_count` raised while a server-accepted send is
 /// still saving its Sent copy.
@@ -1448,7 +1582,8 @@ pub struct Store {
     /// when it is stored; see `store_auto_replies`.
     auto_reply_versions: Mutex<std::collections::HashMap<String, u64>>,
     /// Per-account master-category edit serialization and sync version tracking.
-    category_accounts: Mutex<std::collections::HashMap<String, std::sync::Arc<CategoryAccountState>>>,
+    category_accounts:
+        Mutex<std::collections::HashMap<String, std::sync::Arc<CategoryAccountState>>>,
     /// Per-(account, event) locks serializing calendar category toggles and edits.
     event_locks: Mutex<std::collections::HashMap<(String, String), std::sync::Arc<EventLockState>>>,
     folder_dispatch: Mutex<std::collections::HashMap<String, std::sync::Arc<Mutex<()>>>>,
@@ -1724,7 +1859,9 @@ fn effective_nofile_limit() -> NofileLimit {
 pub struct PictureLimitReached;
 impl std::fmt::Display for PictureLimitReached {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(crate::i18n::tr("The 1,024-sender picture list limit has been reached."))
+        f.write_str(crate::i18n::tr(
+            "The 1,024-sender picture list limit has been reached.",
+        ))
     }
 }
 impl std::error::Error for PictureLimitReached {}
@@ -1759,7 +1896,9 @@ pub(crate) struct AccountMeta {
 impl AccountMeta {
     fn targets_all_mail(&self, action: &Value) -> bool {
         self.provider.as_deref() == Some("imap")
-            && action["value"].as_str().is_some_and(|id| self.all_mail.contains(id))
+            && action["value"]
+                .as_str()
+                .is_some_and(|id| self.all_mail.contains(id))
     }
     fn is_sent(&self, folder: &str) -> bool {
         folder.eq_ignore_ascii_case("sent")
@@ -1839,9 +1978,11 @@ struct WriteBatchCtx {
 }
 fn is_inbox_folder(config: &Value, folder: &str) -> bool {
     folder.eq_ignore_ascii_case("inbox")
-        || config["folders"].as_array().into_iter().flatten().any(|f| {
-            val(f, "/role").eq_ignore_ascii_case("inbox") && val(f, "/id") == folder
-        })
+        || config["folders"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|f| val(f, "/role").eq_ignore_ascii_case("inbox") && val(f, "/id") == folder)
 }
 fn is_junk_folder_in_config(config: &Value, folder: &str) -> bool {
     if folder.is_empty() {
@@ -1929,7 +2070,9 @@ impl Drop for PendingBimiGuard<'_> {
             }
             // Decrement atomic counter AFTER removing keys so readers see the map
             // entries for the entire pending window.
-            self.store.bimi_pending_count.fetch_sub(1, Ordering::Release);
+            self.store
+                .bimi_pending_count
+                .fetch_sub(1, Ordering::Release);
         }
     }
 }
@@ -2031,8 +2174,9 @@ fn prefix_upper(prefix: &[u8]) -> Option<Vec<u8>> {
 }
 #[cfg(test)]
 fn folders() -> Value {
-    json!(["Inbox", "Sent", "Archive", "Trash"]
-        .map(|name| json!({"id":name,"name":name,"role":name.to_lowercase(),"roleSource":"provider"})))
+    json!(["Inbox", "Sent", "Archive", "Trash"].map(
+        |name| json!({"id":name,"name":name,"role":name.to_lowercase(),"roleSource":"provider"})
+    ))
 }
 fn latest_id() -> String {
     format!("{:016x}{}", Utc::now().timestamp_micros(), uid())
@@ -2164,18 +2308,9 @@ impl Store {
                 // Fail closed if a stored proxy entry exists but is corrupt.
                 .unwrap_or_else(|| "invalid://corrupt-picture-proxy".to_owned()),
         };
-        let show_logos = db
-            .get(key(&["settings", "show-sender-logos"]))?
-            .as_deref()
-            != Some(b"0");
-        let bimi_use_doh = db
-            .get(key(&["settings", "bimi-use-doh"]))?
-            .as_deref()
-            == Some(b"1");
-        let contact_photos = db
-            .get(key(&["settings", "contact-photos"]))?
-            .as_deref()
-            != Some(b"0");
+        let show_logos = db.get(key(&["settings", "show-sender-logos"]))?.as_deref() != Some(b"0");
+        let bimi_use_doh = db.get(key(&["settings", "bimi-use-doh"]))?.as_deref() == Some(b"1");
+        let contact_photos = db.get(key(&["settings", "contact-photos"]))?.as_deref() != Some(b"0");
         let undo_send_secs = db
             .get(key(&["settings", "undo-send-seconds"]))?
             .as_deref()
@@ -2300,7 +2435,7 @@ impl Store {
                 #[cfg(test)]
                 moved,
                 #[cfg(test)]
-                junk_compacted: _,
+                    junk_compacted: _,
                 #[cfg(test)]
                 unqueue_hook,
                 #[cfg(test)]
@@ -2466,8 +2601,8 @@ impl Store {
         {
             store.db.put(&search, b"1")?;
         }
-        let v2_done = store.db.get(&search)?.is_some()
-            && store.rows(key(&["reindex"])).next().is_none();
+        let v2_done =
+            store.db.get(&search)?.is_some() && store.rows(key(&["reindex"])).next().is_none();
         store.search_v2_ready.store(v2_done, Ordering::Release);
         let body_search = key(&["settings", "search-body-index-v3"]);
         if store.db.get(&body_search)?.is_none()
@@ -2480,13 +2615,20 @@ impl Store {
             && store.rows(key(&["body-reindex"])).next().is_none();
         store.search_body_ready.store(body_done, Ordering::Release);
         let focused_indexed = key(&["settings", "focused-index"]);
-        if store.db.get(&focused_indexed)?.is_none() && store.rows(key(&["brief"])).next().is_none() {
-            store.db.put(key(&["settings", "focused-correspondents-done"]), b"1")?;
-            store.db.put(key(&["settings", "outlook-correspondents-done"]), b"1")?;
+        if store.db.get(&focused_indexed)?.is_none() && store.rows(key(&["brief"])).next().is_none()
+        {
+            store
+                .db
+                .put(key(&["settings", "focused-correspondents-done"]), b"1")?;
+            store
+                .db
+                .put(key(&["settings", "outlook-correspondents-done"]), b"1")?;
             store.db.put(focused_indexed, b"1")?;
         }
         let brief_policy_indexed = key(&["settings", "brief-policy-index-v2"]);
-        if store.db.get(&brief_policy_indexed)?.is_none() && store.rows(key(&["brief"])).next().is_none() {
+        if store.db.get(&brief_policy_indexed)?.is_none()
+            && store.rows(key(&["brief"])).next().is_none()
+        {
             store.db.put(brief_policy_indexed, b"1")?;
         }
         let purge_briefs = key(&["settings", "pending-purge-briefs-v1"]);
@@ -2501,7 +2643,9 @@ impl Store {
             store.recover_folders(&account.id)?;
             store.resume_mailbox_unmounts(&account.id)?;
             for row in store.rows(key(&["record", &account.id, "drafts"])) {
-                let Ok(d) = store.unpack(&row?.1) else { continue };
+                let Ok(d) = store.unpack(&row?.1) else {
+                    continue;
+                };
                 if d["delivery"] == "sending" {
                     let id = val(&d, "/id");
                     // Bareed was closed mid-send. Scheduled mail and what a
@@ -2541,7 +2685,8 @@ impl Store {
             Some(b"compact") => return Ok(true),
             _ => {}
         }
-        let migrated = self.migrate_junk_filtered_rewrites(existing.as_deref() == Some(b"migrating"), None)?;
+        let migrated =
+            self.migrate_junk_filtered_rewrites(existing.as_deref() == Some(b"migrating"), None)?;
         if migrated {
             self.db.put(done, b"compact")?;
         } else {
@@ -2549,7 +2694,11 @@ impl Store {
         }
         Ok(migrated)
     }
-    fn migrate_junk_filtered_rewrites(&self, started_migrating: bool, max_batches: Option<usize>) -> Result<bool> {
+    fn migrate_junk_filtered_rewrites(
+        &self,
+        started_migrating: bool,
+        max_batches: Option<usize>,
+    ) -> Result<bool> {
         const MIGRATE_BATCH: usize = 1000;
         let done = key(&["settings", "junk-filtered-hmac"]);
         let prefix = key(&["junk-filtered"]);
@@ -2569,7 +2718,10 @@ impl Store {
             let from = after.as_deref().unwrap_or(&prefix);
             let mut batch = Vec::with_capacity(MIGRATE_BATCH);
             let mut last_key: Option<Vec<u8>> = None;
-            for row in self.db.iterator_opt(IteratorMode::From(from, Direction::Forward), opts) {
+            for row in self
+                .db
+                .iterator_opt(IteratorMode::From(from, Direction::Forward), opts)
+            {
                 let (k, v) = row?;
                 if after.as_deref() == Some(k.as_ref()) {
                     continue;
@@ -2592,7 +2744,9 @@ impl Store {
                     dirty = true;
                     continue;
                 };
-                let (Ok(account), Ok(digest)) = (std::str::from_utf8(account), std::str::from_utf8(digest)) else {
+                let (Ok(account), Ok(digest)) =
+                    (std::str::from_utf8(account), std::str::from_utf8(digest))
+                else {
                     // Delete malformed non-UTF8 keys instead of failing Store::open.
                     tx.delete(&k)?;
                     dirty = true;
@@ -2643,7 +2797,8 @@ impl Store {
     #[cfg(test)]
     pub fn write_legacy_junk_filtered(&self, account: &str, msg: &Value, at: i64) -> Result<()> {
         let legacy = crate::junk::legacy_identity(msg);
-        self.db.put(key(&["junk-filtered", account, &legacy]), at.to_be_bytes())?;
+        self.db
+            .put(key(&["junk-filtered", account, &legacy]), at.to_be_bytes())?;
         self.db.delete(key(&["settings", "junk-filtered-hmac"]))?;
         Ok(())
     }
@@ -2683,7 +2838,8 @@ impl Store {
     /// Sets the `junk-filtered-hmac` migration marker, for tests.
     #[cfg(test)]
     pub fn set_junk_filtered_migration_marker(&self, value: &str) -> Result<()> {
-        self.db.put(key(&["settings", "junk-filtered-hmac"]), value.as_bytes())?;
+        self.db
+            .put(key(&["settings", "junk-filtered-hmac"]), value.as_bytes())?;
         Ok(())
     }
     /// Schema version for `settings/queue-index`:
@@ -2703,7 +2859,9 @@ impl Store {
         for row in self.rows(key(&["pending"])) {
             let (k, v) = row?;
             let parts = split_key(&k);
-            let (Some(account), Some(seq)) = (parts.get(1), parts.get(2)) else { continue };
+            let (Some(account), Some(seq)) = (parts.get(1), parts.get(2)) else {
+                continue;
+            };
             let id = val(&self.unpack(&v)?, "/message");
             let index = key(&[
                 "pending-message",
@@ -2733,7 +2891,10 @@ impl Store {
         for row in self.rows(key(&["account"])) {
             let config = self.unpack(&row?.1)?;
             if config["provider"] == "outlook" {
-                self.db.put(key(&["backfill", &val(&config, "/id")]), self.pack(&json!({"done":[]})))?;
+                self.db.put(
+                    key(&["backfill", &val(&config, "/id")]),
+                    self.pack(&json!({"done":[]})),
+                )?;
             }
         }
         self.db.put(done, b"1")?;
@@ -2743,7 +2904,8 @@ impl Store {
     /// IDs of its Outlook mailboxes.
     #[cfg(test)]
     pub fn forget_outlook_conversations(&self) -> Result<()> {
-        self.db.delete(key(&["settings", "outlook-conversations"]))?;
+        self.db
+            .delete(key(&["settings", "outlook-conversations"]))?;
         self.plan_outlook_conversations()
     }
     /// The folders whose conversation IDs a mailbox has fetched, while it
@@ -2755,9 +2917,16 @@ impl Store {
             .transpose()
     }
     /// Notes that one folder's conversation IDs are fetched.
-    pub fn backfilled_folder(&self, account: &str, folder: &str, page: Option<&Value>) -> Result<()> {
+    pub fn backfilled_folder(
+        &self,
+        account: &str,
+        folder: &str,
+        page: Option<&Value>,
+    ) -> Result<()> {
         let k = key(&["backfill", account]);
-        let Some(v) = self.db.get(&k)? else { return Ok(()) };
+        let Some(v) = self.db.get(&k)? else {
+            return Ok(());
+        };
         let mut plan = self.unpack(&v)?;
         if let Some(done) = plan.get_mut("done").and_then(Value::as_array_mut) {
             done.retain(|v| v["folder"] != folder);
@@ -2798,10 +2967,16 @@ impl Store {
             // shared index/counter locks so concurrent writers cannot AB-BA deadlock.
             let mut locked = Vec::with_capacity(found.len());
             for (id, remote, conversation) in &found {
-                let Some(bytes) = tx.get_for_update(Self::record_key(account, "Mail", id), true)? else {
+                let Some(bytes) = tx.get_for_update(Self::record_key(account, "Mail", id), true)?
+                else {
                     continue;
                 };
-                locked.push((id.as_str(), remote.as_str(), conversation.as_str(), self.unpack(&bytes)?));
+                locked.push((
+                    id.as_str(),
+                    remote.as_str(),
+                    conversation.as_str(),
+                    self.unpack(&bytes)?,
+                ));
             }
             let mut ctx = WriteBatchCtx::default();
             let mut changed = 0;
@@ -2835,7 +3010,8 @@ impl Store {
             Some(b"1") => return Ok(()),
             Some(b"reseed") => {
                 // Older builds could leave a stale completion flag across a crash.
-                self.db.delete(key(&["settings", "focused-correspondents-done"]))?;
+                self.db
+                    .delete(key(&["settings", "focused-correspondents-done"]))?;
                 return Ok(());
             }
             _ => {}
@@ -2884,7 +3060,14 @@ impl Store {
             if needs_reseed {
                 tx.delete(key(&["settings", "focused-correspondents-done"]))?;
             }
-            tx.put(&marker, if needs_reseed { b"reseed".as_slice() } else { b"1".as_slice() })?;
+            tx.put(
+                &marker,
+                if needs_reseed {
+                    b"reseed".as_slice()
+                } else {
+                    b"1".as_slice()
+                },
+            )?;
             tx.commit()?;
             Ok(())
         })?;
@@ -2899,7 +3082,11 @@ impl Store {
     }
     /// Like [`Self::complete_focused_tag_migration`], bounded by chunk `size`
     /// and `max_chunks` so tests can simulate termination partway through reseeding.
-    pub fn complete_focused_tag_migration_in(&self, size: usize, max_chunks: usize) -> Result<bool> {
+    pub fn complete_focused_tag_migration_in(
+        &self,
+        size: usize,
+        max_chunks: usize,
+    ) -> Result<bool> {
         let marker = key(&["settings", "focused-tag-domains"]);
         if self.db.get(&marker)?.as_deref() != Some(b"reseed") {
             return Ok(false);
@@ -2925,7 +3112,11 @@ impl Store {
     /// Whether the HMAC domain migration still has correspondent reseeding pending.
     #[cfg(test)]
     pub fn focused_tag_reseed_pending(&self) -> Result<bool> {
-        Ok(self.db.get(key(&["settings", "focused-tag-domains"]))?.as_deref() == Some(b"reseed"))
+        Ok(self
+            .db
+            .get(key(&["settings", "focused-tag-domains"]))?
+            .as_deref()
+            == Some(b"reseed"))
     }
     /// One-time background upgrade for cached briefs created before
     /// `brief["pendingPurge"]` existed: legacy briefs stored the literal English
@@ -2983,12 +3174,17 @@ impl Store {
                 scanned += 1;
                 last_key = Some(k.to_vec());
                 #[cfg(test)]
-                self.pending_purge_briefs_unpacked.fetch_add(1, Ordering::Relaxed);
-                let Ok(brief) = self.unpack(&raw) else { continue };
+                self.pending_purge_briefs_unpacked
+                    .fetch_add(1, Ordering::Relaxed);
+                let Ok(brief) = self.unpack(&raw) else {
+                    continue;
+                };
                 if brief["pendingPurge"] != true && brief["preview"] == "Waiting to delete" {
                     let parts = split_key(&k);
                     if parts.len() == 3 {
-                        if let (Ok(account), Ok(id)) = (std::str::from_utf8(parts[1]), std::str::from_utf8(parts[2])) {
+                        if let (Ok(account), Ok(id)) =
+                            (std::str::from_utf8(parts[1]), std::str::from_utf8(parts[2]))
+                        {
                             candidates.push((account.to_owned(), id.to_owned()));
                         }
                     }
@@ -2996,7 +3192,8 @@ impl Store {
             }
 
             if !candidates.is_empty() {
-                let mut acct_names: Vec<&str> = candidates.iter().map(|(a, _)| a.as_str()).collect();
+                let mut acct_names: Vec<&str> =
+                    candidates.iter().map(|(a, _)| a.as_str()).collect();
                 acct_names.sort();
                 acct_names.dedup();
                 let locks: Vec<_> = acct_names
@@ -3013,8 +3210,12 @@ impl Store {
                     // Phase 1: lock every Mail record in encoded-key order before any brief lock.
                     let mut brief_keys: Vec<Vec<u8>> = Vec::new();
                     for (mk, account, id) in &keyed {
-                        let Some(mraw) = tx.get_for_update(mk, true)? else { continue };
-                        let Ok(msg) = self.unpack(&mraw) else { continue };
+                        let Some(mraw) = tx.get_for_update(mk, true)? else {
+                            continue;
+                        };
+                        let Ok(msg) = self.unpack(&mraw) else {
+                            continue;
+                        };
                         if msg["pendingPurge"].is_string() {
                             brief_keys.push(key(&["brief", account, id]));
                         }
@@ -3023,8 +3224,12 @@ impl Store {
                     brief_keys.sort();
                     let mut updated_any = false;
                     for bk in brief_keys {
-                        let Some(braw) = tx.get_for_update(&bk, true)? else { continue };
-                        let Ok(mut brief) = self.unpack(&braw) else { continue };
+                        let Some(braw) = tx.get_for_update(&bk, true)? else {
+                            continue;
+                        };
+                        let Ok(mut brief) = self.unpack(&braw) else {
+                            continue;
+                        };
                         if brief["pendingPurge"] != true {
                             brief["pendingPurge"] = json!(true);
                             brief["preview"] = json!("");
@@ -3066,7 +3271,10 @@ impl Store {
     }
     #[cfg(test)]
     pub fn pending_purge_briefs_migrated(&self) -> Result<bool> {
-        Ok(self.db.get(key(&["settings", "pending-purge-briefs-v1"]))?.is_some())
+        Ok(self
+            .db
+            .get(key(&["settings", "pending-purge-briefs-v1"]))?
+            .is_some())
     }
     #[cfg(test)]
     pub fn simulate_legacy_pending_purge_brief(&self, account: &str, id: &str) -> Result<()> {
@@ -3077,8 +3285,10 @@ impl Store {
             obj.insert("preview".into(), json!("Waiting to delete"));
         }
         self.db.put(&bk, self.pack(&brief))?;
-        self.db.delete(key(&["settings", "pending-purge-briefs-v1"]))?;
-        self.db.delete(key(&["settings", "pending-purge-briefs-v1-at"]))?;
+        self.db
+            .delete(key(&["settings", "pending-purge-briefs-v1"]))?;
+        self.db
+            .delete(key(&["settings", "pending-purge-briefs-v1-at"]))?;
         Ok(())
     }
     /// Older sanitized HTML has lost image sources. Refresh Graph bodies once
@@ -3143,7 +3353,10 @@ impl Store {
             let config = self.unpack(&row?.1)?;
             let client = val(&config, "/clientId");
             let home = val(&config, "/homeId");
-            if config["provider"] != "outlook" || Uuid::parse_str(&client).is_err() || home.is_empty() {
+            if config["provider"] != "outlook"
+                || Uuid::parse_str(&client).is_err()
+                || home.is_empty()
+            {
                 continue;
             }
             if !config["oauth"]["refreshToken"].is_string() {
@@ -3169,7 +3382,9 @@ impl Store {
         // mailboxes removed since, and interrupted rewrites.
         for entry in fs::read_dir(&self.root)?.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            let Some(rest) = name.strip_prefix("msal-") else { continue };
+            let Some(rest) = name.strip_prefix("msal-") else {
+                continue;
+            };
             let client = rest.strip_suffix(".tmp").unwrap_or(rest);
             if rest.ends_with(".tmp") || !waiting.contains(client) {
                 let _ = fs::remove_file(entry.path());
@@ -3339,7 +3554,9 @@ impl Store {
         other: Option<String>,
         mut lock: impl FnMut(&[u8]) -> std::result::Result<T, E>,
     ) -> std::result::Result<(T, Option<(String, T)>), E> {
-        let Some(other) = other else { return Ok((lock(mk)?, None)) };
+        let Some(other) = other else {
+            return Ok((lock(mk)?, None));
+        };
         let dest = Self::record_key(account, "Mail", &other);
         #[cfg(test)]
         let mut lock = |key: &[u8]| {
@@ -3476,36 +3693,53 @@ impl Store {
             let aliases = collect_list(&["aliases"]);
             let aliases_version = v["aliasesVersion"].as_u64().unwrap_or(0);
             let provider_aliases = collect_list(&["providerAliases", "addresses", "Addresses"]);
-            let folder_role_sources: std::collections::HashMap<String, crate::pictures::RoleSource> =
-                v["folders"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|f| {
-                        let fid = val(f, "/id");
-                        let role = val(f, "/role");
-                        if fid.is_empty() || role.is_empty() {
-                            return None;
-                        }
-                        let src = crate::pictures::RoleSource::parse(&val(f, "/roleSource"), &prov_str);
-                        Some((fid, src))
-                    })
-                    .collect();
+            let folder_role_sources: std::collections::HashMap<
+                String,
+                crate::pictures::RoleSource,
+            > = v["folders"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|f| {
+                    let fid = val(f, "/id");
+                    let role = val(f, "/role");
+                    if fid.is_empty() || role.is_empty() {
+                        return None;
+                    }
+                    let src = crate::pictures::RoleSource::parse(&val(f, "/roleSource"), &prov_str);
+                    Some((fid, src))
+                })
+                .collect();
             let folders: Vec<(String, String, String, bool)> = v["folders"]
                 .as_array()
                 .into_iter()
                 .flatten()
-                .map(|f| (val(f, "/id"), val(f, "/name"), val(f, "/role"), f["virtual"] == true))
+                .map(|f| {
+                    (
+                        val(f, "/id"),
+                        val(f, "/name"),
+                        val(f, "/role"),
+                        f["virtual"] == true,
+                    )
+                })
                 .collect();
             let mut folder_unread = std::collections::HashMap::new();
             for (fid, _, _, _) in &folders {
                 if fid.is_empty() {
                     continue;
                 }
-                let u = counts(snapshot.get(key(&["tabstat", &id, fid, crate::focused::FOCUSED]))?).1
-                    .saturating_add(
-                        counts(snapshot.get(key(&["tabstat", &id, fid, crate::focused::OTHER]))?).1,
-                    );
+                let u =
+                    counts(snapshot.get(key(&["tabstat", &id, fid, crate::focused::FOCUSED]))?)
+                        .1
+                        .saturating_add(
+                            counts(snapshot.get(key(&[
+                                "tabstat",
+                                &id,
+                                fid,
+                                crate::focused::OTHER,
+                            ]))?)
+                            .1,
+                        );
                 if u > 0 {
                     folder_unread.insert(fid.clone(), u);
                 }
@@ -3514,7 +3748,11 @@ impl Store {
             let shared = self.shared_mailboxes(&id)?;
             out.push(Account {
                 mailboxes: Default::default(),
-                gmail: v["google"] == true || matches!(val(&v,"/imapHost").to_ascii_lowercase().as_str(),"imap.gmail.com"|"imap.googlemail.com"),
+                gmail: v["google"] == true
+                    || matches!(
+                        val(&v, "/imapHost").to_ascii_lowercase().as_str(),
+                        "imap.gmail.com" | "imap.googlemail.com"
+                    ),
                 bridge: crate::rules::is_proton_bridge_config(&v),
                 signature,
                 auto_replies,
@@ -3556,7 +3794,10 @@ impl Store {
         Ok(out)
     }
     // Explicitly outside account configs, portable backups, and draft records.
-    fn decode_protection(&self, bytes: Option<&[u8]>) -> Result<crate::provider::protection::KeyRing> {
+    fn decode_protection(
+        &self,
+        bytes: Option<&[u8]>,
+    ) -> Result<crate::provider::protection::KeyRing> {
         let value = match bytes {
             Some(raw) => self.unpack(raw)?,
             None => json!({}),
@@ -3564,7 +3805,10 @@ impl Store {
         Ok(crate::provider::protection::KeyRing(value))
     }
 
-    pub(crate) fn protection_keys(&self, account: &str) -> Result<crate::provider::protection::KeyRing> {
+    pub(crate) fn protection_keys(
+        &self,
+        account: &str,
+    ) -> Result<crate::provider::protection::KeyRing> {
         self.decode_protection(self.db.get(key(&["mailProtection", account]))?.as_deref())
     }
 
@@ -3574,8 +3818,11 @@ impl Store {
         let mut ring = self.decode_protection(prior.as_deref())?;
         crate::provider::protection::import(&mut ring.0, paths)?;
         let tx = self.tx();
-        if tx.get_for_update(key(&["account", account]), true)?.is_none()
-            || tx.get_for_update(&k, true)? != prior {
+        if tx
+            .get_for_update(key(&["account", account]), true)?
+            .is_none()
+            || tx.get_for_update(&k, true)? != prior
+        {
             return Err(crate::i18n::tr("Account not found").into());
         }
         let plain = Zeroizing::new(serde_json::to_vec(&ring.0)?);
@@ -3636,14 +3883,19 @@ impl Store {
         })
     }
     pub fn config(&self, account: &str) -> Result<Value> {
-        self.try_config(account)?.ok_or_else(|| terminal_err(crate::i18n::tr("Account not found")))
+        self.try_config(account)?
+            .ok_or_else(|| terminal_err(crate::i18n::tr("Account not found")))
     }
     pub(crate) fn try_config(&self, account: &str) -> Result<Option<Value>> {
-        self.db.get(key(&["account", account]))?.map(|bytes| self.unpack(&bytes)).transpose()
+        self.db
+            .get(key(&["account", account]))?
+            .map(|bytes| self.unpack(&bytes))
+            .transpose()
     }
     #[cfg(test)]
     pub fn put_raw_brief_for_test(&self, account: &str, id: &str, brief: &Value) -> Result<()> {
-        self.db.put(key(&["brief", account, id]), self.pack(brief))?;
+        self.db
+            .put(key(&["brief", account, id]), self.pack(brief))?;
         Ok(())
     }
     /// Seeds `count` varied legacy `(Mail, brief)` pairs lacking `policyClassified`/`authorship`
@@ -3778,9 +4030,12 @@ impl Store {
     }
     #[cfg(test)]
     pub fn reset_brief_policy_index_for_test(&self) -> Result<()> {
-        self.db.delete(key(&["settings", "brief-policy-index-v2"]))?;
-        self.db.delete(key(&["settings", "brief-policy-index-scanned-v2"]))?;
-        self.db.delete(key(&["settings", "brief-policy-index-at-v2"]))?;
+        self.db
+            .delete(key(&["settings", "brief-policy-index-v2"]))?;
+        self.db
+            .delete(key(&["settings", "brief-policy-index-scanned-v2"]))?;
+        self.db
+            .delete(key(&["settings", "brief-policy-index-at-v2"]))?;
         Ok(())
     }
     /// Returns persisted favorite folder IDs for `account`, or `None` if the user has not
@@ -3839,14 +4094,21 @@ impl Store {
         let Some(raw) = self.db.get(key(&["folder-sort", account]))? else {
             return Ok(None);
         };
-        Ok(self.unpack(&raw)?.as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()))
+        Ok(self.unpack(&raw)?.as_array().map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        }))
     }
 
     /// Saves [`Self::folder_sort`], never for an account already removed.
     pub fn save_folder_sort(&self, account: &str, ids: &[String]) -> Result<()> {
         self.retrying(|| {
             let tx = self.tx();
-            if tx.get_for_update(key(&["account", account]), true)?.is_none() {
+            if tx
+                .get_for_update(key(&["account", account]), true)?
+                .is_none()
+            {
                 return Err(terminal_err(crate::i18n::tr("Account not found")));
             }
             tx.put(key(&["folder-sort", account]), self.pack(&json!(ids)))?;
@@ -3907,7 +4169,12 @@ impl Store {
     /// holds a different one by now (a reconnect, or another job's rotation),
     /// that newer sign-in wins and this patch is dropped. Returns `true` when
     /// the patch was saved.
-    pub fn merge_credentials(&self, account: &str, patch: &Value, previous: Option<&str>) -> Result<bool> {
+    pub fn merge_credentials(
+        &self,
+        account: &str,
+        patch: &Value,
+        previous: Option<&str>,
+    ) -> Result<bool> {
         self.retrying(|| {
             let k = key(&["account", account]);
             let tx = self.tx();
@@ -4113,11 +4380,17 @@ impl Store {
     pub fn remove_account(&self, account: &str) -> Result<bool> {
         self.mail_retries.forget(account);
         self.online.lost(account);
-        self.mail_history.lock().unwrap_or_else(|e| e.into_inner()).remove(account);
+        self.mail_history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(account);
         let _config = self.retrying(|| {
             let tx = self.tx();
             let k = key(&["account", account]);
-            let config = self.unpack(&tx.get_for_update(&k, true)?.ok_or_else(|| terminal_err(crate::i18n::tr("Account not found")))?)?;
+            let config = self.unpack(
+                &tx.get_for_update(&k, true)?
+                    .ok_or_else(|| terminal_err(crate::i18n::tr("Account not found")))?,
+            )?;
             tx.delete(&k)?;
             tx.delete(key(&["mailProtection", account]))?;
             #[cfg(test)]
@@ -4149,10 +4422,22 @@ impl Store {
             self.commit(tx)?;
             Ok(config)
         })?;
-        self.folder_events.lock().unwrap_or_else(|e| e.into_inner()).retain(|(a,_),_| a != account);
-        self.category_accounts.lock().unwrap_or_else(|e| e.into_inner()).remove(account);
-        self.auto_reply_versions.lock().unwrap_or_else(|e| e.into_inner()).remove(account);
-        self.override_versions.lock().unwrap_or_else(|e| e.into_inner()).remove(account);
+        self.folder_events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(a, _), _| a != account);
+        self.category_accounts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(account);
+        self.auto_reply_versions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(account);
+        self.override_versions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(account);
         self.event_locks
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -4183,7 +4468,10 @@ impl Store {
 
     /// Exports all logical, non-secret records for `account` into a portable
     /// [`crate::backup::BackupPayload`]. Callers must hold the account's sync claims.
-    pub(crate) fn export_account_backup(&self, account: &str) -> Result<crate::backup::BackupPayload> {
+    pub(crate) fn export_account_backup(
+        &self,
+        account: &str,
+    ) -> Result<crate::backup::BackupPayload> {
         let config = self.config(account)?;
         let aliases = config["aliases"]
             .as_array()
@@ -4444,11 +4732,23 @@ impl Store {
             };
             put_if_absent(&["categories", &dest_account], &payload.categories)?;
             put_if_absent(&["signature", &dest_account], &payload.signature)?;
-            put_if_absent(&["favorite-folders", &dest_account], &payload.favorite_folders)?;
+            put_if_absent(
+                &["favorite-folders", &dest_account],
+                &payload.favorite_folders,
+            )?;
             put_if_absent(&["junk-senders", &dest_account], &payload.junk_senders)?;
-            put_if_absent(&["pictures-blocked", &dest_account], &payload.pictures_blocked)?;
-            put_if_absent(&["calendars", &dest_account, "list"], &payload.calendars_list)?;
-            put_if_absent(&["calendars", &dest_account, "hidden"], &payload.calendars_hidden)?;
+            put_if_absent(
+                &["pictures-blocked", &dest_account],
+                &payload.pictures_blocked,
+            )?;
+            put_if_absent(
+                &["calendars", &dest_account, "list"],
+                &payload.calendars_list,
+            )?;
+            put_if_absent(
+                &["calendars", &dest_account, "hidden"],
+                &payload.calendars_hidden,
+            )?;
             put_if_absent(&["folder-layout", &dest_account], &payload.folder_layout)?;
 
             self.commit(tx)?;
@@ -4494,7 +4794,10 @@ impl Store {
 
     /// All of them or none, in this order.
     pub(crate) fn enqueue_pending_actions(&self, account: &str, requests: &[Value]) -> Result<()> {
-        let entries: Vec<_> = requests.iter().map(|r| Self::pending_entry(account, r)).collect();
+        let entries: Vec<_> = requests
+            .iter()
+            .map(|r| Self::pending_entry(account, r))
+            .collect();
         self.retrying(|| {
             let tx = self.synced_tx();
             for (id, entry) in &entries {
@@ -4662,7 +4965,8 @@ impl Store {
                             && (f["role"] == "inbox" || val(f, "/id").eq_ignore_ascii_case("INBOX"))
                     });
                 if has_inbox {
-                    config["knownFolders"] = remember_folders(&config["knownFolders"], &config["folders"], now);
+                    config["knownFolders"] =
+                        remember_folders(&config["knownFolders"], &config["folders"], now);
                 }
                 if provider == "outlook" {
                     resolved_junk = config["folders"]
@@ -4718,7 +5022,9 @@ impl Store {
     fn migrate_junkemail_alias(&self, account: &str, real_junk: &str) -> Result<()> {
         let mut ids = vec![];
         for row in self.rows(key(&["list", account, "junkemail"])) {
-            let Some(brief) = self.db.get(row?.1)? else { continue };
+            let Some(brief) = self.db.get(row?.1)? else {
+                continue;
+            };
             let id = val(&self.unpack(&brief)?, "/id");
             if !id.is_empty() {
                 ids.push(id);
@@ -4780,7 +5086,8 @@ impl Store {
                 let mut changed = false;
                 if let Some(actions) = rule.get_mut("actions").and_then(Value::as_array_mut) {
                     for a in actions {
-                        if a["type"] == "move" && val(a, "/value").eq_ignore_ascii_case("junkemail") {
+                        if a["type"] == "move" && val(a, "/value").eq_ignore_ascii_case("junkemail")
+                        {
                             if let Some(action) = a.as_object_mut() {
                                 action.insert("value".into(), json!(real_junk));
                                 changed = true;
@@ -4828,12 +5135,19 @@ impl Store {
             }
             let k = Self::record_key(account, kind, id);
             if let Some(item) = item {
-                let migration = if kind == "calendar" { self.active_rename(&tx, account)? } else { None };
+                let migration = if kind == "calendar" {
+                    self.active_rename(&tx, account)?
+                } else {
+                    None
+                };
                 let mut item = item.clone();
                 if item["categories"].is_array() {
                     item["categories"] = json!(crate::categories::names_of(&item));
                 }
-                let old_val = tx.get_for_update(&k, true)?.map(|old| self.unpack(&old)).transpose()?;
+                let old_val = tx
+                    .get_for_update(&k, true)?
+                    .map(|old| self.unpack(&old))
+                    .transpose()?;
                 if kind == "tasks" {
                     if let Some(old) = &old_val {
                         tasks::refreshed(&mut item, old);
@@ -4845,7 +5159,8 @@ impl Store {
                     }
                     if kind == "people" {
                         if item["photoPng"].as_str().is_none_or(str::is_empty) {
-                            if let Some(p) = old_val["photoPng"].as_str().filter(|s| !s.is_empty()) {
+                            if let Some(p) = old_val["photoPng"].as_str().filter(|s| !s.is_empty())
+                            {
                                 item["photoPng"] = json!(p);
                             }
                         }
@@ -4859,14 +5174,20 @@ impl Store {
                 } else {
                     false
                 };
-                let renamed = self.rename_synced_item(&tx, account, id, &mut item, migration.as_ref(), None)?;
+                let renamed =
+                    self.rename_synced_item(&tx, account, id, &mut item, migration.as_ref(), None)?;
                 if unchanged && !renamed {
                     return Ok(());
                 }
                 tx.put(k, self.pack(&item))?;
                 if kind == "people" {
                     self.update_contact_index_tx(&tx, account, id, old_val.as_ref(), Some(&item))?;
-                    self.invalidate_contact_avatars_tx(&tx, account, old_val.as_ref(), Some(&item))?;
+                    self.invalidate_contact_avatars_tx(
+                        &tx,
+                        account,
+                        old_val.as_ref(),
+                        Some(&item),
+                    )?;
                 }
             } else {
                 let old_val = if kind == "people" {
@@ -4938,7 +5259,10 @@ impl Store {
         self.retrying(|| {
             let tx = self.tx();
             let k = Self::record_key(account, "Mail", id);
-            let mut msg = self.unpack(&tx.get_for_update(&k, true)?.ok_or(crate::i18n::tr("This item is no longer available."))?)?;
+            let mut msg = self.unpack(
+                &tx.get_for_update(&k, true)?
+                    .ok_or(crate::i18n::tr("This item is no longer available."))?,
+            )?;
             if msg["meeting"] == *meeting {
                 return Ok(());
             }
@@ -4958,10 +5282,14 @@ impl Store {
             .map(move |hit| -> Result<Option<Value>> { Ok(self.unpack(&hit?.1).ok()) })
     }
     pub fn record_if_present(&self, account: &str, kind: &str, id: &str) -> Result<Option<Value>> {
-        self.db.get(Self::record_key(account, kind, id))?.map(|raw| self.unpack(&raw)).transpose()
+        self.db
+            .get(Self::record_key(account, kind, id))?
+            .map(|raw| self.unpack(&raw))
+            .transpose()
     }
     pub fn record(&self, account: &str, kind: &str, id: &str) -> Result<Value> {
-        self.record_if_present(account, kind, id)?.ok_or_else(|| crate::i18n::tr("This item is no longer available.").into())
+        self.record_if_present(account, kind, id)?
+            .ok_or_else(|| crate::i18n::tr("This item is no longer available.").into())
     }
     fn tokens(&self, text: &str) -> BTreeSet<String> {
         self.trigrams(&crate::search::normalize(text))
@@ -5015,12 +5343,24 @@ impl Store {
     }
     fn has_search_entry(&self, tx: &Tx, account: &str, id: &str, msg: &Value) -> Result<bool> {
         let (title, sender, address) = Self::search_fields(msg);
-        let prefix: String = crate::search::normalize(&format!("{title} {sender} {address}")).chars().take(3).collect();
+        let prefix: String = crate::search::normalize(&format!("{title} {sender} {address}"))
+            .chars()
+            .take(3)
+            .collect();
         let Some(token) = self.trigrams(&prefix).into_iter().next() else {
             return Ok(true);
         };
         let sort = sort_key(list_stamp(msg));
-        Ok(tx.get(key(&["search2", account, &val(msg, "/folder"), &token, &sort, id]))?.is_some())
+        Ok(tx
+            .get(key(&[
+                "search2",
+                account,
+                &val(msg, "/folder"),
+                &token,
+                &sort,
+                id,
+            ]))?
+            .is_some())
     }
     fn body_search_keys(&self, account: &str, id: &str, msg: &Value) -> Vec<Vec<u8>> {
         if msg["pendingPurge"].is_string() {
@@ -5056,7 +5396,10 @@ impl Store {
         }
         let sort = sort_key(list_stamp(msg));
         let primary = key(&["searchb", account, &val(msg, "/folder"), &sort, id]);
-        let Some(raw) = tx.get(primary)?.filter(|raw| crate::body_index::bloom_brief_tag(raw) == Some(expected_tag)) else {
+        let Some(raw) = tx
+            .get(primary)?
+            .filter(|raw| crate::body_index::bloom_brief_tag(raw) == Some(expected_tag))
+        else {
             return Ok(false);
         };
         Ok(crate::body_index::covers_files(&raw) || !self.has_file_text(tx, account, id)?)
@@ -5085,11 +5428,16 @@ impl Store {
         own_addresses: &[String],
     ) -> (bool, bool, crate::avatar::AuthorshipVerdict) {
         let Some(map) = msg.as_object() else {
-            return (folder_is_junk, folder_is_own || folder_is_junk, crate::avatar::AuthorshipVerdict::Unknown);
+            return (
+                folder_is_junk,
+                folder_is_own || folder_is_junk,
+                crate::avatar::AuthorshipVerdict::Unknown,
+            );
         };
         let folder_role = if folder_is_junk { Some("junk") } else { None };
         let html = val(msg, "/html");
-        let mut pi = crate::pictures::policy_input_from_map(account, map, folder_role, provider, &html);
+        let mut pi =
+            crate::pictures::policy_input_from_map(account, map, folder_role, provider, &html);
         pi.own_domain = own_domain.to_owned();
         pi.own_tenant = own_tenant.cloned();
         pi.own_addresses = own_addresses.to_vec();
@@ -5193,7 +5541,12 @@ impl Store {
                 keys.push(key(&["search2", account, view, &t, &sort, id]));
             }
         }
-        keys.extend(self.sender_keys(account, &folder, &val(msg, "/from/emailAddress/address"), id));
+        keys.extend(self.sender_keys(
+            account,
+            &folder,
+            &val(msg, "/from/emailAddress/address"),
+            id,
+        ));
         keys.extend(self.thread_keys(account, id, msg, group));
         (keys, brief)
     }
@@ -5205,9 +5558,24 @@ impl Store {
         if address.is_empty() {
             return vec![];
         }
-        let mut keys = vec![key(&["from", account, &self.sender_tag(&address, false), folder, id])];
-        if let Some((_, domain)) = address.rsplit_once('@').filter(|(_, d)| !d.trim().is_empty()) {
-            keys.push(key(&["from", account, &self.sender_tag(domain.trim(), true), folder, id]));
+        let mut keys = vec![key(&[
+            "from",
+            account,
+            &self.sender_tag(&address, false),
+            folder,
+            id,
+        ])];
+        if let Some((_, domain)) = address
+            .rsplit_once('@')
+            .filter(|(_, d)| !d.trim().is_empty())
+        {
+            keys.push(key(&[
+                "from",
+                account,
+                &self.sender_tag(domain.trim(), true),
+                folder,
+                id,
+            ]));
         }
         keys
     }
@@ -5225,7 +5593,8 @@ impl Store {
     fn thread_keys(&self, account: &str, id: &str, msg: &Value, group: &str) -> Vec<Vec<u8>> {
         let folder = val(msg, "/folder");
         let sort = format!("{:016x}", !(received_micros(msg).max(0) as u64));
-        let list_sort = (msg["wokeAt"].is_i64() || msg["pinned"] == true).then(|| sort_key(list_stamp(msg)));
+        let list_sort =
+            (msg["wokeAt"].is_i64() || msg["pinned"] == true).then(|| sort_key(list_stamp(msg)));
         vec![
             key(&[
                 "thread",
@@ -5369,37 +5738,63 @@ impl Store {
     #[cfg(test)]
     pub fn grouped_as(&self, account: &str, id: &str) -> Result<String> {
         let tx = self.tx();
-        let msg = self.unpack(&tx.get(Self::record_key(account, "Mail", id))?.ok_or("No such message")?)?;
+        let msg = self.unpack(
+            &tx.get(Self::record_key(account, "Mail", id))?
+                .ok_or("No such message")?,
+        )?;
         self.root(&tx, account, &conversation_of(&msg, id))
     }
     #[cfg(test)]
     pub fn thread_tags(&self, account: &str, folder: &str, id: &str) -> Vec<String> {
-        self.rows(key(&["thread", account, folder])).filter_map(|row| {
-            let (k, _) = row.unwrap();
-            let parts = split_key(&k);
-            (parts[5] == id.as_bytes()).then(|| String::from_utf8_lossy(parts[4]).into_owned())
-        }).collect()
+        self.rows(key(&["thread", account, folder]))
+            .filter_map(|row| {
+                let (k, _) = row.unwrap();
+                let parts = split_key(&k);
+                (parts[5] == id.as_bytes()).then(|| String::from_utf8_lossy(parts[4]).into_owned())
+            })
+            .collect()
     }
     /// A conversation's messages and unread messages in one folder.
     #[cfg(test)]
-    pub fn conversation_counts(&self, account: &str, folder: &str, tag: &str) -> Result<(u64, u64)> {
-        Ok(counts(self.db.get(key(&["convstat", account, folder, tag]))?))
+    pub fn conversation_counts(
+        &self,
+        account: &str,
+        folder: &str,
+        tag: &str,
+    ) -> Result<(u64, u64)> {
+        Ok(counts(
+            self.db.get(key(&["convstat", account, folder, tag]))?,
+        ))
     }
     /// Takes a message out of the lists, search and conversation index, and
     /// off its conversation's counters if it was counted there.
     fn unlist(&self, tx: &Tx, account: &str, id: &str, msg: &Value) -> Result<()> {
         if let Some((folder, tab, unread)) = self.unlist_inner(tx, account, id, msg)? {
-            self.adjust_tabstat(tx, account, &[(folder, tab, -1, if unread { -1 } else { 0 })])?;
+            self.adjust_tabstat(
+                tx,
+                account,
+                &[(folder, tab, -1, if unread { -1 } else { 0 })],
+            )?;
         }
         Ok(())
     }
     /// Like `unlist`, but returns the removed `(folder, tab, unread)` counter
     /// delta so `write_mail` can merge and apply old+new tabstat updates in
     /// sorted key order.
-    fn unlist_inner(&self, tx: &Tx, account: &str, id: &str, msg: &Value) -> Result<Option<(String, &'static str, bool)>> {
+    fn unlist_inner(
+        &self,
+        tx: &Tx,
+        account: &str,
+        id: &str,
+        msg: &Value,
+    ) -> Result<Option<(String, &'static str, bool)>> {
         let group = self.group(tx, account, id, msg)?;
-        let counted = tx.get_for_update(self.member_key(account, id, msg, &group), true)?.is_some();
-        let tab_counted = tx.get_for_update(self.tab_key(account, id, msg), true)?.is_some();
+        let counted = tx
+            .get_for_update(self.member_key(account, id, msg, &group), true)?
+            .is_some();
+        let tab_counted = tx
+            .get_for_update(self.tab_key(account, id, msg), true)?
+            .is_some();
         for k in self.listing(account, id, msg, &group).0 {
             tx.delete(k)?;
         }
@@ -5414,7 +5809,13 @@ impl Store {
         if counted {
             self.count(tx, account, msg, &group, -1)?;
         }
-        Ok(tab_counted.then(|| (val(msg, "/folder"), crate::focused::classification_of(msg), msg["isRead"] != true)))
+        Ok(tab_counted.then(|| {
+            (
+                val(msg, "/folder"),
+                crate::focused::classification_of(msg),
+                msg["isRead"] != true,
+            )
+        }))
     }
     /// The tag of the conversation a message groups under: its own, or the
     /// one that was merged with it (`root`).
@@ -5439,7 +5840,9 @@ impl Store {
         let mut walked = vec![];
         for _ in 0..ALIAS_HOPS {
             let tag = self.tag(&current);
-            let Some(v) = tx.get_for_update(key(&["alias", account, &tag]), true)? else { break };
+            let Some(v) = tx.get_for_update(key(&["alias", account, &tag]), true)? else {
+                break;
+            };
             let next = val(&self.unpack(&v)?, "/conversation");
             if next.is_empty() || next == current {
                 break;
@@ -5457,10 +5860,17 @@ impl Store {
     }
     /// The tag a conversation's messages are indexed under, given the tag a
     /// list row carried before any merge since.
-    fn root_tag(&self, get: impl Fn(&[u8]) -> Result<Option<Vec<u8>>>, account: &str, tag: &str) -> Result<String> {
+    fn root_tag(
+        &self,
+        get: impl Fn(&[u8]) -> Result<Option<Vec<u8>>>,
+        account: &str,
+        tag: &str,
+    ) -> Result<String> {
         let mut tag = tag.to_owned();
         for _ in 0..ALIAS_HOPS {
-            let Some(v) = get(&key(&["alias", account, &tag]))? else { break };
+            let Some(v) = get(&key(&["alias", account, &tag]))? else {
+                break;
+            };
             let next = val(&self.unpack(&v)?, "/conversation");
             if next.is_empty() || self.tag(&next) == tag {
                 break;
@@ -5632,7 +6042,9 @@ impl Store {
         refs.extend(message_ids(&val(msg, "/inReplyTo")));
         refs.sort();
         refs.dedup();
-        refs.iter().map(|r| key(&["refby", account, &self.tag(r), id])).collect()
+        refs.iter()
+            .map(|r| key(&["refby", account, &self.tag(r), id]))
+            .collect()
     }
     /// The keys under `prefix`, as the transaction sees them: its own
     /// writes included.
@@ -5762,7 +6174,8 @@ impl Store {
             }
         }
         let mut records: Vec<(Vec<u8>, String, String)> = Vec::new();
-        let mut live_ids: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+        let mut live_ids: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
         for scope in &scopes {
             for k in self.row_keys(key(&["record", scope, "people"]))? {
                 let parts = split_key(&k);
@@ -5833,7 +6246,10 @@ impl Store {
                             old_emails.insert(norm_direct);
                         }
                         for stale in old_emails.difference(&new_emails) {
-                            ops.push((key(&["contact", scope, &self.contact_tag(stale), id]), false));
+                            ops.push((
+                                key(&["contact", scope, &self.contact_tag(stale), id]),
+                                false,
+                            ));
                         }
                         for addr in &new_emails {
                             ops.push((key(&["contact", scope, &self.contact_tag(addr), id]), true));
@@ -5890,12 +6306,15 @@ impl Store {
             let id = String::from_utf8_lossy(parts[3]).into_owned();
             if let Ok(v) = self.unpack(&raw) {
                 for addr in Self::legacy_contact_emails(&v) {
-                    self.db
-                        .put(key(&["contact", &scope, &self.contact_tag(&addr), &id]), b"1")?;
+                    self.db.put(
+                        key(&["contact", &scope, &self.contact_tag(&addr), &id]),
+                        b"1",
+                    )?;
                 }
             }
         }
-        self.db.put(key(&["settings", "contact-index-done"]), b"1")?;
+        self.db
+            .put(key(&["settings", "contact-index-done"]), b"1")?;
         self.contact_index_ready.store(false, Ordering::Release);
         Ok(())
     }
@@ -5910,7 +6329,8 @@ impl Store {
                 b"1",
             )?;
         }
-        self.db.put(key(&["settings", "contact-index-done"]), b"2")?;
+        self.db
+            .put(key(&["settings", "contact-index-done"]), b"2")?;
         self.contact_index_ready.store(false, Ordering::Release);
         Ok(())
     }
@@ -5927,7 +6347,13 @@ impl Store {
     /// earlier under a conversation of their own, because this message was
     /// missing, join its conversation in the same transaction. Returns the
     /// conversation to store, or None to keep the message's own.
-    fn assign_conversation(&self, tx: &Tx, account: &str, id: &str, msg: &Value) -> Result<Option<String>> {
+    fn assign_conversation(
+        &self,
+        tx: &Tx,
+        account: &str,
+        id: &str,
+        msg: &Value,
+    ) -> Result<Option<String>> {
         let current = val(msg, "/conversation");
         let microsoft = val(msg, "/conversationId");
         if !microsoft.is_empty() {
@@ -5937,7 +6363,9 @@ impl Store {
         if !current.is_empty() {
             return Ok(None);
         }
-        let own = message_ids(&val(msg, "/internetMessageId")).into_iter().next();
+        let own = message_ids(&val(msg, "/internetMessageId"))
+            .into_iter()
+            .next();
         let mut refs = message_ids(&val(msg, "/references"));
         refs.extend(message_ids(&val(msg, "/inReplyTo")));
         let stamp = received_micros(msg);
@@ -5962,9 +6390,10 @@ impl Store {
                 }
             }
         }
-        let conversation = found
-            .filter(|c| !c.is_empty())
-            .unwrap_or_else(|| own.as_ref().map_or_else(|| format!("m:{id}"), |o| format!("h:{o}")));
+        let conversation = found.filter(|c| !c.is_empty()).unwrap_or_else(|| {
+            own.as_ref()
+                .map_or_else(|| format!("m:{id}"), |o| format!("h:{o}"))
+        });
         // The conversation it was merged into, if it was.
         let conversation = self.root(tx, account, &conversation)?;
         for k in self.refby_keys(account, id, msg) {
@@ -5983,7 +6412,10 @@ impl Store {
         let target = self.root(tx, account, into)?;
         let mut apart = BTreeSet::new();
         for k in self.tx_keys(tx, key(&["refby", account, &self.tag(own)]))? {
-            let Some(r) = split_key(&k).get(3).map(|p| String::from_utf8_lossy(p).into_owned()) else {
+            let Some(r) = split_key(&k)
+                .get(3)
+                .map(|p| String::from_utf8_lossy(p).into_owned())
+            else {
                 continue;
             };
             if r == id {
@@ -6022,7 +6454,11 @@ impl Store {
             return Ok(());
         }
         let (ta, tb) = (self.tag(&a), self.tag(&b));
-        let (root, child, to) = if self.fewer_members(tx, account, &ta, &tb)? { (b, ta, tb) } else { (a, tb, ta) };
+        let (root, child, to) = if self.fewer_members(tx, account, &ta, &tb)? {
+            (b, ta, tb)
+        } else {
+            (a, tb, ta)
+        };
         // Phase 1 (unlocked): validate every child member's membership, conv,
         // and thread keys BEFORE publishing the alias or moving any entries/convstat.
         // If a woken member's Mail record is corrupt or has a stale timestamp,
@@ -6058,11 +6494,16 @@ impl Store {
                 return Ok(());
             }
             let (sort, id, folder) = (sort.to_owned(), id.to_owned(), folder.to_owned());
-            if tx.get(key(&["conv", account, &folder, &child, &sort, &id]))?.is_none() {
+            if tx
+                .get(key(&["conv", account, &folder, &child, &sort, &id]))?
+                .is_none()
+            {
                 return Ok(());
             }
             let has_thread = |cand: &str| -> Result<bool> {
-                Ok(tx.get(key(&["thread", account, &folder, cand, &child, &id]))?.is_some())
+                Ok(tx
+                    .get(key(&["thread", account, &folder, cand, &child, &id]))?
+                    .is_some())
             };
             if has_thread(&sort)? {
                 plan.push((sort.clone(), id.clone(), folder.clone(), sort.clone()));
@@ -6108,7 +6549,9 @@ impl Store {
                                     std::str::from_utf8(sort_b),
                                     std::str::from_utf8(id_b),
                                 ) {
-                                    if acc == account && key(&["woke", account, sort_s, id_s]).as_slice() == &*wk {
+                                    if acc == account
+                                        && key(&["woke", account, sort_s, id_s]).as_slice() == &*wk
+                                    {
                                         m.insert(id_s.to_owned(), sort_s.to_owned());
                                     }
                                 }
@@ -6131,7 +6574,10 @@ impl Store {
             plan.push((sort.clone(), id.clone(), folder.clone(), list_sort));
         }
         // Phase 2: publish alias and move every planned member + convstat atomically.
-        tx.put(key(&["alias", account, &child]), self.pack(&json!({"conversation":root})))?;
+        tx.put(
+            key(&["alias", account, &child]),
+            self.pack(&json!({"conversation":root})),
+        )?;
         let mut folders = BTreeSet::new();
         for (sort, id, folder, list_sort) in plan {
             let summary = key(&["brief", account, &id]);
@@ -6142,8 +6588,14 @@ impl Store {
                 tx.put(new_thread, &summary)?;
             }
             for (old, new) in [
-                (key(&["members", account, &child, &sort, &id, &folder]), key(&["members", account, &to, &sort, &id, &folder])),
-                (key(&["conv", account, &folder, &child, &sort, &id]), key(&["conv", account, &folder, &to, &sort, &id])),
+                (
+                    key(&["members", account, &child, &sort, &id, &folder]),
+                    key(&["members", account, &to, &sort, &id, &folder]),
+                ),
+                (
+                    key(&["conv", account, &folder, &child, &sort, &id]),
+                    key(&["conv", account, &folder, &to, &sort, &id]),
+                ),
             ] {
                 if tx.get_for_update(&old, true)?.is_some() {
                     tx.delete(old)?;
@@ -6220,7 +6672,10 @@ impl Store {
                 None => true,
             };
             if newer {
-                tx.put(k, self.pack(&json!({"conversation":conversation,"at":stamp})))?;
+                tx.put(
+                    k,
+                    self.pack(&json!({"conversation":conversation,"at":stamp})),
+                )?;
             }
         }
         Ok(())
@@ -6228,7 +6683,10 @@ impl Store {
     /// Whether every stored message is in the conversation index. Until
     /// then mail lists show single messages.
     pub fn conversations_ready(&self) -> Result<bool> {
-        Ok(self.db.get(key(&["settings", "conversation-index"]))?.is_some())
+        Ok(self
+            .db
+            .get(key(&["settings", "conversation-index"]))?
+            .is_some())
     }
     /// Adds messages stored by Bareed 0.6.1 and earlier to the conversation
     /// index, a batch at a time, once, assigning each its conversation as a
@@ -6365,13 +6823,24 @@ impl Store {
             return Ok(());
         }
         for item in batch {
-            if self.retrying(|| self.index_bodies_batch(std::slice::from_ref(item))).is_err() {
+            if self
+                .retrying(|| self.index_bodies_batch(std::slice::from_ref(item)))
+                .is_err()
+            {
                 let lock = crate::jobs::account_lock(&self.root, &item.0);
                 let _shared = lock.read().unwrap_or_else(|e| e.into_inner());
-                if self.db.get(Self::record_key(&item.0, "Mail", &item.1))?.is_some() {
+                if self
+                    .db
+                    .get(Self::record_key(&item.0, "Mail", &item.1))?
+                    .is_some()
+                {
                     let rk = key(&["body-reindex", &item.0, &item.1]);
                     if self.is_unreadable_mail(&item.0, &item.1)? {
-                        let prev = self.db.get(&rk)?.and_then(|v| v.first().copied()).unwrap_or(0);
+                        let prev = self
+                            .db
+                            .get(&rk)?
+                            .and_then(|v| v.first().copied())
+                            .unwrap_or(0);
                         let next = prev.saturating_add(1);
                         if next >= MAX_REINDEX_ATTEMPTS {
                             self.db.delete(&rk)?;
@@ -6401,13 +6870,20 @@ impl Store {
             }
             let account = String::from_utf8_lossy(parts[1]).into_owned();
             let id = String::from_utf8_lossy(parts[2]).into_owned();
-            if self.retrying(|| self.index_bodies_batch(&[(account.clone(), id.clone())])).is_ok() {
+            if self
+                .retrying(|| self.index_bodies_batch(&[(account.clone(), id.clone())]))
+                .is_ok()
+            {
                 self.db.delete(&k)?;
                 indexed = true;
             } else {
                 let lock = crate::jobs::account_lock(&self.root, &account);
                 let _shared = lock.read().unwrap_or_else(|e| e.into_inner());
-                if self.db.get(Self::record_key(&account, "Mail", &id))?.is_none() {
+                if self
+                    .db
+                    .get(Self::record_key(&account, "Mail", &id))?
+                    .is_none()
+                {
                     self.db.delete(&k)?;
                 } else if self.is_unreadable_mail(&account, &id)? {
                     let prev = val_bytes.first().copied().unwrap_or(0);
@@ -6492,7 +6968,14 @@ impl Store {
             let body_keys = self.body_search_keys(account, id, msg);
             if !body_keys.is_empty() {
                 let files = self.indexed_file_text(&tx, account, id, msg)?;
-                let bloom = crate::body_index::build_mail_bloom(&base, account, id, msg, files.as_deref(), brief_tag);
+                let bloom = crate::body_index::build_mail_bloom(
+                    &base,
+                    account,
+                    id,
+                    msg,
+                    files.as_deref(),
+                    brief_tag,
+                );
                 for k in body_keys {
                     tx.put(k, &bloom)?;
                 }
@@ -6511,8 +6994,10 @@ impl Store {
     pub fn audit_body_index(&self, cancelled: &dyn Fn() -> bool) -> Result<bool> {
         let snap = self.db.snapshot();
         let brief_prefix = key(&["brief"]);
-        let mut brief_tags: std::collections::HashMap<Box<[u8]>, [u8; crate::body_index::BRIEF_TAG_LEN]> =
-            std::collections::HashMap::new();
+        let mut brief_tags: std::collections::HashMap<
+            Box<[u8]>,
+            [u8; crate::body_index::BRIEF_TAG_LEN],
+        > = std::collections::HashMap::new();
         {
             let mut opts = ReadOptions::default();
             opts.set_iterate_range(rocksdb::PrefixRange(brief_prefix.as_slice()));
@@ -6578,7 +7063,8 @@ impl Store {
 
         let mut cur_l = next_list(&mut list_it)?;
         let mut cur_s = next_sb(&mut sb_it)?;
-        let mut dirty: std::collections::BTreeSet<(String, String)> = std::collections::BTreeSet::new();
+        let mut dirty: std::collections::BTreeSet<(String, String)> =
+            std::collections::BTreeSet::new();
         let mut orphans: Vec<Box<[u8]>> = Vec::new();
         let mut lookup_buf: Vec<u8> = Vec::with_capacity(128);
         let mut steps = 0usize;
@@ -6589,7 +7075,9 @@ impl Store {
                 return Ok(false);
             }
             match (&cur_l, &cur_s) {
-                (Some(lk), Some((sk, sv))) => match lk[list_prefix.len()..].cmp(&sk[searchb_prefix.len()..]) {
+                (Some(lk), Some((sk, sv))) => match lk[list_prefix.len()..]
+                    .cmp(&sk[searchb_prefix.len()..])
+                {
                     std::cmp::Ordering::Less => {
                         let parts = split_key(lk);
                         if parts.len() == 5 {
@@ -6614,7 +7102,8 @@ impl Store {
                             lookup_buf.extend_from_slice(parts[4]);
                             let expected = brief_tags.get(lookup_buf.as_slice()).copied();
                             let actual = crate::body_index::bloom_brief_tag(sv);
-                            let files = with_files.contains(lookup_buf.as_slice()) && !crate::body_index::covers_files(sv);
+                            let files = with_files.contains(lookup_buf.as_slice())
+                                && !crate::body_index::covers_files(sv);
                             if expected.is_none() || actual != expected || files {
                                 dirty.insert((
                                     String::from_utf8_lossy(parts[1]).into_owned(),
@@ -6735,10 +7224,21 @@ impl Store {
         self.index_mail_in("search-index-v2", size, usize::MAX, cancelled)
     }
     #[cfg(test)]
-    pub fn index_search_batches(&self, size: usize, batches: usize, cancelled: &dyn Fn() -> bool) -> Result<bool> {
+    pub fn index_search_batches(
+        &self,
+        size: usize,
+        batches: usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<bool> {
         self.index_mail_in("search-index-v2", size, batches, cancelled)
     }
-    fn index_mail_in(&self, marker: &str, size: usize, batches: usize, cancelled: &dyn Fn() -> bool) -> Result<bool> {
+    fn index_mail_in(
+        &self,
+        marker: &str,
+        size: usize,
+        batches: usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<bool> {
         let mut indexed = self.index_set_aside(cancelled)?;
         let done = key(&["settings", marker]);
         if self.db.get(&done)?.is_some() {
@@ -6814,7 +7314,10 @@ impl Store {
                         }
                         let mut v1_keys: Vec<Box<[u8]>> = self
                             .db
-                            .iterator_opt(IteratorMode::From(&sweep_from, Direction::Forward), sweep_opts)
+                            .iterator_opt(
+                                IteratorMode::From(&sweep_from, Direction::Forward),
+                                sweep_opts,
+                            )
                             .take(size.max(1))
                             .map(|r| r.map(|(k, _)| k))
                             .collect::<std::result::Result<_, _>>()?;
@@ -6874,13 +7377,24 @@ impl Store {
             return Ok(());
         }
         for item in batch {
-            if self.retrying(|| self.index_batch(std::slice::from_ref(item))).is_err() {
+            if self
+                .retrying(|| self.index_batch(std::slice::from_ref(item)))
+                .is_err()
+            {
                 let lock = crate::jobs::account_lock(&self.root, &item.0);
                 let _shared = lock.read().unwrap_or_else(|e| e.into_inner());
-                if self.db.get(Self::record_key(&item.0, "Mail", &item.1))?.is_some() {
+                if self
+                    .db
+                    .get(Self::record_key(&item.0, "Mail", &item.1))?
+                    .is_some()
+                {
                     let rk = key(&["reindex", &item.0, &item.1]);
                     if self.is_unreadable_mail(&item.0, &item.1)? {
-                        let prev = self.db.get(&rk)?.and_then(|v| v.first().copied()).unwrap_or(0);
+                        let prev = self
+                            .db
+                            .get(&rk)?
+                            .and_then(|v| v.first().copied())
+                            .unwrap_or(0);
                         let next = prev.saturating_add(1);
                         if next >= MAX_REINDEX_ATTEMPTS {
                             self.db.delete(&rk)?;
@@ -6916,11 +7430,21 @@ impl Store {
             if parts.len() != 3 {
                 continue;
             }
-            let item = (String::from_utf8_lossy(parts[1]).into_owned(), String::from_utf8_lossy(parts[2]).into_owned());
-            if self.retrying(|| self.index_batch(std::slice::from_ref(&item))).is_ok() {
+            let item = (
+                String::from_utf8_lossy(parts[1]).into_owned(),
+                String::from_utf8_lossy(parts[2]).into_owned(),
+            );
+            if self
+                .retrying(|| self.index_batch(std::slice::from_ref(&item)))
+                .is_ok()
+            {
                 self.db.delete(&k)?;
                 indexed = true;
-            } else if self.db.get(Self::record_key(&item.0, "Mail", &item.1))?.is_none() {
+            } else if self
+                .db
+                .get(Self::record_key(&item.0, "Mail", &item.1))?
+                .is_none()
+            {
                 self.db.delete(&k)?;
             } else if self.is_unreadable_mail(&item.0, &item.1)? {
                 let prev = val_bytes.first().copied().unwrap_or(0);
@@ -7009,7 +7533,9 @@ impl Store {
             // All postings for a message are written atomically. Probe just
             // one trigram to avoid rewriting mail indexed by a concurrent sync
             // or a previous run. A shorter string has no postings to repair.
-            if !val(old, "/conversation").is_empty() && self.has_search_entry(&tx, account, id, old)? {
+            if !val(old, "/conversation").is_empty()
+                && self.has_search_entry(&tx, account, id, old)?
+            {
                 continue;
             }
             self.write_mail_with(&tx, account, id, Some(old), old, &mut ctx)?;
@@ -7039,12 +7565,21 @@ impl Store {
     pub fn index_focused_in(&self, size: usize, batches: usize) -> Result<bool> {
         let done = key(&["settings", "focused-index"]);
         self.complete_focused_tag_migration_in(size, usize::MAX)?;
-        if self.db.get(key(&["settings", "focused-correspondents-done"]))?.is_none() {
+        if self
+            .db
+            .get(key(&["settings", "focused-correspondents-done"]))?
+            .is_none()
+        {
             self.seed_legacy_correspondents_in(size, usize::MAX, false)?;
             self.finish_correspondent_seed(None)?;
-        } else if self.db.get(key(&["settings", "outlook-correspondents-done"]))?.is_none() {
+        } else if self
+            .db
+            .get(key(&["settings", "outlook-correspondents-done"]))?
+            .is_none()
+        {
             self.seed_legacy_correspondents_in(size, usize::MAX, true)?;
-            self.db.put(key(&["settings", "outlook-correspondents-done"]), b"1")?;
+            self.db
+                .put(key(&["settings", "outlook-correspondents-done"]), b"1")?;
         }
         // Sync may have deferred messages even on an already indexed profile.
         let (mut indexed, mut first_error) = self.index_focused_set_aside()?;
@@ -7073,7 +7608,9 @@ impl Store {
             let mut last: Option<Box<[u8]>> = None;
             let mut rows = self.db.iterator_opt(mode, bounds);
             loop {
-                if crate::stopping() { return Err(closing_error()); }
+                if crate::stopping() {
+                    return Err(closing_error());
+                }
                 let row = rows.next().transpose()?;
                 let end = row.is_none();
                 if let Some((k, _)) = row {
@@ -7122,11 +7659,20 @@ impl Store {
                 self.revision.fetch_add(1, Ordering::Release);
                 return Ok(indexed);
             }
-            let detail = first_error.unwrap_or_else(|| crate::i18n::tr("one or more messages could not be indexed").into());
-            return Err(crate::i18n::tr2("Focused Inbox indexing incomplete ({} failed): {}", &remaining, &detail).into());
+            let detail = first_error.unwrap_or_else(|| {
+                crate::i18n::tr("one or more messages could not be indexed").into()
+            });
+            return Err(crate::i18n::tr2(
+                "Focused Inbox indexing incomplete ({} failed): {}",
+                &remaining,
+                &detail,
+            )
+            .into());
         }
         if let Some(err) = first_error {
-            return Err(crate::i18n::tr1("Focused Inbox indexing encountered an error: {}", &err).into());
+            return Err(
+                crate::i18n::tr1("Focused Inbox indexing encountered an error: {}", &err).into(),
+            );
         }
         Ok(indexed)
     }
@@ -7148,7 +7694,10 @@ impl Store {
             let eligible = if outlook_only {
                 provider == "outlook"
             } else {
-                matches!(provider.as_str(), "imap" | "proton" | "proton-native" | "outlook")
+                matches!(
+                    provider.as_str(),
+                    "imap" | "proton" | "proton-native" | "outlook"
+                )
             };
             if !eligible {
                 continue;
@@ -7171,7 +7720,11 @@ impl Store {
                     folders.insert(fid, role != "sent");
                 }
             }
-            targets.push((account, val(&config, "/email").trim().to_lowercase(), folders));
+            targets.push((
+                account,
+                val(&config, "/email").trim().to_lowercase(),
+                folders,
+            ));
         }
         let mut chunks_done = 0usize;
         let mut failed = 0usize;
@@ -7186,7 +7739,9 @@ impl Store {
                     }
                 }
                 for chunk in ids.chunks(size.max(1)) {
-                    if crate::stopping() { return Err(closing_error()); }
+                    if crate::stopping() {
+                        return Err(closing_error());
+                    }
                     if chunks_done >= max_chunks {
                         return Ok(false);
                     }
@@ -7197,7 +7752,8 @@ impl Store {
                     }
                     let mut addrs = vec![];
                     for (id, list_key) in chunk {
-                        let Some(bytes) = self.db.get(Self::record_key(&account, "Mail", id))? else {
+                        let Some(bytes) = self.db.get(Self::record_key(&account, "Mail", id))?
+                        else {
                             // A concurrent removal also deletes its list entry.
                             if self.db.get(list_key)?.is_some() {
                                 failed += 1;
@@ -7208,7 +7764,9 @@ impl Store {
                             failed += 1;
                             continue;
                         };
-                        if deleted && (own.is_empty() || crate::focused::sender_address(&msg) != own) {
+                        if deleted
+                            && (own.is_empty() || crate::focused::sender_address(&msg) != own)
+                        {
                             continue;
                         }
                         for field in ["toRecipients", "ccRecipients", "bccRecipients"] {
@@ -7223,8 +7781,10 @@ impl Store {
                         }
                     }
                     if !addrs.is_empty() {
-                        let raw: Vec<crate::junk::RawSender<'_>> =
-                            addrs.iter().map(|a| crate::junk::RawSender::new(a)).collect();
+                        let raw: Vec<crate::junk::RawSender<'_>> = addrs
+                            .iter()
+                            .map(|a| crate::junk::RawSender::new(a))
+                            .collect();
                         self.note_correspondents_raw(&account, &raw)?;
                     }
                     chunks_done += 1;
@@ -7236,7 +7796,8 @@ impl Store {
                 "Focused Inbox correspondent seeding incomplete ({} unreadable message).",
                 "Focused Inbox correspondent seeding incomplete ({} unreadable messages).",
                 failed as i64,
-            ).into());
+            )
+            .into());
         }
         Ok(true)
     }
@@ -7252,8 +7813,13 @@ impl Store {
             if let Err(e) = self.retrying(|| self.index_focused_batch(std::slice::from_ref(item))) {
                 let lock = crate::jobs::account_lock(&self.root, &item.0);
                 let _shared = lock.read().unwrap_or_else(|e| e.into_inner());
-                if self.db.get(Self::record_key(&item.0, "Mail", &item.1))?.is_some() {
-                    self.db.put(key(&["focused-reindex", &item.0, &item.1]), b"")?;
+                if self
+                    .db
+                    .get(Self::record_key(&item.0, "Mail", &item.1))?
+                    .is_some()
+                {
+                    self.db
+                        .put(key(&["focused-reindex", &item.0, &item.1]), b"")?;
                     first_error.get_or_insert_with(|| e.to_string());
                 }
             }
@@ -7269,7 +7835,9 @@ impl Store {
         let mut indexed = false;
         let mut first_error = None;
         for k in keys {
-            if crate::stopping() { return Err(closing_error()); }
+            if crate::stopping() {
+                return Err(closing_error());
+            }
             let parts = split_key(&k);
             if parts.len() != 3 {
                 self.db.delete(&k)?;
@@ -7337,7 +7905,8 @@ impl Store {
                     meta.is_sent(&folder),
                 )
             };
-            let needs_classify = msg["inferenceClassification"].is_null() && is_imap_like && !is_sent;
+            let needs_classify =
+                msg["inferenceClassification"].is_null() && is_imap_like && !is_sent;
             // Already indexed by a concurrent write or earlier run, and either
             // not a legacy unclassified IMAP/Proton message or already classified.
             if had_tab && !needs_classify {
@@ -7369,8 +7938,19 @@ impl Store {
                 // Reclassified out of the default `"focused"` tab entry written
                 // earlier (e.g. by `index_conversations` on a <= 0.6.1 upgrade).
                 tx.delete(&old_tkey)?;
-                tx.delete(key(&["tabthread", account, &folder, old_tab, &sort, &group, id]))?;
-                let old_entry = ctx.tab_deltas.entry((account.to_owned(), folder.clone(), old_tab)).or_insert((0, 0));
+                tx.delete(key(&[
+                    "tabthread",
+                    account,
+                    &folder,
+                    old_tab,
+                    &sort,
+                    &group,
+                    id,
+                ]))?;
+                let old_entry = ctx
+                    .tab_deltas
+                    .entry((account.to_owned(), folder.clone(), old_tab))
+                    .or_insert((0, 0));
                 old_entry.0 -= 1;
                 old_entry.1 -= unread;
             }
@@ -7379,11 +7959,15 @@ impl Store {
                 continue;
             }
             tx.put(tkey, &summary_key)?;
-            tx.put(key(&["tabthread", account, &folder, tab, &sort, &group, id]), &summary_key)?;
+            tx.put(
+                key(&["tabthread", account, &folder, tab, &sort, &group, id]),
+                &summary_key,
+            )?;
             // Only rewrite the small brief summary if its effective tab disagrees.
             if let Some(brief_bytes) = tx.get_for_update(&summary_key, true)? {
                 let mut brief = self.unpack(&brief_bytes)?;
-                let brief_tab = crate::focused::normalize(&val(&brief, "/tab")).unwrap_or(crate::focused::FOCUSED);
+                let brief_tab = crate::focused::normalize(&val(&brief, "/tab"))
+                    .unwrap_or(crate::focused::FOCUSED);
                 if brief_tab != tab {
                     brief["tab"] = json!(tab);
                     tx.put(&summary_key, self.pack(&brief))?;
@@ -7392,7 +7976,10 @@ impl Store {
             if msg_changed {
                 self.put_mail_record(&tx, account, id, &msg, &mut ctx)?;
             }
-            let entry = ctx.tab_deltas.entry((account.to_owned(), folder, tab)).or_insert((0, 0));
+            let entry = ctx
+                .tab_deltas
+                .entry((account.to_owned(), folder, tab))
+                .or_insert((0, 0));
             entry.0 += 1;
             entry.1 += unread;
         }
@@ -7432,7 +8019,8 @@ impl Store {
     ) -> Result<Vec<Entry>> {
         let tab = tab.and_then(crate::focused::normalize);
         let snapshot = self.db.snapshot();
-        let use_tab_index = tab.is_some() && snapshot.get(key(&["settings", "focused-index"]))?.is_some();
+        let use_tab_index =
+            tab.is_some() && snapshot.get(key(&["settings", "focused-index"]))?.is_some();
         let prefix = match (tab, use_tab_index) {
             (Some(t), true) => key(&["tabthread", account, folder, t]),
             _ => key(&["thread", account, folder]),
@@ -7448,7 +8036,10 @@ impl Store {
                 break;
             }
             let (k, _) = hit?;
-            let Some(tag) = split_key(&k).get(tag_index).map(|t| String::from_utf8_lossy(t).into_owned()) else {
+            let Some(tag) = split_key(&k)
+                .get(tag_index)
+                .map(|t| String::from_utf8_lossy(t).into_owned())
+            else {
                 continue;
             };
             if !seen.insert(tag.clone()) {
@@ -7463,7 +8054,8 @@ impl Store {
             let members = key(&["conv", account, folder, &tag]);
             let mut bounds = ReadOptions::default();
             bounds.set_iterate_range(rocksdb::PrefixRange(members.as_slice()));
-            let (mut row, mut children, mut senders, mut ids) = (None::<Entry>, vec![], Vec::<String>::new(), vec![]);
+            let (mut row, mut children, mut senders, mut ids) =
+                (None::<Entry>, vec![], Vec::<String>::new(), vec![]);
             let mut sender_addrs = std::collections::HashSet::<String>::new();
             let mut incomplete_sender_set = false;
             let mut tab_unread = false;
@@ -7480,8 +8072,14 @@ impl Store {
                 let id_str = String::from_utf8_lossy(id_bytes).into_owned();
                 if let Some(t) = tab {
                     if ids.len() >= MEMBERS_READ && use_tab_index {
-                        let sort = parts.get(4).map(|p| String::from_utf8_lossy(p)).unwrap_or_default();
-                        if snapshot.get(key(&["tablist", account, folder, t, &sort, &id_str]))?.is_some() {
+                        let sort = parts
+                            .get(4)
+                            .map(|p| String::from_utf8_lossy(p))
+                            .unwrap_or_default();
+                        if snapshot
+                            .get(key(&["tablist", account, folder, t, &sort, &id_str]))?
+                            .is_some()
+                        {
                             ids.push(id_str);
                             incomplete_sender_set = true;
                             // If this conversation still has unread mail we haven't seen in this tab yet,
@@ -7496,7 +8094,10 @@ impl Store {
                         }
                         // A wake promotes both list keys but leaves member order
                         // chronological. Read the brief only for promoted members.
-                        if snapshot.get(key(&["list", account, folder, &sort, &id_str]))?.is_some() {
+                        if snapshot
+                            .get(key(&["list", account, folder, &sort, &id_str]))?
+                            .is_some()
+                        {
                             continue;
                         }
                     }
@@ -7505,7 +8106,8 @@ impl Store {
                         continue;
                     };
                     let v = self.unpack(&bytes)?;
-                    let member_tab = crate::focused::normalize(&val(&v, "/tab")).unwrap_or(crate::focused::FOCUSED);
+                    let member_tab = crate::focused::normalize(&val(&v, "/tab"))
+                        .unwrap_or(crate::focused::FOCUSED);
                     if member_tab != t {
                         continue;
                     }
@@ -7548,14 +8150,26 @@ impl Store {
                         sender_name: sender,
                         categories: self.brief_categories(&snapshot, account, &v)?,
                         tab: member_tab.to_owned(),
-                        folder: if matches!(folder, "5" | "10" | "7" | "8") { val(&v, "/folder") } else { String::new() },
+                        folder: if matches!(folder, "5" | "10" | "7" | "8") {
+                            val(&v, "/folder")
+                        } else {
+                            String::new()
+                        },
                         suspicious: v["suspicious"] == true,
                         verdict_known: v["verdictKnown"] == true,
-                        authorship: crate::avatar::AuthorshipVerdict::parse(&val(&v, "/authorship")),
+                        authorship: crate::avatar::AuthorshipVerdict::parse(&val(
+                            &v,
+                            "/authorship",
+                        )),
                         ..Default::default()
                     };
                     match &mut row {
-                        None => row = Some(Entry { child: false, ..entry.clone() }),
+                        None => {
+                            row = Some(Entry {
+                                child: false,
+                                ..entry.clone()
+                            })
+                        }
                         Some(r) => {
                             r.unread |= entry.unread;
                             r.flagged |= entry.flagged;
@@ -7567,7 +8181,11 @@ impl Store {
                             r.verdict_known &= entry.verdict_known;
                             r.authorship = r.authorship.merge_conservative(entry.authorship);
                             for c in &entry.categories {
-                                if !r.categories.iter().any(|seen| crate::categories::same_name(seen, c)) {
+                                if !r
+                                    .categories
+                                    .iter()
+                                    .any(|seen| crate::categories::same_name(seen, c))
+                                {
                                     r.categories.push(c.clone());
                                 }
                             }
@@ -7595,7 +8213,8 @@ impl Store {
                     } else {
                         incomplete_sender_set = true;
                     }
-                    let member_tab = crate::focused::normalize(&val(&v, "/tab")).unwrap_or(crate::focused::FOCUSED);
+                    let member_tab = crate::focused::normalize(&val(&v, "/tab"))
+                        .unwrap_or(crate::focused::FOCUSED);
                     let raw_date = val(&v, "/date");
                     let entry = Entry {
                         id: val(&v, "/id"),
@@ -7619,14 +8238,26 @@ impl Store {
                         sender_name: sender,
                         categories: self.brief_categories(&snapshot, account, &v)?,
                         tab: member_tab.to_owned(),
-                        folder: if matches!(folder, "5" | "10" | "7" | "8") { val(&v, "/folder") } else { String::new() },
+                        folder: if matches!(folder, "5" | "10" | "7" | "8") {
+                            val(&v, "/folder")
+                        } else {
+                            String::new()
+                        },
                         suspicious: v["suspicious"] == true,
                         verdict_known: v["verdictKnown"] == true,
-                        authorship: crate::avatar::AuthorshipVerdict::parse(&val(&v, "/authorship")),
+                        authorship: crate::avatar::AuthorshipVerdict::parse(&val(
+                            &v,
+                            "/authorship",
+                        )),
                         ..Default::default()
                     };
                     match &mut row {
-                        None => row = Some(Entry { child: false, ..entry.clone() }),
+                        None => {
+                            row = Some(Entry {
+                                child: false,
+                                ..entry.clone()
+                            })
+                        }
                         Some(r) => {
                             r.unread |= entry.unread;
                             r.flagged |= entry.flagged;
@@ -7638,7 +8269,11 @@ impl Store {
                             r.verdict_known &= entry.verdict_known;
                             r.authorship = r.authorship.merge_conservative(entry.authorship);
                             for c in &entry.categories {
-                                if !r.categories.iter().any(|seen| crate::categories::same_name(seen, c)) {
+                                if !r
+                                    .categories
+                                    .iter()
+                                    .any(|seen| crate::categories::same_name(seen, c))
+                                {
                                     r.categories.push(c.clone());
                                 }
                             }
@@ -7666,7 +8301,9 @@ impl Store {
             // The leading thread key may represent a pin older than the
             // bounded set of member summaries above.
             if tab.is_none() || use_tab_index {
-                row.pinned |= split_key(&k)[tag_index - 1].first().is_some_and(|b| *b < b'c');
+                row.pinned |= split_key(&k)[tag_index - 1]
+                    .first()
+                    .is_some_and(|b| *b < b'c');
             }
             row.members = ids;
             if row.count > MEMBERS_READ {
@@ -7674,10 +8311,14 @@ impl Store {
             }
             // Compare normalized email addresses (not display names) and suppress
             // the verified checkmark whenever the full sender set cannot be established.
-            row.mixed_senders =
-                sender_addrs.len() > 1 || (row.count > 1 && incomplete_sender_set);
+            row.mixed_senders = sender_addrs.len() > 1 || (row.count > 1 && incomplete_sender_set);
             if senders.len() > 1 {
-                let mut names = senders.iter().take(3).cloned().collect::<Vec<_>>().join("; ");
+                let mut names = senders
+                    .iter()
+                    .take(3)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("; ");
                 if senders.len() > 3 {
                     names.push_str("; …");
                 }
@@ -7833,7 +8474,8 @@ impl Store {
                 let folder = val(&msg, "/folder");
                 let meta = self.account_meta(&mut ctx, account);
                 let folder_is_junk = meta.is_junk_folder(&folder);
-                let folder_is_own = meta.is_own_mail(&folder, &val(&msg, "/from/emailAddress/address"));
+                let folder_is_own =
+                    meta.is_own_mail(&folder, &val(&msg, "/from/emailAddress/address"));
                 let (suspicious, verdict_known, authorship) = Self::classify_mail_policy(
                     account,
                     &msg,
@@ -7889,9 +8531,15 @@ impl Store {
         let mut seen_mids: std::collections::HashMap<String, (usize, u8)> =
             std::collections::HashMap::new();
         let mut deduped = 0usize;
-        for row in self.rows(key(&["members", account, tag])).take(THREAD_SHOWN * 4) {
+        for row in self
+            .rows(key(&["members", account, tag]))
+            .take(THREAD_SHOWN * 4)
+        {
             let (k, _) = row?;
-            let Some(id) = split_key(&k).get(4).map(|t| String::from_utf8_lossy(t).into_owned()) else {
+            let Some(id) = split_key(&k)
+                .get(4)
+                .map(|t| String::from_utf8_lossy(t).into_owned())
+            else {
                 continue;
             };
             let Some(data) = self.db.get(Self::record_key(account, "Mail", &id))? else {
@@ -8025,11 +8673,27 @@ impl Store {
     ) -> Result<(usize, bool)> {
         if !matches!(
             val(action, "/type").as_str(),
-            "mark read" | "mark unread" | "flag" | "unflag" | "pin" | "unpin" | "move" | "classify" | "snooze" | "wake"
+            "mark read"
+                | "mark unread"
+                | "flag"
+                | "unflag"
+                | "pin"
+                | "unpin"
+                | "move"
+                | "classify"
+                | "snooze"
+                | "wake"
         ) {
             return Err(crate::i18n::tr("Unknown conversation action").into());
         }
-        self.edit_mail(account, Some((folder, tag)), ids, action, None, undo_order())
+        self.edit_mail(
+            account,
+            Some((folder, tag)),
+            ids,
+            action,
+            None,
+            undo_order(),
+        )
     }
 
     /// A toolbar command on several picked rows at once: each message
@@ -8046,30 +8710,56 @@ impl Store {
     ) -> Result<(usize, bool)> {
         if !matches!(
             val(action, "/type").as_str(),
-            "mark read" | "mark unread" | "flag" | "unflag" | "pin" | "unpin" | "move" | "categorize" | "uncategorize" | "classify" | "snooze" | "wake"
+            "mark read"
+                | "mark unread"
+                | "flag"
+                | "unflag"
+                | "pin"
+                | "unpin"
+                | "move"
+                | "categorize"
+                | "uncategorize"
+                | "classify"
+                | "snooze"
+                | "wake"
         ) {
             return Err(crate::i18n::tr("This command works on one item at a time.").into());
         }
         if ids.is_empty() {
             return Err(crate::i18n::tr("Select an item first.").into());
         }
-        self.edit_mail_with_folders(account, Some((folder, "")), message_folders, ids, action, None, undo_order())
+        self.edit_mail_with_folders(
+            account,
+            Some((folder, "")),
+            message_folders,
+            ids,
+            action,
+            None,
+            undo_order(),
+        )
     }
 
     /// Of the messages `picked` in the list of `view`, those no longer there:
     /// moved, deleted, or not flagged or snoozed any more. Each comes with
     /// the folder it was in.
-    pub fn left_the_list(&self, account: &str, view: &str, picked: &[(String, String)]) -> Result<Vec<String>> {
+    pub fn left_the_list(
+        &self,
+        account: &str,
+        view: &str,
+        picked: &[(String, String)],
+    ) -> Result<Vec<String>> {
         let mut gone = vec![];
         for (id, folder) in picked {
-            let here = self.record_if_present(account, "Mail", id)?.is_some_and(|m| {
-                !m["pendingPurge"].is_string()
-                    && match view {
-                        "@snoozed" => m["wakeAt"].is_number(),
-                        "@star" => m["flagged"] == true && m["folder"] == folder.as_str(),
-                        _ => m["folder"] == folder.as_str(),
-                    }
-            });
+            let here = self
+                .record_if_present(account, "Mail", id)?
+                .is_some_and(|m| {
+                    !m["pendingPurge"].is_string()
+                        && match view {
+                            "@snoozed" => m["wakeAt"].is_number(),
+                            "@star" => m["flagged"] == true && m["folder"] == folder.as_str(),
+                            _ => m["folder"] == folder.as_str(),
+                        }
+                });
             if !here {
                 gone.push(id.clone());
             }
@@ -8078,15 +8768,27 @@ impl Store {
     }
 
     fn history(&self, account: &str) -> MailHistory {
-        self.mail_history.lock().unwrap_or_else(|e| e.into_inner())
-            .entry(account.to_owned()).or_default().clone()
+        self.mail_history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(account.to_owned())
+            .or_default()
+            .clone()
     }
 
     /// Ignore uses exact provider conversation IDs or RFC reply references.
     /// Never match future mail by subject alone.
-    pub fn ignore_conversation(&self, account: &str, folder: &str, id: &str, trash: &str) -> Result<usize> {
+    pub fn ignore_conversation(
+        &self,
+        account: &str,
+        folder: &str,
+        id: &str,
+        trash: &str,
+    ) -> Result<usize> {
         let msg = self.record(account, "Mail", id)?;
-        if msg["folder"] != folder || folder == trash { return Err(crate::i18n::tr("Select a message outside Trash.").into()); }
+        if msg["folder"] != folder || folder == trash {
+            return Err(crate::i18n::tr("Select a message outside Trash.").into());
+        }
         let tag = self.group(&self.tx(), account, id, &msg)?;
         let mut ids = Vec::new();
         let mut references = BTreeSet::new();
@@ -8106,21 +8808,41 @@ impl Store {
         let conditions = if !graph.is_empty() {
             vec![json!({"field":"conversationId","op":"equals","value":graph})]
         } else {
-            references.into_iter().map(|r| json!({"field":"reference","op":"equals","value":r})).collect()
+            references
+                .into_iter()
+                .map(|r| json!({"field":"reference","op":"equals","value":r}))
+                .collect()
         };
-        if conditions.is_empty() || !ids.iter().any(|i| i == id) { return Err(crate::i18n::tr("No stable conversation ID.").into()); }
+        if conditions.is_empty() || !ids.iter().any(|i| i == id) {
+            return Err(crate::i18n::tr("No stable conversation ID.").into());
+        }
         let rule = json!({"id":latest_id(),"ignore":true,"name":format!("Ignore: {}",val(&msg,"/subject")), "mode":"any","enabled":true,"stop":true,
             "conditions":conditions,"actions":[{"type":"move","value":trash}]});
-        self.edit_mail(account, Some((folder, &tag)), &ids, &json!({"type":"move","value":trash}),
-            Some(rule), undo_order()).map(|(count, _)| count)
+        self.edit_mail(
+            account,
+            Some((folder, &tag)),
+            &ids,
+            &json!({"type":"move","value":trash}),
+            Some(rule),
+            undo_order(),
+        )
+        .map(|(count, _)| count)
     }
 
     pub fn user_mail_action(&self, account: &str, id: &str, action: &Value) -> Result<bool> {
-        self.edit_mail(account, None, &[id.to_owned()], action, None, undo_order()).map(|(_, recorded)| recorded)
+        self.edit_mail(account, None, &[id.to_owned()], action, None, undo_order())
+            .map(|(_, recorded)| recorded)
     }
 
-    pub(crate) fn edit_mail(&self, account: &str, conversation: Option<(&str, &str)>, ids: &[String], action: &Value,
-        rule: Option<Value>, order: u64) -> Result<(usize, bool)> {
+    pub(crate) fn edit_mail(
+        &self,
+        account: &str,
+        conversation: Option<(&str, &str)>,
+        ids: &[String],
+        action: &Value,
+        rule: Option<Value>,
+        order: u64,
+    ) -> Result<(usize, bool)> {
         self.edit_mail_with_folders(account, conversation, None, ids, action, rule, order)
     }
 
@@ -8146,8 +8868,11 @@ impl Store {
             // alias, convstat, sequence or tabstat locks to prevent AB-BA deadlocks.
             let mut locked = Vec::with_capacity(ids.len());
             for id in &ids {
-                let Some(bytes) = tx.get_for_update(Self::record_key(account, "Mail", id), true)? else {
-                    if conversation.is_none() { return Err(crate::i18n::tr("Message not found").into()); }
+                let Some(bytes) = tx.get_for_update(Self::record_key(account, "Mail", id), true)?
+                else {
+                    if conversation.is_none() {
+                        return Err(crate::i18n::tr("Message not found").into());
+                    }
                     continue;
                 };
                 locked.push((id.as_str(), self.unpack(&bytes)?));
@@ -8158,29 +8883,49 @@ impl Store {
                 // A snoozed message is in no server folder; its remote ID tells.
                 let home = |m: &Value| {
                     let remote = val(m, "/remote");
-                    let id = if remote.is_empty() { val(m, "/folder") } else { remote };
+                    let id = if remote.is_empty() {
+                        val(m, "/folder")
+                    } else {
+                        remote
+                    };
                     mailboxes::owner(&id).map(str::to_owned)
                 };
-                if locked.iter().any(|(_, m)| home(m).as_deref() != mailboxes::owner(&target)) {
-                    return Err(crate::i18n::tr("Mail can't move between mailboxes. Choose a folder in the same mailbox.").into());
+                if locked
+                    .iter()
+                    .any(|(_, m)| home(m).as_deref() != mailboxes::owner(&target))
+                {
+                    return Err(crate::i18n::tr(
+                        "Mail can't move between mailboxes. Choose a folder in the same mailbox.",
+                    )
+                    .into());
                 }
             }
             if let Some(rule) = &rule {
-                tx.put(Self::record_key(account, "Rules", &val(rule, "/id")), self.pack(rule))?;
+                tx.put(
+                    Self::record_key(account, "Rules", &val(rule, "/id")),
+                    self.pack(rule),
+                )?;
             }
             // The row's conversation may have been merged into another since;
             // locked, as `root` locks, so no merge moves it until this commits.
             // An empty tag: rows the user picked, not one conversation.
-            let target = conversation.filter(|(_, tag)| !tag.is_empty()).map(|(_, tag)|
-                self.root_tag(|k| Ok(tx.get_for_update(k, true)?), account, tag)).transpose()?;
+            let target = conversation
+                .filter(|(_, tag)| !tag.is_empty())
+                .map(|(_, tag)| self.root_tag(|k| Ok(tx.get_for_update(k, true)?), account, tag))
+                .transpose()?;
             let mut ctx = WriteBatchCtx::default();
             let mut covered = 0;
             for (id, old) in &locked {
                 // A send can finish after a manual move. Compare under the
                 // record lock so filing cannot overtake that move or its Undo.
-                if action["type"] == "quick" && action["originalFolder"].is_string()
-                    && old["folder"] != action["originalFolder"] {
-                    return Err(crate::i18n::tr("The message has moved since the reply was started.").into());
+                if action["type"] == "quick"
+                    && action["originalFolder"].is_string()
+                    && old["folder"] != action["originalFolder"]
+                {
+                    return Err(crate::i18n::tr(
+                        "The message has moved since the reply was started.",
+                    )
+                    .into());
                 }
                 if let Some((folder, "")) = conversation {
                     let folder_ok = if folder == "@snoozed" && action["type"] == "wake" {
@@ -8197,15 +8942,23 @@ impl Store {
                     }
                 }
                 if let (Some((folder, _)), Some(tag)) = (conversation, &target) {
-                    if old["pendingPurge"].is_string() || old["folder"] != folder || &self.group(&tx, account, id, old)? != tag {
+                    if old["pendingPurge"].is_string()
+                        || old["folder"] != folder
+                        || &self.group(&tx, account, id, old)? != tag
+                    {
                         continue;
                     }
                 }
                 covered += 1;
                 let mut msg = old.clone();
                 let actions = if action["type"] == "quick" {
-                    action["actions"].as_array().ok_or(crate::i18n::tr("Missing actions."))?.as_slice()
-                } else { std::slice::from_ref(action) };
+                    action["actions"]
+                        .as_array()
+                        .ok_or(crate::i18n::tr("Missing actions."))?
+                        .as_slice()
+                } else {
+                    std::slice::from_ref(action)
+                };
                 for part in actions {
                     self.apply_with(&tx, account, id, &mut msg, part, &mut ctx)?;
                     if let Some(change) = UndoEdit::capture(id, part, old, &msg) {
@@ -8216,14 +8969,24 @@ impl Store {
                     self.write_mail_with(&tx, account, id, Some(old), &msg, &mut ctx)?;
                 }
             }
-            if rule.is_some() && changes.is_empty() { return Err(crate::i18n::tr("The conversation moved.").into()); }
+            if rule.is_some() && changes.is_empty() {
+                return Err(crate::i18n::tr("The conversation moved.").into());
+            }
             self.flush_batch_ctx(&tx, &mut ctx)?;
             self.commit(tx)?;
             Ok((covered, changes))
         })?;
         let recorded = !changes.is_empty();
         if recorded {
-            UndoGroup { order, edits: changes, rule, previous_rule: None, server: None, folder: None }.record(&mut stack);
+            UndoGroup {
+                order,
+                edits: changes,
+                rule,
+                previous_rule: None,
+                server: None,
+                folder: None,
+            }
+            .record(&mut stack);
         }
         Ok((count, recorded))
     }
@@ -8243,24 +9006,37 @@ impl Store {
             return Err(if stack.is_empty() {
                 crate::i18n::tr("The last copy can't be undone.")
             } else {
-                crate::i18n::tr("The last copy can't be undone. Undo again to take back the change before it.")
-            }.into());
+                crate::i18n::tr(
+                    "The last copy can't be undone. Undo again to take back the change before it.",
+                )
+            }
+            .into());
         }
         let group = stack.back().ok_or(crate::i18n::tr("Nothing to undo."))?;
         let changes = &group.edits;
         let server = group.server.clone();
         let refused = |why: &str| -> Box<dyn std::error::Error> {
             match server {
-                Some(_) => format!("{why} {}", crate::i18n::tr("The rule on the server stays on. You can delete it in Rules.")).into(),
+                Some(_) => format!(
+                    "{why} {}",
+                    crate::i18n::tr("The rule on the server stays on. You can delete it in Rules.")
+                )
+                .into(),
                 None => why.into(),
             }
         };
         if changes.iter().any(|edit| edit.field == "folder") {
             let config = self.config(account)?;
-            if changes.iter().any(|edit| edit.field == "folder" && !config["folders"].as_array()
-                .is_some_and(|folders| folders.iter().any(|f| f["id"] == edit.inverse["value"]))) {
+            if changes.iter().any(|edit| {
+                edit.field == "folder"
+                    && !config["folders"].as_array().is_some_and(|folders| {
+                        folders.iter().any(|f| f["id"] == edit.inverse["value"])
+                    })
+            }) {
                 stack.pop_back();
-                return Err(refused(crate::i18n::tr("The original folder no longer exists.")));
+                return Err(refused(crate::i18n::tr(
+                    "The original folder no longer exists.",
+                )));
             }
         }
         // Capture order was sorted by record key. Lock every message before
@@ -8268,18 +9044,24 @@ impl Store {
         let result = self.retrying(|| {
             let tx = self.tx();
             for change in changes {
-                let Some(raw) = tx.get_for_update(Self::record_key(account, "Mail", &change.id), true)? else {
+                let Some(raw) =
+                    tx.get_for_update(Self::record_key(account, "Mail", &change.id), true)?
+                else {
                     return Ok(false);
                 };
                 let old = self.unpack(&raw)?;
-                if old["pendingPurge"].is_string() || UndoEdit::state(&old, change.field) != change.expected {
+                if old["pendingPurge"].is_string()
+                    || UndoEdit::state(&old, change.field) != change.expected
+                {
                     return Ok(false);
                 }
             }
             if let Some(rule) = &group.rule {
                 let key = Self::record_key(account, "Rules", &val(rule, "/id"));
                 if let Some(bytes) = tx.get_for_update(&key, true)? {
-                    if self.unpack(&bytes)? != *rule { return Ok(false); }
+                    if self.unpack(&bytes)? != *rule {
+                        return Ok(false);
+                    }
                     if let Some(prev) = &group.previous_rule {
                         tx.put(&key, self.pack(prev))?;
                     } else {
@@ -8291,9 +9073,19 @@ impl Store {
             for change in changes {
                 // Read our own earlier inverse when a quick step touched
                 // several fields of the same locked record.
-                let old = self.unpack(&tx.get(Self::record_key(account, "Mail", &change.id))?.ok_or(crate::i18n::tr("Missing message."))?)?;
+                let old = self.unpack(
+                    &tx.get(Self::record_key(account, "Mail", &change.id))?
+                        .ok_or(crate::i18n::tr("Missing message."))?,
+                )?;
                 let mut msg = old.clone();
-                self.apply_with(&tx, account, &change.id, &mut msg, &change.inverse, &mut ctx)?;
+                self.apply_with(
+                    &tx,
+                    account,
+                    &change.id,
+                    &mut msg,
+                    &change.inverse,
+                    &mut ctx,
+                )?;
                 self.write_mail_with(&tx, account, &change.id, Some(&old), &msg, &mut ctx)?;
             }
             self.flush_batch_ctx(&tx, &mut ctx)?;
@@ -8302,7 +9094,11 @@ impl Store {
         })?;
         let count = changes.len();
         stack.pop_back();
-        if !result { return Err(refused(crate::i18n::tr("The message changed. This action could not be undone."))); }
+        if !result {
+            return Err(refused(crate::i18n::tr(
+                "The message changed. This action could not be undone.",
+            )));
+        }
         Ok((count, server))
     }
     fn account_meta<'a>(&self, ctx: &'a mut WriteBatchCtx, account: &str) -> &'a AccountMeta {
@@ -8319,14 +9115,16 @@ impl Store {
             let prov_str = val(&cfg, "/provider");
             let provider = Some(prov_str.clone()).filter(|p| !p.is_empty());
             let receiving_provider = crate::pictures::ReceivingProvider::from_account_config(&cfg);
-            let folders = |role: &str| cfg["folders"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|f| f["role"] == role)
-                .map(|f| val(f, "/id"))
-                .filter(|id| !id.is_empty())
-                .collect();
+            let folders = |role: &str| {
+                cfg["folders"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|f| f["role"] == role)
+                    .map(|f| val(f, "/id"))
+                    .filter(|id| !id.is_empty())
+                    .collect()
+            };
             let own_mail_folders: BTreeSet<String> = cfg["folders"]
                 .as_array()
                 .into_iter()
@@ -8351,7 +9149,8 @@ impl Store {
                 provider,
                 receiving_provider,
                 trusted_auth_host: crate::pictures::trusted_host_name(&val(&cfg, "/imapHost")),
-                own_domain: crate::pictures::address_domain(&val(&cfg, "/email")).unwrap_or_default(),
+                own_domain: crate::pictures::address_domain(&val(&cfg, "/email"))
+                    .unwrap_or_default(),
                 own_tenant: crate::pictures::OwnTenant::from_config(&cfg),
                 sent_folders: folders("sent"),
                 own_mail_folders,
@@ -8389,7 +9188,11 @@ impl Store {
     /// Write correspondents, tabstat deltas, recheck notes and queued actions
     /// with their sequence numbers. Return dirty-count increments without
     /// writing dirty keys so callers can combine them with resets in key order.
-    fn flush_batch_writes(&self, tx: &Tx, ctx: &mut WriteBatchCtx) -> Result<std::collections::BTreeMap<Vec<u8>, u64>> {
+    fn flush_batch_writes(
+        &self,
+        tx: &Tx,
+        ctx: &mut WriteBatchCtx,
+    ) -> Result<std::collections::BTreeMap<Vec<u8>, u64>> {
         let mut dirty_adds = std::collections::BTreeMap::new();
         for k in &ctx.correspondents {
             if tx.get(k)?.is_none() {
@@ -8426,7 +9229,8 @@ impl Store {
         ctx.tab_deltas.clear();
         ctx.tab_recounts.clear();
         if !ctx.queued.is_empty() {
-            let mut by_account: std::collections::BTreeMap<&str, Vec<(&str, &Value)>> = Default::default();
+            let mut by_account: std::collections::BTreeMap<&str, Vec<(&str, &Value)>> =
+                Default::default();
             for (account, id, action) in &ctx.queued {
                 // A new user action on a previously discarded Graph message
                 // wakes its targeted lookup immediately so it settles before
@@ -8489,7 +9293,9 @@ impl Store {
         ctx: &mut WriteBatchCtx,
     ) -> Result<()> {
         let strip_override = msg.get("notJunkOverride").is_some()
-            && self.account_meta(ctx, account).is_junk_folder(&val(msg, "/folder"));
+            && self
+                .account_meta(ctx, account)
+                .is_junk_folder(&val(msg, "/folder"));
         let mut cleaned;
         let to_store = if strip_override {
             cleaned = msg.clone();
@@ -8511,7 +9317,11 @@ impl Store {
     fn touch_for_rules(&self, tx: &Tx, account: &str, id: &str, folder: &str) -> Result<()> {
         let at = key(&["rule-touch", account, id]);
         let mut folders: Vec<String> = match tx.get(&at)? {
-            Some(v) => String::from_utf8_lossy(&v).split('\n').skip(1).map(str::to_owned).collect(),
+            Some(v) => String::from_utf8_lossy(&v)
+                .split('\n')
+                .skip(1)
+                .map(str::to_owned)
+                .collect(),
             None => vec![],
         };
         if !folders.iter().any(|f| f == folder) {
@@ -8613,7 +9423,10 @@ impl Store {
             if !old.is_object() {
                 left = self.purge_corrupt_mail_indexes(tx, account, id, msg, ctx)?;
             } else if let Some((folder, tab, unread)) = self.unlist_inner(tx, account, id, old)? {
-                let entry = ctx.tab_deltas.entry((account.to_owned(), folder, tab)).or_insert((0, 0));
+                let entry = ctx
+                    .tab_deltas
+                    .entry((account.to_owned(), folder, tab))
+                    .or_insert((0, 0));
                 entry.0 -= 1;
                 if unread {
                     entry.1 -= 1;
@@ -8621,8 +9434,12 @@ impl Store {
             }
         }
         let group = self.group(tx, account, id, msg)?;
-        let counted = tx.get_for_update(self.member_key(account, id, msg, &group), true)?.is_some();
-        let tab_counted = tx.get_for_update(self.tab_key(account, id, msg), true)?.is_some();
+        let counted = tx
+            .get_for_update(self.member_key(account, id, msg, &group), true)?
+            .is_some();
+        let tab_counted = tx
+            .get_for_update(self.tab_key(account, id, msg), true)?
+            .is_some();
         let (keys, mut brief) = self.listing(account, id, msg, &group);
         let meta = self.account_meta(ctx, account);
         let folder = val(msg, "/folder");
@@ -8665,12 +9482,23 @@ impl Store {
             }
         }
         let kept_bloom = kept_bloom.and_then(|bloom| crate::body_index::retag(bloom, brief_tag));
-        let files = if kept_bloom.is_some() { None } else { self.indexed_file_text(tx, account, id, msg)? };
+        let files = if kept_bloom.is_some() {
+            None
+        } else {
+            self.indexed_file_text(tx, account, id, msg)?
+        };
         let body_keys = self.body_search_keys(account, id, msg);
         if !body_keys.is_empty() {
             let bloom = kept_bloom.unwrap_or_else(|| {
                 let base = crate::body_index::base_hmac(&self.search_key);
-                crate::body_index::build_mail_bloom(&base, account, id, msg, files.as_deref(), brief_tag)
+                crate::body_index::build_mail_bloom(
+                    &base,
+                    account,
+                    id,
+                    msg,
+                    files.as_deref(),
+                    brief_tag,
+                )
             });
             for k in body_keys {
                 tx.put(k, &bloom)?;
@@ -8682,7 +9510,11 @@ impl Store {
         if !tab_counted {
             let entry = ctx
                 .tab_deltas
-                .entry((account.to_owned(), val(msg, "/folder"), crate::focused::classification_of(msg)))
+                .entry((
+                    account.to_owned(),
+                    val(msg, "/folder"),
+                    crate::focused::classification_of(msg),
+                ))
                 .or_insert((0, 0));
             entry.0 += 1;
             if msg["isRead"] != true {
@@ -8691,18 +9523,30 @@ impl Store {
         }
         // Track correspondents from Sent messages for IMAP Focused Inbox classification
         // (cached per batch; written in sorted key order in flush_batch_ctx).
-        if self.account_meta(ctx, account).is_sent(&val(msg, "/folder")) {
+        if self
+            .account_meta(ctx, account)
+            .is_sent(&val(msg, "/folder"))
+        {
             for field in ["toRecipients", "ccRecipients", "bccRecipients"] {
                 for r in msg[field].as_array().into_iter().flatten() {
                     let raw = val(r, "/emailAddress/address");
                     if let Some(trusted) = crate::junk::RawSender::new(&raw).trust_key() {
                         let addr = trusted.as_str();
-                        ctx.correspondents
-                            .insert(key(&["correspondent", account, &self.correspondent_tag(addr)]));
+                        ctx.correspondents.insert(key(&[
+                            "correspondent",
+                            account,
+                            &self.correspondent_tag(addr),
+                        ]));
                         if let Some((_, dom)) = addr.rsplit_once('@') {
-                            if let Some((skel, ascii_reg)) = crate::lookalike::domain_skeleton_and_ascii(dom) {
+                            if let Some((skel, ascii_reg)) =
+                                crate::lookalike::domain_skeleton_and_ascii(dom)
+                            {
                                 ctx.correspondent_domains.insert(
-                                    key(&["correspondent_dom", account, &self.correspondent_domain_tag(&skel)]),
+                                    key(&[
+                                        "correspondent_dom",
+                                        account,
+                                        &self.correspondent_domain_tag(&skel),
+                                    ]),
                                     ascii_reg,
                                 );
                             }
@@ -8752,16 +9596,34 @@ impl Store {
         label: bool,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Vec<Entry>> {
-        self.mail_tab(account, folder, query, page, flagged, label, None, cancelled)
+        self.mail_tab(
+            account, folder, query, page, flagged, label, None, cancelled,
+        )
     }
     /// Like [`Self::mail`], optionally filtered to a Focused Inbox tab
     /// (`Some("focused")` or `Some("other")`).
     #[cfg(test)]
     pub fn mail_tab(
-        &self, account: &str, folder: &str, query: &str, page: usize, flagged: bool, label: bool,
-        tab: Option<&str>, cancelled: &dyn Fn() -> bool,
+        &self,
+        account: &str,
+        folder: &str,
+        query: &str,
+        page: usize,
+        flagged: bool,
+        label: bool,
+        tab: Option<&str>,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<Vec<Entry>> {
-        self.mail_from(account, folder, query, Start::Page(page), flagged, label, tab, cancelled)
+        self.mail_from(
+            account,
+            folder,
+            query,
+            Start::Page(page),
+            flagged,
+            label,
+            tab,
+            cancelled,
+        )
     }
     /// A page of a folder's mail, from a page number or, steadier while
     /// mail arrives, after the last row of the page before (`Start::After`).
@@ -8785,9 +9647,19 @@ impl Store {
             } else {
                 Scope::Folder(folder.into())
             };
-            return self.search_mail(account, &scope, &crate::search::parse(query)?, start, cancelled);
+            return self.search_mail(
+                account,
+                &scope,
+                &crate::search::parse(query)?,
+                start,
+                cancelled,
+            );
         }
-        let tab = if flagged || label { None } else { tab.and_then(crate::focused::normalize) };
+        let tab = if flagged || label {
+            None
+        } else {
+            tab.and_then(crate::focused::normalize)
+        };
         let snapshot = self.db.snapshot();
         let indexed = tab.is_some() && snapshot.get(key(&["settings", "focused-index"]))?.is_some();
         let prefix = match tab {
@@ -8872,7 +9744,9 @@ impl Store {
             preview: mail_preview(v),
             address: val(v, "/address"),
             sender_name: val(v, "/sender"),
-            tab: crate::focused::normalize(&val(v, "/tab")).unwrap_or(crate::focused::FOCUSED).to_owned(),
+            tab: crate::focused::normalize(&val(v, "/tab"))
+                .unwrap_or(crate::focused::FOCUSED)
+                .to_owned(),
             suspicious: v["suspicious"] == true,
             verdict_known: v["verdictKnown"] == true,
             authorship: crate::avatar::AuthorshipVerdict::parse(&val(v, "/authorship")),
@@ -8899,7 +9773,9 @@ impl Store {
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Vec<Entry>> {
         if sort.is_default() {
-            return self.mail_from(account, folder, query, start, flagged, label, tab, cancelled);
+            return self.mail_from(
+                account, folder, query, start, flagged, label, tab, cancelled,
+            );
         }
         if !query.trim().is_empty() {
             let scope = if label {
@@ -8910,10 +9786,22 @@ impl Store {
                 Scope::Folder(folder.into())
             };
             return Ok(self
-                .search_mail_sorted(account, &scope, &crate::search::parse(query)?, start, page, sort, cancelled)?
+                .search_mail_sorted(
+                    account,
+                    &scope,
+                    &crate::search::parse(query)?,
+                    start,
+                    page,
+                    sort,
+                    cancelled,
+                )?
                 .0);
         }
-        let tab = if flagged || label { None } else { tab.and_then(crate::focused::normalize) };
+        let tab = if flagged || label {
+            None
+        } else {
+            tab.and_then(crate::focused::normalize)
+        };
         let snapshot = self.db.snapshot();
         let indexed = tab.is_some() && snapshot.get(key(&["settings", "focused-index"]))?.is_some();
         let prefix = match tab {
@@ -8924,7 +9812,8 @@ impl Store {
                 if flagged { "@star" } else { folder },
             ]),
         };
-        let need_folder = flagged || label || folder == "@star" || matches!(folder, "5" | "10" | "7" | "8");
+        let need_folder =
+            flagged || label || folder == "@star" || matches!(folder, "5" | "10" | "7" | "8");
         let load_entry = |ptr: &[u8]| -> Result<Option<Entry>> {
             let Some(bytes) = snapshot.get(ptr)? else {
                 return Ok(None);
@@ -8950,7 +9839,9 @@ impl Store {
         // Fast path for Date ascending: pinned items sit at the start of the
         // index (sort_key first byte < 'c'), unpinned sit at the end in newest-first
         // order, so reverse iteration yields oldest-first in O(PAGE) time.
-        if sort.field == crate::list_sort::SortField::Date && sort.dir == crate::list_sort::SortDir::Asc {
+        if sort.field == crate::list_sort::SortField::Date
+            && sort.dir == crate::list_sort::SortDir::Asc
+        {
             let mut pinned = Vec::new();
             let mut p_bounds = ReadOptions::default();
             p_bounds.set_iterate_range(rocksdb::PrefixRange(prefix.as_slice()));
@@ -8960,7 +9851,10 @@ impl Store {
                 }
                 let (k, ptr) = hit?;
                 let parts = split_key(&k);
-                let sort_part = parts.get(parts.len().saturating_sub(2)).copied().unwrap_or(&[]);
+                let sort_part = parts
+                    .get(parts.len().saturating_sub(2))
+                    .copied()
+                    .unwrap_or(&[]);
                 if sort_part.first().is_none_or(|b| *b >= b'c') {
                     break;
                 }
@@ -9084,8 +9978,14 @@ impl Store {
             let id_str = String::from_utf8_lossy(id_bytes).into_owned();
             if let Some(t) = tab {
                 if ids.len() >= MEMBERS_READ && use_tab_index {
-                    let sort = parts.get(4).map(|p| String::from_utf8_lossy(p)).unwrap_or_default();
-                    if snapshot.get(key(&["tablist", account, folder, t, &sort, &id_str]))?.is_some() {
+                    let sort = parts
+                        .get(4)
+                        .map(|p| String::from_utf8_lossy(p))
+                        .unwrap_or_default();
+                    if snapshot
+                        .get(key(&["tablist", account, folder, t, &sort, &id_str]))?
+                        .is_some()
+                    {
                         ids.push(id_str);
                         incomplete_sender_set = true;
                         if !tab_unread && (total == 0 || unread > 0) {
@@ -9096,7 +9996,10 @@ impl Store {
                         }
                         continue;
                     }
-                    if snapshot.get(key(&["list", account, folder, &sort, &id_str]))?.is_some() {
+                    if snapshot
+                        .get(key(&["list", account, folder, &sort, &id_str]))?
+                        .is_some()
+                    {
                         continue;
                     }
                 }
@@ -9105,7 +10008,8 @@ impl Store {
                     continue;
                 };
                 let v = self.unpack(&bytes)?;
-                let member_tab = crate::focused::normalize(&val(&v, "/tab")).unwrap_or(crate::focused::FOCUSED);
+                let member_tab =
+                    crate::focused::normalize(&val(&v, "/tab")).unwrap_or(crate::focused::FOCUSED);
                 if member_tab != t {
                     continue;
                 }
@@ -9148,14 +10052,23 @@ impl Store {
                     sender_name: sender,
                     categories: self.brief_categories(snapshot, account, &v)?,
                     tab: member_tab.to_owned(),
-                    folder: if matches!(folder, "5" | "10" | "7" | "8") { val(&v, "/folder") } else { String::new() },
+                    folder: if matches!(folder, "5" | "10" | "7" | "8") {
+                        val(&v, "/folder")
+                    } else {
+                        String::new()
+                    },
                     suspicious: v["suspicious"] == true,
                     verdict_known: v["verdictKnown"] == true,
                     authorship: crate::avatar::AuthorshipVerdict::parse(&val(&v, "/authorship")),
                     ..Default::default()
                 };
                 match &mut row {
-                    None => row = Some(Entry { child: false, ..entry.clone() }),
+                    None => {
+                        row = Some(Entry {
+                            child: false,
+                            ..entry.clone()
+                        })
+                    }
                     Some(r) => {
                         r.unread |= entry.unread;
                         r.flagged |= entry.flagged;
@@ -9167,7 +10080,11 @@ impl Store {
                         r.verdict_known &= entry.verdict_known;
                         r.authorship = r.authorship.merge_conservative(entry.authorship);
                         for c in &entry.categories {
-                            if !r.categories.iter().any(|seen| crate::categories::same_name(seen, c)) {
+                            if !r
+                                .categories
+                                .iter()
+                                .any(|seen| crate::categories::same_name(seen, c))
+                            {
                                 r.categories.push(c.clone());
                             }
                         }
@@ -9195,7 +10112,8 @@ impl Store {
                 } else {
                     incomplete_sender_set = true;
                 }
-                let member_tab = crate::focused::normalize(&val(&v, "/tab")).unwrap_or(crate::focused::FOCUSED);
+                let member_tab =
+                    crate::focused::normalize(&val(&v, "/tab")).unwrap_or(crate::focused::FOCUSED);
                 let raw_date = val(&v, "/date");
                 let entry = Entry {
                     id: val(&v, "/id"),
@@ -9219,14 +10137,23 @@ impl Store {
                     sender_name: sender,
                     categories: self.brief_categories(snapshot, account, &v)?,
                     tab: member_tab.to_owned(),
-                    folder: if matches!(folder, "5" | "10" | "7" | "8") { val(&v, "/folder") } else { String::new() },
+                    folder: if matches!(folder, "5" | "10" | "7" | "8") {
+                        val(&v, "/folder")
+                    } else {
+                        String::new()
+                    },
                     suspicious: v["suspicious"] == true,
                     verdict_known: v["verdictKnown"] == true,
                     authorship: crate::avatar::AuthorshipVerdict::parse(&val(&v, "/authorship")),
                     ..Default::default()
                 };
                 match &mut row {
-                    None => row = Some(Entry { child: false, ..entry.clone() }),
+                    None => {
+                        row = Some(Entry {
+                            child: false,
+                            ..entry.clone()
+                        })
+                    }
                     Some(r) => {
                         r.unread |= entry.unread;
                         r.flagged |= entry.flagged;
@@ -9238,7 +10165,11 @@ impl Store {
                         r.verdict_known &= entry.verdict_known;
                         r.authorship = r.authorship.merge_conservative(entry.authorship);
                         for c in &entry.categories {
-                            if !r.categories.iter().any(|seen| crate::categories::same_name(seen, c)) {
+                            if !r
+                                .categories
+                                .iter()
+                                .any(|seen| crate::categories::same_name(seen, c))
+                            {
                                 r.categories.push(c.clone());
                             }
                         }
@@ -9264,7 +10195,12 @@ impl Store {
         }
         row.mixed_senders = sender_addrs.len() > 1 || (row.count > 1 && incomplete_sender_set);
         if senders.len() > 1 {
-            let mut names = senders.iter().take(3).cloned().collect::<Vec<_>>().join("; ");
+            let mut names = senders
+                .iter()
+                .take(3)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("; ");
             if senders.len() > 3 {
                 names.push_str("; …");
             }
@@ -9296,7 +10232,8 @@ impl Store {
         }
         let tab = tab.and_then(crate::focused::normalize);
         let snapshot = self.db.snapshot();
-        let use_tab_index = tab.is_some() && snapshot.get(key(&["settings", "focused-index"]))?.is_some();
+        let use_tab_index =
+            tab.is_some() && snapshot.get(key(&["settings", "focused-index"]))?.is_some();
         let prefix = match (tab, use_tab_index) {
             (Some(t), true) => key(&["tabthread", account, folder, t]),
             _ => key(&["thread", account, folder]),
@@ -9387,8 +10324,8 @@ impl Store {
             };
             let tag = String::from_utf8_lossy(tag_b).into_owned();
             let sort_part = parts.get(tag_index - 1).copied().unwrap_or(&[]);
-            let lead_pinned = (tab.is_none() || use_tab_index)
-                && sort_part.first().is_some_and(|b| *b < b'c');
+            let lead_pinned =
+                (tab.is_none() || use_tab_index) && sort_part.first().is_some_and(|b| *b < b'c');
             let Some(bytes) = snapshot.get(&ptr)? else {
                 continue;
             };
@@ -9406,7 +10343,9 @@ impl Store {
                         ck.num = ck.num.saturating_add(b.size as i64);
                     }
                     crate::list_sort::SortField::Importance => {
-                        ck.num = ck.num.max(crate::list_sort::parse_importance(&b.importance) as i64);
+                        ck.num = ck
+                            .num
+                            .max(crate::list_sort::parse_importance(&b.importance) as i64);
                     }
                     crate::list_sort::SortField::Flagged => {
                         ck.num |= i64::from(b.flagged);
@@ -9418,7 +10357,8 @@ impl Store {
                         ck.num |= i64::from(!b.read);
                     }
                     crate::list_sort::SortField::Category if ck.text.is_empty() => {
-                        let first_cat = self.first_brief_category_name(&snapshot, account, &b.categories)?;
+                        let first_cat =
+                            self.first_brief_category_name(&snapshot, account, &b.categories)?;
                         if !first_cat.is_empty() {
                             ck.text = crate::search::normalize(first_cat.trim());
                         }
@@ -9477,7 +10417,14 @@ impl Store {
         if sort.is_default() {
             return self.search_mail_impl(account, scope, filter, start.into(), None, cancelled);
         }
-        self.search_mail_impl(account, scope, filter, Start::Page(0), Some((page, sort)), cancelled)
+        self.search_mail_impl(
+            account,
+            scope,
+            filter,
+            Start::Page(0),
+            Some((page, sort)),
+            cancelled,
+        )
     }
     /// Resolves only the first visible category name for `SortField::Category` without
     /// unpacking a full `serde_json::Value`.
@@ -9489,10 +10436,15 @@ impl Store {
     ) -> Result<String> {
         let mut names: Vec<String> = brief_cats.to_vec();
         if let Some(raw) = snapshot.get(key(&["categories", account]))? {
-            if let Ok(cats) = serde_json::from_value::<Vec<crate::categories::Category>>(self.unpack(&raw)?) {
+            if let Ok(cats) =
+                serde_json::from_value::<Vec<crate::categories::Category>>(self.unpack(&raw)?)
+            {
                 let mut filtered = Vec::new();
                 for name in names {
-                    if cats.iter().any(|c| crate::categories::same_name(&c.name, &name)) {
+                    if cats
+                        .iter()
+                        .any(|c| crate::categories::same_name(&c.name, &name))
+                    {
                         filtered.push(name);
                     }
                 }
@@ -9505,7 +10457,9 @@ impl Store {
     /// from one folder's list entries to the next: a seek per folder.
     fn mail_folders(&self, account: &str, cancelled: &dyn Fn() -> bool) -> Result<Vec<String>> {
         let base = key(&["list", account]);
-        let Some(end) = prefix_end(&base) else { return Ok(vec![]) };
+        let Some(end) = prefix_end(&base) else {
+            return Ok(vec![]);
+        };
         let (mut out, mut at) = (vec![], base.clone());
         loop {
             if cancelled() {
@@ -9514,11 +10468,18 @@ impl Store {
             let mut opts = ReadOptions::default();
             opts.set_iterate_lower_bound(base.clone());
             opts.set_iterate_upper_bound(end.clone());
-            let Some(row) = self.db.iterator_opt(IteratorMode::From(&at, Direction::Forward), opts).next() else {
+            let Some(row) = self
+                .db
+                .iterator_opt(IteratorMode::From(&at, Direction::Forward), opts)
+                .next()
+            else {
                 return Ok(out);
             };
             let k = row?.0;
-            let folder = split_key(&k).get(2).map(|f| String::from_utf8_lossy(f).into_owned()).ok_or("Bad list entry")?;
+            let folder = split_key(&k)
+                .get(2)
+                .map(|f| String::from_utf8_lossy(f).into_owned())
+                .ok_or("Bad list entry")?;
             match prefix_end(&key(&["list", account, &folder])) {
                 Some(next) => at = next,
                 None => return Ok(out),
@@ -9582,7 +10543,8 @@ impl Store {
             if toks.is_empty() {
                 continue;
             }
-            let (p, n) = self.candidates_in_counted("search2", account, folder, &toks, cancelled)?;
+            let (p, n) =
+                self.candidates_in_counted("search2", account, folder, &toks, cancelled)?;
             if best_header.as_ref().is_none_or(|(_, cur)| n < *cur) {
                 best_header = Some((p, n));
             }
@@ -9624,12 +10586,17 @@ impl Store {
                 let tris = crate::body_index::query_trigrams(term);
                 // The word may be written otherwise in the text of files.
                 let form = crate::search::in_files(term);
-                let in_files = if form == *term { vec![] } else { crate::body_index::query_trigrams(&form) };
+                let in_files = if form == *term {
+                    vec![]
+                } else {
+                    crate::body_index::query_trigrams(&form)
+                };
                 if tris.is_empty() || form != *term && in_files.is_empty() {
                     continue;
                 }
                 let toks = self.tokens(term);
-                let (p2, n2) = self.candidates_in_counted("search2", account, folder, &toks, cancelled)?;
+                let (p2, n2) =
+                    self.candidates_in_counted("search2", account, folder, &toks, cancelled)?;
                 let better = match &best_word {
                     None => true,
                     Some((_, cur_n, cur_tris, _)) => {
@@ -9666,7 +10633,9 @@ impl Store {
                     for term in one.legacy_indexed_terms() {
                         tokens.extend(self.legacy_tokens(term));
                     }
-                    out.extend(self.candidates_for_filter(account, folder, one, &tokens, cancelled)?);
+                    out.extend(
+                        self.candidates_for_filter(account, folder, one, &tokens, cancelled)?,
+                    );
                 }
             } else {
                 out.push(CandidateSource::Prefix(key(&["list", account, folder])));
@@ -9674,9 +10643,13 @@ impl Store {
         }
         if !self.search_v2_ready.load(Ordering::Acquire)
             && !legacy_tokens.is_empty()
-            && self.rows(key(&["search", account, folder])).next().is_some()
+            && self
+                .rows(key(&["search", account, folder]))
+                .next()
+                .is_some()
         {
-            let (p, _) = self.candidates_in_counted("search", account, folder, legacy_tokens, cancelled)?;
+            let (p, _) =
+                self.candidates_in_counted("search", account, folder, legacy_tokens, cancelled)?;
             out.push(CandidateSource::Prefix(p));
         }
         Some(out)
@@ -9692,7 +10665,9 @@ impl Store {
         start: impl Into<Start<'c>>,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Vec<Entry>> {
-        Ok(self.search_mail_checked(account, scope, filter, start, cancelled)?.0)
+        Ok(self
+            .search_mail_checked(account, scope, filter, start, cancelled)?
+            .0)
     }
     /// Like [`Self::search_mail`], also returning whether a bounded unmigrated
     /// remainder scan during search-v2 backfill stopped early before reaching
@@ -9706,7 +10681,8 @@ impl Store {
         start: impl Into<Start<'c>>,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(Vec<Entry>, bool)> {
-        let (rows, missing) = self.search_mail_impl(account, scope, filter, start.into(), None, cancelled)?;
+        let (rows, missing) =
+            self.search_mail_impl(account, scope, filter, start.into(), None, cancelled)?;
         Ok((rows, missing.indexing))
     }
     fn search_mail_impl<'c>(
@@ -9728,10 +10704,18 @@ impl Store {
             filter
         };
         let mine;
-        let filter = if filter.own.is_empty() && (filter.asks_for_me()
-            || (filter.searches_words() || !filter.bcc.is_empty() || !filter.participants.is_empty())
-                && self.try_config(account)?.is_some()) {
-            let own: Vec<String> = self.own_addresses(account)?.iter().map(|a| crate::search::normalize(a)).collect();
+        let filter = if filter.own.is_empty()
+            && (filter.asks_for_me()
+                || (filter.searches_words()
+                    || !filter.bcc.is_empty()
+                    || !filter.participants.is_empty())
+                    && self.try_config(account)?.is_some())
+        {
+            let own: Vec<String> = self
+                .own_addresses(account)?
+                .iter()
+                .map(|a| crate::search::normalize(a))
+                .collect();
             let mut asked = filter.clone();
             asked.sent_from(&own);
             mine = asked;
@@ -9740,7 +10724,10 @@ impl Store {
             filter
         };
         // Summaries of an earlier version do not say that a size is a guess.
-        let guesses = filter.asks_for_size() && self.try_config(account)?.is_some_and(|c| c["provider"] == "outlook");
+        let guesses = filter.asks_for_size()
+            && self
+                .try_config(account)?
+                .is_some_and(|c| c["provider"] == "outlook");
         let v2_ready = self.search_v2_ready.load(Ordering::Acquire);
         let body_ready = self.search_body_ready.load(Ordering::Acquire);
         let mut legacy_tokens = BTreeSet::new();
@@ -9762,17 +10749,20 @@ impl Store {
             Scope::All if filter.flagged => {
                 sources.push(CandidateSource::Prefix(key(&["list", account, "@star"])));
             }
-            Scope::Folder(f) => match self.candidates_for_filter(account, f, filter, &legacy_tokens, cancelled) {
-                Some(ps) => sources.extend(ps),
-                None => return Ok((vec![], Missing::default())),
-            },
+            Scope::Folder(f) => {
+                match self.candidates_for_filter(account, f, filter, &legacy_tokens, cancelled) {
+                    Some(ps) => sources.extend(ps),
+                    None => return Ok((vec![], Missing::default())),
+                }
+            }
             Scope::All | Scope::Folders(_) => {
                 let folders = match scope {
                     Scope::Folders(fs) => fs.clone(),
                     _ => self.mail_folders(account, cancelled)?,
                 };
                 for f in folders {
-                    match self.candidates_for_filter(account, &f, filter, &legacy_tokens, cancelled) {
+                    match self.candidates_for_filter(account, &f, filter, &legacy_tokens, cancelled)
+                    {
                         Some(ps) => sources.extend(ps),
                         None => return Ok((vec![], Missing::default())),
                     }
@@ -9793,7 +10783,10 @@ impl Store {
         let snapshot = self.db.snapshot();
         let base_hmac = crate::body_index::base_hmac(&self.search_key);
         type Row = std::result::Result<(Box<[u8]>, Box<[u8]>), rocksdb::Error>;
-        let mut runs: Vec<(Box<dyn Iterator<Item = Row> + '_>, Option<(Box<[u8]>, Box<[u8]>)>)> = vec![];
+        let mut runs: Vec<(
+            Box<dyn Iterator<Item = Row> + '_>,
+            Option<(Box<[u8]>, Box<[u8]>)>,
+        )> = vec![];
         // Woken messages sort by their wake, newer than their date, so a
         // `before:` bound starts past them: they are read from the few
         // `woke` keys instead, and `matches` judges them by their date.
@@ -9805,7 +10798,8 @@ impl Store {
             if let Some(end) = prefix_end(&prefix) {
                 opts.set_iterate_upper_bound(end);
             }
-            for row in snapshot.iterator_opt(IteratorMode::From(&prefix, Direction::Forward), opts) {
+            for row in snapshot.iterator_opt(IteratorMode::From(&prefix, Direction::Forward), opts)
+            {
                 if cancelled() {
                     return Ok((vec![], Missing::default()));
                 }
@@ -9826,7 +10820,9 @@ impl Store {
                 return Ok((vec![], Missing::default()));
             }
             let prefix = match &source {
-                CandidateSource::Prefix(p) | CandidateSource::BodyBloom { prefix: p, .. } => p.clone(),
+                CandidateSource::Prefix(p) | CandidateSource::BodyBloom { prefix: p, .. } => {
+                    p.clone()
+                }
             };
             // Newest first: `before:` is where a run starts, `after:` where it ends.
             let mut begin = match until {
@@ -9839,7 +10835,9 @@ impl Store {
                 begin = begin.max(resume);
             }
             let end = match from {
-                Some(a) if a > 0 => Some([prefix.clone(), key(&[&format!("{:016x}", !(a as u64) + 1)])].concat()),
+                Some(a) if a > 0 => {
+                    Some([prefix.clone(), key(&[&format!("{:016x}", !(a as u64) + 1)])].concat())
+                }
                 _ => prefix_end(&prefix),
             };
             let mut opts = ReadOptions::default();
@@ -9847,7 +10845,8 @@ impl Store {
             if let Some(end) = end {
                 opts.set_iterate_upper_bound(end);
             }
-            let raw_iter = snapshot.iterator_opt(IteratorMode::From(&begin, Direction::Forward), opts);
+            let raw_iter =
+                snapshot.iterator_opt(IteratorMode::From(&begin, Direction::Forward), opts);
             let mut rows: Box<dyn Iterator<Item = Row> + '_> = match &source {
                 CandidateSource::Prefix(_) => Box::new(raw_iter),
                 CandidateSource::BodyBloom { trigrams, .. } => {
@@ -9864,7 +10863,8 @@ impl Store {
                                 let parts = split_key(&k);
                                 let id_b = parts.get(4)?;
                                 let id = std::str::from_utf8(id_b).ok()?;
-                                if crate::body_index::bloom_matches(&bloom, &hmac, &acct, id, &tris) {
+                                if crate::body_index::bloom_matches(&bloom, &hmac, &acct, id, &tris)
+                                {
                                     let brief_ptr = key(&["brief", &acct, id]).into_boxed_slice();
                                     Some(Ok((k, brief_ptr)))
                                 } else {
@@ -9897,7 +10897,8 @@ impl Store {
                                 if crate::body_index::bloom_matches(
                                     &val_bytes, &base_hmac, account, id_str, trigrams,
                                 ) {
-                                    let brief_ptr = key(&["brief", account, id_str]).into_boxed_slice();
+                                    let brief_ptr =
+                                        key(&["brief", account, id_str]).into_boxed_slice();
                                     early.push(Ok((k.into_boxed_slice(), brief_ptr)));
                                 }
                             }
@@ -9914,7 +10915,11 @@ impl Store {
         // Any messages deferred to `reindex` (e.g. after transient lock
         // contention during migration) are merged directly into the candidate
         // heap rather than falling back to a full folder scan.
-        let (reading, unreadable, unjudged) = if filter.searches_words() { self.files_missing(account) } else { Default::default() };
+        let (reading, unreadable, unjudged) = if filter.searches_words() {
+            self.files_missing(account)
+        } else {
+            Default::default()
+        };
         let mut missing = Missing {
             indexing: !body_ready && filter.searches_body(),
             reading,
@@ -9929,14 +10934,16 @@ impl Store {
             // tiny `woke` index so synthetic deferred/unmigrated candidates
             // sort identically to real postings even for legacy summaries that
             // predate `brief["wokeAt"]`.
-            let mut woke_sort: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+            let mut woke_sort: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
             {
                 let wp = key(&["woke", account]);
                 let mut wopts = ReadOptions::default();
                 if let Some(end) = prefix_end(&wp) {
                     wopts.set_iterate_upper_bound(end);
                 }
-                for row in snapshot.iterator_opt(IteratorMode::From(&wp, Direction::Forward), wopts) {
+                for row in snapshot.iterator_opt(IteratorMode::From(&wp, Direction::Forward), wopts)
+                {
                     if cancelled() {
                         return Ok((vec![], Missing::default()));
                     }
@@ -9965,13 +10972,18 @@ impl Store {
                 opts.set_iterate_upper_bound(end);
             }
             let mut deferred: Vec<(Vec<u8>, Box<[u8]>, Box<[u8]>)> = Vec::new();
-            for row in snapshot.iterator_opt(IteratorMode::From(&reindex_prefix, Direction::Forward), opts) {
+            for row in snapshot.iterator_opt(
+                IteratorMode::From(&reindex_prefix, Direction::Forward),
+                opts,
+            ) {
                 if cancelled() {
                     return Ok((vec![], Missing::default()));
                 }
                 let (k, _) = row?;
                 let parts = split_key(&k);
-                let Some(id_bytes) = parts.get(2) else { continue };
+                let Some(id_bytes) = parts.get(2) else {
+                    continue;
+                };
                 let id = String::from_utf8_lossy(id_bytes);
                 // Read folder/flagged/date from the brief summary (never decrypting
                 // the full record unless needed, and skipping unreadable/corrupt
@@ -9997,7 +11009,9 @@ impl Store {
                         }
                         let mut found = false;
                         for label in scope.labels().unwrap_or_default() {
-                            found |= snapshot.get(key(&["label", account, label, &sort, &id]))?.is_some();
+                            found |= snapshot
+                                .get(key(&["label", account, label, &sort, &id]))?
+                                .is_some();
                         }
                         found
                     }
@@ -10018,7 +11032,8 @@ impl Store {
                         let folder = val(&v, "/folder");
                         if !folder.is_empty() && folder == *f {
                             true
-                        } else if folder.is_empty() || matches!(f.as_str(), "5" | "10" | "7" | "8") {
+                        } else if folder.is_empty() || matches!(f.as_str(), "5" | "10" | "7" | "8")
+                        {
                             if let Some(m) = read_full()? {
                                 sort = sort_key(list_stamp(&m));
                                 let mf = val(&m, "/folder");
@@ -10047,9 +11062,8 @@ impl Store {
             }
             if !deferred.is_empty() {
                 deferred.sort_by(|a, b| a.0.cmp(&b.0));
-                let mut rows: Box<dyn Iterator<Item = Row>> = Box::new(
-                    deferred.into_iter().map(|(_, k, ptr)| Ok((k, ptr))),
-                );
+                let mut rows: Box<dyn Iterator<Item = Row>> =
+                    Box::new(deferred.into_iter().map(|(_, k, ptr)| Ok((k, ptr))));
                 if let Some((k, ptr)) = rows.next().transpose()? {
                     heads.push(Reverse((tail(&k), runs.len())));
                     runs.push((rows, Some((k, ptr))));
@@ -10103,7 +11117,9 @@ impl Store {
                             if checkpoint.as_deref() == Some(&*k) {
                                 continue;
                             }
-                            if scanned >= max_items || (scanned > 0 && started.elapsed() >= UNMIGRATED_SCAN_MAX_TIME) {
+                            if scanned >= max_items
+                                || (scanned > 0 && started.elapsed() >= UNMIGRATED_SCAN_MAX_TIME)
+                            {
                                 missing.indexing = true;
                                 break;
                             }
@@ -10117,7 +11133,9 @@ impl Store {
                             }
                             let folder_ok = match scope {
                                 Scope::All => true,
-                                Scope::Folders(fs) => v["folder"].is_null() || fs.contains(&val(&v, "/folder")),
+                                Scope::Folders(fs) => {
+                                    v["folder"].is_null() || fs.contains(&val(&v, "/folder"))
+                                }
                                 Scope::Folder(f) => {
                                     val(&v, "/folder") == *f
                                         || v["folder"].is_null()
@@ -10134,7 +11152,11 @@ impl Store {
                                     .and_then(|b| self.unpack(&b).ok()))
                             };
                             // One that can't be told is counted below.
-                            let look = search_more::Look { whole: &whole, files: &files, guesses };
+                            let look = search_more::Look {
+                                whole: &whole,
+                                files: &files,
+                                guesses,
+                            };
                             if self.matches(filter, &v, from, until, &look)? == Told::No {
                                 continue;
                             }
@@ -10171,9 +11193,8 @@ impl Store {
                         }
                         if !unmigrated.is_empty() {
                             unmigrated.sort_by(|a, b| a.0.cmp(&b.0));
-                            let mut rows: Box<dyn Iterator<Item = Row>> = Box::new(
-                                unmigrated.into_iter().map(|(_, uk, ptr)| Ok((uk, ptr))),
-                            );
+                            let mut rows: Box<dyn Iterator<Item = Row>> =
+                                Box::new(unmigrated.into_iter().map(|(_, uk, ptr)| Ok((uk, ptr))));
                             if let Some((uk, ptr)) = rows.next().transpose()? {
                                 heads.push(Reverse((tail(&uk), runs.len())));
                                 runs.push((rows, Some((uk, ptr))));
@@ -10195,7 +11216,9 @@ impl Store {
                 break;
             };
             let (rows, head) = &mut runs[i];
-            let Some((k, ptr)) = head.take() else { continue };
+            let Some((k, ptr)) = head.take() else {
+                continue;
+            };
             if let Some((nk, nptr)) = rows.next().transpose()? {
                 heads.push(Reverse((tail(&nk), i)));
                 *head = Some((nk, nptr));
@@ -10227,14 +11250,26 @@ impl Store {
                 };
                 Ok(self.unpack(&raw).ok())
             };
-            let told = self.matches(filter, &v, from, until, &search_more::Look { whole: &whole, files: &files, guesses })?;
+            let told = self.matches(
+                filter,
+                &v,
+                from,
+                until,
+                &search_more::Look {
+                    whole: &whole,
+                    files: &files,
+                    guesses,
+                },
+            )?;
             if told == Told::No {
                 continue;
             }
             let categories = self.brief_categories(&snapshot, account, &v)?;
             if !filter.categories.iter().all(|name| {
                 let want = crate::search::normalize_category(name);
-                categories.iter().any(|c| crate::search::normalize_category(c) == want)
+                categories
+                    .iter()
+                    .any(|c| crate::search::normalize_category(c) == want)
             }) {
                 continue;
             }
@@ -10251,7 +11286,10 @@ impl Store {
                 if resolved_folder.is_empty() {
                     let parts = split_key(&k);
                     let ns = parts.first().copied();
-                    let folder = parts.get(2).map(|f| String::from_utf8_lossy(f).into_owned()).unwrap_or_default();
+                    let folder = parts
+                        .get(2)
+                        .map(|f| String::from_utf8_lossy(f).into_owned())
+                        .unwrap_or_default();
                     if folder == "@star"
                         || ns == Some(b"label".as_slice())
                         || ns == Some(b"deferred".as_slice())
@@ -10269,7 +11307,11 @@ impl Store {
                 resolved_folder.clear();
             }
             if let Some((_, sort_spec)) = sorted {
-                let ck = CompactSortKey::from_value(&v, sort_spec.field, categories.first().cloned().unwrap_or_default());
+                let ck = CompactSortKey::from_value(
+                    &v,
+                    sort_spec.field,
+                    categories.first().cloned().unwrap_or_default(),
+                );
                 sorted_hits.push((ck, ptr, resolved_folder, categories));
                 continue;
             }
@@ -10291,7 +11333,8 @@ impl Store {
                 return Ok((vec![], Missing::default()));
             }
             let page_skip = page.saturating_mul(PAGE);
-            let winners = select_sorted_page(&mut sorted_hits, page_skip, PAGE + 1, sort_spec, |x| &x.0);
+            let winners =
+                select_sorted_page(&mut sorted_hits, page_skip, PAGE + 1, sort_spec, |x| &x.0);
             for (_, ptr, resolved_folder, categories) in winners {
                 if cancelled() {
                     return Ok((vec![], Missing::default()));
@@ -10333,7 +11376,9 @@ impl Store {
     /// Exact `(total, unread)` counts from `tabstat` for `(account, folder, tab)`.
     #[cfg(test)]
     pub fn tab_counts(&self, account: &str, folder: &str, tab: &str) -> Result<(u64, u64)> {
-        Ok(counts(self.db.get(key(&["tabstat", account, folder, tab]))?))
+        Ok(counts(
+            self.db.get(key(&["tabstat", account, folder, tab]))?,
+        ))
     }
     /// All stored Mail record IDs for `account`.
     #[cfg(test)]
@@ -10362,8 +11407,15 @@ impl Store {
         }
         let snapshot = self.db.snapshot();
         if snapshot.get(key(&["settings", "focused-index"]))?.is_some() {
-            let focused = counts(snapshot.get(key(&["tabstat", account, folder, crate::focused::FOCUSED]))?).1;
-            let other = counts(snapshot.get(key(&["tabstat", account, folder, crate::focused::OTHER]))?).1;
+            let focused = counts(snapshot.get(key(&[
+                "tabstat",
+                account,
+                folder,
+                crate::focused::FOCUSED,
+            ]))?)
+            .1;
+            let other =
+                counts(snapshot.get(key(&["tabstat", account, folder, crate::focused::OTHER]))?).1;
             return Ok((focused, other));
         }
         let prefix = key(&["list", account, folder]);
@@ -10374,7 +11426,9 @@ impl Store {
             if cancelled() {
                 return Ok((0, 0));
             }
-            let Some(bytes) = snapshot.get(hit?.1)? else { continue };
+            let Some(bytes) = snapshot.get(hit?.1)? else {
+                continue;
+            };
             let v = self.unpack(&bytes)?;
             if v["read"] == true {
                 continue;
@@ -10386,7 +11440,7 @@ impl Store {
             }
         }
         Ok((focused, other))
-}
+    }
     /// Whether the message summarized by `v` passes every part of `f`.
     /// Summaries stored before search kept recipients and attachments are
     /// checked against the whole message.
@@ -10429,18 +11483,29 @@ impl Store {
         let norm = |p: &str| crate::search::normalize(&val(v, p));
         let mut loaded_whole: Option<Option<Value>> = None;
         if ok && (!f.from.is_empty() || !f.subject.is_empty()) {
-            let title = if !f.subject.is_empty() { norm("/title") } else { String::new() };
+            let title = if !f.subject.is_empty() {
+                norm("/title")
+            } else {
+                String::new()
+            };
             let (sender, address) = if !f.from.is_empty() {
                 (norm("/sender"), norm("/address"))
             } else {
                 (String::new(), String::new())
             };
-            ok = f.from.iter().all(|w| crate::search::is_from(w, &sender, &address))
+            ok = f
+                .from
+                .iter()
+                .all(|w| crate::search::is_from(w, &sender, &address))
                 && f.subject.iter().all(|w| title.contains(w));
         }
         if ok && (!f.words.is_empty() || !f.body.is_empty()) {
             let pending_purge = v["pendingPurge"] == true;
-            let title = if !f.words.is_empty() { norm("/title") } else { String::new() };
+            let title = if !f.words.is_empty() {
+                norm("/title")
+            } else {
+                String::new()
+            };
             let (sender, address) = if !f.words.is_empty() {
                 (norm("/sender"), norm("/address"))
             } else {
@@ -10449,16 +11514,22 @@ impl Store {
             let preview = if pending_purge {
                 String::new()
             } else {
-                crate::search::normalize(&crate::body_index::collapse_whitespace(&val(v, "/preview")))
+                crate::search::normalize(&crate::body_index::collapse_whitespace(&val(
+                    v, "/preview",
+                )))
             };
             let in_brief = |w: &String| {
-                title.contains(w) || sender.contains(w) || address.contains(w) || preview.contains(w)
+                title.contains(w)
+                    || sender.contains(w)
+                    || address.contains(w)
+                    || preview.contains(w)
             };
             let in_files = |files: &[String], w: &String| {
-                files.iter().any(|t| t.contains(w)) || !files.is_empty() && {
-                    let form = crate::search::in_files(w);
-                    !form.is_empty() && form != *w && files.iter().any(|t| t.contains(&form))
-                }
+                files.iter().any(|t| t.contains(w))
+                    || !files.is_empty() && {
+                        let form = crate::search::in_files(w);
+                        !form.is_empty() && form != *w && files.iter().any(|t| t.contains(&form))
+                    }
             };
             let mut brief_words_ok = f.words.iter().all(in_brief);
             let brief_body_ok = f.body.iter().all(|w| preview.contains(w));
@@ -10466,7 +11537,10 @@ impl Store {
             // message itself: they are far smaller than the files it holds.
             let mut files: Vec<String> = vec![];
             if !brief_words_ok && !pending_purge {
-                files = (look.files)(&val(v, "/id"))?.iter().map(|(_, text)| crate::search::normalize(text)).collect();
+                files = (look.files)(&val(v, "/id"))?
+                    .iter()
+                    .map(|(_, text)| crate::search::normalize(text))
+                    .collect();
                 brief_words_ok =
                     !files.is_empty() && f.words.iter().all(|w| in_brief(w) || in_files(&files, w));
             }
@@ -10483,7 +11557,8 @@ impl Store {
                     if m["pendingPurge"].is_string() {
                         ok = false;
                     } else {
-                        let body = crate::search::normalize(&crate::body_index::extract_body_text(m));
+                        let body =
+                            crate::search::normalize(&crate::body_index::extract_body_text(m));
                         let own = f.own.is_empty() || f.own.contains(&address);
                         let fields: Vec<_> = crate::body_index::mail_fields(m, own)
                             .iter()
@@ -10511,7 +11586,9 @@ impl Store {
             ok = loaded_whole
                 .as_ref()
                 .and_then(Option::as_ref)
-                .is_some_and(|m| crate::search::mentions_me(&crate::body_index::extract_body_text(m), &f.own));
+                .is_some_and(|m| {
+                    crate::search::mentions_me(&crate::body_index::extract_body_text(m), &f.own)
+                });
         }
         let to_asked = f.to_me || !f.to.is_empty();
         if !ok || (!to_asked && f.cc.is_empty() && !f.attachment) {
@@ -10573,8 +11650,12 @@ impl Store {
         let norm = tk.as_str();
         if self.is_own_address(account, norm).unwrap_or(false)
             || self.is_contact(account, organizer_address).unwrap_or(false)
-            || self.is_correspondent(account, organizer_address).unwrap_or(false)
-            || self.pictures_allowed(account, organizer_address, false).unwrap_or(false)
+            || self
+                .is_correspondent(account, organizer_address)
+                .unwrap_or(false)
+            || self
+                .pictures_allowed(account, organizer_address, false)
+                .unwrap_or(false)
             || self
                 .junk_senders(account)
                 .is_ok_and(|senders| senders.sender_may_be_trusted(raw))
@@ -10638,7 +11719,8 @@ impl Store {
                     return false;
                 }
                 let owner = val(cal, "/owner/address");
-                if !owner.trim().is_empty() && !self.is_own_address(account, &owner).unwrap_or(false)
+                if !owner.trim().is_empty()
+                    && !self.is_own_address(account, &owner).unwrap_or(false)
                 {
                     return false;
                 }
@@ -10668,15 +11750,24 @@ impl Store {
         }
         !self.is_known_organizer(account, &organizer)
     }
-    pub fn month(&self,account: &str,date:chrono::NaiveDate,query:&str,cancelled:&dyn Fn()->bool)->Result<crate::calendar::Month>{
+    pub fn month(
+        &self,
+        account: &str,
+        date: chrono::NaiveDate,
+        query: &str,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<crate::calendar::Month> {
         // Events in calendars switched off in the calendar list stay out of the grid.
-        let hidden=self.hidden_calendars(account)?;
-        let calendars=self.calendars(account)?;
+        let hidden = self.hidden_calendars(account)?;
+        let calendars = self.calendars(account)?;
         let mut held_invites = Vec::new();
         let mut visible = Vec::new();
-        for row in self.rows(key(&["record",account,"calendar"])).take_while(|_|!cancelled()) {
+        for row in self
+            .rows(key(&["record", account, "calendar"]))
+            .take_while(|_| !cancelled())
+        {
             let v = self.unpack(&row?.1)?;
-            if hidden.contains(&val(&v,"/calendarId")) {
+            if hidden.contains(&val(&v, "/calendarId")) {
                 continue;
             }
             if self.is_held_unknown_invite(account, &v, &calendars) {
@@ -10692,9 +11783,12 @@ impl Store {
                 .then_with(|| a.start_raw.cmp(&b.start_raw))
                 .then_with(|| a.id.cmp(&b.id))
         });
-        let mut month=crate::calendar::month(date,query,visible.into_iter())?;
-        let silent=self.silent_calendars(account)?;
-        month.calendars=calendars.iter().map(|c| crate::calendar::Source::from(c,&hidden,&silent)).collect();
+        let mut month = crate::calendar::month(date, query, visible.into_iter())?;
+        let silent = self.silent_calendars(account)?;
+        month.calendars = calendars
+            .iter()
+            .map(|c| crate::calendar::Source::from(c, &hidden, &silent))
+            .collect();
         month.held_invites = held_invites;
         Ok(month)
     }
@@ -10736,38 +11830,50 @@ impl Store {
         });
         // Events made on this computer stay in view beside the mailbox's.
         let here = self.events_here(account)?;
-        let silent_here = self.silent_calendars(crate::calendar::LOCAL)?.contains(local::CALENDAR);
+        let silent_here = self
+            .silent_calendars(crate::calendar::LOCAL)?
+            .contains(local::CALENDAR);
         let hidden_here = hidden.contains(local::CALENDAR);
         // Without a mailbox there is no list of calendars to choose from, but
         // a choice made earlier can still be taken back.
-        let list_here = !here.is_empty() || account == crate::calendar::LOCAL && (silent_here || hidden_here);
+        let list_here =
+            !here.is_empty() || account == crate::calendar::LOCAL && (silent_here || hidden_here);
         if !hidden_here {
             visible.extend(here.into_iter().map(Ok));
         } else if account == crate::calendar::LOCAL {
             visible.clear();
         }
-        let mut range = crate::calendar::range(start, end, mini_anchor, query, visible.into_iter())?;
+        let mut range =
+            crate::calendar::range(start, end, mini_anchor, query, visible.into_iter())?;
         let silent = self.silent_calendars(account)?;
         range.calendars = calendars
             .iter()
             .map(|c| crate::calendar::Source::from(c, &hidden, &silent))
             .collect();
         if list_here {
-            range.calendars.push(self.calendar_here(!hidden_here, !silent_here));
+            range
+                .calendars
+                .push(self.calendar_here(!hidden_here, !silent_here));
         }
         range.held_invites = held_invites;
         Ok(range)
     }
     /// Every stored event of one account (or of the local calendar).
     pub fn events(&self, account: &str) -> Result<Vec<Value>> {
-        self.rows(key(&["record", account, "calendar"])).map(|row| self.unpack(&row?.1)).collect()
+        self.rows(key(&["record", account, "calendar"]))
+            .map(|row| self.unpack(&row?.1))
+            .collect()
     }
     /// The account's calendars as the provider last listed them.
     pub fn dav_settings(&self, account: &str) -> Result<Option<Value>> {
-        self.db.get(key(&["calendars", account, "dav"]))?.map(|v| self.unpack(&v)).transpose()
+        self.db
+            .get(key(&["calendars", account, "dav"]))?
+            .map(|v| self.unpack(&v))
+            .transpose()
     }
     pub fn save_dav_settings(&self, account: &str, settings: &Value) -> Result<()> {
-        self.db.put(key(&["calendars", account, "dav"]), self.pack(settings))?;
+        self.db
+            .put(key(&["calendars", account, "dav"]), self.pack(settings))?;
         Ok(())
     }
     pub fn calendars(&self, account: &str) -> Result<Vec<Value>> {
@@ -10794,7 +11900,9 @@ impl Store {
     }
     pub fn hidden_calendars(&self, account: &str) -> Result<std::collections::HashSet<String>> {
         Ok(match self.db.get(key(&["calendars", account, "hidden"]))? {
-            Some(data) => serde_json::from_slice::<Vec<String>>(&data)?.into_iter().collect(),
+            Some(data) => serde_json::from_slice::<Vec<String>>(&data)?
+                .into_iter()
+                .collect(),
             None => Default::default(),
         })
     }
@@ -10820,12 +11928,16 @@ impl Store {
     pub fn snooze(&self, account: &str, reminder: &str, at: DateTime<Utc>) -> Result<()> {
         let base = crate::reminders::original_key(reminder);
         let delivery = format!("snooze:{}:{base}", at.timestamp_millis());
-        self.db.put(key(&["snoozed", account, &delivery]), delivery.as_bytes())?;
+        self.db
+            .put(key(&["snoozed", account, &delivery]), delivery.as_bytes())?;
         self.calendar.bump();
         Ok(())
     }
 
-    pub fn snoozes(&self, account: &str) -> Result<std::collections::HashMap<String, (String, DateTime<Utc>)>> {
+    pub fn snoozes(
+        &self,
+        account: &str,
+    ) -> Result<std::collections::HashMap<String, (String, DateTime<Utc>)>> {
         let mut pending = std::collections::HashMap::new();
         for row in self.rows(key(&["snoozed", account])) {
             let (_, value) = row?;
@@ -10836,7 +11948,10 @@ impl Store {
                 .and_then(|s| s.parse().ok())
                 .and_then(DateTime::from_timestamp_millis)
             {
-                pending.insert(crate::reminders::original_key(delivery).to_owned(), (delivery.to_owned(), at));
+                pending.insert(
+                    crate::reminders::original_key(delivery).to_owned(),
+                    (delivery.to_owned(), at),
+                );
             }
         }
         Ok(pending)
@@ -10859,7 +11974,10 @@ impl Store {
     /// the views do not redraw for it.
     pub fn mark_reminded(&self, account: &str, reminder: &str, end: DateTime<Utc>) -> Result<()> {
         let tx = self.tx();
-        tx.put(key(&["reminded", account, reminder]), end.timestamp().to_be_bytes())?;
+        tx.put(
+            key(&["reminded", account, reminder]),
+            end.timestamp().to_be_bytes(),
+        )?;
         if reminder.starts_with("snooze:") {
             tx.delete(key(&["snoozed", account, reminder]))?;
         }
@@ -10930,14 +12048,19 @@ impl Store {
         Ok(())
     }
 
-    pub fn sync_minutes(&self)->Result<i32>{
-        Ok(match self.db.get(key(&["settings","sync-minutes"]))?.as_deref() {
-            Some([v @ (0|1|5|15)])=>*v as i32,_=>1,
-        })
+    pub fn sync_minutes(&self) -> Result<i32> {
+        Ok(
+            match self.db.get(key(&["settings", "sync-minutes"]))?.as_deref() {
+                Some([v @ (0 | 1 | 5 | 15)]) => *v as i32,
+                _ => 1,
+            },
+        )
     }
-    pub fn set_sync_minutes(&self,n:i32)->Result<()>{
-        if !matches!(n,0|1|5|15){return Err(crate::i18n::tr("Unsupported sync interval").into())}
-        self.db.put(key(&["settings","sync-minutes"]),[n as u8])?;
+    pub fn set_sync_minutes(&self, n: i32) -> Result<()> {
+        if !matches!(n, 0 | 1 | 5 | 15) {
+            return Err(crate::i18n::tr("Unsupported sync interval").into());
+        }
+        self.db.put(key(&["settings", "sync-minutes"]), [n as u8])?;
         Ok(())
     }
     /// Show as conversations (on unless turned off, as in Outlook).
@@ -10945,7 +12068,10 @@ impl Store {
         Ok(self.db.get(key(&["settings", "conversations"]))?.as_deref() != Some(b"0"))
     }
     pub fn set_conversations_view(&self, on: bool) -> Result<()> {
-        self.db.put(key(&["settings", "conversations"]), if on { b"1" } else { b"0" })?;
+        self.db.put(
+            key(&["settings", "conversations"]),
+            if on { b"1" } else { b"0" },
+        )?;
         Ok(())
     }
     /// Focused Inbox (on unless turned off, as in Outlook).
@@ -10953,7 +12079,10 @@ impl Store {
         Ok(self.db.get(key(&["settings", "focused-inbox"]))?.as_deref() != Some(b"0"))
     }
     pub fn set_focused_inbox(&self, on: bool) -> Result<()> {
-        self.db.put(key(&["settings", "focused-inbox"]), if on { b"1" } else { b"0" })?;
+        self.db.put(
+            key(&["settings", "focused-inbox"]),
+            if on { b"1" } else { b"0" },
+        )?;
         Ok(())
     }
     /// Show contact photos in avatars (on unless turned off).
@@ -10970,7 +12099,10 @@ impl Store {
         if rev != 0 && self.show_contact_photos_rev.load(Ordering::Acquire) != rev {
             return Ok(());
         }
-        self.db.put(key(&["settings", "contact-photos"]), if on { b"1" } else { b"0" })?;
+        self.db.put(
+            key(&["settings", "contact-photos"]),
+            if on { b"1" } else { b"0" },
+        )?;
         Ok(())
     }
     #[cfg(test)]
@@ -10984,7 +12116,8 @@ impl Store {
     }
     /// Synchronously publishes a UI-thread Undo Send delay so sends observe it immediately.
     pub fn publish_undo_send_seconds(&self, seconds: u8) -> u64 {
-        self.undo_send_seconds.store(seconds.min(10), Ordering::Release);
+        self.undo_send_seconds
+            .store(seconds.min(10), Ordering::Release);
         self.undo_send_seconds_rev.fetch_add(1, Ordering::AcqRel) + 1
     }
     /// Persists a published Undo Send delay off-thread without clobbering newer updates.
@@ -11066,7 +12199,11 @@ impl Store {
         Ok(())
     }
     /// Reads an encrypted cached avatar entry for `(account, email)`.
-    pub fn cached_avatar(&self, account: &str, email: &str) -> Result<Option<crate::avatar::AvatarCacheEntry>> {
+    pub fn cached_avatar(
+        &self,
+        account: &str,
+        email: &str,
+    ) -> Result<Option<crate::avatar::AvatarCacheEntry>> {
         let addr = crate::avatar::normalize_email(email);
         if addr.is_empty() {
             return Ok(None);
@@ -11097,7 +12234,9 @@ impl Store {
         self.retrying(|| {
             let tx = self.tx();
             if account != crate::calendar::LOCAL
-                && tx.get_for_update(key(&["account", account]), true)?.is_none()
+                && tx
+                    .get_for_update(key(&["account", account]), true)?
+                    .is_none()
             {
                 return Ok(false);
             }
@@ -11116,7 +12255,12 @@ impl Store {
     }
     /// Writes an encrypted avatar cache entry unconditionally (test helper).
     #[cfg(test)]
-    pub fn put_cached_avatar(&self, account: &str, email: &str, entry: &crate::avatar::AvatarCacheEntry) -> Result<()> {
+    pub fn put_cached_avatar(
+        &self,
+        account: &str,
+        email: &str,
+        entry: &crate::avatar::AvatarCacheEntry,
+    ) -> Result<()> {
         let rev = self.avatar_purge_rev(account)?;
         let _ = self.put_cached_avatar_if_rev(account, email, entry, rev)?;
         Ok(())
@@ -11176,7 +12320,12 @@ impl Store {
     /// Lists matching `(display_name, email)` pairs for compose autocomplete from
     /// saved contacts and recent non-junk, non-suspicious mail correspondents.
     #[cfg(test)]
-    pub fn autocomplete_people(&self, account: &str, query: &str, limit: usize) -> Result<Vec<(String, String)>> {
+    pub fn autocomplete_people(
+        &self,
+        account: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<(String, String)>> {
         Ok(self
             .autocomplete_people_with_eligibility(account, query, limit)?
             .into_iter()
@@ -11231,7 +12380,11 @@ impl Store {
                     if name.to_lowercase().contains(&q) || norm.contains(&q) {
                         seen.insert(norm);
                         out.push((
-                            if name.is_empty() { addr.clone() } else { name.clone() },
+                            if name.is_empty() {
+                                addr.clone()
+                            } else {
+                                name.clone()
+                            },
                             addr,
                             true,
                         ));
@@ -11277,7 +12430,8 @@ impl Store {
                 let name = val(&v, "/sender");
                 if name.to_lowercase().contains(&q) || norm.contains(&q) {
                     let picture_blocked = self.is_picture_blocked(account, &norm).unwrap_or(false);
-                    let authorship = crate::avatar::AuthorshipVerdict::parse(&val(&v, "/authorship"));
+                    let authorship =
+                        crate::avatar::AuthorshipVerdict::parse(&val(&v, "/authorship"));
                     let avatar_eligible = !picture_blocked
                         && v["policyClassified"] == true
                         && v["verdictKnown"] == true
@@ -11297,11 +12451,20 @@ impl Store {
         Ok(out)
     }
     pub fn calendar_preferences(&self) -> Result<crate::calendar::editor::Preferences> {
-        Ok(self.db.get(key(&["settings", "calendar-preferences"]))?
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default())
+        Ok(self
+            .db
+            .get(key(&["settings", "calendar-preferences"]))?
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default())
     }
-    pub fn set_calendar_preferences(&self, prefs: &crate::calendar::editor::Preferences) -> Result<()> {
-        self.db.put(key(&["settings", "calendar-preferences"]), serde_json::to_vec(prefs)?)?;
+    pub fn set_calendar_preferences(
+        &self,
+        prefs: &crate::calendar::editor::Preferences,
+    ) -> Result<()> {
+        self.db.put(
+            key(&["settings", "calendar-preferences"]),
+            serde_json::to_vec(prefs)?,
+        )?;
         Ok(())
     }
     /// Remembered Calendar view (Day, Work week, Week, Month, Agenda; defaults to Month).
@@ -11312,35 +12475,54 @@ impl Store {
         })
     }
     pub fn set_calendar_view(&self, view: crate::calendar::CalendarView) -> Result<()> {
-        self.db.put(key(&["settings", "calendar-view"]), view.as_str().as_bytes())?;
+        self.db.put(
+            key(&["settings", "calendar-view"]),
+            view.as_str().as_bytes(),
+        )?;
         Ok(())
     }
     pub fn classic_ribbon(&self) -> Result<bool> {
-        Ok(self.db.get(key(&["settings", "classic-ribbon"]))?.as_deref() == Some(&b"1"[..]))
+        Ok(self
+            .db
+            .get(key(&["settings", "classic-ribbon"]))?
+            .as_deref()
+            == Some(&b"1"[..]))
     }
 
     pub fn set_classic_ribbon(&self, classic: bool) -> Result<()> {
-        self.db.put(key(&["settings", "classic-ribbon"]), if classic { b"1" } else { b"0" })?;
+        self.db.put(
+            key(&["settings", "classic-ribbon"]),
+            if classic { b"1" } else { b"0" },
+        )?;
         Ok(())
     }
 
     /// The ribbon commands the user unpinned, comma-separated.
     pub fn ribbon_hidden(&self) -> Result<String> {
-        Ok(self.db.get(key(&["settings", "ribbon-hidden"]))?
-            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).unwrap_or_default())
+        Ok(self
+            .db
+            .get(key(&["settings", "ribbon-hidden"]))?
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .unwrap_or_default())
     }
     pub fn set_ribbon_hidden(&self, hidden: &str) -> Result<()> {
-        self.db.put(key(&["settings", "ribbon-hidden"]), hidden.as_bytes())?;
+        self.db
+            .put(key(&["settings", "ribbon-hidden"]), hidden.as_bytes())?;
         Ok(())
     }
     pub fn shortcut_scheme(&self) -> Result<i32> {
-        Ok(self.db.get(key(&["settings", "shortcut-scheme"]))?
+        Ok(self
+            .db
+            .get(key(&["settings", "shortcut-scheme"]))?
             .and_then(|bytes| String::from_utf8_lossy(&bytes).parse::<i32>().ok())
             .filter(|n| (0..4).contains(n))
             .unwrap_or_default())
     }
     pub fn set_shortcut_scheme(&self, scheme: i32) -> Result<()> {
-        self.db.put(key(&["settings", "shortcut-scheme"]), scheme.to_string().as_bytes())?;
+        self.db.put(
+            key(&["settings", "shortcut-scheme"]),
+            scheme.to_string().as_bytes(),
+        )?;
         Ok(())
     }
     /// Reading-pane zoom percentage (70..=200, default 100).
@@ -11354,7 +12536,10 @@ impl Store {
     }
     pub fn set_mail_zoom(&self, percent: i32) -> Result<()> {
         let clamped = percent.clamp(70, 200);
-        self.db.put(key(&["settings", "mail-zoom"]), clamped.to_string().as_bytes())?;
+        self.db.put(
+            key(&["settings", "mail-zoom"]),
+            clamped.to_string().as_bytes(),
+        )?;
         Ok(())
     }
     /// Active message list sort (`field:dir`, default `date:desc`).
@@ -11366,7 +12551,8 @@ impl Store {
             .unwrap_or_default())
     }
     pub fn set_mail_sort(&self, sort: crate::list_sort::MailSort) -> Result<()> {
-        self.db.put(key(&["settings", "mail-sort"]), sort.encode().as_bytes())?;
+        self.db
+            .put(key(&["settings", "mail-sort"]), sort.encode().as_bytes())?;
         Ok(())
     }
     /// Global privacy setting: ask before downloading remote pictures for
@@ -11468,7 +12654,10 @@ impl Store {
                             if d != 0 {
                                 any_nonzero = true;
                                 h = h.rotate_left(7)
-                                    ^ d.wrapping_mul(0x94D0_49BB_1331_11EB ^ depth.wrapping_mul(0x517C_C1B7_2722_0A95));
+                                    ^ d.wrapping_mul(
+                                        0x94D0_49BB_1331_11EB
+                                            ^ depth.wrapping_mul(0x517C_C1B7_2722_0A95),
+                                    );
                             }
                         }
                         depth += 1;
@@ -11484,7 +12673,11 @@ impl Store {
             return 0;
         }
         let mixed = h ^ (h >> 30);
-        if mixed == 0 { 1 } else { mixed }
+        if mixed == 0 {
+            1
+        } else {
+            mixed
+        }
     }
     #[cfg(test)]
     pub(crate) fn bump_bimi_message_stamp(&self, account: &str, id: &str) {
@@ -11624,13 +12817,21 @@ impl Store {
         Ok(self.ask_pictures_unknown_senders.load(Ordering::Acquire))
     }
     pub fn publish_ask_pictures_unknown_senders(&self, ask: bool) -> u64 {
-        self.ask_pictures_unknown_senders.store(ask, Ordering::Release);
+        self.ask_pictures_unknown_senders
+            .store(ask, Ordering::Release);
         self.bump_picture_policy_epoch();
         self.bump_bimi_policy_epoch();
-        self.ask_pictures_unknown_senders_rev.fetch_add(1, Ordering::AcqRel) + 1
+        self.ask_pictures_unknown_senders_rev
+            .fetch_add(1, Ordering::AcqRel)
+            + 1
     }
     pub fn persist_ask_pictures_unknown_senders(&self, ask: bool, rev: u64) -> Result<()> {
-        if rev != 0 && self.ask_pictures_unknown_senders_rev.load(Ordering::Acquire) != rev {
+        if rev != 0
+            && self
+                .ask_pictures_unknown_senders_rev
+                .load(Ordering::Acquire)
+                != rev
+        {
             return Ok(());
         }
         self.db.put(
@@ -11652,7 +12853,10 @@ impl Store {
     pub fn publish_block_tracking_pictures(&self, block: bool) -> u64 {
         self.block_tracking_pictures.store(block, Ordering::Release);
         self.bump_picture_policy_epoch();
-        let rev = self.block_tracking_pictures_rev.fetch_add(1, Ordering::AcqRel) + 1;
+        let rev = self
+            .block_tracking_pictures_rev
+            .fetch_add(1, Ordering::AcqRel)
+            + 1;
         tracing::info!(
             block_tracking_pictures = block,
             revision = rev,
@@ -11677,7 +12881,11 @@ impl Store {
     }
     /// Optional SOCKS5 or HTTP proxy URL for picture fetches only (empty = off, SEC-16).
     pub fn picture_proxy(&self) -> Result<String> {
-        Ok(self.picture_proxy.lock().unwrap_or_else(|e| e.into_inner()).clone())
+        Ok(self
+            .picture_proxy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone())
     }
     pub fn publish_picture_proxy(&self, raw: &str) -> Result<(String, u64)> {
         let normalized = match crate::privacy::parse_picture_proxy(raw)? {
@@ -11823,7 +13031,11 @@ impl Store {
     }
     /// Returns the verified role provenance (`Server`, `Provider`, or `NameInferred`) for
     /// `folder` in `account`'s stored folder list.
-    pub fn folder_role_source(&self, account: &str, folder: &str) -> Result<crate::pictures::RoleSource> {
+    pub fn folder_role_source(
+        &self,
+        account: &str,
+        folder: &str,
+    ) -> Result<crate::pictures::RoleSource> {
         if account.is_empty() || folder.is_empty() {
             return Ok(crate::pictures::RoleSource::NameInferred);
         }
@@ -11849,13 +13061,21 @@ impl Store {
         let k = key(&["read-receipt", account, &tag]);
         self.retrying(|| {
             let tx = self.tx();
-            if tx.get_for_update(&k, true)?.is_some() { return Ok(false); }
+            if tx.get_for_update(&k, true)?.is_some() {
+                return Ok(false);
+            }
             tx.put(&k, [1u8])?;
             self.commit(tx)?;
             Ok(true)
         })
     }
-    pub fn save_identity(&self, account: &str, name: &str, reply_to: &str, policy: &str) -> Result<Value> {
+    pub fn save_identity(
+        &self,
+        account: &str,
+        name: &str,
+        reply_to: &str,
+        policy: &str,
+    ) -> Result<Value> {
         let name = crate::provider::mime::clean_name(name);
         let reply_to = reply_to.trim().to_owned();
         if !reply_to.is_empty() {
@@ -11872,7 +13092,9 @@ impl Store {
             };
             let mut cfg = self.unpack(&raw)?;
             cfg["displayName"] = json!(name);
-            if matches!(policy, "Ask" | "Never" | "Always") { cfg["receiptPolicy"] = json!(policy); }
+            if matches!(policy, "Ask" | "Never" | "Always") {
+                cfg["receiptPolicy"] = json!(policy);
+            }
             cfg["replyTo"] = json!(reply_to);
             tx.put(&ak, self.pack(&cfg))?;
             self.commit(tx)?;
@@ -11881,7 +13103,11 @@ impl Store {
         Ok(json!({"displayName":name,"replyTo":reply_to,"receiptPolicy":policy}))
     }
     /// Saves the user-edited alias list and returns `(normalized_aliases, new_version)`.
-    pub fn set_aliases_versioned(&self, account: &str, aliases: &[String]) -> Result<(Vec<String>, u64)> {
+    pub fn set_aliases_versioned(
+        &self,
+        account: &str,
+        aliases: &[String],
+    ) -> Result<(Vec<String>, u64)> {
         let mut out = Vec::new();
         let mut version = 0u64;
         self.retrying(|| {
@@ -11906,7 +13132,10 @@ impl Store {
                     clean.push(norm);
                 }
             }
-            let next_ver = cfg["aliasesVersion"].as_u64().unwrap_or(0).saturating_add(1);
+            let next_ver = cfg["aliasesVersion"]
+                .as_u64()
+                .unwrap_or(0)
+                .saturating_add(1);
             cfg["aliases"] = json!(clean);
             cfg["aliasesVersion"] = json!(next_ver);
             tx.put(&ak, self.pack(&cfg))?;
@@ -12125,7 +13354,9 @@ impl Store {
             return Ok(crate::pictures::ReceivingProvider::Generic);
         };
         let cfg = self.unpack(&raw)?;
-        Ok(crate::pictures::ReceivingProvider::from_account_config(&cfg))
+        Ok(crate::pictures::ReceivingProvider::from_account_config(
+            &cfg,
+        ))
     }
     /// Registrable domain of the account's own address, or `None` when the
     /// account has no usable address.
@@ -12179,7 +13410,10 @@ impl Store {
         if addr.is_empty() {
             return Ok(None);
         }
-        match self.db.get(key(&["override", account, &self.override_tag(&addr)]))? {
+        match self
+            .db
+            .get(key(&["override", account, &self.override_tag(&addr)]))?
+        {
             Some(raw) => {
                 let v = self.unpack(&raw)?;
                 Ok(crate::focused::normalize(&val(&v, "/classifyAs")).map(str::to_owned))
@@ -12213,7 +13447,10 @@ impl Store {
     /// Marks that a user-initiated Focused Inbox override change is starting for
     /// `account`, invalidating any in-flight sync's override snapshot.
     pub fn begin_override_change(&self, account: &str) -> u64 {
-        let mut versions = self.override_versions.lock().unwrap_or_else(|e| e.into_inner());
+        let mut versions = self
+            .override_versions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let v = versions.entry(account.to_owned()).or_insert(0);
         *v += 1;
         *v
@@ -12244,7 +13481,10 @@ impl Store {
             record["remoteId"] = json!(rid);
         }
         let k = key(&["override", account, &self.override_tag(&addr)]);
-        let mut versions = self.override_versions.lock().unwrap_or_else(|e| e.into_inner());
+        let mut versions = self
+            .override_versions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         self.retrying(|| {
             let tx = self.tx();
             if let Some(existing) = tx.get_for_update(&k, true)? {
@@ -12290,7 +13530,8 @@ impl Store {
         let mut desired: std::collections::BTreeMap<Vec<u8>, Value> = Default::default();
         for item in overrides {
             let raw_str = val(item, "/senderEmailAddress/address");
-            let addr = crate::rules::fold_address_raw(crate::junk::RawSender::new(&raw_str).as_raw());
+            let addr =
+                crate::rules::fold_address_raw(crate::junk::RawSender::new(&raw_str).as_raw());
             let Some(tab) = crate::focused::normalize(&val(item, "/classifyAs")) else {
                 continue;
             };
@@ -12306,9 +13547,15 @@ impl Store {
             if !rid.is_empty() {
                 record["remoteId"] = json!(rid);
             }
-            desired.insert(key(&["override", account, &self.override_tag(&addr)]), record);
+            desired.insert(
+                key(&["override", account, &self.override_tag(&addr)]),
+                record,
+            );
         }
-        let versions = self.override_versions.lock().unwrap_or_else(|e| e.into_inner());
+        let versions = self
+            .override_versions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let current = versions.get(account).copied().unwrap_or(0);
         if read_at.is_some_and(|seen| seen != current) {
             return Ok(false);
@@ -12316,7 +13563,8 @@ impl Store {
         let changed = self.retrying(|| {
             let tx = self.tx();
             let existing_keys = self.tx_keys(&tx, key(&["override", account]))?;
-            let mut existing: std::collections::BTreeMap<Vec<u8>, Option<Value>> = Default::default();
+            let mut existing: std::collections::BTreeMap<Vec<u8>, Option<Value>> =
+                Default::default();
             for k in existing_keys {
                 let val = tx
                     .get_for_update(&k, true)?
@@ -12422,7 +13670,9 @@ impl Store {
         bounds.set_iterate_range(rocksdb::PrefixRange(prefix.as_slice()));
         let mut ids = vec![];
         for hit in snapshot.iterator_opt(IteratorMode::Start, bounds) {
-            let Some(bytes) = snapshot.get(hit?.1)? else { continue };
+            let Some(bytes) = snapshot.get(hit?.1)? else {
+                continue;
+            };
             let brief = self.unpack(&bytes)?;
             if crate::rules::fold_address_raw(&val(&brief, "/address")) == addr {
                 let id = val(&brief, "/id");
@@ -12444,7 +13694,9 @@ impl Store {
                 // shared sequence/convstat/tabstat locks to prevent AB-BA deadlocks.
                 let mut locked = Vec::with_capacity(chunk.len());
                 for id in chunk {
-                    let Some(bytes) = tx.get_for_update(Self::record_key(account, "Mail", id), true)? else {
+                    let Some(bytes) =
+                        tx.get_for_update(Self::record_key(account, "Mail", id), true)?
+                    else {
                         continue;
                     };
                     locked.push((id.as_str(), self.unpack(&bytes)?));
@@ -12452,7 +13704,8 @@ impl Store {
                 let mut ctx = WriteBatchCtx::default();
                 let mut changed = 0;
                 for (id, old) in &locked {
-                    if old["folder"] != folder || old["pendingPurge"].is_string()
+                    if old["folder"] != folder
+                        || old["pendingPurge"].is_string()
                         || crate::rules::fold_address_raw(
                             crate::junk::RawSender::from_message(old).as_raw(),
                         ) != addr
@@ -12491,7 +13744,14 @@ impl Store {
         let Some(tk) = crate::junk::RawSender::new(address).trust_key() else {
             return Ok(false);
         };
-        Ok(self.db.get(key(&["correspondent", account, &self.correspondent_tag(tk.as_str())]))?.is_some())
+        Ok(self
+            .db
+            .get(key(&[
+                "correspondent",
+                account,
+                &self.correspondent_tag(tk.as_str()),
+            ]))?
+            .is_some())
     }
     /// True if `address` appears in the address book (`people`) for `account`
     /// or in the local profile address book, via the O(1) keyed HMAC index.
@@ -12511,7 +13771,12 @@ impl Store {
             &[account, crate::calendar::LOCAL]
         };
         for scope in scopes {
-            if self.rows(key(&["contact", scope, &tag])).next().transpose()?.is_some() {
+            if self
+                .rows(key(&["contact", scope, &tag]))
+                .next()
+                .transpose()?
+                .is_some()
+            {
                 return Ok(true);
             }
         }
@@ -12521,12 +13786,20 @@ impl Store {
         let Some(tk) = crate::junk::RawSender::new(address).trust_key() else {
             return Ok(false);
         };
-        Ok(tx.get(key(&["correspondent", account, &self.correspondent_tag(tk.as_str())]))?.is_some())
+        Ok(tx
+            .get(key(&[
+                "correspondent",
+                account,
+                &self.correspondent_tag(tk.as_str()),
+            ]))?
+            .is_some())
     }
     #[cfg(test)]
     pub fn note_correspondents(&self, account: &str, addresses: &[String]) -> Result<()> {
-        let raw: Vec<crate::junk::RawSender<'_>> =
-            addresses.iter().map(|a| crate::junk::RawSender::new(a)).collect();
+        let raw: Vec<crate::junk::RawSender<'_>> = addresses
+            .iter()
+            .map(|a| crate::junk::RawSender::new(a))
+            .collect();
         self.note_correspondents_raw(account, &raw)
     }
     /// Records recipients the user sent mail to as correspondents for `account`,
@@ -12537,13 +13810,17 @@ impl Store {
         account: &str,
         addresses: &[crate::junk::RawSender<'_>],
     ) -> Result<()> {
-        let trusted: Vec<crate::junk::TrustKey> = addresses
-            .iter()
-            .filter_map(|raw| raw.trust_key())
-            .collect();
+        let trusted: Vec<crate::junk::TrustKey> =
+            addresses.iter().filter_map(|raw| raw.trust_key()).collect();
         let mut keys: Vec<Vec<u8>> = trusted
             .iter()
-            .map(|tk| key(&["correspondent", account, &self.correspondent_tag(tk.as_str())]))
+            .map(|tk| {
+                key(&[
+                    "correspondent",
+                    account,
+                    &self.correspondent_tag(tk.as_str()),
+                ])
+            })
             .collect();
         keys.sort();
         keys.dedup();
@@ -12552,7 +13829,11 @@ impl Store {
             if let Some((_, dom)) = tk.as_str().rsplit_once('@') {
                 if let Some((skel, ascii_reg)) = crate::lookalike::domain_skeleton_and_ascii(dom) {
                     dom_entries.insert(
-                        key(&["correspondent_dom", account, &self.correspondent_domain_tag(&skel)]),
+                        key(&[
+                            "correspondent_dom",
+                            account,
+                            &self.correspondent_domain_tag(&skel),
+                        ]),
                         ascii_reg,
                     );
                 }
@@ -12600,7 +13881,14 @@ impl Store {
             .as_array()
             .into_iter()
             .flatten()
-            .map(|f| (val(f, "/id"), val(f, "/name"), val(f, "/role"), f["virtual"] == true))
+            .map(|f| {
+                (
+                    val(f, "/id"),
+                    val(f, "/name"),
+                    val(f, "/role"),
+                    f["virtual"] == true,
+                )
+            })
             .collect();
         let rule_email = val(&rule_config, "/email");
         for v in self.rules(account)? {
@@ -12622,7 +13910,10 @@ impl Store {
             let subtitle = match rule_drift_label(&v) {
                 Some(drift) => format!("{drift} · {scope_text}"),
                 // It does nothing until another folder is chosen.
-                None if deleted => format!("{} · {scope_text}", crate::i18n::tr("Aimed at a deleted folder")),
+                None if deleted => format!(
+                    "{} · {scope_text}",
+                    crate::i18n::tr("Aimed at a deleted folder")
+                ),
                 None => format!(
                     "{} · {}",
                     if v["paused"] == true {
@@ -12689,8 +13980,12 @@ impl Store {
             contact_domains: std::cell::RefCell::new(None),
         }
     }
-    fn load_contact_domain_skeletons(&self, account: &str) -> std::collections::HashMap<String, Vec<String>> {
-        let mut map: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    fn load_contact_domain_skeletons(
+        &self,
+        account: &str,
+    ) -> std::collections::HashMap<String, Vec<String>> {
+        let mut map: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
         let scopes: &[&str] = if account == crate::calendar::LOCAL || account.is_empty() {
             &[crate::calendar::LOCAL]
         } else {
@@ -12707,7 +14002,9 @@ impl Store {
                 let Ok(v) = self.unpack(&bytes) else { continue };
                 for email in Self::contact_emails(&v) {
                     if let Some((_, dom)) = email.rsplit_once('@') {
-                        if let Some((c_skel, c_ascii)) = crate::lookalike::domain_skeleton_and_ascii(dom) {
+                        if let Some((c_skel, c_ascii)) =
+                            crate::lookalike::domain_skeleton_and_ascii(dom)
+                        {
                             let entry = map.entry(c_skel).or_default();
                             if !entry.contains(&c_ascii) {
                                 entry.push(c_ascii);
@@ -12723,8 +14020,14 @@ impl Store {
     /// a different domain that the user already corresponds with or has in
     /// contacts (SEC-05).
     #[allow(dead_code)]
-    pub fn known_domain_matches_skeleton(&self, account: &str, skel: &str, ascii_domain: &str) -> bool {
-        self.known_domain_matcher(account).matches(skel, ascii_domain)
+    pub fn known_domain_matches_skeleton(
+        &self,
+        account: &str,
+        skel: &str,
+        ascii_domain: &str,
+    ) -> bool {
+        self.known_domain_matcher(account)
+            .matches(skel, ascii_domain)
     }
     /// Returns the matching contact display name when `display_name` uses
     /// look-alike characters to mimic a contact and `sender_address` is unknown
@@ -12739,7 +14042,9 @@ impl Store {
             return None;
         }
         let known = self.is_contact(account, sender_address).unwrap_or(false)
-            || self.is_correspondent(account, sender_address).unwrap_or(false);
+            || self
+                .is_correspondent(account, sender_address)
+                .unwrap_or(false);
         if known {
             return None;
         }
@@ -12807,7 +14112,10 @@ impl Store {
         let scheduled = kind == "scheduled";
         let waiting = kind == "waiting";
         let kind = if scheduled || waiting { "drafts" } else { kind };
-        let rows = accounts.iter().flat_map(|a| self.rows(key(&["record", a, kind])).map(move |hit| (*a, hit)));
+        let rows = accounts.iter().flat_map(|a| {
+            self.rows(key(&["record", a, kind]))
+                .map(move |hit| (*a, hit))
+        });
         for (owner, hit) in rows {
             if cancelled() {
                 break;
@@ -12884,7 +14192,12 @@ impl Store {
         }
         Ok(out)
     }
-    fn address_list_contains_exact(&self, family: &str, account: &str, entry: &str) -> Result<bool> {
+    fn address_list_contains_exact(
+        &self,
+        family: &str,
+        account: &str,
+        entry: &str,
+    ) -> Result<bool> {
         if entry.is_empty() || entry.len() > 320 || entry.contains(['\0', '\r', '\n']) {
             return Ok(false);
         }
@@ -12897,7 +14210,9 @@ impl Store {
     /// True if `sender` is on `account`'s unified junk blocked-senders list.
     #[allow(dead_code)]
     pub fn is_blocked_sender(&self, account: &str, sender: &str) -> Result<bool> {
-        Ok(self.junk_senders(account)?.sender_is_blocked(crate::junk::RawSender::new(sender)))
+        Ok(self
+            .junk_senders(account)?
+            .sender_is_blocked(crate::junk::RawSender::new(sender)))
     }
     /// Adds or removes a [`RawSender`] on `account`'s unified `junk-senders` blocked list (X2).
     /// Blocking a confusable sender stores its non-spoofing-folded raw entry so that sender is
@@ -12924,7 +14239,10 @@ impl Store {
         };
         let out = self.retrying(|| {
             let tx = self.tx();
-            if tx.get_for_update(key(&["account", account]), true)?.is_none() {
+            if tx
+                .get_for_update(key(&["account", account]), true)?
+                .is_none()
+            {
                 return Err(crate::i18n::tr("This mailbox is no longer available.").into());
             }
             // Encoded keys are 4-byte length-prefixed:
@@ -12993,7 +14311,9 @@ impl Store {
     /// True if `sender` is on `account`'s unified `junk-senders` safe-senders list
     /// ("Never block sender" / safe senders).
     pub fn is_safe_sender(&self, account: &str, sender: &str) -> Result<bool> {
-        Ok(self.junk_senders(account)?.sender_may_be_trusted(crate::junk::RawSender::new(sender)))
+        Ok(self
+            .junk_senders(account)?
+            .sender_may_be_trusted(crate::junk::RawSender::new(sender)))
     }
     #[cfg(test)]
     pub fn set_safe_sender_raw(
@@ -13102,7 +14422,10 @@ impl Store {
         };
         self.retrying(|| {
             let tx = self.tx();
-            if tx.get_for_update(key(&["account", account]), true)?.is_none() {
+            if tx
+                .get_for_update(key(&["account", account]), true)?
+                .is_none()
+            {
                 return Err(crate::i18n::tr("This mailbox is no longer available.").into());
             }
             // Lock in strict byte order: account < pictures < pictures-blocked.
@@ -13152,7 +14475,11 @@ impl Store {
             None => Ok(Default::default()),
         }
     }
-    pub fn set_signature(&self, account: &str, signature: &crate::signature::Signature) -> Result<()> {
+    pub fn set_signature(
+        &self,
+        account: &str,
+        signature: &crate::signature::Signature,
+    ) -> Result<()> {
         self.put_account_setting("signature", account, &serde_json::to_value(signature)?)
     }
     /// The automatic replies setting last read from or saved to Microsoft.
@@ -13169,12 +14496,20 @@ impl Store {
     /// The automatic replies version of `account` now: a read started at
     /// this version may store what it read only while it is still current.
     pub fn auto_reply_version(&self, account: &str) -> u64 {
-        self.auto_reply_versions.lock().unwrap_or_else(|e| e.into_inner()).get(account).copied().unwrap_or(0)
+        self.auto_reply_versions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(account)
+            .copied()
+            .unwrap_or(0)
     }
     /// A change to `account`'s automatic replies is about to be sent: reads
     /// already under way can no longer be trusted.
     pub fn begin_auto_reply_change(&self, account: &str) -> u64 {
-        let mut versions = self.auto_reply_versions.lock().unwrap_or_else(|e| e.into_inner());
+        let mut versions = self
+            .auto_reply_versions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let v = versions.entry(account.to_owned()).or_insert(0);
         *v += 1;
         *v
@@ -13183,8 +14518,16 @@ impl Store {
     /// started at (None for a change the user made, which always stores and
     /// makes a new version). Returns whether it was stored and the version
     /// it stands at; a read overtaken by a change is not stored.
-    pub fn store_auto_replies(&self, account: &str, setting: &Value, read_at: Option<u64>) -> Result<(bool, u64)> {
-        let mut versions = self.auto_reply_versions.lock().unwrap_or_else(|e| e.into_inner());
+    pub fn store_auto_replies(
+        &self,
+        account: &str,
+        setting: &Value,
+        read_at: Option<u64>,
+    ) -> Result<(bool, u64)> {
+        let mut versions = self
+            .auto_reply_versions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let v = versions.entry(account.to_owned()).or_insert(0);
         if read_at.is_some_and(|seen| seen != *v) {
             return Ok((false, *v));
@@ -13220,11 +14563,16 @@ impl Store {
     /// always there.
     pub fn folder_with_role(config: &mut Value, role: &str) -> Option<String> {
         crate::junk::ensure_folder(&val(config, "/provider"), &mut config["folders"]);
-        config["folders"].as_array()?.iter().find(|f| f["role"] == role).map(|f| val(f, "/id"))
+        config["folders"]
+            .as_array()?
+            .iter()
+            .find(|f| f["role"] == role)
+            .map(|f| val(f, "/id"))
     }
     #[cfg(test)]
     pub fn set_junk_senders(&self, account: &str, senders: &crate::junk::Senders) -> Result<()> {
-        self.set_junk_senders_checked(account, senders, None).map(drop)
+        self.set_junk_senders_checked(account, senders, None)
+            .map(drop)
     }
     /// Saves an account's sender lists under a retrying, deadlock-detecting
     /// transaction. When `expected` is given, refuses a stale overwrite if
@@ -13241,7 +14589,10 @@ impl Store {
         let encoded = serde_json::to_value(senders)?;
         let (next, old_senders) = self.retrying(|| {
             let tx = self.tx();
-            if tx.get_for_update(key(&["account", account]), true)?.is_none() {
+            if tx
+                .get_for_update(key(&["account", account]), true)?
+                .is_none()
+            {
                 return Err(terminal_err(crate::i18n::tr("Account not found")));
             }
             let pk = key(&["pictures", account]);
@@ -13292,7 +14643,10 @@ impl Store {
     ) -> Result<(crate::junk::Senders, u64)> {
         let (out, old_senders) = self.retrying(|| {
             let tx = self.tx();
-            if tx.get_for_update(key(&["account", account]), true)?.is_none() {
+            if tx
+                .get_for_update(key(&["account", account]), true)?
+                .is_none()
+            {
                 return Err(terminal_err(crate::i18n::tr("Account not found")));
             }
             let pk = key(&["pictures", account]);
@@ -13364,7 +14718,9 @@ impl Store {
         for folder in folders.iter().filter(|f| *f != junk) {
             let mut ids = vec![];
             for row in self.rows(key(&["list", account, folder])) {
-                let Some(brief) = self.db.get(row?.1)? else { continue };
+                let Some(brief) = self.db.get(row?.1)? else {
+                    continue;
+                };
                 let brief = self.unpack(&brief)?;
                 if matches(&val(&brief, "/address")) {
                     ids.push(val(&brief, "/id"));
@@ -13377,7 +14733,13 @@ impl Store {
     /// Moves the messages from `address` in `folders` to the Junk folder
     /// `junk`, each through the change queue; returns how many moved.
     #[cfg(test)]
-    pub fn junk_sender_mail(&self, account: &str, address: &str, folders: &[String], junk: &str) -> Result<usize> {
+    pub fn junk_sender_mail(
+        &self,
+        account: &str,
+        address: &str,
+        folders: &[String],
+        junk: &str,
+    ) -> Result<usize> {
         self.junk_sender_mail_raw(account, crate::junk::RawSender::new(address), folders, junk)
     }
     /// Moves those of messages `ids` that are still in folder `from` and
@@ -13411,7 +14773,8 @@ impl Store {
         for id in ids {
             let done = self.retrying(|| {
                 let tx = self.tx();
-                let Some(bytes) = tx.get_for_update(Self::record_key(account, "Mail", id), true)? else {
+                let Some(bytes) = tx.get_for_update(Self::record_key(account, "Mail", id), true)?
+                else {
                     return Ok(false);
                 };
                 let old = self.unpack(&bytes)?;
@@ -13423,7 +14786,10 @@ impl Store {
                         msg_raw.block_store_entry().as_deref() == Some(target.as_str())
                     }
                 } else {
-                    msg_raw.trust_address().map(|tk| tk.as_str().to_owned()).as_deref()
+                    msg_raw
+                        .trust_address()
+                        .map(|tk| tk.as_str().to_owned())
+                        .as_deref()
                         == Some(target.as_str())
                 };
                 if old["folder"] != from || !sender_matches {
@@ -13431,7 +14797,14 @@ impl Store {
                 }
                 let mut msg = old.clone();
                 let mut ctx = WriteBatchCtx::default();
-                self.apply_with(&tx, account, id, &mut msg, &json!({"type":"move","value":to}), &mut ctx)?;
+                self.apply_with(
+                    &tx,
+                    account,
+                    id,
+                    &mut msg,
+                    &json!({"type":"move","value":to}),
+                    &mut ctx,
+                )?;
                 self.write_mail_with(&tx, account, id, Some(&old), &msg, &mut ctx)?;
                 self.flush_batch_ctx(&tx, &mut ctx)?;
                 self.commit(tx)?;
@@ -13445,8 +14818,22 @@ impl Store {
     /// were sent by `address` to folder `to`, each through the change queue;
     /// the checks and the move share one transaction. Returns how many moved.
     #[cfg(test)]
-    pub fn move_sender_mail(&self, account: &str, address: &str, ids: &[String], from: &str, to: &str) -> Result<usize> {
-        self.move_sender_mail_raw(account, crate::junk::RawSender::new(address), ids, from, to, false)
+    pub fn move_sender_mail(
+        &self,
+        account: &str,
+        address: &str,
+        ids: &[String],
+        from: &str,
+        to: &str,
+    ) -> Result<usize> {
+        self.move_sender_mail_raw(
+            account,
+            crate::junk::RawSender::new(address),
+            ids,
+            from,
+            to,
+            false,
+        )
     }
     /// Forgets the messages Bareed moved to Junk on sync before `cutoff`
     /// (Unix seconds), so the record stays bounded.
@@ -13454,7 +14841,9 @@ impl Store {
         let mut gone = 0;
         for row in self.rows(key(&["junk-filtered", account])) {
             let (k, v) = row?;
-            let at = <[u8; 8]>::try_from(v.as_ref()).map(i64::from_be_bytes).unwrap_or(i64::MIN);
+            let at = <[u8; 8]>::try_from(v.as_ref())
+                .map(i64::from_be_bytes)
+                .unwrap_or(i64::MIN);
             if at < cutoff {
                 self.db.delete(k)?;
                 gone += 1;
@@ -13524,11 +14913,20 @@ impl Store {
         }
         *busy = true;
         drop(busy);
-        EventLockGuard { state, store: self, key }
+        EventLockGuard {
+            state,
+            store: self,
+            key,
+        }
     }
     /// Updates only the `categories` field of a calendar event from its latest
     /// stored record, advancing `organizer-version` so no stale refresh clobbers it.
-    pub fn update_event_categories(&self, account: &str, event_id: &str, cats: &[String]) -> Result<Vec<String>> {
+    pub fn update_event_categories(
+        &self,
+        account: &str,
+        event_id: &str,
+        cats: &[String],
+    ) -> Result<Vec<String>> {
         let deduped = crate::categories::dedupe_names(cats.iter().cloned());
         self.retrying(|| {
             let tx = self.tx();
@@ -13587,7 +14985,10 @@ impl Store {
         Some(CategoryEditGuard { state })
     }
     /// Persisted in-progress rename migration for `account`, if any.
-    pub fn category_rename_migration(&self, account: &str) -> Result<Option<CategoryRenameMigration>> {
+    pub fn category_rename_migration(
+        &self,
+        account: &str,
+    ) -> Result<Option<CategoryRenameMigration>> {
         match self.db.get(key(&["cat-rename", account]))? {
             Some(raw) => Ok(Some(serde_json::from_value(self.unpack(&raw)?)?)),
             None => Ok(None),
@@ -13604,12 +15005,20 @@ impl Store {
     }
 
     fn rename_synced_item(
-        &self, tx: &Tx, account: &str, id: &str, item: &mut Value,
-        migration: Option<&CategoryRenameMigration>, mail_ctx: Option<&mut WriteBatchCtx>,
+        &self,
+        tx: &Tx,
+        account: &str,
+        id: &str,
+        item: &mut Value,
+        migration: Option<&CategoryRenameMigration>,
+        mail_ctx: Option<&mut WriteBatchCtx>,
     ) -> Result<bool> {
         let Some(m) = migration else { return Ok(false) };
         let mut names = crate::categories::names_of(item);
-        let Some(old) = names.iter_mut().find(|n| **n != m.new_name && crate::categories::same_name(n, &m.old_name)) else {
+        let Some(old) = names
+            .iter_mut()
+            .find(|n| **n != m.new_name && crate::categories::same_name(n, &m.old_name))
+        else {
             return Ok(false);
         };
         let removed = std::mem::replace(old, m.new_name.clone());
@@ -13619,25 +15028,46 @@ impl Store {
             // Preserve the order of any rule actions already queued for this message.
             for (kind, name) in [("uncategorize", &removed), ("categorize", &m.new_name)] {
                 if Self::should_queue_mail_category(&provider, name) {
-                    ctx.queued.push((account.to_owned(), id.to_owned(), json!({"type":kind,"value":name})));
+                    ctx.queued.push((
+                        account.to_owned(),
+                        id.to_owned(),
+                        json!({"type":kind,"value":name}),
+                    ));
                 }
             }
         } else if provider == "outlook" {
             let action = json!({"type":"rename-category","old":removed,"new":m.new_name});
-            self.queue_event_categories_tx(tx, account, id, &val(item, "/calendarId"),
-                &organizer_queue::before_rename(item, &action), item)?;
+            self.queue_event_categories_tx(
+                tx,
+                account,
+                id,
+                &val(item, "/calendarId"),
+                &organizer_queue::before_rename(item, &action),
+                item,
+            )?;
         }
         Ok(true)
     }
 
     /// Saves or updates the persisted rename migration record for `account`.
-    pub fn save_category_rename_migration(&self, account: &str, migration: &CategoryRenameMigration) -> Result<()> {
+    pub fn save_category_rename_migration(
+        &self,
+        account: &str,
+        migration: &CategoryRenameMigration,
+    ) -> Result<()> {
         self.retrying(|| {
             let tx = self.tx();
-            if account != crate::calendar::LOCAL && tx.get_for_update(key(&["account", account]), true)?.is_none() {
+            if account != crate::calendar::LOCAL
+                && tx
+                    .get_for_update(key(&["account", account]), true)?
+                    .is_none()
+            {
                 return Err(terminal_err(crate::i18n::tr("Account not found")));
             }
-            tx.put(key(&["cat-rename", account]), self.pack(&serde_json::to_value(migration)?))?;
+            tx.put(
+                key(&["cat-rename", account]),
+                self.pack(&serde_json::to_value(migration)?),
+            )?;
             self.commit(tx)
         })
     }
@@ -13651,11 +15081,18 @@ impl Store {
     }
     /// Caller holds the category edit guard. Publish Graph's final list and
     /// release the failed rename together, without opening a sync race.
-    pub fn abandon_category_restore(&self, account: &str, list: Vec<crate::categories::Category>) -> Result<()> {
+    pub fn abandon_category_restore(
+        &self,
+        account: &str,
+        list: Vec<crate::categories::Category>,
+    ) -> Result<()> {
         let encoded = serde_json::to_value(crate::categories::dedupe_master(list))?;
         self.retrying(|| {
             let tx = self.tx();
-            if tx.get_for_update(key(&["account", account]), true)?.is_none() {
+            if tx
+                .get_for_update(key(&["account", account]), true)?
+                .is_none()
+            {
                 return Err(terminal_err(crate::i18n::tr("Account not found")));
             }
             tx.delete(key(&["cat-rename", account]))?;
@@ -13695,10 +15132,17 @@ impl Store {
         let deduped = crate::categories::dedupe_master(list.to_vec());
         self.retrying(|| {
             let tx = self.tx();
-            if account != crate::calendar::LOCAL && tx.get_for_update(key(&["account", account]), true)?.is_none() {
+            if account != crate::calendar::LOCAL
+                && tx
+                    .get_for_update(key(&["account", account]), true)?
+                    .is_none()
+            {
                 return Ok(false);
             }
-            if tx.get_for_update(key(&["cat-rename", account]), true)?.is_some() {
+            if tx
+                .get_for_update(key(&["cat-rename", account]), true)?
+                .is_some()
+            {
                 return Ok(false);
             }
             let k = key(&["categories", account]);
@@ -13726,7 +15170,11 @@ impl Store {
         self.bump_category_version(account);
         let created = self.retrying(|| {
             let tx = self.tx();
-            if account != crate::calendar::LOCAL && tx.get_for_update(key(&["account", account]), true)?.is_none() {
+            if account != crate::calendar::LOCAL
+                && tx
+                    .get_for_update(key(&["account", account]), true)?
+                    .is_none()
+            {
                 return Err(terminal_err(crate::i18n::tr("Account not found")));
             }
             let k = key(&["categories", account]);
@@ -13734,11 +15182,17 @@ impl Store {
                 Some(raw) => serde_json::from_value(self.unpack(&raw)?)?,
                 None => vec![],
             };
-            if list.iter().any(|c| crate::categories::same_name(&c.name, &name)) {
+            if list
+                .iter()
+                .any(|c| crate::categories::same_name(&c.name, &name))
+            {
                 return Err(crate::i18n::tr("A category with that name already exists.").into());
             }
             let cat = crate::categories::Category {
-                id: id.filter(|s| !s.is_empty()).map(str::to_owned).unwrap_or_else(uid),
+                id: id
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(uid),
                 name: name.clone(),
                 color: color.clone(),
             };
@@ -13751,12 +15205,21 @@ impl Store {
         Ok(created)
     }
     /// Changes the preset colour of one category in `account`'s master list.
-    pub fn recolor_category(&self, account: &str, id: &str, color: &str) -> Result<crate::categories::Category> {
+    pub fn recolor_category(
+        &self,
+        account: &str,
+        id: &str,
+        color: &str,
+    ) -> Result<crate::categories::Category> {
         let color = crate::categories::normalize_color(color)?;
         self.bump_category_version(account);
         let updated = self.retrying(|| {
             let tx = self.tx();
-            if account != crate::calendar::LOCAL && tx.get_for_update(key(&["account", account]), true)?.is_none() {
+            if account != crate::calendar::LOCAL
+                && tx
+                    .get_for_update(key(&["account", account]), true)?
+                    .is_none()
+            {
                 return Err(terminal_err(crate::i18n::tr("Account not found")));
             }
             let k = key(&["categories", account]);
@@ -13811,11 +15274,9 @@ impl Store {
         match provider.as_str() {
             "sample" => Ok(true),
             "proton" => {
-                let is_bridge_label = config["folders"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|f| f["role"] == "label" && crate::categories::same_name(&val(f, "/id"), name));
+                let is_bridge_label = config["folders"].as_array().into_iter().flatten().any(|f| {
+                    f["role"] == "label" && crate::categories::same_name(&val(f, "/id"), name)
+                });
                 Ok(!is_bridge_label)
             }
             "imap" => {
@@ -13856,7 +15317,11 @@ impl Store {
     /// Appends transferred local-only categories onto `msg["categories"]`,
     /// deduplicating case-insensitively and skipping any category being removed
     /// by a queued `uncategorize` on `msg`.
-    fn merge_transferred_categories(msg: &mut Value, transferred: Vec<String>, queued: &[(Box<[u8]>, Value)]) {
+    fn merge_transferred_categories(
+        msg: &mut Value,
+        transferred: Vec<String>,
+        queued: &[(Box<[u8]>, Value)],
+    ) {
         if transferred.is_empty() {
             return;
         }
@@ -13888,7 +15353,11 @@ impl Store {
         self.bump_category_version(account);
         let updated = self.retrying(|| {
             let tx = self.tx();
-            if account != crate::calendar::LOCAL && tx.get_for_update(key(&["account", account]), true)?.is_none() {
+            if account != crate::calendar::LOCAL
+                && tx
+                    .get_for_update(key(&["account", account]), true)?
+                    .is_none()
+            {
                 return Err(terminal_err(crate::i18n::tr("Account not found")));
             }
             let k = key(&["categories", account]);
@@ -13907,10 +15376,10 @@ impl Store {
                         color: new_color.clone(),
                     })
             } else {
-                let Some(pos) = list
-                    .iter()
-                    .position(|c| c.id == migration.old_id || crate::categories::same_name(&c.name, &migration.old_name))
-                else {
+                let Some(pos) = list.iter().position(|c| {
+                    c.id == migration.old_id
+                        || crate::categories::same_name(&c.name, &migration.old_name)
+                }) else {
                     return Err(terminal_err(crate::i18n::tr("Category not found.")));
                 };
                 if list
@@ -13935,7 +15404,10 @@ impl Store {
                 next.messages_done = true;
                 next.events_done = true;
             }
-            tx.put(key(&["cat-rename", account]), self.pack(&serde_json::to_value(&next)?))?;
+            tx.put(
+                key(&["cat-rename", account]),
+                self.pack(&serde_json::to_value(&next)?),
+            )?;
             self.commit(tx)?;
             Ok((result, next))
         })?;
@@ -13974,7 +15446,12 @@ impl Store {
             let mut opts = ReadOptions::default();
             opts.set_iterate_range(rocksdb::PrefixRange(prefix.as_slice()));
             let after = migration.cursor.as_deref();
-            for row in self.db.iterator_opt(IteratorMode::From(after.unwrap_or(&prefix), Direction::Forward), opts)
+            for row in self
+                .db
+                .iterator_opt(
+                    IteratorMode::From(after.unwrap_or(&prefix), Direction::Forward),
+                    opts,
+                )
                 .filter(|r| r.as_ref().map_or(true, |(k, _)| Some(k.as_ref()) != after))
                 .take(batch_size)
             {
@@ -13984,7 +15461,9 @@ impl Store {
                 let parts = split_key(&rk);
                 if parts.len() == 5 {
                     let cat = String::from_utf8_lossy(parts[2]);
-                    if crate::categories::same_name(&cat, &old_name) && cat.as_ref() != new_name.as_str() {
+                    if crate::categories::same_name(&cat, &old_name)
+                        && cat.as_ref() != new_name.as_str()
+                    {
                         let mid = String::from_utf8_lossy(parts[4]).into_owned();
                         if seen.insert(mid.clone()) {
                             msg_ids.push(mid);
@@ -14006,7 +15485,9 @@ impl Store {
                 // Lock all sorted records before taking any shared conversation locks.
                 let mut records = Vec::with_capacity(msg_ids.len());
                 for mid in &msg_ids {
-                    if let Some(bytes) = tx.get_for_update(Self::record_key(account, "Mail", mid), true)? {
+                    if let Some(bytes) =
+                        tx.get_for_update(Self::record_key(account, "Mail", mid), true)?
+                    {
                         records.push((mid, bytes));
                     }
                 }
@@ -14014,7 +15495,9 @@ impl Store {
                 let mut ctx = WriteBatchCtx::default();
                 for (mid, bytes) in records {
                     let old = self.unpack(&bytes)?;
-                    if old["pendingPurge"].is_string() { continue; }
+                    if old["pendingPurge"].is_string() {
+                        continue;
+                    }
                     let raw_cats: Vec<String> = old["categories"]
                         .as_array()
                         .into_iter()
@@ -14034,7 +15517,10 @@ impl Store {
                             } else if !removed.contains(c) {
                                 removed.push(c.clone());
                             }
-                            if !next_cats.iter().any(|n| crate::categories::same_name(n, &new_name)) {
+                            if !next_cats
+                                .iter()
+                                .any(|n| crate::categories::same_name(n, &new_name))
+                            {
                                 next_cats.push(new_name.clone());
                             }
                         } else if !next_cats.iter().any(|n| crate::categories::same_name(n, c)) {
@@ -14054,14 +15540,22 @@ impl Store {
                         // merge_remote preserves over-limit names across server refreshes.
                         for r in &removed {
                             if Self::should_queue_mail_category(&provider, r) {
-                                ctx.queued.push((account.to_owned(), mid.clone(), json!({"type":"uncategorize","value":r})));
+                                ctx.queued.push((
+                                    account.to_owned(),
+                                    mid.clone(),
+                                    json!({"type":"uncategorize","value":r}),
+                                ));
                             }
                         }
                         // Providers remove all case variants, including an existing exact target.
                         if (!had_new_exact || crate::categories::same_name(&old_name, &new_name))
                             && Self::should_queue_mail_category(&provider, &new_name)
                         {
-                            ctx.queued.push((account.to_owned(), mid.clone(), json!({"type":"categorize","value":new_name})));
+                            ctx.queued.push((
+                                account.to_owned(),
+                                mid.clone(),
+                                json!({"type":"categorize","value":new_name}),
+                            ));
                         }
                         affected += 1;
                     }
@@ -14070,7 +15564,10 @@ impl Store {
                 self.flush_batch_ctx(&tx, &mut ctx)?;
                 let mut next = next.clone();
                 next.affected_messages += affected;
-                tx.put(key(&["cat-rename", account]), self.pack(&serde_json::to_value(&next)?))?;
+                tx.put(
+                    key(&["cat-rename", account]),
+                    self.pack(&serde_json::to_value(&next)?),
+                )?;
                 self.commit(tx)?;
                 Ok(affected)
             })?;
@@ -14088,7 +15585,12 @@ impl Store {
             let mut opts = ReadOptions::default();
             opts.set_iterate_range(rocksdb::PrefixRange(prefix.as_slice()));
             let after = migration.cursor.as_deref();
-            for row in self.db.iterator_opt(IteratorMode::From(after.unwrap_or(&prefix), Direction::Forward), opts)
+            for row in self
+                .db
+                .iterator_opt(
+                    IteratorMode::From(after.unwrap_or(&prefix), Direction::Forward),
+                    opts,
+                )
                 .filter(|r| r.as_ref().map_or(true, |(k, _)| Some(k.as_ref()) != after))
                 .take(batch_size)
             {
@@ -14096,10 +15598,9 @@ impl Store {
                 scanned += 1;
                 next.cursor = Some(rk.to_vec());
                 let ev = self.unpack(&bytes)?;
-                if crate::categories::names_of(&ev)
-                    .iter()
-                    .any(|c| crate::categories::same_name(c, &old_name) && c.as_str() != new_name.as_str())
-                {
+                if crate::categories::names_of(&ev).iter().any(|c| {
+                    crate::categories::same_name(c, &old_name) && c.as_str() != new_name.as_str()
+                }) {
                     let eid = val(&ev, "/id");
                     if !eid.is_empty() {
                         ev_ids.push(eid);
@@ -14112,7 +15613,10 @@ impl Store {
             }
             ev_ids.sort();
             ev_ids.dedup();
-            let _guards: Vec<_> = ev_ids.iter().map(|id| self.lock_event(account, id)).collect();
+            let _guards: Vec<_> = ev_ids
+                .iter()
+                .map(|id| self.lock_event(account, id))
+                .collect();
             let cal_changed = self.retrying(|| {
                 let tx = self.tx();
                 let provider = self.provider_of_tx(&tx, account)?;
@@ -14135,7 +15639,10 @@ impl Store {
                             if c != &new_name {
                                 changed = true;
                             }
-                            if !next_cats.iter().any(|n| crate::categories::same_name(n, &new_name)) {
+                            if !next_cats
+                                .iter()
+                                .any(|n| crate::categories::same_name(n, &new_name))
+                            {
                                 next_cats.push(new_name.clone());
                             }
                         } else if !next_cats.iter().any(|n| crate::categories::same_name(n, c)) {
@@ -14147,14 +15654,20 @@ impl Store {
                         tx.put(ek, self.pack(&ev))?;
                         if provider == "outlook" {
                             let cal_id = val(&ev, "/calendarId");
-                            let action = json!({"type":"rename-category","old":old_name,"new":new_name});
+                            let action =
+                                json!({"type":"rename-category","old":old_name,"new":new_name});
                             let before = organizer_queue::before_rename(&ev, &action);
-                            self.queue_event_categories_tx(&tx, account, eid, &cal_id, &before, &ev)?;
+                            self.queue_event_categories_tx(
+                                &tx, account, eid, &cal_id, &before, &ev,
+                            )?;
                         }
                         changed_any = true;
                     }
                 }
-                tx.put(key(&["cat-rename", account]), self.pack(&serde_json::to_value(&next)?))?;
+                tx.put(
+                    key(&["cat-rename", account]),
+                    self.pack(&serde_json::to_value(&next)?),
+                )?;
                 self.commit(tx)?;
                 Ok(changed_any)
             })?;
@@ -14195,7 +15708,9 @@ impl Store {
         new_id: Option<&str>,
     ) -> Result<(crate::categories::Category, usize)> {
         let new_name = crate::categories::clean_name(new_name)?;
-        let new_color = new_color.map(crate::categories::normalize_color).transpose()?;
+        let new_color = new_color
+            .map(crate::categories::normalize_color)
+            .transpose()?;
         let list = self.categories(account)?;
         let Some(old) = list.iter().find(|c| c.id == id).cloned() else {
             return Err(terminal_err(crate::i18n::tr("Category not found.")));
@@ -14226,7 +15741,11 @@ impl Store {
         self.bump_category_version(account);
         let removed = self.retrying(|| {
             let tx = self.tx();
-            if account != crate::calendar::LOCAL && tx.get_for_update(key(&["account", account]), true)?.is_none() {
+            if account != crate::calendar::LOCAL
+                && tx
+                    .get_for_update(key(&["account", account]), true)?
+                    .is_none()
+            {
                 return Err(terminal_err(crate::i18n::tr("Account not found")));
             }
             let k = key(&["categories", account]);
@@ -14250,7 +15769,10 @@ impl Store {
         // Retried: a sync storing mail holds the sender lists while it does.
         self.retrying(|| {
             let tx = self.tx();
-            if tx.get_for_update(key(&["account", account]), true)?.is_none() {
+            if tx
+                .get_for_update(key(&["account", account]), true)?
+                .is_none()
+            {
                 return Err(terminal_err(crate::i18n::tr("Account not found")));
             }
             tx.put(key(&[family, account]), self.pack(v))?;
@@ -14270,10 +15792,14 @@ impl Store {
     }
     /// What the shared Maktab settings said when Bareed last agreed with them.
     pub fn shared_seen(&self) -> Result<Option<String>> {
-        Ok(self.db.get(key(&["settings", "shared-seen"]))?.and_then(|s| String::from_utf8(s).ok()))
+        Ok(self
+            .db
+            .get(key(&["settings", "shared-seen"]))?
+            .and_then(|s| String::from_utf8(s).ok()))
     }
     pub fn set_shared_seen(&self, v: &str) -> Result<()> {
-        self.db.put(key(&["settings", "shared-seen"]), v.as_bytes())?;
+        self.db
+            .put(key(&["settings", "shared-seen"]), v.as_bytes())?;
         Ok(())
     }
     pub fn language(&self) -> Result<String> {
@@ -14286,14 +15812,16 @@ impl Store {
     }
     pub fn set_language(&self, v: &str) -> Result<()> {
         let norm = crate::i18n::normalize_pref(v);
-        self.db.put(key(&["settings", "language"]), norm.as_bytes())?;
+        self.db
+            .put(key(&["settings", "language"]), norm.as_bytes())?;
         Ok(())
     }
     pub fn hijri_dates(&self) -> Result<bool> {
         Ok(self.db.get(key(&["settings", "hijri"]))?.as_deref() == Some(b"1"))
     }
     pub fn set_hijri_dates(&self, on: bool) -> Result<()> {
-        self.db.put(key(&["settings", "hijri"]), if on { b"1" } else { b"0" })?;
+        self.db
+            .put(key(&["settings", "hijri"]), if on { b"1" } else { b"0" })?;
         Ok(())
     }
     /// The dark theme adapts the colours of messages made for a light
@@ -14302,16 +15830,25 @@ impl Store {
         Ok(self.db.get(key(&["settings", "adapt-mail"]))?.as_deref() != Some(b"0"))
     }
     pub fn set_adapt_mail(&self, on: bool) -> Result<()> {
-        self.db.put(key(&["settings", "adapt-mail"]), if on { b"1" } else { b"0" })?;
+        self.db.put(
+            key(&["settings", "adapt-mail"]),
+            if on { b"1" } else { b"0" },
+        )?;
         Ok(())
     }
     /// How people like to write: font, format, reply audience and window.
     pub fn writing(&self) -> Result<crate::signature::Writing> {
-        let raw = self.db.get(key(&["settings", "writing"]))?.unwrap_or_default();
-        Ok(crate::signature::Writing::parse(&String::from_utf8_lossy(&raw)))
+        let raw = self
+            .db
+            .get(key(&["settings", "writing"]))?
+            .unwrap_or_default();
+        Ok(crate::signature::Writing::parse(&String::from_utf8_lossy(
+            &raw,
+        )))
     }
     pub fn set_writing(&self, writing: &crate::signature::Writing) -> Result<()> {
-        self.db.put(key(&["settings", "writing"]), serde_json::to_vec(writing)?)?;
+        self.db
+            .put(key(&["settings", "writing"]), serde_json::to_vec(writing)?)?;
         Ok(())
     }
     pub fn reading_preferences(&self) -> Result<crate::reading::Preferences> {
@@ -14394,11 +15931,20 @@ impl Store {
     #[cfg(test)]
     pub fn queue_legacy_calendar(&self, account: &str, sequence: u64, job: &Value) {
         let event = val(job, "/event");
-        self.db.put(key(&["cal-dirty", account, &event]), 1_u64.to_be_bytes()).unwrap();
-        self.db.put(key(&["cal-pending", account, &format!("{sequence:016x}")]), self.pack(job)).unwrap();
+        self.db
+            .put(key(&["cal-dirty", account, &event]), 1_u64.to_be_bytes())
+            .unwrap();
+        self.db
+            .put(
+                key(&["cal-pending", account, &format!("{sequence:016x}")]),
+                self.pack(job),
+            )
+            .unwrap();
     }
     fn skip_archive(msg: &Value, action: &Value) -> bool {
-        action["archiveAll"] == true && action["inbox"].is_string() && msg["folder"] != action["inbox"]
+        action["archiveAll"] == true
+            && action["inbox"].is_string()
+            && msg["folder"] != action["inbox"]
     }
     fn apply_with(
         &self,
@@ -14477,7 +16023,9 @@ impl Store {
                 return Ok(());
             }
             "wake" => {
-                if !msg["wakeAt"].is_number() || (action["at"].is_number() && msg["wakeAt"] != action["at"]) {
+                if !msg["wakeAt"].is_number()
+                    || (action["at"].is_number() && msg["wakeAt"] != action["at"])
+                {
                     return Ok(());
                 }
                 let source = msg["folder"].clone();
@@ -14517,9 +16065,7 @@ impl Store {
                     msg["notJunkOverride"] = json!(true);
                     for field in ["gmailLabels", "labels", "flags"] {
                         if let Some(arr) = msg.get_mut(field).and_then(Value::as_array_mut) {
-                            arr.retain(|v| {
-                                !v.as_str().is_some_and(crate::pictures::is_junk_label)
-                            });
+                            arr.retain(|v| !v.as_str().is_some_and(crate::pictures::is_junk_label));
                         }
                     }
                 } else if action["report"] == "junk"
@@ -14565,13 +16111,17 @@ impl Store {
                 json!({"flagStatus":if value == true {"flagged"} else {"notFlagged"}})
             }
         });
-        let changed_date = follow_up.as_ref().is_some_and(|flag| UndoEdit::state(msg, "flag") != *flag);
+        let changed_date = follow_up
+            .as_ref()
+            .is_some_and(|flag| UndoEdit::state(msg, "flag") != *flag);
         let changed = UndoEdit::state(msg, field) != value;
         let in_place_not_junk = action_type == "move"
             && !changed
             && (action["report"] == "notJunk" || action["notJunk"] == true);
         if changed || changed_date || in_place_not_junk {
-            if let Some(flag) = follow_up { msg["flag"] = flag; }
+            if let Some(flag) = follow_up {
+                msg["flag"] = flag;
+            }
             if matches!(field, "folder" | "isRead") {
                 msg["localEdit"] = json!(uid());
             }
@@ -14595,7 +16145,8 @@ impl Store {
             if should_queue {
                 let mut queued = action.clone();
                 // Older saved rules only carry the destination folder ID.
-                if action_type == "move" && self.account_meta(ctx, account).targets_all_mail(action) {
+                if action_type == "move" && self.account_meta(ctx, account).targets_all_mail(action)
+                {
                     queued["archiveAll"] = json!(true);
                 }
                 ctx.queued.push((account.to_owned(), id.to_owned(), queued));
@@ -14627,21 +16178,35 @@ impl Store {
     /// A label search proved this Inbox UID exists. Queue against that
     /// identity even if the Inbox has not synced the message yet.
     pub(crate) fn archive_inbox_copy(
-        &self, account: &str, remote: &str, selected: &Value, action: &Value,
+        &self,
+        account: &str,
+        remote: &str,
+        selected: &Value,
+        action: &Value,
     ) -> Result<bool> {
         self.retrying(|| {
             let tx = self.tx();
             // A label lookup may finish after account removal. Hold both
             // shared locks through commit, before taking Mail and remote locks.
-            if tx.get_for_update(key(&["account", account]), false)?.is_none() {
+            if tx
+                .get_for_update(key(&["account", account]), false)?
+                .is_none()
+            {
                 return Ok(false);
             }
             let migration = self.active_rename(&tx, account)?;
             let rk = key(&["remote", account, remote]);
             let mapping = tx.get(&rk)?;
-            let id = mapping.clone().map(String::from_utf8).transpose()?.unwrap_or_else(uid);
+            let id = mapping
+                .clone()
+                .map(String::from_utf8)
+                .transpose()?
+                .unwrap_or_else(uid);
             let mk = Self::record_key(account, "Mail", &id);
-            let old = tx.get_for_update(mk, true)?.map(|b| self.unpack(&b)).transpose()?;
+            let old = tx
+                .get_for_update(mk, true)?
+                .map(|b| self.unpack(&b))
+                .transpose()?;
             if tx.get_for_update(&rk, true)? != mapping {
                 return Err(Box::new(RemoteChanged));
             }
@@ -14662,7 +16227,14 @@ impl Store {
             }
             let mut ctx = WriteBatchCtx::default();
             self.apply_with(&tx, account, &id, &mut msg, action, &mut ctx)?;
-            self.rename_synced_item(&tx, account, &id, &mut msg, migration.as_ref(), Some(&mut ctx))?;
+            self.rename_synced_item(
+                &tx,
+                account,
+                &id,
+                &mut msg,
+                migration.as_ref(),
+                Some(&mut ctx),
+            )?;
             tx.put(rk, id.as_bytes())?;
             self.write_mail_with(&tx, account, &id, old.as_ref(), &msg, &mut ctx)?;
             self.flush_batch_ctx(&tx, &mut ctx)?;
@@ -14678,7 +16250,9 @@ impl Store {
             let bytes = tx.get_for_update(Self::record_key(account, "Mail", id), true)?;
             if action["type"] == "wake" && action["at"].is_number() {
                 if let Some(row) = &bytes {
-                    if self.unpack(row)?["pendingPurge"].is_string() { return Ok(()); }
+                    if self.unpack(row)?["pendingPurge"].is_string() {
+                        return Ok(());
+                    }
                 }
                 let k = Self::record_key(account, "wake", id);
                 if let Some(timer) = tx.get_for_update(&k, true)? {
@@ -14691,7 +16265,9 @@ impl Store {
                 }
             }
             let old = self.unpack(&bytes.ok_or(crate::i18n::tr("Message not found"))?)?;
-            if action["purgeAfterMove"] == true && (old["folder"] != action["originalFolder"] || old["pendingPurge"].is_string()) {
+            if action["purgeAfterMove"] == true
+                && (old["folder"] != action["originalFolder"] || old["pendingPurge"].is_string())
+            {
                 return Err(crate::i18n::tr("Select an available message first.").into());
             }
             let mut msg = old.clone();
@@ -14715,18 +16291,31 @@ impl Store {
     /// Keep pictureHtml absent on pre-CID records: IMAP uses that distinction
     /// to schedule a full MIME recovery. A true value reuses identical HTML,
     /// and an empty string remembers an unsupported layout.
-    pub(crate) fn cache_reader_html(&self, account: &str, id: &str, html: &str, recovered: &str) -> Result<()> {
+    pub(crate) fn cache_reader_html(
+        &self,
+        account: &str,
+        id: &str,
+        html: &str,
+        recovered: &str,
+    ) -> Result<()> {
         self.retrying(|| {
             let tx = self.tx();
             let key = Self::record_key(account, "Mail", id);
-            let Some(raw) = tx.get_for_update(&key, true)? else { return Ok(()) };
+            let Some(raw) = tx.get_for_update(&key, true)? else {
+                return Ok(());
+            };
             let mut msg = self.unpack(&raw)?;
-            if msg["html"] != html || !msg["readerCache"].is_null()
+            if msg["html"] != html
+                || !msg["readerCache"].is_null()
                 || msg["pictureHtml"].as_str().is_some_and(|s| !s.is_empty())
             {
                 return Ok(());
             }
-            msg["readerCache"] = if recovered == html { Value::Bool(true) } else { json!(recovered) };
+            msg["readerCache"] = if recovered == html {
+                Value::Bool(true)
+            } else {
+                json!(recovered)
+            };
             self.put_mail_record(&tx, account, id, &msg, &mut WriteBatchCtx::default())?;
             // The display projection did not change. Do not schedule another refresh.
             tx.commit()?;
@@ -14736,14 +16325,23 @@ impl Store {
 
     /// A body fetch can finish after a deletion or a flag edit. Update only
     /// the existing copy, without replaying rules or touching pending actions.
-    pub fn cache_proton_body(&self, account: &str, id: &str, remote: &str, patch: &Value) -> Result<Value> {
+    pub fn cache_proton_body(
+        &self,
+        account: &str,
+        id: &str,
+        remote: &str,
+        patch: &Value,
+    ) -> Result<Value> {
         self.retrying(|| {
             let tx = self.tx();
-            let raw = tx.get_for_update(Self::record_key(account, "Mail", id), true)?
+            let raw = tx
+                .get_for_update(Self::record_key(account, "Mail", id), true)?
                 .ok_or(crate::i18n::tr("This message is no longer available."))?;
             let old = self.unpack(&raw)?;
             if old["remote"] != remote || old["protonBody"] != true || !patch["body"].is_object() {
-                return Err(crate::i18n::tr("Proton message changed. Refresh and try again.").into());
+                return Err(
+                    crate::i18n::tr("Proton message changed. Refresh and try again.").into(),
+                );
             }
             let mut msg = old.clone();
             if patch
@@ -14802,7 +16400,9 @@ impl Store {
                 .ok_or(PolicyTargetGone("This message is no longer available."))?;
             let old = self.unpack(&raw)?;
             if val(&old, "/remote") != remote {
-                return Err(PolicyTargetGone("This message moved while checking its headers.").into());
+                return Err(
+                    PolicyTargetGone("This message moved while checking its headers.").into(),
+                );
             }
             let mut msg = old.clone();
             for field in crate::pictures::POLICY_EVIDENCE_FIELDS
@@ -14823,7 +16423,14 @@ impl Store {
     }
     /// Keeps the files downloaded for a message (and notes on any skipped),
     /// unless the message changed remote copy in the meantime.
-    pub fn set_attachments(&self, account: &str, id: &str, remote: &str, files: Value, skipped: Value) -> Result<()> {
+    pub fn set_attachments(
+        &self,
+        account: &str,
+        id: &str,
+        remote: &str,
+        files: Value,
+        skipped: Value,
+    ) -> Result<()> {
         self.retrying(|| {
             let tx = self.tx();
             let bytes = tx
@@ -14831,7 +16438,10 @@ impl Store {
                 .ok_or(crate::i18n::tr("This message is no longer available."))?;
             let old = self.unpack(&bytes)?;
             if val(&old, "/remote") != remote {
-                return Err(crate::i18n::tr("This message moved while its attachments downloaded. Try again.").into());
+                return Err(crate::i18n::tr(
+                    "This message moved while its attachments downloaded. Try again.",
+                )
+                .into());
             }
             let mut msg = old.clone();
             msg["attachments"] = files.clone();
@@ -14845,13 +16455,7 @@ impl Store {
     }
     /// Stores an item. A draft carrying `revision` is stored only if that is
     /// still its stored revision; every stored draft gets the next one.
-    pub fn store_item(
-        &self,
-        account: &str,
-        kind: &str,
-        item: Value,
-        claim: bool,
-    ) -> Result<Value> {
+    pub fn store_item(&self, account: &str, kind: &str, item: Value, claim: bool) -> Result<Value> {
         self.store_with(account, kind, item, claim, &[])
     }
     /// The same, and it removes these copies of the draft; see `unsaved_copy`.
@@ -14877,11 +16481,17 @@ impl Store {
             Self::mark_organizer_edit(&tx, account, kind)?;
             let old_item = if let Some(data) = tx.get_for_update(&k, true)? {
                 let old = self.unpack(&data)?;
-                if kind == "calendar" && (tx.get(key(&["cal-dirty", account, &id]))?.is_some() || self.org_sends_categories(&tx, account, &id)?) {
+                if kind == "calendar"
+                    && (tx.get(key(&["cal-dirty", account, &id]))?.is_some()
+                        || self.org_sends_categories(&tx, account, &id)?)
+                {
                     item["categories"] = json!(crate::categories::names_of(&old));
                 }
                 if old["delivery"].is_string() {
-                    return Err(crate::i18n::tr("Check this draft's delivery status before editing.").into());
+                    return Err(crate::i18n::tr(
+                        "Check this draft's delivery status before editing.",
+                    )
+                    .into());
                 }
                 if kind == "drafts" {
                     // A save names the revision its form started from; any other
@@ -14957,7 +16567,10 @@ impl Store {
                 return Err(crate::i18n::tr("Cancel the scheduled delivery first.").into());
             }
             if crate::timed::checking(&stored) {
-                return Err(crate::i18n::tr("Checking delivery with Microsoft. Try again shortly.").into());
+                return Err(crate::i18n::tr(
+                    "Checking delivery with Microsoft. Try again shortly.",
+                )
+                .into());
             }
             if stored["delivery"] == "sending" {
                 return Err(crate::i18n::tr("Submission is in progress").into());
@@ -15054,7 +16667,8 @@ impl Store {
         self.db.delete(key(&["settings", "search-body-index"]))?;
         self.db.delete(key(&["settings", "search-body-index-at"]))?;
         self.db.delete(key(&["settings", "search-body-index-v3"]))?;
-        self.db.delete(key(&["settings", "search-body-index-v3-at"]))?;
+        self.db
+            .delete(key(&["settings", "search-body-index-v3-at"]))?;
         self.search_body_ready.store(false, Ordering::Release);
         Ok(())
     }
@@ -15091,9 +16705,8 @@ impl Store {
     #[cfg(test)]
     pub fn strip_legacy_brief_fields_for_test(&self, account: &str) -> Result<()> {
         let prefix = key(&["brief", account]);
-        let keys: Vec<(Box<[u8]>, Box<[u8]>)> = self
-            .rows(prefix)
-            .collect::<std::result::Result<_, _>>()?;
+        let keys: Vec<(Box<[u8]>, Box<[u8]>)> =
+            self.rows(prefix).collect::<std::result::Result<_, _>>()?;
         let tx = self.tx();
         for (k, raw) in keys {
             let mut v = self.unpack(&raw)?;
@@ -15166,7 +16779,13 @@ impl Store {
             [0u8; crate::body_index::BRIEF_TAG_LEN],
         );
         tx.put(
-            key(&["searchb", account, orphan_folder, &sort_key(1_700_000_000_000_000), orphan_id]),
+            key(&[
+                "searchb",
+                account,
+                orphan_folder,
+                &sort_key(1_700_000_000_000_000),
+                orphan_id,
+            ]),
             orphan_bloom,
         )?;
         tx.commit()?;
@@ -15201,12 +16820,14 @@ impl Store {
     }
     #[cfg(test)]
     pub fn bind_remote_for_test(&self, account: &str, remote: &str, id: &str) -> Result<()> {
-        self.db.put(key(&["remote", account, remote]), id.as_bytes())?;
+        self.db
+            .put(key(&["remote", account, remote]), id.as_bytes())?;
         Ok(())
     }
     #[cfg(test)]
     pub fn corrupt_mail_record_for_test(&self, account: &str, id: &str) -> Result<()> {
-        self.db.put(Self::record_key(account, "Mail", id), b"not a valid record")?;
+        self.db
+            .put(Self::record_key(account, "Mail", id), b"not a valid record")?;
         Ok(())
     }
     /// Leaves the profile as one from before the sender index.
@@ -15228,7 +16849,12 @@ impl Store {
         Ok(self.db.get(key(&["unindexable", account, id]))?.is_some())
     }
     #[cfg(test)]
-    pub fn strip_brief_fields_for_test(&self, account: &str, id: &str, fields: &[&str]) -> Result<()> {
+    pub fn strip_brief_fields_for_test(
+        &self,
+        account: &str,
+        id: &str,
+        fields: &[&str],
+    ) -> Result<()> {
         let bk = key(&["brief", account, id]);
         if let Some(raw) = self.db.get(&bk)? {
             let mut v = self.unpack(&raw)?;
@@ -15248,7 +16874,12 @@ impl Store {
     /// Overwrites only the `Mail` record's `wokeAt` field without updating any
     /// index (`thread`/`brief`/`woke`), simulating a stale Mail timestamp.
     #[cfg(test)]
-    pub fn set_mail_woke_at_raw_for_test(&self, account: &str, id: &str, woke_at: i64) -> Result<()> {
+    pub fn set_mail_woke_at_raw_for_test(
+        &self,
+        account: &str,
+        id: &str,
+        woke_at: i64,
+    ) -> Result<()> {
         let mk = Self::record_key(account, "Mail", id);
         if let Some(raw) = self.db.get(&mk)? {
             let mut msg = self.unpack(&raw)?;
@@ -15259,7 +16890,8 @@ impl Store {
     }
     #[cfg(test)]
     pub fn delete_woke_and_corrupt_brief_for_test(&self, account: &str, id: &str) -> Result<()> {
-        self.db.put(key(&["brief", account, id]), b"corrupt brief")?;
+        self.db
+            .put(key(&["brief", account, id]), b"corrupt brief")?;
         let to_del: Vec<Box<[u8]>> = self
             .rows(key(&["woke", account]))
             .filter_map(|r| r.ok().map(|(k, _)| k))
@@ -15274,12 +16906,19 @@ impl Store {
     /// `convstat` total equals the exact count of `conv` keys and `members`
     /// keys in that folder, returning `(tag, convstat_total, conv_count, members_count)`.
     #[cfg(test)]
-    pub fn conv_consistency_for_test(&self, account: &str, folder: &str) -> Result<Vec<(String, u64, usize, usize)>> {
+    pub fn conv_consistency_for_test(
+        &self,
+        account: &str,
+        folder: &str,
+    ) -> Result<Vec<(String, u64, usize, usize)>> {
         let mut tags = BTreeSet::new();
         let mut stat_map = std::collections::HashMap::<String, u64>::new();
         for row in self.rows(key(&["convstat", account, folder])) {
             let (k, v) = row?;
-            if let Some(tag) = split_key(&k).get(3).map(|p| String::from_utf8_lossy(p).into_owned()) {
+            if let Some(tag) = split_key(&k)
+                .get(3)
+                .map(|p| String::from_utf8_lossy(p).into_owned())
+            {
                 let (total, _) = counts(Some(v.to_vec()));
                 tags.insert(tag.clone());
                 stat_map.insert(tag, total);
@@ -15288,7 +16927,10 @@ impl Store {
         let mut conv_map = std::collections::HashMap::<String, usize>::new();
         for row in self.rows(key(&["conv", account, folder])) {
             let (k, _) = row?;
-            if let Some(tag) = split_key(&k).get(3).map(|p| String::from_utf8_lossy(p).into_owned()) {
+            if let Some(tag) = split_key(&k)
+                .get(3)
+                .map(|p| String::from_utf8_lossy(p).into_owned())
+            {
                 tags.insert(tag.clone());
                 *conv_map.entry(tag).or_default() += 1;
             }
@@ -15335,7 +16977,9 @@ impl Store {
                 let p = match &src {
                     CandidateSource::Prefix(p) | CandidateSource::BodyBloom { prefix: p, .. } => p,
                 };
-                split_key(p).first().map(|ns| String::from_utf8_lossy(ns).into_owned())
+                split_key(p)
+                    .first()
+                    .map(|ns| String::from_utf8_lossy(ns).into_owned())
             })
             .collect()
     }
@@ -15355,7 +16999,17 @@ impl Store {
     /// and messages stored without their conversation.
     #[cfg(test)]
     pub fn forget_conversation_index(&self) -> Result<()> {
-        for family in ["thread", "tabthread", "conv", "members", "msgid", "topic", "convstat", "refby", "alias"] {
+        for family in [
+            "thread",
+            "tabthread",
+            "conv",
+            "members",
+            "msgid",
+            "topic",
+            "convstat",
+            "refby",
+            "alias",
+        ] {
             for row in self.rows(key(&[family])) {
                 self.db.delete(row?.0)?;
             }
@@ -15439,7 +17093,8 @@ impl Store {
     /// Corrupts a stored Mail record's bytes directly (for migration fault-injection tests).
     #[cfg(test)]
     pub fn corrupt_mail_record(&self, account: &str, id: &str) -> Result<()> {
-        self.db.put(Self::record_key(account, "Mail", id), b"corrupted-record")?;
+        self.db
+            .put(Self::record_key(account, "Mail", id), b"corrupted-record")?;
         Ok(())
     }
     /// Raw encrypted bytes of a stored Mail record (for verifying migration doesn't rewrite it).
@@ -15472,13 +17127,17 @@ impl Store {
     /// Whether a focused-index migration checkpoint is currently stored.
     #[cfg(test)]
     pub fn has_focused_checkpoint(&self) -> Result<bool> {
-        Ok(self.db.get(key(&["settings", "focused-index-at"]))?.is_some())
+        Ok(self
+            .db
+            .get(key(&["settings", "focused-index-at"]))?
+            .is_some())
     }
     /// Corrupts a stored `brief` summary directly (for verifying paging skips
     /// skipped conversations without decrypting their member briefs).
     #[cfg(test)]
     pub fn corrupt_brief(&self, account: &str, id: &str) -> Result<()> {
-        self.db.put(key(&["brief", account, id]), b"corrupted-brief")?;
+        self.db
+            .put(key(&["brief", account, id]), b"corrupted-brief")?;
         Ok(())
     }
     /// Writes legacy `conversation\0`-domain override & correspondent keys and
@@ -15494,24 +17153,41 @@ impl Store {
         let ov_addr = crate::rules::fold_address_raw(override_addr.trim());
         let c_addr = corr_addr.trim().to_lowercase();
         let ov_rec = json!({"address": ov_addr, "name": "Legacy", "classifyAs": override_tab});
-        self.db.put(key(&["override", account, &self.tag(&ov_addr)]), self.pack(&ov_rec))?;
-        self.db.put(key(&["correspondent", account, &self.tag(&c_addr)]), b"1")?;
+        self.db.put(
+            key(&["override", account, &self.tag(&ov_addr)]),
+            self.pack(&ov_rec),
+        )?;
+        self.db
+            .put(key(&["correspondent", account, &self.tag(&c_addr)]), b"1")?;
         self.db.delete(key(&["settings", "focused-tag-domains"]))?;
         Ok(())
     }
     /// Checks whether a key exists under `family`/`account` for the given HMAC domain and value.
     #[cfg(test)]
-    pub fn has_domain_key(&self, family: &str, account: &str, domain: &[u8], value: &str) -> Result<bool> {
+    pub fn has_domain_key(
+        &self,
+        family: &str,
+        account: &str,
+        domain: &[u8],
+        value: &str,
+    ) -> Result<bool> {
         let tag = self.keyed_tag(domain, &value.trim().to_lowercase());
         Ok(self.db.get(key(&[family, account, &tag]))?.is_some())
     }
     /// Counts remaining Focused Inbox index/state keys for `account` (for account-removal race tests).
     #[cfg(test)]
     pub fn focused_keys_for_account(&self, account: &str) -> usize {
-        ["tablist", "tabthread", "tabstat", "focused-reindex", "correspondent", "override"]
-            .into_iter()
-            .map(|fam| self.rows(key(&[fam, account])).count())
-            .sum()
+        [
+            "tablist",
+            "tabthread",
+            "tabstat",
+            "focused-reindex",
+            "correspondent",
+            "override",
+        ]
+        .into_iter()
+        .map(|fam| self.rows(key(&[fam, account])).count())
+        .sum()
     }
     /// Counts all remaining per-account keys across every family (for account-removal race tests).
     #[cfg(test)]
@@ -15533,12 +17209,19 @@ impl Store {
     /// Stores the versions rule `id` keeps; none removes what was stored.
     pub fn set_rule_versions(&self, account: &str, id: &str, versions: &[Value]) -> Result<()> {
         if versions.is_empty() {
-            if self.record_if_present(account, "RuleVersions", id)?.is_some() {
+            if self
+                .record_if_present(account, "RuleVersions", id)?
+                .is_some()
+            {
                 self.remove(account, "RuleVersions", id)?;
             }
             return Ok(());
         }
-        self.save_item(account, "RuleVersions", json!({"id": id, "versions": versions}))?;
+        self.save_item(
+            account,
+            "RuleVersions",
+            json!({"id": id, "versions": versions}),
+        )?;
         Ok(())
     }
     /// Changes Bareed rule `id` and the versions kept beside it in one step:
@@ -15630,8 +17313,14 @@ impl Store {
                 let value = tx.get_for_update(&key, true)?;
                 held.push((key, value));
             }
-            let raw = held.iter().find(|(key, _)| *key == k).and_then(|(_, v)| v.clone());
-            let other_raw = held.iter().find(|(key, _)| *key == ok).and_then(|(_, v)| v.clone());
+            let raw = held
+                .iter()
+                .find(|(key, _)| *key == k)
+                .and_then(|(_, v)| v.clone());
+            let other_raw = held
+                .iter()
+                .find(|(key, _)| *key == ok)
+                .and_then(|(_, v)| v.clone());
             let Some(raw) = raw else {
                 return Err(crate::i18n::tr("This item is no longer available.").into());
             };
@@ -15708,7 +17397,8 @@ impl Store {
             rules.sort_by(|a, b| {
                 let oa = a.1["order"].as_u64().unwrap_or(u64::MAX);
                 let ob = b.1["order"].as_u64().unwrap_or(u64::MAX);
-                oa.cmp(&ob).then_with(|| val(&a.1, "/id").cmp(&val(&b.1, "/id")))
+                oa.cmp(&ob)
+                    .then_with(|| val(&a.1, "/id").cmp(&val(&b.1, "/id")))
             });
             let Some(pos) = rules.iter().position(|(_, r)| val(r, "/id") == id) else {
                 return Ok(false);
@@ -15818,7 +17508,10 @@ impl Store {
             return Ok(false);
         };
         let tag = format!("sender:{}", self.keyed_tag(b"rule-replied-sender", &norm));
-        let Some(raw) = self.db.get(key(&["rule-replied", account, rule_id, &tag]))? else {
+        let Some(raw) = self
+            .db
+            .get(key(&["rule-replied", account, rule_id, &tag]))?
+        else {
             return Ok(false);
         };
         if raw.len() == 8 {
@@ -16061,11 +17754,7 @@ impl Store {
     /// Detailed dry-run count of outbound rule sends in `folder`, splitting
     /// messages not yet claimed (`new_sends`) from those already sent by the
     /// same rule (`already_sent`).
-    pub fn count_rule_sends_detail(
-        &self,
-        account: &str,
-        folder: &str,
-    ) -> Result<RuleSendPreview> {
+    pub fn count_rule_sends_detail(&self, account: &str, folder: &str) -> Result<RuleSendPreview> {
         let rules = self.rules(account)?;
         if !rules.iter().any(|r| {
             r["enabled"] == true
@@ -16081,16 +17770,26 @@ impl Store {
             if msg["folder"] != folder {
                 return vec![];
             }
-            crate::rules::matched_rules_in(&config, &rules, msg).into_iter().map(|m| (m.rule.clone(), m.actions)).collect()
+            crate::rules::matched_rules_in(&config, &rules, msg)
+                .into_iter()
+                .map(|m| (m.rule.clone(), m.actions))
+                .collect()
         })
     }
     /// How many messages `rule` alone would send for `ids`.
-    pub fn count_one_rule_sends(&self, account: &str, rule: &Value, ids: &[String]) -> Result<RuleSendPreview> {
+    pub fn count_one_rule_sends(
+        &self,
+        account: &str,
+        rule: &Value,
+        ids: &[String],
+    ) -> Result<RuleSendPreview> {
         let sends = crate::rules::sends_of(rule);
         if sends.is_empty() {
             return Ok(RuleSendPreview::default());
         }
-        self.count_sends(account, &self.config(account)?, ids, |_| vec![(rule.clone(), sends.clone())])
+        self.count_sends(account, &self.config(account)?, ids, |_| {
+            vec![(rule.clone(), sends.clone())]
+        })
     }
     fn count_sends(
         &self,
@@ -16120,18 +17819,9 @@ impl Store {
                 let already = self.rule_has_sent(account, &rule_id, &msg_dedupe)?
                     || sent_preview.contains(&(rule_id.clone(), msg_dedupe.clone()));
                 let mut rule_counted_new = false;
-                for action in actions
-                    .iter()
-                    .filter(|a| crate::rules::is_send_action(a))
-                {
+                for action in actions.iter().filter(|a| crate::rules::is_send_action(a)) {
                     match crate::rules::check_send_safety(
-                        action,
-                        &rule,
-                        &msg,
-                        config,
-                        &senders,
-                        &own,
-                        true,
+                        action, &rule, &msg, config, &senders, &own, true,
                     ) {
                         Ok(()) | Err(crate::rules::SkipReason::MissingLoopHeaders) => {}
                         Err(_) => continue,
@@ -16146,7 +17836,8 @@ impl Store {
                         if self.rule_has_replied(account, &rule_id, &conv)?
                             || self.rule_has_replied_sender(account, &rule_id, &sender, now)?
                             || !replied_preview.insert((rule_id.clone(), conv))
-                            || (!sender.is_empty() && !sender_preview.insert((rule_id.clone(), sender)))
+                            || (!sender.is_empty()
+                                && !sender_preview.insert((rule_id.clone(), sender)))
                         {
                             continue;
                         }
@@ -16172,12 +17863,17 @@ impl Store {
         let config = self.config(account)?;
         let now = Utc::now().timestamp_micros();
         // Rules never move a safe sender's mail to Junk either.
-        let safe = (self.junk_senders(account)?, self.junk_folder(account)?.unwrap_or_default());
+        let safe = (
+            self.junk_senders(account)?,
+            self.junk_folder(account)?.unwrap_or_default(),
+        );
         let prepared = crate::rules::Prepared::new(&config, &rules);
         let past_kept = self.past_kept(account, &prepared, &rules, folder, now)?;
         let mut matched = 0;
         for id in self.folder_message_ids(account, folder)? {
-            if self.retrying(|| self.run_rules_on(account, folder, (&prepared, &past_kept), now, &safe, &id))? {
+            if self.retrying(|| {
+                self.run_rules_on(account, folder, (&prepared, &past_kept), now, &safe, &id)
+            })? {
                 matched += 1;
             }
         }
@@ -16305,7 +18001,10 @@ impl Store {
         }
         Ok(())
     }
-    pub fn pending_policy_headers(&self, account: &str) -> Result<std::collections::HashSet<String>> {
+    pub fn pending_policy_headers(
+        &self,
+        account: &str,
+    ) -> Result<std::collections::HashSet<String>> {
         let mut out = std::collections::HashSet::new();
         for row in self.rows(key(&["picture-sync", account, "missing"])) {
             if let Ok(remote) = String::from_utf8(row?.1.to_vec()) {
@@ -16349,7 +18048,8 @@ impl Store {
         for row in self.rows(key(&["cursor", account])) {
             let item = self.unpack(&row?.1)?;
             if is_outlook
-                && item["schema"].as_u64() != Some(crate::provider::graph::SYNC_SCHEMA_VERSION as u64)
+                && item["schema"].as_u64()
+                    != Some(crate::provider::graph::SYNC_SCHEMA_VERSION as u64)
             {
                 continue;
             }
@@ -16445,7 +18145,9 @@ impl Store {
                 let k = key(&["cursor", account, folder]);
                 if let Some(bytes) = tx.get_for_update(&k, true)? {
                     let previous = self.unpack(&bytes)?;
-                    if previous["value"]["validity"] == value["validity"] && previous["value"]["storeRefused"] == true {
+                    if previous["value"]["validity"] == value["validity"]
+                        && previous["value"]["storeRefused"] == true
+                    {
                         return Ok(());
                     }
                 }
@@ -16487,7 +18189,11 @@ impl Store {
         }
         #[cfg(test)]
         {
-            let hook = self.remote_hook.lock().unwrap_or_else(|e| e.into_inner()).take();
+            let hook = self
+                .remote_hook
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
             if let Some(hook) = hook {
                 hook();
             }
@@ -16543,12 +18249,16 @@ impl Store {
             }
             let queued = self.queued_for(&tx, account, id)?;
             let is_folder = |a: &Value| a["job"].is_string();
-            if queued.iter().any(|(_, pending)| is_folder(&pending["action"])) {
+            if queued
+                .iter()
+                .any(|(_, pending)| is_folder(&pending["action"]))
+            {
                 return Err("Folder receipt required".into());
             }
             let is_timed = |a: &Value| {
                 !is_folder(a)
-                    && (a["source"].is_string() || (a["type"] == "move" && a["value"] == "@snoozed"))
+                    && (a["source"].is_string()
+                        || (a["type"] == "move" && a["value"] == "@snoozed"))
             };
             let plain: Vec<&Value> = queued
                 .iter()
@@ -16558,7 +18268,10 @@ impl Store {
             let has_plain = !plain.is_empty();
             let remote = val(ack, "/remote");
             let rk = key(&["remote", account, &remote]);
-            let keep_here = !remote.is_empty() && tx.get_for_update(&rk, true)?.is_none_or(|ptr| ptr == id.as_bytes());
+            let keep_here = !remote.is_empty()
+                && tx
+                    .get_for_update(&rk, true)?
+                    .is_none_or(|ptr| ptr == id.as_bytes());
             if keep_here {
                 let mut remaining = 0_usize;
                 for (k, pending) in &queued {
@@ -16574,7 +18287,9 @@ impl Store {
                     tx.delete(old_rk)?;
                 }
                 let has_queued = |kinds: &[&str]| {
-                    plain.iter().any(|a| kinds.contains(&val(a, "/type").as_str()))
+                    plain
+                        .iter()
+                        .any(|a| kinds.contains(&val(a, "/type").as_str()))
                 };
                 let mut msg = old.clone();
                 msg["remote"] = json!(remote);
@@ -16585,7 +18300,9 @@ impl Store {
                     msg["isRead"] = ack["isRead"].clone();
                 }
                 for field in ["wakeAt", "wokeAt"] {
-                    msg.as_object_mut().ok_or("Malformed message")?.remove(field);
+                    msg.as_object_mut()
+                        .ok_or("Malformed message")?
+                        .remove(field);
                 }
                 tx.put(rk, id.as_bytes())?;
                 let mut ctx = WriteBatchCtx::default();
@@ -16611,7 +18328,9 @@ impl Store {
                 tx.delete(Self::record_key(account, "wake", id))?;
                 let mut msg = old.clone();
                 for field in ["wakeAt", "wokeAt"] {
-                    msg.as_object_mut().ok_or("Malformed message")?.remove(field);
+                    msg.as_object_mut()
+                        .ok_or("Malformed message")?
+                        .remove(field);
                 }
                 let mut ctx = WriteBatchCtx::default();
                 if msg != old {
@@ -16668,7 +18387,9 @@ impl Store {
     pub fn count_queue_refusal(&self, k: &[u8]) -> Result<u64> {
         self.retrying(|| {
             let tx = self.tx();
-            let Some(bytes) = tx.get_for_update(k, true)? else { return Ok(0) };
+            let Some(bytes) = tx.get_for_update(k, true)? else {
+                return Ok(0);
+            };
             let mut job = self.unpack(&bytes)?;
             let attempts = job["refusals"].as_u64().unwrap_or(0).saturating_add(1);
             job["refusals"] = json!(attempts);
@@ -16690,7 +18411,11 @@ impl Store {
                 return Ok(());
             };
             let mut job = self.unpack(&bytes)?;
-            if job.as_object_mut().and_then(|o| o.remove("attempted")).is_some() {
+            if job
+                .as_object_mut()
+                .and_then(|o| o.remove("attempted"))
+                .is_some()
+            {
                 tx.put(k, self.pack(&job))?;
                 self.commit(tx)?;
             }
@@ -16700,7 +18425,14 @@ impl Store {
     /// Acknowledges a replayed change, returning `true` when acknowledged and
     /// `false` when deferred on a dirty duplicate. See [`Self::ack_with_folder_outcome`].
     #[cfg(test)]
-    pub fn ack_with_folder(&self, account: &str, id: &str, k: &[u8], remote: &str, folder: Option<&str>) -> Result<bool> {
+    pub fn ack_with_folder(
+        &self,
+        account: &str,
+        id: &str,
+        k: &[u8],
+        remote: &str,
+        folder: Option<&str>,
+    ) -> Result<bool> {
         Ok(matches!(
             self.ack_with_folder_outcome(account, id, k, remote, folder, None)?,
             AckOutcome::Applied
@@ -16708,7 +18440,13 @@ impl Store {
     }
     /// Drops a deferred ack whose duplicate owner moved or disappeared and marks
     /// `recheck` atomically so placement is revalidated before binding.
-    fn revalidate_deferred_ack(&self, tx: Tx, account: &str, id: &str, k: &[u8]) -> Result<AckOutcome> {
+    fn revalidate_deferred_ack(
+        &self,
+        tx: Tx,
+        account: &str,
+        id: &str,
+        k: &[u8],
+    ) -> Result<AckOutcome> {
         self.drop_queued(&tx, account, id, k)?;
         let left = self.queued_for(&tx, account, id)?.len();
         self.set_dirty(&tx, account, id, left)?;
@@ -16748,14 +18486,37 @@ impl Store {
         folder: Option<&str>,
         expected_owner: Option<(&str, &str)>,
     ) -> Result<AckOutcome> {
-        self.ack_with(account, id, k, remote, folder, expected_owner, &Value::Null, || {})
+        self.ack_with(
+            account,
+            id,
+            k,
+            remote,
+            folder,
+            expected_owner,
+            &Value::Null,
+            || {},
+        )
     }
-    pub(crate) fn ack_with_flags(&self, account: &str, id: &str, k: &[u8], remote: &str, flags: &Value) -> Result<AckOutcome> {
+    pub(crate) fn ack_with_flags(
+        &self,
+        account: &str,
+        id: &str,
+        k: &[u8],
+        remote: &str,
+        flags: &Value,
+    ) -> Result<AckOutcome> {
         self.ack_with(account, id, k, remote, None, None, flags, || {})
     }
     fn ack_with(
-        &self, account: &str, id: &str, k: &[u8], remote: &str, folder: Option<&str>,
-        expected_owner: Option<(&str, &str)>, flags: &Value, mut after_lookup: impl FnMut(),
+        &self,
+        account: &str,
+        id: &str,
+        k: &[u8],
+        remote: &str,
+        folder: Option<&str>,
+        expected_owner: Option<(&str, &str)>,
+        flags: &Value,
+        mut after_lookup: impl FnMut(),
     ) -> Result<AckOutcome> {
         #[cfg(test)]
         let mut attempt = 0_usize;
@@ -16794,7 +18555,12 @@ impl Store {
                 tx.get_for_update(key, true)
             })?;
             #[cfg(test)]
-            if let Some(hook) = self.ack_hook.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            if let Some(hook) = self
+                .ack_hook
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+            {
                 hook(cur_attempt);
             }
             let Some(pending_bytes) = tx.get_for_update(k, true)? else {
@@ -16819,7 +18585,10 @@ impl Store {
                 }
                 _ => None,
             };
-            if let Some(bytes) = record.as_deref().filter(|_| archive && (remote.is_empty() || destination.is_some())) {
+            if let Some(bytes) = record
+                .as_deref()
+                .filter(|_| archive && (remote.is_empty() || destination.is_some()))
+            {
                 let msg = self.unpack(bytes)?;
                 let other = destination.as_ref().map(|(dest, _)| *dest);
                 let edits = self.archive_edits(&tx, account, id, k, other)?;
@@ -16844,7 +18613,9 @@ impl Store {
                 // Snooze queues a plain move. Save both timers before erasing
                 // the source or replaying a move that clears the destination.
                 let wake = |owner: &str| -> Result<Option<Value>> {
-                    tx.get(Self::record_key(account, "wake", owner))?.map(|b| self.unpack(&b)).transpose()
+                    tx.get(Self::record_key(account, "wake", owner))?
+                        .map(|b| self.unpack(&b))
+                        .transpose()
                 };
                 let source_wake = wake(id)?;
                 let dest_wake = other.map(wake).transpose()?.flatten();
@@ -16860,7 +18631,10 @@ impl Store {
                     }
                     let mut categories = crate::categories::names_of(&existing);
                     for name in crate::categories::names_of(&msg) {
-                        if !categories.iter().any(|c| crate::categories::same_name(c, &name)) {
+                        if !categories
+                            .iter()
+                            .any(|c| crate::categories::same_name(c, &name))
+                        {
                             categories.push(name);
                         }
                     }
@@ -16869,9 +18643,15 @@ impl Store {
                     }
                     // Reapply optimistic changes without enqueueing them twice.
                     let mut last_move = None;
-                    let retained = edits.retained.iter().map(|(source, action)| (*source, action));
-                    for (from_source, action) in retained.chain(edits.deferred.iter().map(|a| (true, a))) {
-                        if merged["pendingPurge"].is_string() || Self::skip_archive(&merged, action) {
+                    let retained = edits
+                        .retained
+                        .iter()
+                        .map(|(source, action)| (*source, action));
+                    for (from_source, action) in
+                        retained.chain(edits.deferred.iter().map(|a| (true, a)))
+                    {
+                        if merged["pendingPurge"].is_string() || Self::skip_archive(&merged, action)
+                        {
                             continue;
                         }
                         // Folder-job moves and mark-read entries use the same
@@ -16883,9 +18663,18 @@ impl Store {
                         }
                     }
                     ctx.queued.clear();
-                    ctx.queued.extend(edits.deferred.into_iter().map(|a| (account.to_owned(), dest.to_owned(), a)));
+                    ctx.queued.extend(
+                        edits
+                            .deferred
+                            .into_iter()
+                            .map(|a| (account.to_owned(), dest.to_owned(), a)),
+                    );
                     if let Some(from_source) = last_move {
-                        let (owner, timer) = if from_source { (&msg, source_wake) } else { (&existing, dest_wake) };
+                        let (owner, timer) = if from_source {
+                            (&msg, source_wake)
+                        } else {
+                            (&existing, dest_wake)
+                        };
                         if merged["folder"] == owner["folder"] {
                             remove_field(&mut merged, "wokeAt");
                             remove_field(&mut merged, "wakeAt");
@@ -16900,10 +18689,27 @@ impl Store {
                             }
                         }
                     }
-                    self.rename_synced_item(&tx, account, dest, &mut merged, migration.as_ref(), Some(&mut ctx))?;
-                    tx.put(Self::move_mark_for(&val(&config, "/provider"), account, &merged, dest), b"")?;
+                    self.rename_synced_item(
+                        &tx,
+                        account,
+                        dest,
+                        &mut merged,
+                        migration.as_ref(),
+                        Some(&mut ctx),
+                    )?;
+                    tx.put(
+                        Self::move_mark_for(&val(&config, "/provider"), account, &merged, dest),
+                        b"",
+                    )?;
                     if merged != existing {
-                        self.write_mail_with(&tx, account, dest, Some(&existing), &merged, &mut ctx)?;
+                        self.write_mail_with(
+                            &tx,
+                            account,
+                            dest,
+                            Some(&existing),
+                            &merged,
+                            &mut ctx,
+                        )?;
                     }
                 }
                 // Both rows are locked. Count retained and freshly queued
@@ -16911,7 +18717,8 @@ impl Store {
                 let mut counts = self.flush_batch_writes(&tx, &mut ctx)?;
                 counts.insert(dirty, 0);
                 if let Some(dest) = other {
-                    *counts.entry(key(&["dirty", account, dest])).or_default() += edits.retained.len() as u64;
+                    *counts.entry(key(&["dirty", account, dest])).or_default() +=
+                        edits.retained.len() as u64;
                 }
                 for (key, count) in counts {
                     if count == 0 {
@@ -16932,7 +18739,11 @@ impl Store {
                     if remote.is_empty() || prev_remote == remote {
                         return self.revalidate_deferred_ack(tx, account, id, k);
                     }
-                    match tx.get_for_update(&rk, true)?.map(String::from_utf8).transpose()? {
+                    match tx
+                        .get_for_update(&rk, true)?
+                        .map(String::from_utf8)
+                        .transpose()?
+                    {
                         Some(other) if other == exp_owner && other != id => {
                             let theirs_bytes = match &prelocked {
                                 Some((locked_id, bytes)) if locked_id == &other => bytes.as_deref(),
@@ -16964,10 +18775,16 @@ impl Store {
                     }
                 } else if prev_remote != remote {
                     if !remote.is_empty() {
-                        match tx.get_for_update(&rk, true)?.map(String::from_utf8).transpose()? {
+                        match tx
+                            .get_for_update(&rk, true)?
+                            .map(String::from_utf8)
+                            .transpose()?
+                        {
                             Some(other) if other != id => {
                                 let theirs_bytes = match &prelocked {
-                                    Some((locked_id, bytes)) if locked_id == &other => bytes.as_deref(),
+                                    Some((locked_id, bytes)) if locked_id == &other => {
+                                        bytes.as_deref()
+                                    }
                                     _ => return Err(Box::new(RemoteChanged)),
                                 };
                                 if let Some(theirs_bytes) = theirs_bytes {
@@ -16981,8 +18798,8 @@ impl Store {
                                             folder: val(&theirs, "/folder"),
                                         });
                                     }
-                                    retired_local_cats =
-                                        self.local_only_categories_of(&tx, account, &config, &theirs)?;
+                                    retired_local_cats = self
+                                        .local_only_categories_of(&tx, account, &config, &theirs)?;
                                     self.rebind(&tx, account, id, &old, &rk)?;
                                     self.forget_with(&tx, account, &other, &theirs, &mut ctx)?;
                                 } else {
@@ -17003,11 +18820,21 @@ impl Store {
                 self.drop_queued(&tx, account, id, k)?;
                 let remaining = self.queued_for(&tx, account, id)?;
                 Self::merge_transferred_categories(&mut msg, retired_local_cats, &remaining);
-                let renamed =
-                    self.rename_synced_item(&tx, account, id, &mut msg, migration.as_ref(), Some(&mut ctx))?;
+                let renamed = self.rename_synced_item(
+                    &tx,
+                    account,
+                    id,
+                    &mut msg,
+                    migration.as_ref(),
+                    Some(&mut ctx),
+                )?;
                 let refile = folder
                     .filter(|f| !f.is_empty() && msg["folder"] != *f)
-                    .filter(|_| !remaining.iter().any(|(_, job)| job["action"]["type"] == "move"));
+                    .filter(|_| {
+                        !remaining
+                            .iter()
+                            .any(|(_, job)| job["action"]["type"] == "move")
+                    });
                 if let Some(real_folder) = refile {
                     msg["folder"] = json!(real_folder);
                     self.write_mail_with(&tx, account, id, Some(&old), &msg, &mut ctx)?;
@@ -17117,7 +18944,10 @@ impl Store {
     pub fn drop_orphan(&self, account: &str, id: &str, k: &[u8]) -> Result<()> {
         self.retrying(|| {
             let tx = self.tx();
-            if tx.get_for_update(Self::record_key(account, "Mail", id), true)?.is_some() {
+            if tx
+                .get_for_update(Self::record_key(account, "Mail", id), true)?
+                .is_some()
+            {
                 return Ok(());
             }
             let Some(bytes) = tx.get_for_update(k, true)? else {
@@ -17137,7 +18967,12 @@ impl Store {
     /// preserving sequence numbers unless a folder job must drain first.
     /// With no destination evidence, retire the dead UID and its queue.
     fn archive_edits(
-        &self, tx: &Tx, account: &str, id: &str, receipt: &[u8], survivor: Option<&str>,
+        &self,
+        tx: &Tx,
+        account: &str,
+        id: &str,
+        receipt: &[u8],
+        survivor: Option<&str>,
     ) -> Result<ArchiveEdits> {
         let mut edits = std::collections::BTreeMap::new();
         for owner in std::iter::once(id).chain(survivor) {
@@ -17148,7 +18983,9 @@ impl Store {
         }
         let mut pending = Vec::new();
         for (pk, (owner, index)) in edits {
-            let bytes = tx.get_for_update(&pk, true)?.ok_or("Missing pending edit")?;
+            let bytes = tx
+                .get_for_update(&pk, true)?
+                .ok_or("Missing pending edit")?;
             if owner == id {
                 tx.delete(index)?;
                 if pk == receipt || survivor.is_none() {
@@ -17160,7 +18997,9 @@ impl Store {
         }
         // A folder job owns a snapshot of the destination UID. No imported
         // edit may change that UID before the job settles.
-        let last_job = pending.iter().rposition(|(source, _, edit)| !*source && edit["action"]["job"].is_string());
+        let last_job = pending
+            .iter()
+            .rposition(|(source, _, edit)| !*source && edit["action"]["job"].is_string());
         let mut actions = ArchiveEdits::default();
         for (pos, (source, pk, mut edit)) in pending.into_iter().enumerate() {
             if source {
@@ -17174,7 +19013,10 @@ impl Store {
                 let seq = edit["sequence"].as_u64().ok_or("Missing sequence")?;
                 edit["message"] = json!(dest);
                 tx.put(&pk, self.pack(&edit))?;
-                tx.put(key(&["pending-message", account, dest, &format!("{seq:016x}")]), &pk)?;
+                tx.put(
+                    key(&["pending-message", account, dest, &format!("{seq:016x}")]),
+                    &pk,
+                )?;
             }
             actions.retained.push((source, edit["action"].take()));
         }
@@ -17185,7 +19027,12 @@ impl Store {
     fn drop_queued(&self, tx: &Tx, account: &str, id: &str, k: &[u8]) -> Result<()> {
         tx.delete(k)?;
         if let Some(seq) = split_key(k).get(2) {
-            tx.delete(key(&["pending-message", account, id, std::str::from_utf8(seq)?]))?;
+            tx.delete(key(&[
+                "pending-message",
+                account,
+                id,
+                std::str::from_utf8(seq)?,
+            ]))?;
         }
         Ok(())
     }
@@ -17193,7 +19040,11 @@ impl Store {
     /// hold `record(Mail, id)` exclusively so unlocked reads are serialized.
     fn has_folder_job_queued(&self, tx: &Tx, account: &str, id: &str) -> Result<bool> {
         for ik in self.tx_keys(tx, key(&["pending-message", account, id]))? {
-            let Some(seq) = split_key(&ik).get(3).map(|s| std::str::from_utf8(s)).transpose()? else {
+            let Some(seq) = split_key(&ik)
+                .get(3)
+                .map(|s| std::str::from_utf8(s))
+                .transpose()?
+            else {
                 continue;
             };
             let k = key(&["pending", account, seq]);
@@ -17213,7 +19064,13 @@ impl Store {
     fn queued_for(&self, tx: &Tx, account: &str, id: &str) -> Result<Vec<(Box<[u8]>, Value)>> {
         let mut out = vec![];
         for ik in self.tx_keys(tx, key(&["pending-message", account, id]))? {
-            let Some(seq) = split_key(&ik).get(3).map(|s| std::str::from_utf8(s)).transpose()? else { continue };
+            let Some(seq) = split_key(&ik)
+                .get(3)
+                .map(|s| std::str::from_utf8(s))
+                .transpose()?
+            else {
+                continue;
+            };
             let k = key(&["pending", account, seq]);
             match tx.get_for_update(&k, true)? {
                 Some(bytes) => out.push((k.into_boxed_slice(), self.unpack(&bytes)?)),
@@ -17228,7 +19085,13 @@ impl Store {
         let mut out = vec![];
         for row in self.rows(key(&["pending-message", account, id])) {
             let (ik, _) = row?;
-            let Some(seq) = split_key(&ik).get(3).map(|s| std::str::from_utf8(s)).transpose()? else { continue };
+            let Some(seq) = split_key(&ik)
+                .get(3)
+                .map(|s| std::str::from_utf8(s))
+                .transpose()?
+            else {
+                continue;
+            };
             if let Some(bytes) = self.db.get(key(&["pending", account, seq]))? {
                 out.push(self.unpack(&bytes)?["action"].clone());
             }
@@ -17255,10 +19118,17 @@ impl Store {
         for row in self.rows(key(&["pending"])) {
             let (k, v) = row?;
             let parts = split_key(&k);
-            let (Some(account), Some(seq)) = (parts.get(1), parts.get(2)) else { continue };
+            let (Some(account), Some(seq)) = (parts.get(1), parts.get(2)) else {
+                continue;
+            };
             let id = val(&self.unpack(&v)?, "/message");
             self.db.put(
-                key(&["queued", std::str::from_utf8(account)?, &id, std::str::from_utf8(seq)?]),
+                key(&[
+                    "queued",
+                    std::str::from_utf8(account)?,
+                    &id,
+                    std::str::from_utf8(seq)?,
+                ]),
                 &k,
             )?;
         }
@@ -17270,7 +19140,12 @@ impl Store {
         Ok(self.db.get(key(&["settings", "queue-index"]))?)
     }
     #[cfg(test)]
-    pub fn put_pending_message_entry(&self, account: &str, id: &str, pending_key: &[u8]) -> Result<()> {
+    pub fn put_pending_message_entry(
+        &self,
+        account: &str,
+        id: &str,
+        pending_key: &[u8],
+    ) -> Result<()> {
         if let Some(seq) = split_key(pending_key).get(2) {
             self.db.put(
                 key(&["pending-message", account, id, std::str::from_utf8(seq)?]),
@@ -17328,7 +19203,12 @@ impl Store {
             self.drop_queued(&tx, account, id, k)?;
             let left = self.queued_for(&tx, account, id)?.len();
             #[cfg(test)]
-            if let Some(hook) = self.unqueue_hook.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            if let Some(hook) = self
+                .unqueue_hook
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+            {
                 hook();
             }
             self.set_dirty(&tx, account, id, left)?;
@@ -17402,7 +19282,12 @@ impl Store {
     /// The note kept with a mark ([`Self::rechecks`]): `moved`, where the
     /// user last moved the message, when a move of it left the queue.
     pub fn recheck_note(&self, account: &str, id: &str) -> Result<Value> {
-        Ok(self.db.get(key(&["recheck", account, id]))?.map(|b| self.unpack(&b)).transpose()?.unwrap_or_default())
+        Ok(self
+            .db
+            .get(key(&["recheck", account, id]))?
+            .map(|b| self.unpack(&b))
+            .transpose()?
+            .unwrap_or_default())
     }
     /// Records that the queue couldn't place marked message `id` at `now`
     /// (Unix seconds), and why: the mark stays, with its changes, and the
@@ -17447,7 +19332,14 @@ impl Store {
     /// When `resurface` is true (a non-transient `unsure` answer persisted
     /// past the backoff), clears `discarded` on the second attempt so the
     /// message surfaces again as unplaced with Retry and Discard actions.
-    pub fn backoff_discarded(&self, account: &str, id: &str, why: &str, now: i64, resurface: bool) -> Result<Option<Value>> {
+    pub fn backoff_discarded(
+        &self,
+        account: &str,
+        id: &str,
+        why: &str,
+        now: i64,
+        resurface: bool,
+    ) -> Result<Option<Value>> {
         self.retrying(|| {
             let tx = self.tx();
             tx.get_for_update(Self::record_key(account, "Mail", id), true)?;
@@ -17544,7 +19436,9 @@ impl Store {
                 return Ok(None);
             }
             let had_classify = existing["classify"] == true
-                || queued.iter().any(|(_, j)| j["action"]["type"] == "classify");
+                || queued
+                    .iter()
+                    .any(|(_, j)| j["action"]["type"] == "classify");
             let mut dropped = 0_usize;
             let mut kept_folder = 0_usize;
             for (k, job) in &queued {
@@ -17599,12 +19493,13 @@ impl Store {
                             .map(|(k, _)| k.clone())
                             .collect();
                         let is_unsynced_local = list.iter().any(|f| {
-                            val(f, "/id") == current_folder && (f["synthetic"] == true || f["role"] == "label")
+                            val(f, "/id") == current_folder
+                                && (f["synthetic"] == true || f["role"] == "label")
                         });
                         let confirmed = confirmed_folder(&val(&old, "/remote"));
-                        let restore_to = confirmed
-                            .as_deref()
-                            .filter(|f| synced.contains(*f) || (is_unsynced_local && known.contains(*f)));
+                        let restore_to = confirmed.as_deref().filter(|f| {
+                            synced.contains(*f) || (is_unsynced_local && known.contains(*f))
+                        });
                         if let Some(folder) = restore_to {
                             if current_folder != folder {
                                 let mut msg = old.clone();
@@ -17700,7 +19595,10 @@ impl Store {
             }
         }
         if let Some((folder, tab, unread)) = self.unlist_inner(tx, account, id, msg)? {
-            let entry = ctx.tab_deltas.entry((account.to_owned(), folder, tab)).or_insert((0, 0));
+            let entry = ctx
+                .tab_deltas
+                .entry((account.to_owned(), folder, tab))
+                .or_insert((0, 0));
             entry.0 -= 1;
             if unread {
                 entry.1 -= 1;
@@ -17717,7 +19615,8 @@ impl Store {
         tx.delete(key(&["focused-reindex", account, id]))?;
         tx.delete(key(&["body-reindex", account, id]))?;
         self.drop_file_text(tx, account, id)?;
-        ctx.dirty_deletes.insert((account.to_owned(), id.to_owned()));
+        ctx.dirty_deletes
+            .insert((account.to_owned(), id.to_owned()));
         Ok(())
     }
     /// Files marked message `id` where the server has it. `place` is the
@@ -17774,7 +19673,12 @@ impl Store {
                 return Ok(true);
             };
             #[cfg(test)]
-            if let Some(hook) = self.settle_hook.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            if let Some(hook) = self
+                .settle_hook
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+            {
                 hook();
             }
             // No longer marked: placed meanwhile, or its changes discarded
@@ -17798,7 +19702,10 @@ impl Store {
                     .iter()
                     .any(|(_, job)| kinds.contains(&val(job, "/action/type").as_str()))
             };
-            if matches!(val(&config, "/provider").as_str(), "outlook" | "proton-native") {
+            if matches!(
+                val(&config, "/provider").as_str(),
+                "outlook" | "proton-native"
+            ) {
                 let need_tab = val(&config, "/provider") == "outlook"
                     && (note["classify"] == true || is_inbox_folder(&config, &folder));
                 let has_tab = place["inferenceClassification"]
@@ -17811,12 +19718,18 @@ impl Store {
                     && place["categories"].is_array()
                     && (!need_tab || has_tab);
                 if !complete {
-                    return Err(Box::new(IncompleteAnswer("The server's answer was incomplete.")));
+                    return Err(Box::new(IncompleteAnswer(
+                        "The server's answer was incomplete.",
+                    )));
                 }
             }
             let mut ctx = WriteBatchCtx::default();
             let mut retired_local_cats = vec![];
-            match tx.get_for_update(&rk, true)?.map(String::from_utf8).transpose()? {
+            match tx
+                .get_for_update(&rk, true)?
+                .map(String::from_utf8)
+                .transpose()?
+            {
                 Some(other) if other != id => {
                     let theirs_bytes = match &prelocked {
                         Some((locked_id, bytes)) if locked_id == &other => bytes.as_deref(),
@@ -17826,7 +19739,9 @@ impl Store {
                         // Holding `record(Mail, other)` exclusively prevents any concurrent
                         // writer from changing `dirty/<account>/<other>`, so reading via
                         // `tx.get` avoids acquiring `dirty` before conversation/tabstat locks.
-                        Some(_) if tx.get(key(&["dirty", account, &other]))?.is_some() => return Ok(false),
+                        Some(_) if tx.get(key(&["dirty", account, &other]))?.is_some() => {
+                            return Ok(false)
+                        }
                         Some(theirs) => {
                             let theirs = self.unpack(theirs)?;
                             retired_local_cats =
@@ -17868,7 +19783,9 @@ impl Store {
                 let old_folder = val(&old, "/folder");
                 for local in crate::categories::names_of(&old) {
                     if self.is_local_only_category(&tx, account, &config, &old_folder, &local)?
-                        && !merged.iter().any(|c| crate::categories::same_name(c, &local))
+                        && !merged
+                            .iter()
+                            .any(|c| crate::categories::same_name(c, &local))
                     {
                         merged.push(local);
                     }
@@ -17887,7 +19804,10 @@ impl Store {
                         continue;
                     }
                     if kind == "categorize" {
-                        if !merged.iter().any(|c| crate::categories::same_name(c, &name)) {
+                        if !merged
+                            .iter()
+                            .any(|c| crate::categories::same_name(c, &name))
+                        {
                             merged.push(name);
                         }
                     } else {
@@ -17897,13 +19817,22 @@ impl Store {
                 msg["categories"] = json!(merged);
             }
             Self::merge_transferred_categories(&mut msg, retired_local_cats, &queued);
-            if let Some(tab) = place["inferenceClassification"].as_str().and_then(crate::focused::normalize) {
+            if let Some(tab) = place["inferenceClassification"]
+                .as_str()
+                .and_then(crate::focused::normalize)
+            {
                 if !has_queued(&["classify"]) {
                     msg["inferenceClassification"] = json!(tab);
                 }
             }
-            let renamed =
-                self.rename_synced_item(&tx, account, id, &mut msg, migration.as_ref(), Some(&mut ctx))?;
+            let renamed = self.rename_synced_item(
+                &tx,
+                account,
+                id,
+                &mut msg,
+                migration.as_ref(),
+                Some(&mut ctx),
+            )?;
             if renamed || msg != old {
                 self.write_mail_with(&tx, account, id, Some(&old), &msg, &mut ctx)?;
             }
@@ -17928,7 +19857,9 @@ impl Store {
         let prev_remote = val(old, "/remote");
         if !prev_remote.is_empty() {
             let previous = key(&["remote", account, &prev_remote]);
-            if *previous != *rk && tx.get_for_update(&previous, true)?.as_deref() == Some(id.as_bytes()) {
+            if *previous != *rk
+                && tx.get_for_update(&previous, true)?.as_deref() == Some(id.as_bytes())
+            {
                 tx.delete(previous)?;
             }
         }
@@ -17938,7 +19869,13 @@ impl Store {
     /// Stores a message as the provider has it, unless it has local changes
     /// still waiting for the server. A lock conflict is retried.
     #[cfg(test)]
-    pub fn merge_remote(&self, account: &str, remote: &str, patch: &Value, rules: &[Value]) -> Result<()> {
+    pub fn merge_remote(
+        &self,
+        account: &str,
+        remote: &str,
+        patch: &Value,
+        rules: &[Value],
+    ) -> Result<()> {
         self.merge_remote_labels(account, remote, patch, rules, &Default::default())
     }
     #[cfg(test)]
@@ -17950,8 +19887,15 @@ impl Store {
         rules: &[Value],
         bridge_label_folders: &std::collections::HashSet<String>,
     ) -> Result<()> {
-        self.merge_synced(account, remote, patch, rules, bridge_label_folders, &self.sync_meta(account))
-            .map(drop)
+        self.merge_synced(
+            account,
+            remote,
+            patch,
+            rules,
+            bridge_label_folders,
+            &self.sync_meta(account),
+        )
+        .map(drop)
     }
     /// [`Self::merge_remote`] for mail arriving in the inbox: a new message
     /// gets the rules, then the sender lists with Junk folder `junk` (see
@@ -17995,7 +19939,8 @@ impl Store {
     // Folder discovery fixes provider and Sent roles for the round. Cache
     // only those fields, not credentials or any transactional message state.
     pub(crate) fn sync_meta(&self, account: &str) -> AccountMeta {
-        self.account_meta(&mut WriteBatchCtx::default(), account).clone()
+        self.account_meta(&mut WriteBatchCtx::default(), account)
+            .clone()
     }
     pub(crate) fn merge_synced(
         &self,
@@ -18006,7 +19951,17 @@ impl Store {
         bridge_label_folders: &std::collections::HashSet<String>,
         meta: &AccountMeta,
     ) -> Result<String> {
-        self.retrying(|| self.merge_remote_once(account, remote, patch, rules, None, bridge_label_folders, meta))
+        self.retrying(|| {
+            self.merge_remote_once(
+                account,
+                remote,
+                patch,
+                rules,
+                None,
+                bridge_label_folders,
+                meta,
+            )
+        })
     }
     pub(crate) fn merge_incoming_synced(
         &self,
@@ -18018,7 +19973,17 @@ impl Store {
         bridge_label_folders: &std::collections::HashSet<String>,
         meta: &AccountMeta,
     ) -> Result<String> {
-        self.retrying(|| self.merge_remote_once(account, remote, patch, rules, Some(junk), bridge_label_folders, meta))
+        self.retrying(|| {
+            self.merge_remote_once(
+                account,
+                remote,
+                patch,
+                rules,
+                Some(junk),
+                bridge_label_folders,
+                meta,
+            )
+        })
     }
     fn merge_remote_once(
         &self,
@@ -18063,7 +20028,11 @@ impl Store {
                 };
                 #[cfg(test)]
                 {
-                    let hook = self.remote_hook.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    let hook = self
+                        .remote_hook
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take();
                     if let Some(hook) = hook {
                         hook();
                     }
@@ -18148,9 +20117,9 @@ impl Store {
         if migration.is_none() {
             if let (Some(previous), Some(changes)) = (&old, patch.as_object()) {
                 let drops_draft_cache = invalidate_proton_draft
-                    && PROTON_DRAFT_CACHED_FIELDS
-                        .iter()
-                        .any(|field| !changes.contains_key(*field) && previous.get(*field).is_some());
+                    && PROTON_DRAFT_CACHED_FIELDS.iter().any(|field| {
+                        !changes.contains_key(*field) && previous.get(*field).is_some()
+                    });
                 let clears_junk_override = previous.get("notJunkOverride").is_some()
                     && is_junk_folder_in_config(&config, effective_folder);
                 if !drops_draft_cache
@@ -18194,9 +20163,14 @@ impl Store {
         }
         // A remote change to the binary IMAP/Proton flag supersedes local
         // dates. An unchanged bit leaves local completion and dates intact.
-        if !patch["flag"].is_object() && patch["flagged"].is_boolean()
-            && old.as_ref().is_some_and(|previous| previous["flagged"] != patch["flagged"]) {
-            msg["flag"] = json!({"flagStatus":if patch["flagged"] == true {"flagged"} else {"notFlagged"}});
+        if !patch["flag"].is_object()
+            && patch["flagged"].is_boolean()
+            && old
+                .as_ref()
+                .is_some_and(|previous| previous["flagged"] != patch["flagged"])
+        {
+            msg["flag"] =
+                json!({"flagStatus":if patch["flagged"] == true {"flagged"} else {"notFlagged"}});
         }
         // Snapshots do not tell us which drafts were edited or sent since the last cursor.
         if invalidate_proton_draft {
@@ -18212,12 +20186,20 @@ impl Store {
                 let provider = meta.provider.as_deref().unwrap_or_default();
                 for local in crate::categories::names_of(previous) {
                     let preserve = match provider {
-                        "proton" => !bridge_label_folders.iter().any(|id| crate::categories::same_name(id, &local)),
-                        "imap" => patch["localCategories"] == true
-                            || crate::provider::mime::category_flag_checked(&local).is_none(),
+                        "proton" => !bridge_label_folders
+                            .iter()
+                            .any(|id| crate::categories::same_name(id, &local)),
+                        "imap" => {
+                            patch["localCategories"] == true
+                                || crate::provider::mime::category_flag_checked(&local).is_none()
+                        }
                         _ => false,
                     };
-                    if preserve && !merged.iter().any(|c| crate::categories::same_name(c, &local)) {
+                    if preserve
+                        && !merged
+                            .iter()
+                            .any(|c| crate::categories::same_name(c, &local))
+                    {
                         merged.push(local);
                     }
                 }
@@ -18249,7 +20231,8 @@ impl Store {
                     let sender = crate::focused::sender_address(&msg);
                     let ov = self.sender_override_tx(&tx, account, &sender)?;
                     let corr = self.is_correspondent_tx(&tx, account, &sender)?;
-                    msg["inferenceClassification"] = json!(crate::focused::classify_imap(&msg, ov.as_deref(), corr));
+                    msg["inferenceClassification"] =
+                        json!(crate::focused::classify_imap(&msg, ov.as_deref(), corr));
                 } else {
                     tx.put(key(&["focused-reindex", account, &id]), b"")?;
                 }
@@ -18259,14 +20242,16 @@ impl Store {
             let mut actions: Vec<Value> = crate::rules::changes_of(&matched);
             crate::rules::mark_all_ran(&matched, &mut msg);
             if let Some(folder) = junk {
-                let senders: crate::junk::Senders = match tx.get_for_update(key(&["junk-senders", account]), false)? {
-                    Some(raw) => serde_json::from_value(self.unpack(&raw)?)?,
-                    None => Default::default(),
-                };
+                let senders: crate::junk::Senders =
+                    match tx.get_for_update(key(&["junk-senders", account]), false)? {
+                        Some(raw) => serde_json::from_value(self.unpack(&raw)?)?,
+                        None => Default::default(),
+                    };
                 // A message Bareed already moved to Junk once, back in the
                 // inbox (by a server rule, say), stays where it is.
                 let mark = self.junk_filtered_key(account, &msg);
-                let legacy = self.legacy_junk_filtered_key(account, &crate::junk::legacy_identity(&msg));
+                let legacy =
+                    self.legacy_junk_filtered_key(account, &crate::junk::legacy_identity(&msg));
                 let before = tx.get_for_update(&mark, true)?.is_some()
                     || tx.get_for_update(&legacy, true)?.is_some();
                 let contact = senders.policy.contacts
@@ -18283,7 +20268,14 @@ impl Store {
                 self.apply_with(&tx, account, &id, &mut msg, &action, &mut ctx)?;
             }
         }
-        let renamed = self.rename_synced_item(&tx, account, &id, &mut msg, migration.as_ref(), Some(&mut ctx))?;
+        let renamed = self.rename_synced_item(
+            &tx,
+            account,
+            &id,
+            &mut msg,
+            migration.as_ref(),
+            Some(&mut ctx),
+        )?;
         if !renamed && old.as_ref() == Some(&msg) {
             if clear_recheck {
                 tx.delete(&marker)?;
@@ -18300,11 +20292,17 @@ impl Store {
         self.commit(tx)?;
         Ok(id)
     }
-    pub fn bridge_keys(&self, account: &str, folder: &str, validity: &Value, ids: &[Value]) -> Result<Value> {
+    pub fn bridge_keys(
+        &self,
+        account: &str,
+        folder: &str,
+        validity: &Value,
+        ids: &[Value],
+    ) -> Result<Value> {
         let mut keys = json!({});
         for id in ids {
             let uid = id.to_string();
-            if let Some(raw) = self.db.get(key(&["bridge-uid",account,folder,&uid]))? {
+            if let Some(raw) = self.db.get(key(&["bridge-uid", account, folder, &uid]))? {
                 let cached = self.unpack(&raw)?;
                 if cached["validity"] == *validity {
                     keys[uid] = cached["digest"].clone();
@@ -18313,13 +20311,26 @@ impl Store {
         }
         Ok(keys)
     }
-    pub fn bridge_page(&self, account: &str, folder: &str, event: &Value, generation: &str) -> Result<()> {
+    pub fn bridge_page(
+        &self,
+        account: &str,
+        folder: &str,
+        event: &Value,
+        generation: &str,
+    ) -> Result<()> {
         let tx = self.tx();
-        for (uid, digest) in event["keys"].as_object().ok_or("Missing Bridge label keys")? {
-            let tag = self.keyed_tag(b"bridge",digest.as_str().ok_or("Missing Bridge digest")?);
-            tx.put(key(&["bridge-uid",account,folder,uid]),
-                self.pack(&json!({"validity":event["validity"],"digest":digest,"generation":generation})))?;
-            tx.put(key(&["bridge-member",account,folder,&tag]),b"")?;
+        for (uid, digest) in event["keys"]
+            .as_object()
+            .ok_or("Missing Bridge label keys")?
+        {
+            let tag = self.keyed_tag(b"bridge", digest.as_str().ok_or("Missing Bridge digest")?);
+            tx.put(
+                key(&["bridge-uid", account, folder, uid]),
+                self.pack(
+                    &json!({"validity":event["validity"],"digest":digest,"generation":generation}),
+                ),
+            )?;
+            tx.put(key(&["bridge-member", account, folder, &tag]), b"")?;
         }
         tx.commit()?;
         Ok(())
@@ -18341,11 +20352,20 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
-    pub fn bridge_categories(&self, account: &str, folders: &std::collections::HashSet<String>, digest: &str) -> Result<Value> {
+    pub fn bridge_categories(
+        &self,
+        account: &str,
+        folders: &std::collections::HashSet<String>,
+        digest: &str,
+    ) -> Result<Value> {
         let mut labels = vec![];
-        let tag = self.keyed_tag(b"bridge",digest);
+        let tag = self.keyed_tag(b"bridge", digest);
         for folder in folders {
-            if self.db.get(key(&["bridge-member",account,folder,&tag]))?.is_some() {
+            if self
+                .db
+                .get(key(&["bridge-member", account, folder, &tag]))?
+                .is_some()
+            {
                 labels.push(folder);
             }
         }
@@ -18356,12 +20376,17 @@ impl Store {
     // index. A hit avoids decrypting both brief and body during pruning.
     // Flush a bounded batch before advancing any provider continuation.
     pub fn mark_seen(&self, account: &str, scope: &str, ids: &[String]) -> Result<()> {
-        if ids.is_empty() { return Ok(()); }
+        if ids.is_empty() {
+            return Ok(());
+        }
         let prefix = key(&["sync-seen", account, scope]);
         self.retrying(|| {
             let tx = self.tx();
             for id in ids {
-                tx.put([prefix.as_slice(), &key(&["brief", account, id])].concat(), b"")?;
+                tx.put(
+                    [prefix.as_slice(), &key(&["brief", account, id])].concat(),
+                    b"",
+                )?;
             }
             tx.commit()?;
             Ok(())
@@ -18376,11 +20401,18 @@ impl Store {
         } else {
             msg["folder"].as_str().unwrap_or_default()
         };
-        [key(&["sync-seen", account, scope]), key(&["brief", account, id])].concat()
+        [
+            key(&["sync-seen", account, scope]),
+            key(&["brief", account, id]),
+        ]
+        .concat()
     }
     fn move_mark(&self, account: &str, msg: &Value, id: &str) -> Vec<u8> {
         Self::move_mark_for(
-            self.sync_meta(account).provider.as_deref().unwrap_or_default(),
+            self.sync_meta(account)
+                .provider
+                .as_deref()
+                .unwrap_or_default(),
             account,
             msg,
             id,
@@ -18396,7 +20428,10 @@ impl Store {
         let mut rows = self.rows(key(&[family, account, scope]));
         loop {
             // Retry only the uncommitted batch, preserving bounded memory.
-            let batch = rows.by_ref().take(512).collect::<std::result::Result<Vec<_>, _>>()?;
+            let batch = rows
+                .by_ref()
+                .take(512)
+                .collect::<std::result::Result<Vec<_>, _>>()?;
             if batch.is_empty() {
                 return Ok(());
             }
@@ -18410,17 +20445,34 @@ impl Store {
             })?;
         }
     }
-    pub fn prune(&self, account: &str, folder: &str, seen: &std::collections::HashSet<String>) -> Result<()> {
+    pub fn prune(
+        &self,
+        account: &str,
+        folder: &str,
+        seen: &std::collections::HashSet<String>,
+    ) -> Result<()> {
         self.prune_list(account, folder, None, seen)
     }
     pub fn prune_snapshot(&self, account: &str, folder: &str, scope: &str) -> Result<()> {
-        self.prune_list(account, folder, Some(key(&["sync-seen", account, scope])), &Default::default())
+        self.prune_list(
+            account,
+            folder,
+            Some(key(&["sync-seen", account, scope])),
+            &Default::default(),
+        )
     }
-    fn prune_list(&self, account: &str, folder: &str, marks: Option<Vec<u8>>,
-        seen: &std::collections::HashSet<String>) -> Result<()> {
+    fn prune_list(
+        &self,
+        account: &str,
+        folder: &str,
+        marks: Option<Vec<u8>>,
+        seen: &std::collections::HashSet<String>,
+    ) -> Result<()> {
         for hit in self.rows(key(&["list", account, folder])) {
             let pointer = hit?.1;
-            let mark = marks.as_ref().map(|prefix| [prefix.as_slice(), &pointer].concat());
+            let mark = marks
+                .as_ref()
+                .map(|prefix| [prefix.as_slice(), &pointer].concat());
             if let Some(k) = &mark {
                 if self.db.get(k)?.is_some() {
                     continue;
@@ -18431,7 +20483,10 @@ impl Store {
             };
             let brief = self.unpack(&bytes)?;
             // All Mail also indexes messages owned by other folders.
-            if brief["folder"].as_str().is_some_and(|owner| owner != folder) {
+            if brief["folder"]
+                .as_str()
+                .is_some_and(|owner| owner != folder)
+            {
                 continue;
             }
             let id = val(&brief, "/id");
@@ -18440,7 +20495,14 @@ impl Store {
         Ok(())
     }
     /// Forgets one message of `folder` the provider no longer lists.
-    fn prune_one(&self, account: &str, folder: &str, seen: &std::collections::HashSet<String>, id: &str, mark: Option<&[u8]>) -> Result<()> {
+    fn prune_one(
+        &self,
+        account: &str,
+        folder: &str,
+        seen: &std::collections::HashSet<String>,
+        id: &str,
+        mark: Option<&[u8]>,
+    ) -> Result<()> {
         let tx = self.tx();
         let mk = Self::record_key(account, "Mail", id);
         let Some(row) = tx.get_for_update(&mk, true)? else {
@@ -18488,14 +20550,23 @@ impl Store {
         self.retrying(|| {
             let tx = self.synced_tx();
             let k = Self::record_key(account, "drafts", id);
-            let mut d = self.unpack(&tx.get_for_update(&k, true)?.ok_or(crate::i18n::tr(STALE_DRAFT))?)?;
+            let mut d = self.unpack(
+                &tx.get_for_update(&k, true)?
+                    .ok_or(crate::i18n::tr(STALE_DRAFT))?,
+            )?;
             if d["delivery"] != "sending" {
                 return Err(crate::i18n::tr(STALE_DRAFT).into());
             }
             let made = val(event, "/serverDraft");
             let gone = val(event, "/serverDraftRemoved");
-            let mut left: Vec<String> = d["serverDrafts"].as_array().into_iter().flatten()
-                .filter_map(Value::as_str).filter(|x| *x != made && *x != gone).map(str::to_owned).collect();
+            let mut left: Vec<String> = d["serverDrafts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|x| *x != made && *x != gone)
+                .map(str::to_owned)
+                .collect();
             if event["handover"] == true {
                 // The draft it goes from may be the sent message: hands off.
                 d["handover"] = json!(true);
@@ -18510,8 +20581,14 @@ impl Store {
             let tag_made = val(event, "/serverDraftTag");
             let tag_gone = val(event, "/serverDraftTagRemoved");
             if !tag_made.is_empty() || !tag_gone.is_empty() {
-                let mut tags: Vec<String> = d["serverDraftTags"].as_array().into_iter().flatten()
-                    .filter_map(Value::as_str).filter(|x| *x != tag_made && *x != tag_gone).map(str::to_owned).collect();
+                let mut tags: Vec<String> = d["serverDraftTags"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .filter(|x| *x != tag_made && *x != tag_gone)
+                    .map(str::to_owned)
+                    .collect();
                 if !tag_made.is_empty() {
                     tags.push(tag_made);
                 }
@@ -18533,7 +20610,10 @@ impl Store {
     ) -> Result<()> {
         let tx = self.tx();
         let k = Self::record_key(account, "drafts", id);
-        let mut d = self.unpack(&tx.get_for_update(&k, true)?.ok_or(crate::i18n::tr(STALE_DRAFT))?)?;
+        let mut d = self.unpack(
+            &tx.get_for_update(&k, true)?
+                .ok_or(crate::i18n::tr(STALE_DRAFT))?,
+        )?;
         if d["delivery"] != "sending" || remote.is_empty() {
             return Err(crate::i18n::tr(STALE_DRAFT).into());
         }
@@ -18570,12 +20650,21 @@ impl Store {
         }
         self.commit(tx)
     }
-    fn index_send(&self, tx: &Tx, account: &str, id: &str, draft: &Value, claimed: bool) -> Result<()> {
+    fn index_send(
+        &self,
+        tx: &Tx,
+        account: &str,
+        id: &str,
+        draft: &Value,
+        claimed: bool,
+    ) -> Result<()> {
         let k = Self::record_key(account, "outbox", id);
         let checking = crate::timed::checking(draft);
         Self::mark_outbox(tx, account, id, Some(draft))?;
         Self::mark_undo_pending(tx, account, id, (!claimed).then_some(draft))?;
-        if !claimed && (draft["sendAt"].is_number() || checking || crate::timed::outbox_waiting(draft)) {
+        if !claimed
+            && (draft["sendAt"].is_number() || checking || crate::timed::outbox_waiting(draft))
+        {
             let at = if checking {
                 json!(0)
             } else {
@@ -18617,11 +20706,7 @@ impl Store {
     /// accounts (used on startup to restore the Undo banner after a restart).
     pub fn pending_undo_sends(&self) -> Result<Vec<Value>> {
         let mut out = Vec::new();
-        let mut account_ids: Vec<String> = self
-            .accounts()?
-            .into_iter()
-            .map(|a| a.id)
-            .collect();
+        let mut account_ids: Vec<String> = self.accounts()?.into_iter().map(|a| a.id).collect();
         if !account_ids.iter().any(|id| id == "sample") {
             account_ids.push("sample".to_owned());
         }
@@ -18629,13 +20714,20 @@ impl Store {
             let prefix = key(&["record", &account, "undo-pending"]);
             for row in self.rows(prefix.clone()) {
                 let (k, _) = row?;
-                let Some(id_bytes) = k.get(prefix.len() + 4..) else { continue };
-                let Ok(id) = std::str::from_utf8(id_bytes) else { continue };
-                let Ok(Some(d)) = self.record_if_present(&account, "drafts", id) else { continue };
+                let Some(id_bytes) = k.get(prefix.len() + 4..) else {
+                    continue;
+                };
+                let Ok(id) = std::str::from_utf8(id_bytes) else {
+                    continue;
+                };
+                let Ok(Some(d)) = self.record_if_present(&account, "drafts", id) else {
+                    continue;
+                };
                 if d["undoSend"] != true || !d["delivery"].is_null() {
                     continue;
                 }
-                let Some(until) = d["undoSendUntil"].as_i64().or_else(|| d["sendAt"].as_i64()) else {
+                let Some(until) = d["undoSendUntil"].as_i64().or_else(|| d["sendAt"].as_i64())
+                else {
                     continue;
                 };
                 out.push(json!({
@@ -18690,7 +20782,9 @@ impl Store {
     }
     /// How many messages are in an account's Outbox.
     pub fn outbox_count(&self, account: &str) -> usize {
-        self.rows(key(&["record", account, "outboxed"])).filter(|r| r.is_ok()).count()
+        self.rows(key(&["record", account, "outboxed"]))
+            .filter(|r| r.is_ok())
+            .count()
     }
     /// Messages marked "may have been sent" that have since shown up in Sent
     /// went after all: they leave Drafts and the Outbox. Matched by
@@ -18700,7 +20794,9 @@ impl Store {
     pub fn settle_uncertain(&self, account: &str) -> Result<usize> {
         let prefix = key(&["record", account, "uncertain"]);
         // The rest of each key is the draft's ID, length first (see `key`).
-        let ids: Vec<String> = self.rows(prefix.clone()).filter_map(|r| r.ok())
+        let ids: Vec<String> = self
+            .rows(prefix.clone())
+            .filter_map(|r| r.ok())
             .filter_map(|(k, _)| String::from_utf8(k.get(prefix.len() + 4..)?.to_vec()).ok())
             .collect();
         if ids.is_empty() {
@@ -18708,9 +20804,19 @@ impl Store {
         }
         let config = self.config(account)?;
         let outlook = config["provider"] == "outlook";
-        let sent: Vec<String> = config["folders"].as_array().into_iter().flatten()
-            .filter(|f| matches!(val(f, "/role").to_ascii_lowercase().as_str(), "sent" | "sentitems"))
-            .map(|f| val(f, "/id")).filter(|f| !f.is_empty()).collect();
+        let sent: Vec<String> = config["folders"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|f| {
+                matches!(
+                    val(f, "/role").to_ascii_lowercase().as_str(),
+                    "sent" | "sentitems"
+                )
+            })
+            .map(|f| val(f, "/id"))
+            .filter(|f| !f.is_empty())
+            .collect();
         let mut waiting = vec![];
         for id in ids {
             let Some(d) = self.record_if_present(account, "drafts", &id)? else {
@@ -18760,10 +20866,14 @@ impl Store {
                 if unpinned >= 500 || waiting.is_empty() {
                     break;
                 }
-                let Some(brief) = self.db.get(row?.1)? else { continue };
+                let Some(brief) = self.db.get(row?.1)? else {
+                    continue;
+                };
                 let brief = self.unpack(&brief)?;
                 let mid = val(&brief, "/id");
-                let Some(msg) = self.mail_record(account, &mid)? else { continue };
+                let Some(msg) = self.mail_record(account, &mid)? else {
+                    continue;
+                };
                 let received = received_micros(&msg);
                 // Pinned messages sort above every unpinned message regardless
                 // of date, so pass over them instead of stopping the scan.
@@ -18776,16 +20886,27 @@ impl Store {
                 }
                 let sent_id = {
                     let remote = val(&msg, "/remote");
-                    if remote.is_empty() { mid.clone() } else { remote }
+                    if remote.is_empty() {
+                        mid.clone()
+                    } else {
+                        remote
+                    }
                 };
-                if self.db.get(Self::record_key(account, "settled-sent", &sent_id))?.is_some() {
+                if self
+                    .db
+                    .get(Self::record_key(account, "settled-sent", &sent_id))?
+                    .is_some()
+                {
                     continue;
                 }
                 // Check all uncertain candidates for an exact identity match first;
                 // only if no candidate matches by exact identity, consider Outlook
                 // heuristic matches.
                 let mut exact_matched = false;
-                while let Some(i) = waiting.iter().position(|(_, d)| exact_sent_copy_of(d, &mid, &msg)) {
+                while let Some(i) = waiting
+                    .iter()
+                    .position(|(_, d)| exact_sent_copy_of(d, &mid, &msg))
+                {
                     exact_matched = true;
                     let (id, expected) = waiting.remove(i);
                     #[cfg(test)]
@@ -18824,7 +20945,8 @@ impl Store {
     pub fn remember_sent_copy(&self, account: &str, copy: &Value, now: i64) -> Result<()> {
         let mut copy = copy.clone();
         copy["at"] = json!(now);
-        self.db.put(Self::sent_copy_key(account, &copy), self.pack(&copy))?;
+        self.db
+            .put(Self::sent_copy_key(account, &copy), self.pack(&copy))?;
         Ok(())
     }
     /// Bareed's own Sent copies still to compare with the server's. Those
@@ -18847,7 +20969,12 @@ impl Store {
         Ok(())
     }
     fn sent_copy_key(account: &str, copy: &Value) -> Vec<u8> {
-        let id = format!("{}:{}:{}", copy["validity"], copy["uid"], val(copy, "/folder"));
+        let id = format!(
+            "{}:{}:{}",
+            copy["validity"],
+            copy["uid"],
+            val(copy, "/folder")
+        );
         Self::record_key(account, "sentcopy", &id)
     }
     fn is_uncertain_draft(d: &Value) -> bool {
@@ -18875,13 +21002,24 @@ impl Store {
     }
     #[cfg(test)]
     pub(crate) fn test_seed_uncertain_index(&self, account: &str, id: &str) {
-        self.db.put(Self::record_key(account, "uncertain", id), b"1").unwrap();
+        self.db
+            .put(Self::record_key(account, "uncertain", id), b"1")
+            .unwrap();
     }
     #[cfg(test)]
     pub(crate) fn test_has_uncertain_index(&self, account: &str, id: &str) -> bool {
-        self.db.get(Self::record_key(account, "uncertain", id)).unwrap().is_some()
+        self.db
+            .get(Self::record_key(account, "uncertain", id))
+            .unwrap()
+            .is_some()
     }
-    fn drop_uncertain(&self, account: &str, id: &str, expected: &Value, sent_id: &str) -> Result<bool> {
+    fn drop_uncertain(
+        &self,
+        account: &str,
+        id: &str,
+        expected: &Value,
+        sent_id: &str,
+    ) -> Result<bool> {
         self.retrying(|| {
             let tx = self.tx();
             let settled_key = Self::record_key(account, "settled-sent", sent_id);
@@ -18928,7 +21066,9 @@ impl Store {
     }
     /// How many messages are being sent right now.
     pub fn sending_count(&self, account: &str) -> usize {
-        self.rows(key(&["record", account, "submitting"])).filter(|r| r.is_ok()).count()
+        self.rows(key(&["record", account, "submitting"]))
+            .filter(|r| r.is_ok())
+            .count()
     }
     /// Marks that a server-accepted send is still saving its Sent copy.
     /// Dropped automatically when saving finishes or fails.
@@ -18945,7 +21085,10 @@ impl Store {
     pub fn unsent_count(&self, account: &str) -> usize {
         let ids = |kind: &str| -> std::collections::HashSet<Vec<u8>> {
             let prefix = key(&["record", account, kind]);
-            self.rows(prefix.clone()).filter_map(|r| r.ok()).map(|(k, _)| k[prefix.len()..].to_vec()).collect()
+            self.rows(prefix.clone())
+                .filter_map(|r| r.ok())
+                .map(|(k, _)| k[prefix.len()..].to_vec())
+                .collect()
         };
         let mut all = ids("outboxed");
         all.extend(ids("submitting"));
@@ -18965,7 +21108,9 @@ impl Store {
             let done = self.retrying(|| {
                 let tx = self.tx();
                 let k = Self::record_key(account, "drafts", &id);
-                let Some(bytes) = tx.get_for_update(&k, true)? else { return Ok(false) };
+                let Some(bytes) = tx.get_for_update(&k, true)? else {
+                    return Ok(false);
+                };
                 let mut d = self.unpack(&bytes)?;
                 if d["undoSend"] == true
                     || !(crate::timed::outbox_waiting(&d) || crate::timed::overdue(&d, now))
@@ -18999,7 +21144,10 @@ impl Store {
     fn expire_schedule_once(&self, account: &str, id: &str, revision: &Value) -> Result<()> {
         let tx = self.tx();
         let k = Self::record_key(account, "drafts", id);
-        let d = self.unpack(&tx.get_for_update(&k, true)?.ok_or(crate::i18n::tr(STALE_DRAFT))?)?;
+        let d = self.unpack(
+            &tx.get_for_update(&k, true)?
+                .ok_or(crate::i18n::tr(STALE_DRAFT))?,
+        )?;
         if d["revision"] != *revision || !d["serverSchedule"].is_string() {
             return Err(crate::i18n::tr(STALE_DRAFT).into());
         }
@@ -19072,7 +21220,13 @@ impl Store {
         }
         self.retrying(|| self.finish_send_once(account, id, result, sent.clone()))
     }
-    fn finish_send_once(&self, account: &str, id: &str, result: &str, mut sent: Value) -> Result<()> {
+    fn finish_send_once(
+        &self,
+        account: &str,
+        id: &str,
+        result: &str,
+        mut sent: Value,
+    ) -> Result<()> {
         let tx = self.tx();
         let k = Self::record_key(account, "drafts", id);
         let Some(bytes) = tx.get_for_update(&k, true)? else {
@@ -19084,7 +21238,8 @@ impl Store {
         }
         remove_field(&mut draft, "handover");
         tx.delete(Self::record_key(account, "submitting", id))?;
-        let recover = result == "recover" || (result == "uncertain" && draft["serverSchedule"].is_string());
+        let recover =
+            result == "recover" || (result == "uncertain" && draft["serverSchedule"].is_string());
         if result == "retry" || recover {
             remove_field(&mut draft, "delivery");
             if recover {
@@ -19099,7 +21254,8 @@ impl Store {
                 }
                 let attempt = draft["attempt"].as_u64().unwrap_or(0).min(6);
                 draft["attempt"] = json!(attempt + 1);
-                draft["retryAt"] = json!(sent["now"].as_i64().ok_or("Missing retry time")? + (60_i64 << attempt));
+                draft["retryAt"] =
+                    json!(sent["now"].as_i64().ok_or("Missing retry time")? + (60_i64 << attempt));
             }
             self.index_send(&tx, account, id, &draft, false)?;
             tx.put(k, self.pack(&draft))?;
@@ -19155,7 +21311,9 @@ impl Store {
                 // restart; store the bounded Outlook heuristic ceiling in
                 // `matchUntil` instead.
                 const RECOVERY_UNCERTAIN_BOUND_SECS: i64 = 300;
-                let now = sent["now"].as_i64().unwrap_or_else(|| Utc::now().timestamp());
+                let now = sent["now"]
+                    .as_i64()
+                    .unwrap_or_else(|| Utc::now().timestamp());
                 let recovered = sent["recovered"] == true;
                 let started = draft["sendStartedAt"].as_i64().filter(|&t| t > 0);
                 if recovered {
@@ -19200,52 +21358,81 @@ mod outlook_html_tests {
     fn sender_limit_preserves_old_grants_and_allows_revocation() {
         let dir = tempfile::tempdir().unwrap();
         let s = Store::open(dir.path()).unwrap();
-        s.db.put(key(&["account","a"]),s.pack(&json!({}))).unwrap();
-        let list:Vec<_>=(0..1024).map(|i|format!("{i}@test")).collect();
-        s.db.put(key(&["pictures","a"]),s.pack(&json!(list))).unwrap();
+        s.db.put(key(&["account", "a"]), s.pack(&json!({})))
+            .unwrap();
+        let list: Vec<_> = (0..1024).map(|i| format!("{i}@test")).collect();
+        s.db.put(key(&["pictures", "a"]), s.pack(&json!(list)))
+            .unwrap();
         let err = s.pictures_allowed("a", "new@test", true).unwrap_err();
-        assert!(err.is::<PictureLimitReached>(), "expected PictureLimitReached, got {err:?}");
+        assert!(
+            err.is::<PictureLimitReached>(),
+            "expected PictureLimitReached, got {err:?}"
+        );
         let held = s.db.transaction();
-        held.get_for_update(key(&["account","a"]), true).unwrap();
-        held.get_for_update(key(&["pictures","a"]), true).unwrap();
-        assert!(s.pictures_allowed("a"," 1@TEST ",false).unwrap());
+        held.get_for_update(key(&["account", "a"]), true).unwrap();
+        held.get_for_update(key(&["pictures", "a"]), true).unwrap();
+        assert!(s.pictures_allowed("a", " 1@TEST ", false).unwrap());
         drop(held);
-        assert!(s.picture_permission("missing","1@test",Some(true)).is_err());
-        assert!(!s.picture_permission("a"," 1@TEST ",Some(false)).unwrap());
-        assert!(!s.pictures_allowed("a","1@test",false).unwrap());
-        assert!(s.is_picture_blocked("a","1@Test").unwrap());
-        assert!(!s.is_picture_blocked("a","2@test").unwrap());
-        assert!(s.pictures_allowed("a","new@test",true).unwrap());
+        assert!(s
+            .picture_permission("missing", "1@test", Some(true))
+            .is_err());
+        assert!(!s.picture_permission("a", " 1@TEST ", Some(false)).unwrap());
+        assert!(!s.pictures_allowed("a", "1@test", false).unwrap());
+        assert!(s.is_picture_blocked("a", "1@Test").unwrap());
+        assert!(!s.is_picture_blocked("a", "2@test").unwrap());
+        assert!(s.pictures_allowed("a", "new@test", true).unwrap());
     }
     #[test]
     fn outlook_accounts_resync_once_for_picture_sources() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
         let outlook = store
-            .connect_account(json!({"provider":"outlook","clientId":"5182090e-0573-4349-9975-bb5106527f51",
-                "email":"me@outlook.com","homeId":"u.t","folders":[],"oauth":{"refreshToken":"r"}}))
+            .connect_account(
+                json!({"provider":"outlook","clientId":"5182090e-0573-4349-9975-bb5106527f51",
+                "email":"me@outlook.com","homeId":"u.t","folders":[],"oauth":{"refreshToken":"r"}}),
+            )
             .unwrap();
         let imap = store
             .connect_account(json!({"email":"a@b.test","provider":"imap","imapHost":"i.b.test","smtpHost":"s.b.test",
                 "imapPort":993,"smtpPort":465,"imapTls":"TLS","smtpTls":"TLS","username":"a","password":"p","folders":[]}))
             .unwrap();
         for account in [&outlook, &imap] {
-            store.set_cursor(account, "inbox", &json!("https://cursor")).unwrap();
+            store
+                .set_cursor(account, "inbox", &json!("https://cursor"))
+                .unwrap();
         }
         // The older formatted-mail migration already ran.
-        store.db.put(key(&["settings","outlook-html-bodies"]), b"1").unwrap();
-        store.db.delete(key(&["settings", "outlook-picture-bodies"])).unwrap();
+        store
+            .db
+            .put(key(&["settings", "outlook-html-bodies"]), b"1")
+            .unwrap();
+        store
+            .db
+            .delete(key(&["settings", "outlook-picture-bodies"]))
+            .unwrap();
         drop(store);
         let store = Store::open(dir.path()).unwrap();
-        assert_eq!(store.cursors(&outlook).unwrap(), json!({}), "Outlook mail is fetched again");
-        assert_eq!(store.cursors(&imap).unwrap(), json!({"inbox":"https://cursor"}));
+        assert_eq!(
+            store.cursors(&outlook).unwrap(),
+            json!({}),
+            "Outlook mail is fetched again"
+        );
+        assert_eq!(
+            store.cursors(&imap).unwrap(),
+            json!({"inbox":"https://cursor"})
+        );
         assert!(store.needs_picture_sync(&imap).unwrap());
         store.pictures_synced(&imap).unwrap();
         // Only once: later checkpoints survive reopening.
-        store.set_cursor(&outlook, "inbox", &json!("https://next")).unwrap();
+        store
+            .set_cursor(&outlook, "inbox", &json!("https://next"))
+            .unwrap();
         drop(store);
         let store = Store::open(dir.path()).unwrap();
-        assert_eq!(store.cursors(&outlook).unwrap(), json!({"inbox":"https://next"}));
+        assert_eq!(
+            store.cursors(&outlook).unwrap(),
+            json!({"inbox":"https://next"})
+        );
         assert!(!store.needs_picture_sync(&imap).unwrap());
     }
 }
@@ -19271,7 +21458,8 @@ mod conversation_write_tests {
             let (ours, theirs) = Store::lock_mail_pair("a", &mk, Some(other.to_owned()), |key| {
                 acquired.push(key.to_vec());
                 Ok::<_, std::convert::Infallible>(key.to_vec())
-            }).unwrap();
+            })
+            .unwrap();
             assert_eq!(acquired, expected);
             assert_eq!(ours, mk);
             assert_eq!(theirs, Some((other.to_owned(), dest)));
@@ -19282,10 +21470,18 @@ mod conversation_write_tests {
     fn imap_archive_ack_rebinds_dangling_all_mail_mapping_and_keeps_later_edit() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
-        store.merge_remote("a", "in", &mail("<trip@x>", "", 10), &[]).unwrap();
+        store
+            .merge_remote("a", "in", &mail("<trip@x>", "", 10), &[])
+            .unwrap();
         let id = store.remote_id("a", "in").unwrap().unwrap();
         store.bind_remote("a", "all", "missing").unwrap();
-        store.mail_action("a", &id, json!({"type":"move","value":"All","archiveAll":true})).unwrap();
+        store
+            .mail_action(
+                "a",
+                &id,
+                json!({"type":"move","value":"All","archiveAll":true}),
+            )
+            .unwrap();
         store.mail_action("a", &id, json!({"type":"flag"})).unwrap();
         let pending = store.pending("a").unwrap();
         assert!(store.ack("a", &id, &pending[0].0, "all").unwrap());
@@ -19324,7 +21520,13 @@ mod conversation_write_tests {
                 store.bind_remote("a", remote, owner).unwrap();
             }
             let receipt = if ack {
-                store.mail_action("a", id, json!({"type":"move","value":"All","archiveAll":true})).unwrap();
+                store
+                    .mail_action(
+                        "a",
+                        id,
+                        json!({"type":"move","value":"All","archiveAll":true}),
+                    )
+                    .unwrap();
                 Some(store.pending("a").unwrap()[0].0.clone())
             } else {
                 store.recheck("a", id).unwrap();
@@ -19341,7 +21543,9 @@ mod conversation_write_tests {
                     BEFORE_MAIL_LOCK.set(Some((short, signal)));
                     match receipt {
                         Some(k) => s.ack("a", id, &k, "all").unwrap(),
-                        None => s.settle("a", id, &json!({"folder":"All","remote":"all"})).unwrap(),
+                        None => s
+                            .settle("a", id, &json!({"folder":"All","remote":"all"}))
+                            .unwrap(),
                     }
                 });
                 // At the request for "2", a raw-ID writer already holds "10".
@@ -19354,10 +21558,19 @@ mod conversation_write_tests {
             });
             assert_eq!(store.deadlocks.load(Ordering::Relaxed), 0, "id={id}");
             let (survivor, retired) = if ack { (dest, id) } else { (id, dest) };
-            assert!(store.record_if_present("a", "Mail", retired).unwrap().is_none());
+            assert!(store
+                .record_if_present("a", "Mail", retired)
+                .unwrap()
+                .is_none());
             assert!(store.remote_id("a", "in").unwrap().is_none());
-            assert_eq!(store.remote_id("a", "all").unwrap().as_deref(), Some(survivor));
-            assert_eq!(store.record("a", "Mail", survivor).unwrap()["folder"], "All");
+            assert_eq!(
+                store.remote_id("a", "all").unwrap().as_deref(),
+                Some(survivor)
+            );
+            assert_eq!(
+                store.record("a", "Mail", survivor).unwrap()["folder"],
+                "All"
+            );
             assert!(store.pending("a").unwrap().is_empty());
             assert!(!store.has_keys("dirty", "a"));
         }
@@ -19374,12 +21587,21 @@ mod conversation_write_tests {
         let id = store.remote_id("a", "in").unwrap().unwrap();
         let other = store.remote_id("a", "stale").unwrap().unwrap();
         store.bind_remote("a", "all", &other).unwrap();
-        store.mail_action("a", &id, json!({"type":"move","value":"All","archiveAll":true})).unwrap();
+        store
+            .mail_action(
+                "a",
+                &id,
+                json!({"type":"move","value":"All","archiveAll":true}),
+            )
+            .unwrap();
         let receipt = store.pending("a").unwrap()[0].0.clone();
         assert!(store.ack("a", &id, &receipt, "all").unwrap());
         assert_eq!(store.remote_id("a", "all").unwrap(), Some(id.clone()));
         assert_eq!(store.record("a", "Mail", &id).unwrap()["remote"], "all");
-        assert!(store.record_if_present("a", "Mail", &other).unwrap().is_none());
+        assert!(store
+            .record_if_present("a", "Mail", &other)
+            .unwrap()
+            .is_none());
         for remote in ["in", "stale"] {
             assert!(store.remote_id("a", remote).unwrap().is_none());
         }
@@ -19398,9 +21620,18 @@ mod conversation_write_tests {
         store.merge_remote("a", "all", &m, &[]).unwrap();
         let id = store.remote_id("a", "in").unwrap().unwrap();
         let dest = store.remote_id("a", "all").unwrap().unwrap();
-        store.mail_action("a", &id, json!({"type":"move","value":"All","archiveAll":true})).unwrap();
+        store
+            .mail_action(
+                "a",
+                &id,
+                json!({"type":"move","value":"All","archiveAll":true}),
+            )
+            .unwrap();
         let receipt = store.pending("a").unwrap()[0].0.clone();
-        store.db.delete(Store::record_key("a", "Mail", &id)).unwrap();
+        store
+            .db
+            .delete(Store::record_key("a", "Mail", &id))
+            .unwrap();
         assert!(store.ack("a", &id, &receipt, "all").unwrap());
         assert_eq!(store.remote_id("a", "all").unwrap(), Some(dest));
         for family in ["pending", "pending-message", "dirty"] {
@@ -19412,23 +21643,35 @@ mod conversation_write_tests {
     fn imap_archive_upgrades_pending_index_without_a_folder_job() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
-        store.save_config("a", &json!({"id":"a","provider":"imap"})).unwrap();
+        store
+            .save_config("a", &json!({"id":"a","provider":"imap"}))
+            .unwrap();
         let mut m = mail("<trip@x>", "", 10);
         store.merge_remote("a", "in", &m, &[]).unwrap();
         m["folder"] = json!("All");
         store.merge_remote("a", "all", &m, &[]).unwrap();
         let id = store.remote_id("a", "in").unwrap().unwrap();
         let dest = store.remote_id("a", "all").unwrap().unwrap();
-        store.mail_action("a", &dest, json!({"type":"mark read"})).unwrap();
+        store
+            .mail_action("a", &dest, json!({"type":"mark read"}))
+            .unwrap();
         store.forget_pending_index("a").unwrap();
         assert!(!store.has_keys("folder-job", "a"));
         drop(store);
 
         let store = Store::open(dir.path()).unwrap();
-        store.mail_action("a", &id, json!({"type":"move","value":"All","archiveAll":true})).unwrap();
+        store
+            .mail_action(
+                "a",
+                &id,
+                json!({"type":"move","value":"All","archiveAll":true}),
+            )
+            .unwrap();
         let pending = store.pending("a").unwrap();
         // Leave the first edit unacknowledged, just like a transient STORE failure.
-        store.ack_with_flags("a", &id, &pending[1].0, "all", &json!({"isRead":false})).unwrap();
+        store
+            .ack_with_flags("a", &id, &pending[1].0, "all", &json!({"isRead":false}))
+            .unwrap();
         store.merge_remote("a", "all", &m, &[]).unwrap();
         assert_eq!(store.record("a", "Mail", &dest).unwrap()["isRead"], true);
         store.ack("a", &dest, &pending[0].0, "all").unwrap();
@@ -19457,11 +21700,18 @@ mod conversation_write_tests {
         assert!(!store.archive_inbox_id("a", &picked, &action).unwrap());
         assert!(store.pending("a").unwrap().is_empty());
         // A move back into Inbox changed the UID but kept the selected ID.
-        store.mail_action("a", &picked, json!({"type":"move","value":"Inbox"})).unwrap();
-        store.ack("a", &picked, &store.pending("a").unwrap()[0].0, "latest").unwrap();
+        store
+            .mail_action("a", &picked, json!({"type":"move","value":"Inbox"}))
+            .unwrap();
+        store
+            .ack("a", &picked, &store.pending("a").unwrap()[0].0, "latest")
+            .unwrap();
         assert!(store.archive_inbox_id("a", &picked, &action).unwrap());
         assert!(store.remote_id("a", "new").unwrap().is_none());
-        assert_eq!(store.record("a", "Mail", &picked).unwrap()["remote"], "latest");
+        assert_eq!(
+            store.record("a", "Mail", &picked).unwrap()["remote"],
+            "latest"
+        );
         assert_eq!(store.pending("a").unwrap()[0].1["message"], picked);
     }
 
@@ -19469,7 +21719,9 @@ mod conversation_write_tests {
     fn imap_archive_inbox_copy_waits_for_account_removal() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
-        store.save_config("a", &json!({"id":"a","provider":"imap"})).unwrap();
+        store
+            .save_config("a", &json!({"id":"a","provider":"imap"}))
+            .unwrap();
         let (locked, ready) = std::sync::mpsc::channel();
         let (retry, blocked) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
@@ -19486,7 +21738,8 @@ mod conversation_write_tests {
             let worker = scope.spawn(move || {
                 ON_STORE_RETRY.set(Some(retry));
                 let action = json!({"type":"move","value":"All","archiveAll":true,"inbox":"Inbox"});
-                s.archive_inbox_copy("a", "late", &mail("<trip@x>", "", 10), &action).unwrap()
+                s.archive_inbox_copy("a", "late", &mail("<trip@x>", "", 10), &action)
+                    .unwrap()
             });
             removal.join().unwrap();
             assert!(!worker.join().unwrap());
@@ -19499,29 +21752,59 @@ mod conversation_write_tests {
     fn imap_archive_inbox_copy_respects_active_rename_and_account_removal() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
-        store.save_config("a", &json!({"id":"a","provider":"imap"})).unwrap();
-        store.save_category_rename_migration("a", &CategoryRenameMigration {
-            old_id: "old".into(), old_name: "Old".into(), new_name: "New".into(),
-            color: "preset0".into(), new_id: None, delete_attempted: false, restoring: false,
-            remote_attempted: false, remote_created: false, remote_deleted: false,
-            master_updated: true, messages_done: false, events_done: false,
-            affected_messages: 0, cursor: None,
-        }).unwrap();
+        store
+            .save_config("a", &json!({"id":"a","provider":"imap"}))
+            .unwrap();
+        store
+            .save_category_rename_migration(
+                "a",
+                &CategoryRenameMigration {
+                    old_id: "old".into(),
+                    old_name: "Old".into(),
+                    new_name: "New".into(),
+                    color: "preset0".into(),
+                    new_id: None,
+                    delete_attempted: false,
+                    restoring: false,
+                    remote_attempted: false,
+                    remote_created: false,
+                    remote_deleted: false,
+                    master_updated: true,
+                    messages_done: false,
+                    events_done: false,
+                    affected_messages: 0,
+                    cursor: None,
+                },
+            )
+            .unwrap();
         let mut label = mail("<trip@x>", "", 10);
         label["folder"] = json!("Work");
         label["categories"] = json!(["Old"]);
         let action = json!({"type":"move","value":"All","archiveAll":true,"inbox":"Inbox"});
-        assert!(store.archive_inbox_copy("a", "in", &label, &action).unwrap());
+        assert!(store
+            .archive_inbox_copy("a", "in", &label, &action)
+            .unwrap());
         let id = store.remote_id("a", "in").unwrap().unwrap();
-        assert_eq!(store.record("a", "Mail", &id).unwrap()["categories"], json!(["New"]));
+        assert_eq!(
+            store.record("a", "Mail", &id).unwrap()["categories"],
+            json!(["New"])
+        );
         let pending = store.pending("a").unwrap();
         assert_eq!(pending.len(), 3);
         assert_eq!(pending[0].1["action"], action);
-        assert_eq!(pending[1].1["action"], json!({"type":"uncategorize","value":"Old"}));
-        assert_eq!(pending[2].1["action"], json!({"type":"categorize","value":"New"}));
+        assert_eq!(
+            pending[1].1["action"],
+            json!({"type":"uncategorize","value":"Old"})
+        );
+        assert_eq!(
+            pending[2].1["action"],
+            json!({"type":"categorize","value":"New"})
+        );
 
         store.remove_account("a").unwrap();
-        assert!(!store.archive_inbox_copy("a", "late", &label, &action).unwrap());
+        assert!(!store
+            .archive_inbox_copy("a", "late", &label, &action)
+            .unwrap());
         assert_eq!(store.all_keys_for_account("a"), 0);
     }
 
@@ -19536,7 +21819,9 @@ mod conversation_write_tests {
         label["wokeAt"] = json!(123);
         label["localEdit"] = json!("label-edit");
         let action = json!({"type":"move","value":"All","archiveAll":true,"inbox":"Inbox"});
-        assert!(store.archive_inbox_copy("a", "in", &label, &action).unwrap());
+        assert!(store
+            .archive_inbox_copy("a", "in", &label, &action)
+            .unwrap());
         let id = store.remote_id("a", "in").unwrap().unwrap();
         let row = store.record("a", "Mail", &id).unwrap();
         assert_eq!(row["folder"], "All");
@@ -19555,11 +21840,33 @@ mod conversation_write_tests {
         store.merge_remote("a", "all", &m, &[]).unwrap();
         let id = store.remote_id("a", "in").unwrap().unwrap();
         let dest = store.remote_id("a", "all").unwrap().unwrap();
-        store.mail_action("a", &id, json!({"type":"move","value":"All","archiveAll":true})).unwrap();
-        store.mail_action("a", &dest, json!({"type":"move","value":"Inbox"})).unwrap();
-        store.mail_action("a", &dest, json!({"type":"snooze","inbox":"Inbox","value":"@snoozed","at":12345})).unwrap();
-        store.mail_action("a", &dest, json!({"type":"wake","inbox":"Inbox","at":12345,"now":12346})).unwrap();
-        store.ack("a", &id, &store.pending("a").unwrap()[0].0, "all").unwrap();
+        store
+            .mail_action(
+                "a",
+                &id,
+                json!({"type":"move","value":"All","archiveAll":true}),
+            )
+            .unwrap();
+        store
+            .mail_action("a", &dest, json!({"type":"move","value":"Inbox"}))
+            .unwrap();
+        store
+            .mail_action(
+                "a",
+                &dest,
+                json!({"type":"snooze","inbox":"Inbox","value":"@snoozed","at":12345}),
+            )
+            .unwrap();
+        store
+            .mail_action(
+                "a",
+                &dest,
+                json!({"type":"wake","inbox":"Inbox","at":12345,"now":12346}),
+            )
+            .unwrap();
+        store
+            .ack("a", &id, &store.pending("a").unwrap()[0].0, "all")
+            .unwrap();
         let row = store.record("a", "Mail", &dest).unwrap();
         assert_eq!(row["folder"], "Inbox");
         assert_eq!(row["wokeAt"], 12346);
@@ -19577,18 +21884,37 @@ mod conversation_write_tests {
         store.merge_remote("a", "all", &m, &[]).unwrap();
         let id = store.remote_id("a", "in").unwrap().unwrap();
         let dest = store.remote_id("a", "all").unwrap().unwrap();
-        store.mail_action("a", &id, json!({"type":"move","value":"All","archiveAll":true})).unwrap();
+        store
+            .mail_action(
+                "a",
+                &id,
+                json!({"type":"move","value":"All","archiveAll":true}),
+            )
+            .unwrap();
         for owner in [&id, &dest] {
-            store.mail_action("a", owner, json!({"type":"move","value":"Inbox"})).unwrap();
+            store
+                .mail_action("a", owner, json!({"type":"move","value":"Inbox"}))
+                .unwrap();
         }
         for (owner, at) in [(&id, 12345), (&dest, 99999)] {
-            store.mail_action("a", owner, json!({"type":"snooze","inbox":"Inbox","value":"@snoozed","at":at})).unwrap();
+            store
+                .mail_action(
+                    "a",
+                    owner,
+                    json!({"type":"snooze","inbox":"Inbox","value":"@snoozed","at":at}),
+                )
+                .unwrap();
         }
-        store.ack("a", &id, &store.pending("a").unwrap()[0].0, "all").unwrap();
+        store
+            .ack("a", &id, &store.pending("a").unwrap()[0].0, "all")
+            .unwrap();
         let row = store.record("a", "Mail", &dest).unwrap();
         assert_eq!(row["folder"], "@snoozed");
         assert_eq!(row["wakeAt"], 99999);
-        assert_eq!(store.due("a", "wake", i64::MAX).unwrap(), [json!({"id":dest,"at":99999,"inbox":"Inbox"})]);
+        assert_eq!(
+            store.due("a", "wake", i64::MAX).unwrap(),
+            [json!({"id":dest,"at":99999,"inbox":"Inbox"})]
+        );
     }
 
     #[test]
@@ -19616,29 +21942,60 @@ mod conversation_write_tests {
         store.merge_remote("a", "all", &m, &[]).unwrap();
         let id = store.remote_id("a", "in").unwrap().unwrap();
         let dest = store.remote_id("a", "all").unwrap().unwrap();
-        store.mail_action("a", &id, json!({"type":"move","value":"All","archiveAll":true})).unwrap();
+        store
+            .mail_action(
+                "a",
+                &id,
+                json!({"type":"move","value":"All","archiveAll":true}),
+            )
+            .unwrap();
         let receipt = store.pending("a").unwrap()[0].0.clone();
         let snooze = |owner: &str, at: i64| {
-            store.mail_action("a", owner, json!({"type":"move","value":"Inbox"})).unwrap();
-            store.mail_action("a", owner, json!({"type":"snooze","inbox":"Inbox","value":"@snoozed","at":at})).unwrap();
+            store
+                .mail_action("a", owner, json!({"type":"move","value":"Inbox"}))
+                .unwrap();
+            store
+                .mail_action(
+                    "a",
+                    owner,
+                    json!({"type":"snooze","inbox":"Inbox","value":"@snoozed","at":at}),
+                )
+                .unwrap();
         };
         if snooze_source {
             snooze(&id, 12345);
         }
         if rearchive {
-            store.mail_action("a", &id, json!({"type":"move","value":"Inbox"})).unwrap();
+            store
+                .mail_action("a", &id, json!({"type":"move","value":"Inbox"}))
+                .unwrap();
         }
         snooze(&dest, 99999);
         if rearchive {
-            store.mail_action("a", &id, json!({"type":"move","value":"All","archiveAll":true,"inbox":"Inbox"})).unwrap();
+            store
+                .mail_action(
+                    "a",
+                    &id,
+                    json!({"type":"move","value":"All","archiveAll":true,"inbox":"Inbox"}),
+                )
+                .unwrap();
         }
         store.ack("a", &id, &receipt, "all").unwrap();
         let survivor = store.record("a", "Mail", &dest).unwrap();
         assert_eq!(survivor["folder"], "@snoozed");
         assert_eq!(survivor["wakeAt"], 99999);
         assert!(store.due("a", "wake", 12345).unwrap().is_empty());
-        assert_eq!(store.due("a", "wake", i64::MAX).unwrap(), [json!({"id":dest,"at":99999,"inbox":"Inbox"})]);
-        store.mail_action("a", &dest, json!({"type":"wake","at":99999,"inbox":"Inbox","now":99999})).unwrap();
+        assert_eq!(
+            store.due("a", "wake", i64::MAX).unwrap(),
+            [json!({"id":dest,"at":99999,"inbox":"Inbox"})]
+        );
+        store
+            .mail_action(
+                "a",
+                &dest,
+                json!({"type":"wake","at":99999,"inbox":"Inbox","now":99999}),
+            )
+            .unwrap();
         assert_eq!(store.record("a", "Mail", &dest).unwrap()["folder"], "Inbox");
         assert!(store.due("a", "wake", i64::MAX).unwrap().is_empty());
     }
@@ -19654,29 +22011,47 @@ mod conversation_write_tests {
         m["categories"] = json!([local]);
         store.merge_remote("a", "in", &m, &[]).unwrap();
         let id = store.remote_id("a", "in").unwrap().unwrap();
-        store.mail_action("a", &id, json!({"type":"move","value":"All","archiveAll":true})).unwrap();
+        store
+            .mail_action(
+                "a",
+                &id,
+                json!({"type":"move","value":"All","archiveAll":true}),
+            )
+            .unwrap();
         let receipt = store.pending("a").unwrap()[0].0.clone();
         let mut attempts = 0;
-        store.ack_with("a", &id, &receipt, "all", None, None, &Value::Null, || {
-            attempts += 1;
-            if attempts == 1 {
-                m["folder"] = json!("All");
-                m["categories"] = json!(["Blue"]);
-                store.merge_remote("a", "all", &m, &[]).unwrap();
-            }
-        }).unwrap();
+        store
+            .ack_with("a", &id, &receipt, "all", None, None, &Value::Null, || {
+                attempts += 1;
+                if attempts == 1 {
+                    m["folder"] = json!("All");
+                    m["categories"] = json!(["Blue"]);
+                    store.merge_remote("a", "all", &m, &[]).unwrap();
+                }
+            })
+            .unwrap();
         assert_eq!(attempts, 2);
         let survivor = store.remote_id("a", "all").unwrap().unwrap();
         assert_ne!(survivor, id);
         assert!(store.record_if_present("a", "Mail", &id).unwrap().is_none());
         assert!(store.pending("a").unwrap().is_empty());
         assert!(store.db.get(key(&["dirty", "a", &id])).unwrap().is_none());
-        assert!(store.db.get(key(&["dirty", "a", &survivor])).unwrap().is_none());
+        assert!(store
+            .db
+            .get(key(&["dirty", "a", &survivor]))
+            .unwrap()
+            .is_none());
         // This snapshot started before MOVE and did not list the new UID.
         store.prune_snapshot("a", "All", "All").unwrap();
-        assert_eq!(store.remote_id("a", "all").unwrap().as_ref(), Some(&survivor));
+        assert_eq!(
+            store.remote_id("a", "all").unwrap().as_ref(),
+            Some(&survivor)
+        );
         store.merge_remote("a", "all", &m, &[]).unwrap();
-        assert_eq!(store.record("a", "Mail", &survivor).unwrap()["categories"], json!(["Blue", local]));
+        assert_eq!(
+            store.record("a", "Mail", &survivor).unwrap()["categories"],
+            json!(["Blue", local])
+        );
     }
 
     #[test]
@@ -19684,49 +22059,100 @@ mod conversation_write_tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
         let claimed = store.store_item("acct", "drafts", json!({}), true).unwrap();
-        let pending = store.store_item("acct", "drafts", json!({"serverSchedule":"old","sendAt":100}), false).unwrap();
+        let pending = store
+            .store_item(
+                "acct",
+                "drafts",
+                json!({"serverSchedule":"old","sendAt":100}),
+                false,
+            )
+            .unwrap();
         let item = store.due("acct", "outbox", 100).unwrap().pop().unwrap();
-        let to_expire = store.store_item("acct", "drafts", json!({"serverSchedule":"sent","sendAt":200}), false).unwrap();
+        let to_expire = store
+            .store_item(
+                "acct",
+                "drafts",
+                json!({"serverSchedule":"sent","sendAt":200}),
+                false,
+            )
+            .unwrap();
         let tx = store.tx();
-        for (kind, d) in [("drafts", &claimed), ("outbox", &pending), ("drafts", &to_expire)] {
-            tx.get_for_update(Store::record_key("acct", kind, &val(d, "/id")), true).unwrap();
+        for (kind, d) in [
+            ("drafts", &claimed),
+            ("outbox", &pending),
+            ("drafts", &to_expire),
+        ] {
+            tx.get_for_update(Store::record_key("acct", kind, &val(d, "/id")), true)
+                .unwrap();
         }
         std::thread::scope(|scope| {
-            scope.spawn(|| store.checkpoint_send("acct", &val(&claimed, "/id"), "new").unwrap());
+            scope.spawn(|| {
+                store
+                    .checkpoint_send("acct", &val(&claimed, "/id"), "new")
+                    .unwrap()
+            });
             scope.spawn(|| store.discard_timer("acct", "outbox", &item).unwrap());
-            scope.spawn(|| store.expire_schedule("acct", &val(&to_expire, "/id"), &to_expire["revision"]).unwrap());
+            scope.spawn(|| {
+                store
+                    .expire_schedule("acct", &val(&to_expire, "/id"), &to_expire["revision"])
+                    .unwrap()
+            });
             std::thread::sleep(Duration::from_millis(2600));
             drop(tx);
         });
         assert!(store.due("acct", "outbox", i64::MAX).unwrap().is_empty());
-        assert_eq!(store.record("acct", "drafts", &val(&claimed, "/id")).unwrap()["serverSchedule"], "new");
-        assert!(store.record("acct", "drafts", &val(&to_expire, "/id")).is_err());
+        assert_eq!(
+            store
+                .record("acct", "drafts", &val(&claimed, "/id"))
+                .unwrap()["serverSchedule"],
+            "new"
+        );
+        assert!(store
+            .record("acct", "drafts", &val(&to_expire, "/id"))
+            .is_err());
     }
 
     #[test]
     fn a_bulk_change_waits_out_a_held_lock_and_writers_lock_records_in_key_order() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
-        for (id, own, parent, hour) in [("1", "<a@x>", "", 1), ("2", "<b@x>", "<a@x>", 2), ("3", "<c@x>", "<a@x>", 3)] {
-            store.ingest("acct", id, mail(own, parent, hour), &[]).unwrap();
+        for (id, own, parent, hour) in [
+            ("1", "<a@x>", "", 1),
+            ("2", "<b@x>", "<a@x>", 2),
+            ("3", "<c@x>", "<a@x>", 3),
+        ] {
+            store
+                .ingest("acct", id, mail(own, parent, hour), &[])
+                .unwrap();
         }
-        let row = store.conversations("acct", "Inbox", 0, "", &|| false).unwrap()[0].clone();
+        let row = store
+            .conversations("acct", "Inbox", 0, "", &|| false)
+            .unwrap()[0]
+            .clone();
         let (held, release) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
             // Another writer holds message 2 past the store's lock timeout.
             scope.spawn(|| {
                 let tx = store.tx();
-                tx.get_for_update(Store::record_key("acct", "Mail", "2"), true).unwrap();
+                tx.get_for_update(Store::record_key("acct", "Mail", "2"), true)
+                    .unwrap();
                 held.send(()).unwrap();
                 std::thread::sleep(Duration::from_millis(2600));
                 drop(tx);
             });
             release.recv().unwrap();
             let action = json!({"type":"mark read"});
-            let (covered, _) = store.conversation_action("acct", "Inbox", &row.conversation, &row.members, &action).unwrap();
+            let (covered, _) = store
+                .conversation_action("acct", "Inbox", &row.conversation, &row.members, &action)
+                .unwrap();
             assert_eq!(covered, 3, "retried once the lock was free, not failed");
         });
-        assert_eq!(store.conversation_counts("acct", "Inbox", &row.conversation).unwrap(), (3, 0));
+        assert_eq!(
+            store
+                .conversation_counts("acct", "Inbox", &row.conversation)
+                .unwrap(),
+            (3, 0)
+        );
         // Two bulk writers taking the same records in opposite orders both finish.
         let ids: Vec<String> = row.members.clone();
         let reversed: Vec<String> = ids.iter().rev().cloned().collect();
@@ -19737,13 +22163,23 @@ mod conversation_write_tests {
                 scope.spawn(move || {
                     for i in 0..40 {
                         let kind = if (i + n) % 2 == 0 { "flag" } else { "unflag" };
-                        store.conversation_action("acct", "Inbox", &tag, &list, &json!({"type":kind})).unwrap();
+                        store
+                            .conversation_action(
+                                "acct",
+                                "Inbox",
+                                &tag,
+                                &list,
+                                &json!({"type":kind}),
+                            )
+                            .unwrap();
                     }
                 });
             }
         });
         // Other errors are not retried.
-        assert!(!transient(&*Box::<dyn std::error::Error>::from("Cannot authenticate cached record")));
+        assert!(!transient(&*Box::<dyn std::error::Error>::from(
+            "Cannot authenticate cached record"
+        )));
     }
 
     #[test]
@@ -19751,34 +22187,85 @@ mod conversation_write_tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
         for i in 0..9u32 {
-            let parent = if i == 0 { String::new() } else { "<m0@x>".to_owned() };
-            store.ingest("acct", &format!("{i}"), mail(&format!("<m{i}@x>"), &parent, i + 1), &[]).unwrap();
+            let parent = if i == 0 {
+                String::new()
+            } else {
+                "<m0@x>".to_owned()
+            };
+            store
+                .ingest(
+                    "acct",
+                    &format!("{i}"),
+                    mail(&format!("<m{i}@x>"), &parent, i + 1),
+                    &[],
+                )
+                .unwrap();
         }
         store.forget_conversation_index().unwrap();
         // A record that cannot be read, among the others.
-        store.db.put(Store::record_key("acct", "Mail", "4"), b"not a record").unwrap();
+        store
+            .db
+            .put(Store::record_key("acct", "Mail", "4"), b"not a record")
+            .unwrap();
         // The first run stops after two batches of two, as if the app closed.
         assert!(store.index_conversations_in(2, 2).unwrap());
         assert!(!store.conversations_ready().unwrap());
-        assert!(store.db.get(key(&["settings", "conversation-index-at"])).unwrap().is_some(), "a checkpoint is kept");
-        let indexed = |id: &str| store.db.get(Store::record_key("acct", "Mail", id)).unwrap().and_then(|v| store.unpack(&v).ok());
-        assert!(indexed("0").unwrap()["conversation"].is_string() && indexed("3").unwrap()["conversation"].is_string());
-        assert!(indexed("5").unwrap()["conversation"].is_null(), "not reached yet");
+        assert!(
+            store
+                .db
+                .get(key(&["settings", "conversation-index-at"]))
+                .unwrap()
+                .is_some(),
+            "a checkpoint is kept"
+        );
+        let indexed = |id: &str| {
+            store
+                .db
+                .get(Store::record_key("acct", "Mail", id))
+                .unwrap()
+                .and_then(|v| store.unpack(&v).ok())
+        };
+        assert!(
+            indexed("0").unwrap()["conversation"].is_string()
+                && indexed("3").unwrap()["conversation"].is_string()
+        );
+        assert!(
+            indexed("5").unwrap()["conversation"].is_null(),
+            "not reached yet"
+        );
         // The next run resumes there; the bad record is set aside, the rest indexed.
         assert!(store.index_conversations_in(2, usize::MAX).unwrap());
         assert!(store.conversations_ready().unwrap());
-        let row = store.conversations("acct", "Inbox", 0, "", &|| false).unwrap();
+        let row = store
+            .conversations("acct", "Inbox", 0, "", &|| false)
+            .unwrap();
         assert_eq!(row.len(), 1);
         assert_eq!(row[0].count, 8, "each readable message counted once");
-        assert!(store.db.get(key(&["reindex", "acct", "4"])).unwrap().is_some());
+        assert!(store
+            .db
+            .get(key(&["reindex", "acct", "4"]))
+            .unwrap()
+            .is_some());
         // Once readable again, the next start indexes it.
         let tx = store.tx();
-        store.write_mail(&tx, "acct", "4", None, &mail("<m4@x>", "<m0@x>", 5)).unwrap();
+        store
+            .write_mail(&tx, "acct", "4", None, &mail("<m4@x>", "<m0@x>", 5))
+            .unwrap();
         tx.commit().unwrap();
         store.forget_one("acct", "4");
         assert!(store.index_conversations().unwrap());
-        assert!(store.db.get(key(&["reindex", "acct", "4"])).unwrap().is_none());
-        assert_eq!(store.conversations("acct", "Inbox", 0, "", &|| false).unwrap()[0].count, 9);
+        assert!(store
+            .db
+            .get(key(&["reindex", "acct", "4"]))
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            store
+                .conversations("acct", "Inbox", 0, "", &|| false)
+                .unwrap()[0]
+                .count,
+            9
+        );
     }
 
     /// Every index entry naming message `id`, as (family, folder, tag).
@@ -19787,7 +22274,10 @@ mod conversation_write_tests {
         for family in ["list", "thread", "conv", "members"] {
             for row in store.rows(key(&[family, account])) {
                 let (k, _) = row.unwrap();
-                let p: Vec<String> = split_key(&k).iter().map(|p| String::from_utf8_lossy(p).into_owned()).collect();
+                let p: Vec<String> = split_key(&k)
+                    .iter()
+                    .map(|p| String::from_utf8_lossy(p).into_owned())
+                    .collect();
                 let (folder, tag, named) = match family {
                     "list" => (p[2].clone(), String::new(), p[4].clone()),
                     "thread" => (p[2].clone(), p[4].clone(), p[5].clone()),
@@ -19812,38 +22302,70 @@ mod conversation_write_tests {
             let account = account.as_str();
             // Two messages under <root@x>'s conversation, and a reply to <p@x>
             // filed under a conversation of its own until <p@x> arrives.
-            store.ingest(account, "s1", mail("<s1@x>", "<root@x>", 1), &[]).unwrap();
-            store.ingest(account, "s2", mail("<s2@x>", "<root@x>", 2), &[]).unwrap();
-            store.ingest(account, "r", mail("<r@x>", "<p@x>", 4), &[]).unwrap();
+            store
+                .ingest(account, "s1", mail("<s1@x>", "<root@x>", 1), &[])
+                .unwrap();
+            store
+                .ingest(account, "s2", mail("<s2@x>", "<root@x>", 2), &[])
+                .unwrap();
+            store
+                .ingest(account, "r", mail("<r@x>", "<p@x>", 4), &[])
+                .unwrap();
             let barrier = std::sync::Barrier::new(2);
             std::thread::scope(|scope| {
                 scope.spawn(|| {
                     barrier.wait();
                     // Sync stores <p@x>, merging the reply's conversation into the larger one.
-                    store.merge_remote(account, "p", &mail("<p@x>", "<root@x>", 3), &[]).unwrap();
+                    store
+                        .merge_remote(account, "p", &mail("<p@x>", "<root@x>", 3), &[])
+                        .unwrap();
                 });
                 barrier.wait();
-                store.mail_action(account, "r", json!({"type":"move","value":"Archive"})).unwrap();
+                store
+                    .mail_action(account, "r", json!({"type":"move","value":"Archive"}))
+                    .unwrap();
             });
             let joined = store.grouped_as(account, "r").unwrap();
             let root = store.tag(&joined);
-            assert_eq!(root, store.tag("h:root@x"), "round {round}: the reply joined the larger conversation");
-            let expected: Vec<(String, String, String)> = [("conv", root.as_str()), ("list", ""), ("members", &root), ("thread", &root)]
-                .iter()
-                .map(|(f, t)| (f.to_string(), "Archive".to_owned(), t.to_string()))
-                .collect();
-            assert_eq!(entries_of(&store, account, "r"), expected, "round {round}: listed in exactly one folder");
+            assert_eq!(
+                root,
+                store.tag("h:root@x"),
+                "round {round}: the reply joined the larger conversation"
+            );
+            let expected: Vec<(String, String, String)> = [
+                ("conv", root.as_str()),
+                ("list", ""),
+                ("members", &root),
+                ("thread", &root),
+            ]
+            .iter()
+            .map(|(f, t)| (f.to_string(), "Archive".to_owned(), t.to_string()))
+            .collect();
+            assert_eq!(
+                entries_of(&store, account, "r"),
+                expected,
+                "round {round}: listed in exactly one folder"
+            );
             let mut stats = std::collections::BTreeMap::new();
             for row in store.rows(key(&["convstat", account])) {
                 let (k, v) = row.unwrap();
                 let p = split_key(&k);
                 stats.insert(
-                    (String::from_utf8_lossy(p[2]).into_owned(), String::from_utf8_lossy(p[3]).into_owned()),
+                    (
+                        String::from_utf8_lossy(p[2]).into_owned(),
+                        String::from_utf8_lossy(p[3]).into_owned(),
+                    ),
                     counts(Some(v.to_vec())),
                 );
             }
-            let exact = std::collections::BTreeMap::from([(("Archive".to_owned(), root.clone()), (1, 1)), (("Inbox".to_owned(), root.clone()), (3, 3))]);
-            assert_eq!(stats, exact, "round {round}: exact counters, none left under the merged-away conversation");
+            let exact = std::collections::BTreeMap::from([
+                (("Archive".to_owned(), root.clone()), (1, 1)),
+                (("Inbox".to_owned(), root.clone()), (3, 3)),
+            ]);
+            assert_eq!(
+                stats, exact,
+                "round {round}: exact counters, none left under the merged-away conversation"
+            );
         }
     }
 
@@ -19865,7 +22387,12 @@ mod conversation_write_tests {
 
         // 1. Different-length IDs ("aa", "z", "bbb", "a") across set_conversation_ids,
         // conversation_action, reclassify_sender_in_inbox, category rename, index_focused, and index_search.
-        for (id, remote, idx) in [("aa", "r-aa", 1), ("z", "r-z", 2), ("bbb", "r-bbb", 3), ("a", "r-a", 4)] {
+        for (id, remote, idx) in [
+            ("aa", "r-aa", 1),
+            ("z", "r-z", 2),
+            ("bbb", "r-bbb", 3),
+            ("a", "r-a", 4),
+        ] {
             s.ingest(
                 "a",
                 id,
@@ -19911,10 +22438,13 @@ mod conversation_write_tests {
             .unwrap();
         assert_eq!(covered.0, 4);
         assert_eq!(
-            s.reclassify_sender_in_inbox("a", "Inbox", "alice@example.test", "other", false).unwrap(),
+            s.reclassify_sender_in_inbox("a", "Inbox", "alice@example.test", "other", false)
+                .unwrap(),
             4
         );
-        let (_, renamed_count) = s.rename_category("a", &cat.id, "NewCat", None, None).unwrap();
+        let (_, renamed_count) = s
+            .rename_category("a", &cat.id, "NewCat", None, None)
+            .unwrap();
         assert_eq!(renamed_count, 4);
         s.index_focused().unwrap();
         s.simulate_v1_search_index().unwrap();
@@ -19929,8 +22459,20 @@ mod conversation_write_tests {
             ("r1", "<r1@t>", "", "2026-04-01T10:00:00Z", None),
             ("r2", "<r2@t>", "<r1@t>", "2026-04-02T10:00:00Z", None),
             ("r3", "<r3@t>", "<r2@t>", "2026-04-03T10:00:00Z", None),
-            ("c_ok", "<c_ok@t>", "<missing-a@t>", "2026-04-04T10:00:00Z", None),
-            ("c_woke", "<c_woke@t>", "<missing-a@t>", "2026-04-05T10:00:00Z", Some(woke_at)),
+            (
+                "c_ok",
+                "<c_ok@t>",
+                "<missing-a@t>",
+                "2026-04-04T10:00:00Z",
+                None,
+            ),
+            (
+                "c_woke",
+                "<c_woke@t>",
+                "<missing-a@t>",
+                "2026-04-05T10:00:00Z",
+                Some(woke_at),
+            ),
         ] {
             let mut m = json!({
                 "folder": "Inbox",
@@ -19967,8 +22509,15 @@ mod conversation_write_tests {
             &[],
         )
         .unwrap();
-        assert!(s.moved.load(Ordering::Relaxed) > moved_before_a, "Case A must merge");
-        assert!(s.conversations("a", "Inbox", 0, "", &|| false).unwrap().iter().any(|c| c.count == 6));
+        assert!(
+            s.moved.load(Ordering::Relaxed) > moved_before_a,
+            "Case A must merge"
+        );
+        assert!(s
+            .conversations("a", "Inbox", 0, "", &|| false)
+            .unwrap()
+            .iter()
+            .any(|c| c.count == 6));
 
         // 3. Case B (fresh account "b"): unrecoverable corrupt woken child defers BEFORE publishing
         // any alias — verify `moved` is unchanged, `alias_count == 0`, and convstat/conv/members match.
@@ -19979,8 +22528,20 @@ mod conversation_write_tests {
             ("rb1", "<rb1@t>", "", "2026-04-10T10:00:00Z", None),
             ("rb2", "<rb2@t>", "<rb1@t>", "2026-04-11T10:00:00Z", None),
             ("rb3", "<rb3@t>", "<rb2@t>", "2026-04-12T10:00:00Z", None),
-            ("cb_ok", "<cb_ok@t>", "<missing-b@t>", "2026-04-13T10:00:00Z", None),
-            ("cb_lost", "<cb_lost@t>", "<missing-b@t>", "2026-04-14T10:00:00Z", Some(woke_b)),
+            (
+                "cb_ok",
+                "<cb_ok@t>",
+                "<missing-b@t>",
+                "2026-04-13T10:00:00Z",
+                None,
+            ),
+            (
+                "cb_lost",
+                "<cb_lost@t>",
+                "<missing-b@t>",
+                "2026-04-14T10:00:00Z",
+                Some(woke_b),
+            ),
         ] {
             let mut m = json!({
                 "folder": "Inbox",
@@ -19999,7 +22560,8 @@ mod conversation_write_tests {
             s.ingest("b", id, m, &[]).unwrap();
         }
         s.corrupt_mail_record_for_test("b", "cb_lost").unwrap();
-        s.delete_woke_and_corrupt_brief_for_test("b", "cb_lost").unwrap();
+        s.delete_woke_and_corrupt_brief_for_test("b", "cb_lost")
+            .unwrap();
         let moved_before_b = s.moved.load(Ordering::Relaxed);
         s.ingest(
             "b",
@@ -20029,7 +22591,11 @@ mod conversation_write_tests {
             "Case B: deferred merge must not publish an alias"
         );
         for (tag, stat, conv_n, mem_n) in s.conv_consistency_for_test("b", "Inbox").unwrap() {
-            assert_eq!((stat as usize, conv_n, mem_n), (mem_n, mem_n, mem_n), "Case B tag {tag}");
+            assert_eq!(
+                (stat as usize, conv_n, mem_n),
+                (mem_n, mem_n, mem_n),
+                "Case B tag {tag}"
+            );
         }
 
         // 4. Case B2 (stale Mail timestamp): Mail record has a stale `wokeAt` whose thread key
@@ -20042,8 +22608,20 @@ mod conversation_write_tests {
             ("st1", "<st1@t>", "", "2026-04-10T10:00:00Z", None),
             ("st2", "<st2@t>", "<st1@t>", "2026-04-11T10:00:00Z", None),
             ("st3", "<st3@t>", "<st2@t>", "2026-04-12T10:00:00Z", None),
-            ("st_ok", "<st_ok@t>", "<missing-st@t>", "2026-04-13T10:00:00Z", None),
-            ("st_woke", "<st_woke@t>", "<missing-st@t>", "2026-04-14T10:00:00Z", Some(woke_b)),
+            (
+                "st_ok",
+                "<st_ok@t>",
+                "<missing-st@t>",
+                "2026-04-13T10:00:00Z",
+                None,
+            ),
+            (
+                "st_woke",
+                "<st_woke@t>",
+                "<missing-st@t>",
+                "2026-04-14T10:00:00Z",
+                Some(woke_b),
+            ),
         ] {
             let mut m = json!({
                 "folder": "Inbox",
@@ -20061,8 +22639,10 @@ mod conversation_write_tests {
             }
             s.ingest("stale", id, m, &[]).unwrap();
         }
-        s.set_mail_woke_at_raw_for_test("stale", "st_woke", stale_woke).unwrap();
-        s.delete_woke_and_corrupt_brief_for_test("stale", "st_woke").unwrap();
+        s.set_mail_woke_at_raw_for_test("stale", "st_woke", stale_woke)
+            .unwrap();
+        s.delete_woke_and_corrupt_brief_for_test("stale", "st_woke")
+            .unwrap();
         let moved_before_st = s.moved.load(Ordering::Relaxed);
         s.ingest(
             "stale",
@@ -20092,7 +22672,11 @@ mod conversation_write_tests {
             "Case B2: deferred merge on stale timestamp must not publish an alias"
         );
         for (tag, stat, conv_n, mem_n) in s.conv_consistency_for_test("stale", "Inbox").unwrap() {
-            assert_eq!((stat as usize, conv_n, mem_n), (mem_n, mem_n, mem_n), "Case B2 tag {tag}");
+            assert_eq!(
+                (stat as usize, conv_n, mem_n),
+                (mem_n, mem_n, mem_n),
+                "Case B2 tag {tag}"
+            );
         }
 
         // 4b. Case B3 (malformed membership key with truncated tail): `split_key`
@@ -20103,7 +22687,12 @@ mod conversation_write_tests {
             ("mt1", "<mt1@t>", "", "2026-04-10T10:00:00Z"),
             ("mt2", "<mt2@t>", "<mt1@t>", "2026-04-11T10:00:00Z"),
             ("mt3", "<mt3@t>", "<mt2@t>", "2026-04-12T10:00:00Z"),
-            ("mt_child", "<mt_child@t>", "<missing-mt@t>", "2026-04-13T10:00:00Z"),
+            (
+                "mt_child",
+                "<mt_child@t>",
+                "<missing-mt@t>",
+                "2026-04-13T10:00:00Z",
+            ),
         ] {
             s.ingest(
                 "malformed",
@@ -20248,8 +22837,20 @@ mod conversation_write_tests {
             ("d2", "<d2@t>", "<d1@t>", "2026-05-02T10:00:00Z", None),
             ("d3", "<d3@t>", "<d2@t>", "2026-05-03T10:00:00Z", None),
             ("d4", "<d4@t>", "<d3@t>", "2026-05-04T10:00:00Z", None),
-            ("d_ok", "<d_ok@t>", "<missing-del@t>", "2026-05-04T12:00:00Z", None),
-            ("dw_del", "<dw_del@t>", "<missing-del@t>", "2026-05-05T10:00:00Z", Some(woke_at)),
+            (
+                "d_ok",
+                "<d_ok@t>",
+                "<missing-del@t>",
+                "2026-05-04T12:00:00Z",
+                None,
+            ),
+            (
+                "dw_del",
+                "<dw_del@t>",
+                "<missing-del@t>",
+                "2026-05-05T10:00:00Z",
+                Some(woke_at),
+            ),
         ] {
             let mut m = json!({
                 "folder": "Inbox",
@@ -20286,9 +22887,16 @@ mod conversation_write_tests {
             &[],
         )
         .unwrap();
-        assert!(sc.moved.load(Ordering::Relaxed) > moved_before_d, "Case D must merge");
+        assert!(
+            sc.moved.load(Ordering::Relaxed) > moved_before_d,
+            "Case D must merge"
+        );
         for (tag, stat, conv_n, mem_n) in sc.conv_consistency_for_test("a", "Inbox").unwrap() {
-            assert_eq!((stat as usize, conv_n, mem_n), (mem_n, mem_n, mem_n), "Case D tag {tag}");
+            assert_eq!(
+                (stat as usize, conv_n, mem_n),
+                (mem_n, mem_n, mem_n),
+                "Case D tag {tag}"
+            );
         }
     }
 
@@ -20317,12 +22925,14 @@ mod category_concurrency_tests {
         let s = Store::open(dir.path()).unwrap();
         let config = json!({"provider":"outlook","homeId":"test"});
         let a = s.connect_account(config.clone()).unwrap();
-        s.ingest(&a, "m", json!({"folder":"Inbox","remote":"r"}), &[]).unwrap();
+        s.ingest(&a, "m", json!({"folder":"Inbox","remote":"r"}), &[])
+            .unwrap();
         s.mail_action(&a, "m", json!({"type":"mark read"})).unwrap();
         let k = s.pending(&a).unwrap().remove(0).0;
         let tx = s.tx();
-        tx.get_for_update(key(&["account",&a]), true).unwrap();
-        tx.get_for_update(Store::record_key(&a, "Mail", "m"), true).unwrap();
+        tx.get_for_update(key(&["account", &a]), true).unwrap();
+        tx.get_for_update(Store::record_key(&a, "Mail", "m"), true)
+            .unwrap();
         std::thread::scope(|scope| {
             scope.spawn(|| assert_eq!(s.connect_account(config).unwrap(), a));
             scope.spawn(|| s.ack(&a, "m", &k, "next").unwrap());
@@ -20340,47 +22950,76 @@ mod category_concurrency_tests {
     fn rename_locks_conversation_counts_before_checking_queue_sequence() {
         let dir = tempfile::tempdir().unwrap();
         let s = Store::open(dir.path()).unwrap();
-        s.save_config("a", &json!({"provider":"outlook","id":"a"})).unwrap();
+        s.save_config("a", &json!({"provider":"outlook","id":"a"}))
+            .unwrap();
         s.create_category("a", "Old", "preset0", Some("c")).unwrap();
-        s.ingest("a", "m", json!({"folder":"Inbox","categories":["Old"]}), &[]).unwrap();
+        s.ingest(
+            "a",
+            "m",
+            json!({"folder":"Inbox","categories":["Old"]}),
+            &[],
+        )
+        .unwrap();
         let group = s.tag(&s.grouped_as("a", "m").unwrap());
         assert_eq!(s.conversation_counts("a", "Inbox", &group).unwrap().0, 1);
         s.db.put(key(&["sequence", "a"]), [1]).unwrap();
         let tx = s.tx();
-        tx.get_for_update(key(&["convstat", "a", "Inbox", &group]), true).unwrap();
+        tx.get_for_update(key(&["convstat", "a", "Inbox", &group]), true)
+            .unwrap();
         std::thread::scope(|scope| {
             let (send, recv) = std::sync::mpsc::channel();
             let store = &s;
             scope.spawn(move || {
-                let error = store.rename_category("a", "c", "New", None, None).unwrap_err();
+                let error = store
+                    .rename_category("a", "c", "New", None, None)
+                    .unwrap_err();
                 send.send(error.to_string()).unwrap();
             });
             // A malformed sequence must remain unobserved while convstat is held.
-            assert!(matches!(recv.recv_timeout(Duration::from_millis(500)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)));
+            assert!(matches!(
+                recv.recv_timeout(Duration::from_millis(500)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ));
             drop(tx);
             assert_eq!(recv.recv().unwrap(), "Invalid queue sequence");
         });
-        assert_eq!(s.record("a", "Mail", "m").unwrap()["categories"], json!(["Old"]));
+        assert_eq!(
+            s.record("a", "Mail", "m").unwrap()["categories"],
+            json!(["Old"])
+        );
     }
 
     #[test]
     fn account_and_organizer_writes_retry_while_batches_only_read_the_account() {
         let dir = tempfile::tempdir().unwrap();
         let s = Store::open(dir.path()).unwrap();
-        s.save_config("a", &json!({"provider":"proton","id":"a","folders":[]})).unwrap();
+        s.save_config("a", &json!({"provider":"proton","id":"a","folders":[]}))
+            .unwrap();
         s.create_category("a", "Old", "preset0", Some("c")).unwrap();
-        s.save_item("a", "calendar", json!({"id":"remove"})).unwrap();
+        s.save_item("a", "calendar", json!({"id":"remove"}))
+            .unwrap();
         for i in 0..600 {
-            s.db.put(key(&["label","a","Old","sort",&format!("{i:04}")]), []).unwrap();
+            s.db.put(key(&["label", "a", "Old", "sort", &format!("{i:04}")]), [])
+                .unwrap();
         }
-        crate::jobs::execute(&s, "a", json!({"op":"categories-rename","body":{"id":"c","name":"New"}})).unwrap();
+        crate::jobs::execute(
+            &s,
+            "a",
+            json!({"op":"categories-rename","body":{"id":"c","name":"New"}}),
+        )
+        .unwrap();
         let tx = s.tx();
-        tx.get_for_update(key(&["account","a"]), true).unwrap();
+        tx.get_for_update(key(&["account", "a"]), true).unwrap();
         // The continuation can read a committed account under a writer.
         crate::jobs::execute(&s, "a", json!({"op":"continue-rename"})).unwrap();
-        tx.get_for_update(key(&["organizer-version","a","calendar"]), true).unwrap();
+        tx.get_for_update(key(&["organizer-version", "a", "calendar"]), true)
+            .unwrap();
         std::thread::scope(|scope| {
-            scope.spawn(|| assert!(s.merge_credentials("a", &json!({"categoryConsentMissing":true}), None).unwrap()));
+            scope.spawn(|| {
+                assert!(s
+                    .merge_credentials("a", &json!({"categoryConsentMissing":true}), None)
+                    .unwrap())
+            });
             scope.spawn(|| s.change_folders("a", None, Some("Inbox")).unwrap());
             scope.spawn(|| s.save_item("a", "calendar", json!({"id":"save"})).unwrap());
             scope.spawn(|| s.remove("a", "calendar", "remove").unwrap());
@@ -20406,12 +23045,22 @@ mod category_concurrency_tests {
                 scope.spawn(|| {
                     for _ in 0..40 {
                         let v = store.organizer_version("a", "calendar").unwrap();
-                        store.cache_organizer("a", "calendar", &v, "e", Some(&json!({"id":"e","subject":"sync"}))).unwrap();
+                        store
+                            .cache_organizer(
+                                "a",
+                                "calendar",
+                                &v,
+                                "e",
+                                Some(&json!({"id":"e","subject":"sync"})),
+                            )
+                            .unwrap();
                     }
                 });
             }
             for _ in 0..40 {
-                store.update_event_categories("a", "e", &["Work".into()]).unwrap();
+                store
+                    .update_event_categories("a", "e", &["Work".into()])
+                    .unwrap();
             }
         });
     }
@@ -20420,14 +23069,33 @@ mod category_concurrency_tests {
     fn orphaned_labels_advance_persisted_cursor_and_background_jobs_finish() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
-        store.save_config("a", &json!({"provider":"proton","id":"a"})).unwrap();
-        store.create_category("a", "Old", "preset0", Some("c")).unwrap();
+        store
+            .save_config("a", &json!({"provider":"proton","id":"a"}))
+            .unwrap();
+        store
+            .create_category("a", "Old", "preset0", Some("c"))
+            .unwrap();
         for i in 0..600 {
-            store.db.put(key(&["label","a","Old","sort",&format!("{i:04}")]), []).unwrap();
+            store
+                .db
+                .put(key(&["label", "a", "Old", "sort", &format!("{i:04}")]), [])
+                .unwrap();
         }
-        let result = crate::jobs::execute(&store, "a", json!({"op":"categories-rename","body":{"id":"c","name":"New"}})).unwrap();
+        let result = crate::jobs::execute(
+            &store,
+            "a",
+            json!({"op":"categories-rename","body":{"id":"c","name":"New"}}),
+        )
+        .unwrap();
         assert_eq!(result["continuing"], true);
-        let checkpoint = || store.category_rename_migration("a").unwrap().unwrap().cursor.unwrap();
+        let checkpoint = || {
+            store
+                .category_rename_migration("a")
+                .unwrap()
+                .unwrap()
+                .cursor
+                .unwrap()
+        };
         let first = checkpoint();
         let step = || crate::jobs::execute(&store, "a", json!({"op":"continue-rename"})).unwrap();
         assert_eq!(step()["done"], false);
@@ -20468,11 +23136,18 @@ mod search_summary_tests {
         let k = key(&["brief", "acct", "1"]);
         let mut brief = store.unpack(&store.db.get(&k).unwrap().unwrap()).unwrap();
         for field in ["to", "attach", "folder"] {
-            assert!(brief.as_object_mut().unwrap().remove(field).is_some(), "{field} is kept now");
+            assert!(
+                brief.as_object_mut().unwrap().remove(field).is_some(),
+                "{field} is kept now"
+            );
         }
         store.db.put(&k, store.pack(&brief)).unwrap();
         let found = |q: &str, scope: &Scope| {
-            store.search_mail("acct", scope, &crate::search::parse(q).unwrap(), 0, &|| false).unwrap()
+            store
+                .search_mail("acct", scope, &crate::search::parse(q).unwrap(), 0, &|| {
+                    false
+                })
+                .unwrap()
         };
         let inbox = Scope::Folder("Inbox".into());
         assert_eq!(found("to:\"bo li\" has:attachment", &inbox).len(), 1);
@@ -20502,15 +23177,34 @@ mod search_summary_tests {
         let store = Store::open(dir.path()).unwrap();
         legacy(&store, "1", "Plans");
         let search = |q: &str, scope: &Scope, cancelled: &dyn Fn() -> bool| {
-            store.search_mail("acct", scope, &crate::search::parse(q).unwrap(), 0, cancelled)
+            store.search_mail(
+                "acct",
+                scope,
+                &crate::search::parse(q).unwrap(),
+                0,
+                cancelled,
+            )
         };
         let inbox = Scope::Folder("Inbox".into());
-        for (q, scope) in [("to:\"bo li\"", &inbox), ("has:attachment", &Scope::All), ("is:flagged", &Scope::All)] {
+        for (q, scope) in [
+            ("to:\"bo li\"", &inbox),
+            ("has:attachment", &Scope::All),
+            ("is:flagged", &Scope::All),
+        ] {
             // How many cancellation checks the search makes; the last two
             // are the merge loop's (one row, then the end), after the
             // snapshot is taken.
             let checks = std::cell::Cell::new(0);
-            assert_eq!(search(q, scope, &|| { checks.set(checks.get() + 1); false }).unwrap().len(), 1, "{q}");
+            assert_eq!(
+                search(q, scope, &|| {
+                    checks.set(checks.get() + 1);
+                    false
+                })
+                .unwrap()
+                .len(),
+                1,
+                "{q}"
+            );
             let in_loop = checks.get() - 1;
             // The message is deleted once the search has its snapshot, while
             // it reads rows: the search finds it as the snapshot has it.
@@ -20525,9 +23219,15 @@ mod search_summary_tests {
             let found = search(q, scope, &deleting).unwrap_or_else(|e| panic!("{q}: {e}"));
             assert_eq!(found.len(), 1, "{q}: found through the snapshot");
             if q == "is:flagged" {
-                assert_eq!(found[0].folder, "Inbox", "the folder read through the snapshot too");
+                assert_eq!(
+                    found[0].folder, "Inbox",
+                    "the folder read through the snapshot too"
+                );
             }
-            assert!(store.record("acct", "Mail", "1").is_err(), "{q}: deleted meanwhile");
+            assert!(
+                store.record("acct", "Mail", "1").is_err(),
+                "{q}: deleted meanwhile"
+            );
             // Gone before the search starts, its index left behind: skipped.
             assert!(search(q, scope, &|| false).unwrap().is_empty(), "{q}");
             legacy(&store, "1", "Plans");
@@ -20546,17 +23246,28 @@ mod search_summary_tests {
             .unwrap();
         // Put the profile into unseeded correspondent state so merge_remote writes
         // `focused-reindex/<acct>/<id>` markers for new IMAP messages.
-        store.db.delete(key(&["settings", "focused-correspondents-done"])).unwrap();
+        store
+            .db
+            .delete(key(&["settings", "focused-correspondents-done"]))
+            .unwrap();
         let m1 = json!({"folder":"INBOX","subject":"Remove me","isRead":false,"categories":[]});
         let m2 = json!({"folder":"INBOX","subject":"Prune me","isRead":false,"categories":[]});
-        store.merge_remote(&acct, r#"["INBOX",1,1]"#, &m1, &[]).unwrap();
-        store.merge_remote(&acct, r#"["INBOX",1,2]"#, &m2, &[]).unwrap();
+        store
+            .merge_remote(&acct, r#"["INBOX",1,1]"#, &m1, &[])
+            .unwrap();
+        store
+            .merge_remote(&acct, r#"["INBOX",1,2]"#, &m2, &[])
+            .unwrap();
         assert_eq!(store.focused_reindex_ids().unwrap().len(), 2);
 
-        store.remove_remote(&acct, "INBOX", r#"["INBOX",1,1]"#).unwrap();
+        store
+            .remove_remote(&acct, "INBOX", r#"["INBOX",1,1]"#)
+            .unwrap();
         assert_eq!(store.focused_reindex_ids().unwrap().len(), 1);
 
-        store.prune(&acct, "INBOX", &std::collections::HashSet::new()).unwrap();
+        store
+            .prune(&acct, "INBOX", &std::collections::HashSet::new())
+            .unwrap();
         assert!(store.focused_reindex_ids().unwrap().is_empty());
     }
 
@@ -20605,12 +23316,29 @@ mod search_summary_tests {
 
         store.remove_account(&a).unwrap();
 
-        assert_eq!(store.auto_reply_version(&a), 0, "removed account auto_reply_versions cleared");
-        assert!(store.auto_reply_version(&b) > 0, "other account auto_reply_versions kept");
-        assert_eq!(store.override_version(&a), 0, "removed account override_versions cleared");
-        assert!(store.override_version(&b) > 0, "other account override_versions kept");
+        assert_eq!(
+            store.auto_reply_version(&a),
+            0,
+            "removed account auto_reply_versions cleared"
+        );
+        assert!(
+            store.auto_reply_version(&b) > 0,
+            "other account auto_reply_versions kept"
+        );
+        assert_eq!(
+            store.override_version(&a),
+            0,
+            "removed account override_versions cleared"
+        );
+        assert!(
+            store.override_version(&b) > 0,
+            "other account override_versions kept"
+        );
         let cache = store.inline_cache.lock().unwrap_or_else(|e| e.into_inner());
-        assert!(!cache.has_account(&a), "removed account inline_cache cleared");
+        assert!(
+            !cache.has_account(&a),
+            "removed account inline_cache cleared"
+        );
         assert!(cache.has_account(&b), "other account inline_cache kept");
     }
 }
@@ -20689,7 +23417,12 @@ impl FolderJob {
         key(&["folder-job", &self.account, &self.job])
     }
     fn target(&self, n: usize) -> Vec<u8> {
-        key(&["folder-target", &self.account, &self.job, &format!("{n:016x}")])
+        key(&[
+            "folder-target",
+            &self.account,
+            &self.job,
+            &format!("{n:016x}"),
+        ])
     }
     fn terminal(&self) -> bool {
         matches!(self.phase.as_str(), "complete" | "stopped" | "cancelled")
@@ -20736,7 +23469,8 @@ fn folder_baseline(c: &Value) -> Vec<String> {
             continue;
         }
         let name = val(f, "/name");
-        let snooze = name.eq_ignore_ascii_case("Snoozed") || name.eq_ignore_ascii_case("Folders/Snoozed");
+        let snooze =
+            name.eq_ignore_ascii_case("Snoozed") || name.eq_ignore_ascii_case("Folders/Snoozed");
         snoozed |= name.eq_ignore_ascii_case("Snoozed") || (c["provider"] == "proton" && snooze);
         let rank = match val(f, "/role").as_str() {
             "inbox" => 0,
@@ -20910,9 +23644,18 @@ impl Store {
             let mut l: FolderLayout = self.folder_decode(&raw)?;
             let base: BTreeSet<_> = folder_baseline(&c).into_iter().collect();
             let original = json!(l);
-            for ids in [Some(&mut l.favorites), l.favorite_order.as_mut(), l.folder_order.as_mut()].into_iter().flatten() {
+            for ids in [
+                Some(&mut l.favorites),
+                l.favorite_order.as_mut(),
+                l.folder_order.as_mut(),
+            ]
+            .into_iter()
+            .flatten()
+            {
                 let mut seen = BTreeSet::new();
-                ids.retain(|id| (id.starts_with("local:") || base.contains(id)) && seen.insert(id.clone()));
+                ids.retain(|id| {
+                    (id.starts_with("local:") || base.contains(id)) && seen.insert(id.clone())
+                });
             }
             if original != json!(l) {
                 l.revision += 1;
@@ -20950,7 +23693,10 @@ impl Store {
     }
     fn folder_access(&self, a: &str, c: &Value, id: &str) -> Result<Value> {
         let rows = c["folders"].as_array().ok_or("Missing folders")?;
-        let f = rows.iter().find(|f| f["id"] == id).ok_or("Folder missing")?;
+        let f = rows
+            .iter()
+            .find(|f| f["id"] == id)
+            .ok_or("Folder missing")?;
         let trash = self.folder_trash(a, c)?;
         self.folder_capability(a, c, f, &trash)
     }
@@ -20984,9 +23730,16 @@ impl Store {
             .filter(|_| !purge)
             .map(|(d, dc)| (d, dc))
             .unwrap_or((&Value::Null, &Value::Null));
-        let can_move =
-            dest["id"] != f["id"] && cov["move"] == true && dc["writable"] != false && !dc.is_null();
-        let empty = physical && if purge { cov["purge"] == true } else { can_move };
+        let can_move = dest["id"] != f["id"]
+            && cov["move"] == true
+            && dc["writable"] != false
+            && !dc.is_null();
+        let empty = physical
+            && if purge {
+                cov["purge"] == true
+            } else {
+                can_move
+            };
         Ok(json!({
         "covered":!cov.is_null(),"checkedAt":cov["checkedAt"],"read":physical&&cov["read"]==true,
         "empty":empty,"mode":if purge{"purge"}else{"move"},"role":role,
@@ -21022,7 +23775,9 @@ impl Store {
     fn publish_folder(&self, j: &FolderJob) -> Value {
         let v = j.event();
         let mut events = self.folder_events.lock().unwrap_or_else(|e| e.into_inner());
-        let e = events.entry((j.account.clone(), j.job.clone())).or_default();
+        let e = events
+            .entry((j.account.clone(), j.job.clone()))
+            .or_default();
         if e["revision"].as_u64().unwrap_or(0) <= j.revision {
             *e = v.clone();
         }
@@ -21046,8 +23801,10 @@ impl Store {
         Ok(j)
     }
     fn save_folder_job(&self, tx: &Tx, j: &FolderJob) -> Result<()> {
-        let old: FolderJob =
-            self.folder_decode(&tx.get_for_update(j.key(), true)?.ok_or("Folder job missing")?)?;
+        let old: FolderJob = self.folder_decode(
+            &tx.get_for_update(j.key(), true)?
+                .ok_or("Folder job missing")?,
+        )?;
         if old.revision + 1 != j.revision {
             return Err(Box::new(FolderConflict));
         }
@@ -21153,7 +23910,11 @@ impl Store {
             folder,
             job: id,
             revision: 1,
-            mode: if read { "read".into() } else { val(&cap, "/mode") },
+            mode: if read {
+                "read".into()
+            } else {
+                val(&cap, "/mode")
+            },
             source,
             destination: val(&cap, "/destination"),
             destination_name: val(&cap, "/destinationName"),
@@ -21217,7 +23978,12 @@ impl Store {
             j.checked_at = cap["checkedAt"].as_i64().unwrap_or(0);
             j.destination_name = val(&cap, "/destinationName");
             if let Some(expected) = b["expectedMode"].as_str() {
-                if expected != j.mode { return Err(crate::i18n::tr("Folder permissions changed. Review the action again.").into()); }
+                if expected != j.mode {
+                    return Err(crate::i18n::tr(
+                        "Folder permissions changed. Review the action again.",
+                    )
+                    .into());
+                }
             }
             self.capture_folder(&mut j, b["onlyMessage"].as_str())?;
             self.validate_folder(&j)
@@ -21531,7 +24297,14 @@ impl Store {
         if chunk.items.len() > 64 || chunk.items.len() <= j.offset {
             return Err("Invalid folder targets".into());
         }
-        if chunk.items.iter().map(|t| &t.id).collect::<BTreeSet<_>>().len() != chunk.items.len() {
+        if chunk
+            .items
+            .iter()
+            .map(|t| &t.id)
+            .collect::<BTreeSet<_>>()
+            .len()
+            != chunk.items.len()
+        {
             return Err("Duplicate folder target".into());
         }
         let tx = self.tx();
@@ -21567,7 +24340,10 @@ impl Store {
             let t = &mut chunk.items[slot];
             let id = &t.id;
             j.offset += 1;
-            let old = row.map(|r| self.unpack(&r)).transpose()?.unwrap_or_default();
+            let old = row
+                .map(|r| self.unpack(&r))
+                .transpose()?
+                .unwrap_or_default();
             if old["folder"] != j.source
                 || val(&old, "/remote") != t.remote
                 || val(&old, "/localEdit") != t.edit
@@ -21634,7 +24410,9 @@ impl Store {
             j.next += 1;
             j.offset = 0;
         }
-        if j.committed + j.skipped > j.total || (j.next == j.chunks && j.committed + j.skipped != j.total) {
+        if j.committed + j.skipped > j.total
+            || (j.next == j.chunks && j.committed + j.skipped != j.total)
+        {
             return Err("Invalid sealed folder count".into());
         }
         j.advance();
@@ -21987,7 +24765,14 @@ impl Store {
                 return Err("Missing discard confirmation".into());
             }
             let absent = discard_missing || purge && r["evidence"] == "absent";
-            chunk.items[slot].result = if refused { "failed" } else if absent { "absent" } else { "ok" }.into();
+            chunk.items[slot].result = if refused {
+                "failed"
+            } else if absent {
+                "absent"
+            } else {
+                "ok"
+            }
+            .into();
             j.queued = j.queued.checked_sub(1).ok_or("Invalid job count")?;
             if refused {
                 j.failed += 1;
@@ -22086,7 +24871,9 @@ mod folder_checks {
         let j = s.start_folder("sample", &b, true, || false).unwrap();
         let tx = s.tx();
         let k = Store::record_key("sample", "Mail", "x");
-        let mut m = s.unpack(&tx.get_for_update(&k, true).unwrap().unwrap()).unwrap();
+        let mut m = s
+            .unpack(&tx.get_for_update(&k, true).unwrap().unwrap())
+            .unwrap();
         std::thread::scope(|scope| {
             let worker = scope.spawn(|| s.folder_command("sample", &j, "folder-step").unwrap());
             std::thread::sleep(Duration::from_millis(75));
@@ -22336,7 +25123,8 @@ mod folder_checks {
         std::thread::scope(|scope| {
             for _ in 0..4 {
                 scope.spawn(|| {
-                    let (lease, n) = pool.acquire_with_wait(NofileLimit::Finite(1024), FD_POOL_WAIT);
+                    let (lease, n) =
+                        pool.acquire_with_wait(NofileLimit::Finite(1024), FD_POOL_WAIT);
                     // Observe while every lease is held, pass both barriers, then
                     // assert: a failing assertion must never strand peers at a barrier.
                     let eff = rocksdb_effective(n);
@@ -22360,7 +25148,8 @@ mod folder_checks {
         std::thread::scope(|scope| {
             for _ in 0..6 {
                 scope.spawn(|| {
-                    let (lease, n) = pool.acquire_with_wait(NofileLimit::Finite(256), Duration::ZERO);
+                    let (lease, n) =
+                        pool.acquire_with_wait(NofileLimit::Finite(256), Duration::ZERO);
                     let eff = rocksdb_effective(n);
                     sum_over.fetch_add(eff, Ordering::AcqRel);
                     gate_over.wait();
@@ -22500,16 +25289,14 @@ mod folder_checks {
         // A failed open must release its lease cleanly too.
         let not_a_dir = d2.path().join("file");
         std::fs::write(&not_a_dir, b"x").unwrap();
-        assert!(
-            Store::open_profile_with_pool(
-                &not_a_dir,
-                true,
-                &TEST_POOL,
-                NofileLimit::Finite(256),
-                crate::vault::open_memory,
-            )
-            .is_err()
-        );
+        assert!(Store::open_profile_with_pool(
+            &not_a_dir,
+            true,
+            &TEST_POOL,
+            NofileLimit::Finite(256),
+            crate::vault::open_memory,
+        )
+        .is_err());
         assert_eq!(TEST_POOL.snapshot(), (0, 0));
     }
 
@@ -22554,14 +25341,18 @@ mod folder_checks {
                 }
                 tx.put(&bk, s.pack(&brief)).unwrap();
             }
-            tx.delete(key(&["settings", "pending-purge-briefs-v1"])).unwrap();
-            tx.delete(key(&["settings", "pending-purge-briefs-v1-at"])).unwrap();
+            tx.delete(key(&["settings", "pending-purge-briefs-v1"]))
+                .unwrap();
+            tx.delete(key(&["settings", "pending-purge-briefs-v1-at"]))
+                .unwrap();
             tx.commit().unwrap();
         }
 
         let reopened = Store::open(dir.path()).unwrap();
         assert_eq!(
-            reopened.pending_purge_briefs_unpacked.load(Ordering::Relaxed),
+            reopened
+                .pending_purge_briefs_unpacked
+                .load(Ordering::Relaxed),
             0,
             "Store::open must not unpack briefs for pending-purge migration"
         );
@@ -22572,7 +25363,9 @@ mod folder_checks {
 
         assert!(reopened.migrate_pending_purge_briefs(&|| false).unwrap());
         assert_eq!(
-            reopened.pending_purge_briefs_unpacked.load(Ordering::Relaxed),
+            reopened
+                .pending_purge_briefs_unpacked
+                .load(Ordering::Relaxed),
             1000,
             "background pass must unpack all 1000 legacy briefs"
         );
@@ -22617,16 +25410,30 @@ mod folder_checks {
         }
 
         let reopened = Store::open(dir.path()).unwrap();
-        assert_eq!(reopened.pending_purge_briefs_unpacked.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            reopened
+                .pending_purge_briefs_unpacked
+                .load(Ordering::Relaxed),
+            0
+        );
         // Key order is n1 < p1 < p2 < p3, so batch_size=2 processes n1 and p1 and checkpoints at p1.
         assert!(
-            !reopened.migrate_pending_purge_briefs_in(2, 1, &|| false).unwrap(),
+            !reopened
+                .migrate_pending_purge_briefs_in(2, 1, &|| false)
+                .unwrap(),
             "first bounded batch must pause after checkpointing p1"
         );
         assert!(!reopened.pending_purge_briefs_migrated().unwrap());
-        assert_eq!(reopened.pending_purge_briefs_unpacked.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            reopened
+                .pending_purge_briefs_unpacked
+                .load(Ordering::Relaxed),
+            2
+        );
 
-        let after_first = reopened.mail("u", "INBOX", "", 0, false, false, &|| false).unwrap();
+        let after_first = reopened
+            .mail("u", "INBOX", "", 0, false, false, &|| false)
+            .unwrap();
         let preview_of = |entries: &[Entry], id: &str| {
             entries.iter().find(|e| e.id == id).unwrap().preview.clone()
         };
@@ -22648,7 +25455,9 @@ mod folder_checks {
 
         // Rewrite ONLY p1's brief back to legacy via direct db.put (keeping marker/checkpoint untouched).
         let bk_p1 = key(&["brief", "u", "p1"]);
-        let mut p1_brief = reopened.unpack(&reopened.db.get(&bk_p1).unwrap().unwrap()).unwrap();
+        let mut p1_brief = reopened
+            .unpack(&reopened.db.get(&bk_p1).unwrap().unwrap())
+            .unwrap();
         p1_brief.as_object_mut().unwrap().remove("pendingPurge");
         p1_brief["preview"] = json!("Waiting to delete");
         reopened.db.put(&bk_p1, reopened.pack(&p1_brief)).unwrap();
@@ -22658,13 +25467,17 @@ mod folder_checks {
         assert!(reopened.migrate_pending_purge_briefs(&|| false).unwrap());
         assert!(reopened.pending_purge_briefs_migrated().unwrap());
 
-        let after_done = reopened.mail("u", "INBOX", "", 0, false, false, &|| false).unwrap();
+        let after_done = reopened
+            .mail("u", "INBOX", "", 0, false, false, &|| false)
+            .unwrap();
         assert_eq!(
             preview_of(&after_done, "p1"),
             "Waiting to delete",
             "p1 must remain legacy, proving the migration resumed after the checkpoint"
         );
-        let raw_p1 = reopened.unpack(&reopened.db.get(&bk_p1).unwrap().unwrap()).unwrap();
+        let raw_p1 = reopened
+            .unpack(&reopened.db.get(&bk_p1).unwrap().unwrap())
+            .unwrap();
         assert_ne!(
             raw_p1["pendingPurge"],
             json!(true),
@@ -22681,7 +25494,9 @@ mod folder_checks {
             "p3 must be migrated on resume"
         );
         assert_eq!(
-            reopened.pending_purge_briefs_unpacked.load(Ordering::Relaxed),
+            reopened
+                .pending_purge_briefs_unpacked
+                .load(Ordering::Relaxed),
             4,
             "resumed run must only unpack the remaining 2 briefs after checkpoint"
         );
@@ -22735,7 +25550,9 @@ mod folder_checks {
                 "folders": [{"id": "INBOX", "name": "Inbox", "role": "inbox"}]
             }))
             .unwrap();
-        store.pictures_allowed(&account, "race@example.test", true).unwrap();
+        store
+            .pictures_allowed(&account, "race@example.test", true)
+            .unwrap();
 
         let s1 = store.clone();
         let a1 = account.clone();
@@ -22814,10 +25631,7 @@ mod folder_checks {
         // 2. Saving favorites persists encrypted; deleting/renaming an IMAP folder prunes stale IDs
         //    while keeping virtual `@draft` intact!
         store
-            .save_favorite_folders(
-                &acct,
-                &["INBOX".into(), "@draft".into(), "Projects".into()],
-            )
+            .save_favorite_folders(&acct, &["INBOX".into(), "@draft".into(), "Projects".into()])
             .unwrap();
         store
             .change_folders(
@@ -22837,10 +25651,7 @@ mod folder_checks {
         );
         // A delayed settings write carrying the pre-deletion snapshot must NOT resurrect "Projects".
         store
-            .save_favorite_folders(
-                &acct,
-                &["INBOX".into(), "@draft".into(), "Projects".into()],
-            )
+            .save_favorite_folders(&acct, &["INBOX".into(), "@draft".into(), "Projects".into()])
             .unwrap();
         assert_eq!(
             store.favorite_folders(&acct).unwrap(),
@@ -22851,7 +25662,9 @@ mod folder_checks {
         // 3. Removing the account deletes favorites, and a late save_favorite_folders refuses to recreate keys!
         store.remove_account(&acct).unwrap();
         assert!(
-            store.save_favorite_folders(&acct, &["INBOX".into()]).is_err(),
+            store
+                .save_favorite_folders(&acct, &["INBOX".into()])
+                .is_err(),
             "late save_favorite_folders must fail after account removal"
         );
         assert_eq!(store.all_keys_for_account(&acct), 0);
@@ -22941,7 +25754,13 @@ mod folder_checks {
             .save_item(
                 acct,
                 "calendar",
-                make_ev("ev-stranger", "Crypto Pitch", "stranger@outside.test", false, "notResponded"),
+                make_ev(
+                    "ev-stranger",
+                    "Crypto Pitch",
+                    "stranger@outside.test",
+                    false,
+                    "notResponded",
+                ),
             )
             .unwrap();
         // 2. Own created event -> always shows.
@@ -22949,7 +25768,13 @@ mod folder_checks {
             .save_item(
                 acct,
                 "calendar",
-                make_ev("ev-own", "My Planning", "me@contoso.test", true, "organizer"),
+                make_ev(
+                    "ev-own",
+                    "My Planning",
+                    "me@contoso.test",
+                    true,
+                    "organizer",
+                ),
             )
             .unwrap();
         // 2b. User-created event with no isOrganizer / organizer fields -> always shows.
@@ -22968,15 +25793,33 @@ mod folder_checks {
             )
             .unwrap();
         // 2c. Shared/delegate calendar event with unknown organizer -> NEVER held!
-        let mut shared_ev = make_ev("ev-shared-cal", "Shared Room", "external@delegate.test", false, "notResponded");
+        let mut shared_ev = make_ev(
+            "ev-shared-cal",
+            "Shared Room",
+            "external@delegate.test",
+            false,
+            "notResponded",
+        );
         shared_ev["calendarId"] = json!("shared-team");
         store.save_item(acct, "calendar", shared_ev).unwrap();
         // 2d. Calendar subscription / read-only calendar event -> NEVER held!
-        let mut sub_ev = make_ev("ev-subscription", "Solstice", "feed@holidays.test", false, "notResponded");
+        let mut sub_ev = make_ev(
+            "ev-subscription",
+            "Solstice",
+            "feed@holidays.test",
+            false,
+            "notResponded",
+        );
         sub_ev["calendarId"] = json!("holidays-sub");
         store.save_item(acct, "calendar", sub_ev).unwrap();
         // 2e. Broadcast event with responseRequested=false -> NEVER held!
-        let mut no_rsvp = make_ev("ev-no-rsvp", "FYI Announcement", "announce@outside.test", false, "notResponded");
+        let mut no_rsvp = make_ev(
+            "ev-no-rsvp",
+            "FYI Announcement",
+            "announce@outside.test",
+            false,
+            "notResponded",
+        );
         no_rsvp["responseRequested"] = json!(false);
         store.save_item(acct, "calendar", no_rsvp).unwrap();
         // 2f. Event with empty responseStatus -> NEVER held!
@@ -22984,11 +25827,23 @@ mod folder_checks {
             .save_item(
                 acct,
                 "calendar",
-                make_ev("ev-empty-resp", "Static Entry", "other@outside.test", false, ""),
+                make_ev(
+                    "ev-empty-resp",
+                    "Static Entry",
+                    "other@outside.test",
+                    false,
+                    "",
+                ),
             )
             .unwrap();
         // 2g. Event where user is NOT an attendee and status is `none` -> NEVER held!
-        let mut not_attendee = make_ev("ev-other-attendees", "Colleague Call", "host@outside.test", false, "none");
+        let mut not_attendee = make_ev(
+            "ev-other-attendees",
+            "Colleague Call",
+            "host@outside.test",
+            false,
+            "none",
+        );
         not_attendee["attendees"] = json!([{"emailAddress": {"name": "Alice", "address": "alice@elsewhere.test"}, "status": {"response": "none"}}]);
         store.save_item(acct, "calendar", not_attendee).unwrap();
         // 3. Already accepted invite from stranger -> shows.
@@ -22996,7 +25851,13 @@ mod folder_checks {
             .save_item(
                 acct,
                 "calendar",
-                make_ev("ev-accepted", "Accepted Call", "stranger2@outside.test", false, "accepted"),
+                make_ev(
+                    "ev-accepted",
+                    "Accepted Call",
+                    "stranger2@outside.test",
+                    false,
+                    "accepted",
+                ),
             )
             .unwrap();
         // 4. Invite from contact -> shows.
@@ -23004,7 +25865,13 @@ mod folder_checks {
             .save_item(
                 acct,
                 "calendar",
-                make_ev("ev-contact", "Partner Sync", "contact@partner.test", false, "none"),
+                make_ev(
+                    "ev-contact",
+                    "Partner Sync",
+                    "contact@partner.test",
+                    false,
+                    "none",
+                ),
             )
             .unwrap();
         // 5. Invite from correspondent -> shows.
@@ -23012,7 +25879,13 @@ mod folder_checks {
             .save_item(
                 acct,
                 "calendar",
-                make_ev("ev-corr", "Vendor Review", "written@vendor.test", false, "none"),
+                make_ev(
+                    "ev-corr",
+                    "Vendor Review",
+                    "written@vendor.test",
+                    false,
+                    "none",
+                ),
             )
             .unwrap();
         // 6. Invite from allowed sender -> shows.
@@ -23020,7 +25893,13 @@ mod folder_checks {
             .save_item(
                 acct,
                 "calendar",
-                make_ev("ev-allowed", "Service Demo", "allowed@service.test", false, "none"),
+                make_ev(
+                    "ev-allowed",
+                    "Service Demo",
+                    "allowed@service.test",
+                    false,
+                    "none",
+                ),
             )
             .unwrap();
         // 7. Invite from same organisation -> shows.
@@ -23028,18 +25907,29 @@ mod folder_checks {
             .save_item(
                 acct,
                 "calendar",
-                make_ev("ev-org", "Team Standup", "colleague@contoso.test", false, "none"),
+                make_ev(
+                    "ev-org",
+                    "Team Standup",
+                    "colleague@contoso.test",
+                    false,
+                    "none",
+                ),
             )
             .unwrap();
 
         let range = store
-            .calendar_range(acct, day, day + chrono::Duration::days(1), day, "", &|| false)
+            .calendar_range(acct, day, day + chrono::Duration::days(1), day, "", &|| {
+                false
+            })
             .unwrap();
         let visible_ids: Vec<&str> = range
             .day(day)
             .map(|d| d.events.iter().map(|e| e.id.as_str()).collect())
             .unwrap_or_default();
-        assert!(!visible_ids.contains(&"ev-stranger"), "unknown invite must NOT appear in calendar/Today");
+        assert!(
+            !visible_ids.contains(&"ev-stranger"),
+            "unknown invite must NOT appear in calendar/Today"
+        );
         for expected in [
             "ev-own",
             "ev-no-org",
@@ -23054,7 +25944,10 @@ mod folder_checks {
             "ev-allowed",
             "ev-org",
         ] {
-            assert!(visible_ids.contains(&expected), "expected {expected} to be visible");
+            assert!(
+                visible_ids.contains(&expected),
+                "expected {expected} to be visible"
+            );
         }
         assert_eq!(range.held_invites.len(), 1);
         assert_eq!(range.held_invites[0].id, "ev-stranger");
@@ -23084,7 +25977,9 @@ mod folder_checks {
         store.save_item(acct, "calendar", accepted).unwrap();
 
         let range_after = store
-            .calendar_range(acct, day, day + chrono::Duration::days(1), day, "", &|| false)
+            .calendar_range(acct, day, day + chrono::Duration::days(1), day, "", &|| {
+                false
+            })
             .unwrap();
         assert!(range_after.held_invites.is_empty());
         assert!(range_after
@@ -23111,14 +26006,30 @@ mod folder_checks {
             .save_item(
                 consumer,
                 "calendar",
-                make_ev("ev-spam", "Free Prize", "spammer@outlook.com", false, "notResponded"),
+                make_ev(
+                    "ev-spam",
+                    "Free Prize",
+                    "spammer@outlook.com",
+                    false,
+                    "notResponded",
+                ),
             )
             .unwrap();
         let c_range = store
-            .calendar_range(consumer, day, day + chrono::Duration::days(1), day, "", &|| false)
+            .calendar_range(
+                consumer,
+                day,
+                day + chrono::Duration::days(1),
+                day,
+                "",
+                &|| false,
+            )
             .unwrap();
         assert!(c_range.day(day).map_or(true, |d| d.events.is_empty()));
-        assert!(!c_range.mini_event_days.contains(&day), "held invite must not add mini-month dot/count");
+        assert!(
+            !c_range.mini_event_days.contains(&day),
+            "held invite must not add mini-month dot/count"
+        );
         assert_eq!(c_range.held_invites.len(), 1);
         assert!(store.reminders(consumer).unwrap().is_empty());
     }
@@ -23175,21 +26086,87 @@ mod folder_checks {
                 "end": {"dateTime": end, "timeZone": tz}
             })
         };
-        store.save_item(acct, "calendar", mk("ev-jan", "2027-01-05T09:00:00Z", "2027-01-05T10:00:00Z", "UTC")).unwrap();
+        store
+            .save_item(
+                acct,
+                "calendar",
+                mk(
+                    "ev-jan",
+                    "2027-01-05T09:00:00Z",
+                    "2027-01-05T10:00:00Z",
+                    "UTC",
+                ),
+            )
+            .unwrap();
         // Timezone-less Graph UTC timestamp (07:30Z) must sort ahead of 08:00Z RFC 3339.
-        store.save_item(acct, "calendar", mk("ev-graph-utc", "2026-12-21T07:30:00.0000000", "2026-12-21T08:00:00.0000000", "UTC")).unwrap();
+        store
+            .save_item(
+                acct,
+                "calendar",
+                mk(
+                    "ev-graph-utc",
+                    "2026-12-21T07:30:00.0000000",
+                    "2026-12-21T08:00:00.0000000",
+                    "UTC",
+                ),
+            )
+            .unwrap();
         // RFC 3339 with explicit offset (+03:00 -> 08:00Z).
-        store.save_item(acct, "calendar", mk("ev-dec-early", "2026-12-21T11:00:00+03:00", "2026-12-21T12:00:00+03:00", "UTC")).unwrap();
+        store
+            .save_item(
+                acct,
+                "calendar",
+                mk(
+                    "ev-dec-early",
+                    "2026-12-21T11:00:00+03:00",
+                    "2026-12-21T12:00:00+03:00",
+                    "UTC",
+                ),
+            )
+            .unwrap();
         // Timezone-less Graph Eastern Standard Time (05:00 EST -> 10:00Z) must sort between 08:00Z and 15:00Z.
-        store.save_item(acct, "calendar", mk("ev-graph-est", "2026-12-21T05:00:00.0000000", "2026-12-21T06:00:00.0000000", "Eastern Standard Time")).unwrap();
-        store.save_item(acct, "calendar", mk("ev-dec-late", "2026-12-21T15:00:00Z", "2026-12-21T16:00:00Z", "UTC")).unwrap();
+        store
+            .save_item(
+                acct,
+                "calendar",
+                mk(
+                    "ev-graph-est",
+                    "2026-12-21T05:00:00.0000000",
+                    "2026-12-21T06:00:00.0000000",
+                    "Eastern Standard Time",
+                ),
+            )
+            .unwrap();
+        store
+            .save_item(
+                acct,
+                "calendar",
+                mk(
+                    "ev-dec-late",
+                    "2026-12-21T15:00:00Z",
+                    "2026-12-21T16:00:00Z",
+                    "UTC",
+                ),
+            )
+            .unwrap();
 
         let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
         let range = store
-            .calendar_range(acct, day, day + chrono::Duration::days(1), day, "", &|| false)
+            .calendar_range(acct, day, day + chrono::Duration::days(1), day, "", &|| {
+                false
+            })
             .unwrap();
         let ids: Vec<&str> = range.held_invites.iter().map(|h| h.id.as_str()).collect();
-        assert_eq!(ids, vec!["ev-graph-utc", "ev-dec-early", "ev-graph-est", "ev-dec-late", "ev-jan"]);
+        assert_eq!(
+            ids,
+            vec![
+                "ev-graph-utc",
+                "ev-dec-early",
+                "ev-graph-est",
+                "ev-dec-late",
+                "ev-jan"
+            ]
+        );
     }
 
     #[test]
@@ -23856,18 +26833,34 @@ mod review_probe_tests {
     fn probe_sweep_finds_mail_whose_summary_predates_the_folder_field() {
         let tmp = tempfile::tempdir().unwrap();
         let s = Store::open(tmp.path()).unwrap();
-        s.save_config("a", &json!({"id":"a","email":"me@x.test","provider":"imap","folders":[
-            {"id":"Inbox","name":"Inbox","role":"inbox"},{"id":"News","name":"News","role":""}]})).unwrap();
-        s.ingest("a", "old", json!({"folder":"Inbox","subject":"x","receivedDateTime":"2026-11-01T00:00:00Z",
-            "from":{"emailAddress":{"name":"P","address":"p@shop.test"}}}), &[]).unwrap();
+        s.save_config(
+            "a",
+            &json!({"id":"a","email":"me@x.test","provider":"imap","folders":[
+            {"id":"Inbox","name":"Inbox","role":"inbox"},{"id":"News","name":"News","role":""}]}),
+        )
+        .unwrap();
+        s.ingest(
+            "a",
+            "old",
+            json!({"folder":"Inbox","subject":"x","receivedDateTime":"2026-11-01T00:00:00Z",
+            "from":{"emailAddress":{"name":"P","address":"p@shop.test"}}}),
+            &[],
+        )
+        .unwrap();
         let bkey = key(&["brief", "a", "old"]);
         let mut brief = s.unpack(&s.db.get(&bkey).unwrap().unwrap()).unwrap();
         brief.as_object_mut().unwrap().remove("folder");
         s.db.put(&bkey, s.pack(&brief)).unwrap();
         s.forget_sender_index_for_test();
-        let now = chrono::DateTime::parse_from_rfc3339("2026-12-22T00:00:00Z").unwrap().timestamp_micros();
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-22T00:00:00Z")
+            .unwrap()
+            .timestamp_micros();
         let spec = json!({"folder":"Inbox","sender":"p@shop.test","destination":"News","action":"move","scope":"All messages"});
-        assert_eq!(s.preview_sweep("a", &spec, now).unwrap()["count"], 1, "main's folder list finds it");
+        assert_eq!(
+            s.preview_sweep("a", &spec, now).unwrap()["count"],
+            1,
+            "main's folder list finds it"
+        );
     }
 
     /// Non-rule lists (drafts and Outbox) must stream pagination without
@@ -23877,41 +26870,69 @@ mod review_probe_tests {
         let tmp = tempfile::tempdir().unwrap();
         let s = Store::open(tmp.path()).unwrap();
         let folders = json!([{"id":"Inbox","name":"Inbox","role":"inbox"}]);
-        s.save_config("a", &json!({"id":"a","email":"a@x.test","provider":"imap","folders":folders})).unwrap();
-        s.save_config("b", &json!({"id":"b","email":"b@x.test","provider":"imap","folders":folders})).unwrap();
+        s.save_config(
+            "a",
+            &json!({"id":"a","email":"a@x.test","provider":"imap","folders":folders}),
+        )
+        .unwrap();
+        s.save_config(
+            "b",
+            &json!({"id":"b","email":"b@x.test","provider":"imap","folders":folders}),
+        )
+        .unwrap();
         for i in 0..60 {
             let d = json!({
                 "id": format!("d{i:03}"),
                 "subject": format!("Draft {i:03}"),
                 "to": "x@example.test"
             });
-            s.db.put(Store::record_key("a", "drafts", &format!("d{i:03}")), s.pack(&d)).unwrap();
+            s.db.put(
+                Store::record_key("a", "drafts", &format!("d{i:03}")),
+                s.pack(&d),
+            )
+            .unwrap();
             let o = json!({
                 "id": format!("o{i:03}"),
                 "subject": format!("Outbox {i:03}"),
                 "to": "x@example.test",
                 "outbox": true
             });
-            s.db.put(Store::record_key("b", "drafts", &format!("o{i:03}")), s.pack(&o)).unwrap();
+            s.db.put(
+                Store::record_key("b", "drafts", &format!("o{i:03}")),
+                s.pack(&o),
+            )
+            .unwrap();
         }
         // Corrupt the final draft and final outbox record (past PAGE + 1).
         // Streaming page 0 must stop at PAGE + 1 without ever reading/unpacking them.
-        s.db.put(Store::record_key("a", "drafts", "d059"), b"not valid json").unwrap();
-        s.db.put(Store::record_key("b", "drafts", "o059"), b"not valid json").unwrap();
+        s.db.put(Store::record_key("a", "drafts", "d059"), b"not valid json")
+            .unwrap();
+        s.db.put(Store::record_key("b", "drafts", "o059"), b"not valid json")
+            .unwrap();
 
         let drafts_p0 = s.items("a", "drafts", "", 0, &|| false).unwrap();
-        assert_eq!(drafts_p0.len(), PAGE + 1, "drafts page 0 streams up to PAGE + 1");
+        assert_eq!(
+            drafts_p0.len(),
+            PAGE + 1,
+            "drafts page 0 streams up to PAGE + 1"
+        );
         assert_eq!(drafts_p0[0].id, "d000");
 
         let outbox_p0 = s.items("b", "waiting", "", 0, &|| false).unwrap();
-        assert_eq!(outbox_p0.len(), PAGE + 1, "outbox page 0 streams up to PAGE + 1");
+        assert_eq!(
+            outbox_p0.len(),
+            PAGE + 1,
+            "outbox page 0 streams up to PAGE + 1"
+        );
         assert_eq!(outbox_p0[0].id, "o000");
 
         // Restoring the last records lets page 1 return the remaining items cleanly.
         let d59 = json!({"id":"d059","subject":"Draft 059","to":"x@example.test"});
         let o59 = json!({"id":"o059","subject":"Outbox 059","to":"x@example.test","outbox":true});
-        s.db.put(Store::record_key("a", "drafts", "d059"), s.pack(&d59)).unwrap();
-        s.db.put(Store::record_key("b", "drafts", "o059"), s.pack(&o59)).unwrap();
+        s.db.put(Store::record_key("a", "drafts", "d059"), s.pack(&d59))
+            .unwrap();
+        s.db.put(Store::record_key("b", "drafts", "o059"), s.pack(&o59))
+            .unwrap();
         assert_eq!(s.items("a", "drafts", "", 1, &|| false).unwrap().len(), 10);
         assert_eq!(s.items("b", "waiting", "", 1, &|| false).unwrap().len(), 10);
     }
@@ -23966,8 +26987,15 @@ mod review_probe_tests {
                 "body": {"content": "Update January Community Day Classic: Treecko"}
             })
         };
-        s.ingest("g", "inbox-1", single("inbox-1", "INBOX"), &[]).unwrap();
-        s.ingest("g", "allmail-1", single("allmail-1", "[Gmail]/All Mail"), &[]).unwrap();
+        s.ingest("g", "inbox-1", single("inbox-1", "INBOX"), &[])
+            .unwrap();
+        s.ingest(
+            "g",
+            "allmail-1",
+            single("allmail-1", "[Gmail]/All Mail"),
+            &[],
+        )
+        .unwrap();
 
         let inbox_rows = s.conversations("g", "INBOX", 0, "", &|| false).unwrap();
         assert_eq!(inbox_rows.len(), 1);
@@ -23978,13 +27006,15 @@ mod review_probe_tests {
             1,
             "All Mail duplicate of single message must collapse to 1 item"
         );
-        assert_eq!(dedup_default[0]["id"], "inbox-1", "INBOX copy outranks [Gmail]/All Mail");
+        assert_eq!(
+            dedup_default[0]["id"], "inbox-1",
+            "INBOX copy outranks [Gmail]/All Mail"
+        );
 
         let dedup_from_allmail = s.thread_for("g", tag, Some("allmail-1")).unwrap();
         assert_eq!(dedup_from_allmail.len(), 1);
         assert_eq!(
-            dedup_from_allmail[0]["id"],
-            "allmail-1",
+            dedup_from_allmail[0]["id"], "allmail-1",
             "opening from [Gmail]/All Mail retains the active record id"
         );
 
@@ -24003,8 +27033,15 @@ mod review_probe_tests {
                 "body": {"content": "Count me in!"}
             })
         };
-        s.ingest("g", "sent-2", reply("sent-2", "[Gmail]/Sent Mail"), &[]).unwrap();
-        s.ingest("g", "allmail-2", reply("allmail-2", "[Gmail]/All Mail"), &[]).unwrap();
+        s.ingest("g", "sent-2", reply("sent-2", "[Gmail]/Sent Mail"), &[])
+            .unwrap();
+        s.ingest(
+            "g",
+            "allmail-2",
+            reply("allmail-2", "[Gmail]/All Mail"),
+            &[],
+        )
+        .unwrap();
 
         let conv = s.thread_for("g", tag, Some("inbox-1")).unwrap();
         let ids: Vec<&str> = conv.iter().filter_map(|m| m["id"].as_str()).collect();

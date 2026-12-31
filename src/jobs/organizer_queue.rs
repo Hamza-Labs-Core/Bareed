@@ -6,6 +6,7 @@ use crate::store::organizer_queue::{
     revision as revision_of, MutationKind, MutationState, OrganizerKind, OrganizerMutation,
     Resolution,
 };
+use crate::store::tasks;
 
 #[cfg(test)]
 mod tests;
@@ -136,9 +137,14 @@ pub(super) fn waiting(
     if let Some(body) = kept["body"].as_object_mut() {
         body.remove("id");
     }
+    let mut base = previous.clone();
+    if collection == OrganizerKind::Tasks && base[tasks::REFUSED].is_array() {
+        // It starts from what the server has, not from what it refused.
+        base["steps"] = base[tasks::REFUSED].take();
+    }
     let provider = request["provider"].as_str().unwrap_or("outlook");
-    let mut m = OrganizerMutation::new(account, provider, collection, operation, &id, kept)
-        .based_on(previous);
+    let mut m =
+        OrganizerMutation::new(account, provider, collection, operation, &id, kept).based_on(&base);
     if let Some(operation) = request["operation"].as_str() {
         m.operation_id = operation.into();
     }
@@ -154,10 +160,24 @@ pub(super) enum StepsLeft {
     Wait,
     Refused,
 }
+/// What to tell when Microsoft refuses the steps of a task it took.
+pub(super) fn steps_refused() -> String {
+    crate::i18n::tr(
+        "Task saved, but Microsoft To Do didn't accept its steps. They stay on this computer.",
+    )
+    .to_owned()
+}
 /// Takes the word on a task's steps out of the server's answer. `sent` says
-/// whether any were on their way.
-pub(super) fn take_steps_left(answer: &mut Value, sent: bool) -> Option<StepsLeft> {
-    let left = answer.as_object_mut().and_then(|a| a.remove("stepsLeft"));
+/// whether any were on their way. Those of `steps` that went all the same get
+/// their IDs, and are added to what is `known` to be on the server.
+pub(super) fn take_steps_left(
+    answer: &mut Value,
+    steps: &mut Value,
+    known: &mut Value,
+    sent: bool,
+) -> Option<StepsLeft> {
+    let mut take = |field: &str| answer.as_object_mut().and_then(|a| a.remove(field));
+    let (left, made) = (take("stepsLeft"), take("stepsMade").unwrap_or_default());
     let left = match left {
         Some(left) if left == "refused" => StepsLeft::Refused,
         Some(_) => StepsLeft::Wait,
@@ -171,15 +191,17 @@ pub(super) fn take_steps_left(answer: &mut Value, sent: bool) -> Option<StepsLef
             return None;
         }
     };
+    tasks::note_made(steps, known, &made);
     tracing::warn!(
         event = "tasks.steps_left",
         outcome = ?left,
+        made = made.as_array().map_or(0, Vec::len),
         "A task was saved without all of its steps"
     );
     Some(left)
 }
 /// The queue entry for `steps` of the task that was `saved` without them.
-/// `before` are the steps the user started from.
+/// `before` are the steps the server was last known to have.
 pub(super) fn steps_later(
     account: &str,
     saved: &Value,
@@ -190,6 +212,7 @@ pub(super) fn steps_later(
     let request = json!({"id":saved["id"],"listId":saved["listId"],"listName":saved["listName"],
         "body":{"steps":steps}});
     let mut base = saved.clone();
+    base[tasks::REFUSED] = Value::Null;
     base["steps"] = before.clone();
     let mut m = waiting(account, "tasks", &request, &base, false)?;
     m.retry_after = Some(now + STEPS_PAUSE);
@@ -197,8 +220,9 @@ pub(super) fn steps_later(
 }
 
 /// Sends what is due, the oldest first. An item that can't go now holds back
-/// no other; only a lost connection ends the round. Returns why a category
-/// change did not go, if one did not.
+/// no other; only a lost connection ends the round. Returns what the user
+/// must be told: why a category change did not go, or that the steps of a task
+/// were refused.
 pub(super) fn drain(s: &Store, account: &str, kinds: &[OrganizerKind]) -> Result<Option<String>> {
     s.migrate_legacy_calendar_queue(account)?;
     if s.organizer_queue(account)?.is_empty() || crate::connectivity::POLICY.paused() {
@@ -240,12 +264,15 @@ fn drain_with(
                     continue;
                 };
                 tried.insert(m.sequence);
-                if let Err(e) = send_one(s, account, &m, now, send) {
-                    if m.only_categories() {
-                        refused.get_or_insert_with(|| e.to_string());
-                    }
-                    if !settle_failure(s, account, &m, now, e.as_ref())? {
-                        return Err(e);
+                match send_one(s, account, &m, now, send) {
+                    Ok(told) => refused = refused.or(told),
+                    Err(e) => {
+                        if m.only_categories() {
+                            refused.get_or_insert_with(|| e.to_string());
+                        }
+                        if !settle_failure(s, account, &m, now, e.as_ref())? {
+                            return Err(e);
+                        }
                     }
                 }
             }
@@ -424,14 +451,15 @@ fn made(m: &OrganizerMutation, item: &Value) -> bool {
             .iter()
             .all(|(field, v)| field == "steps" || holds(&item[field.as_str()], v))
 }
-/// Whether the server's task has the steps of a change. One that says nothing
-/// of its steps can't be asked.
+/// Whether the server's task has the steps of a change, or the change has
+/// none to send. One that says nothing of its steps may lack them.
 fn steps_held(m: &OrganizerMutation, item: &Value) -> bool {
     let steps = &m.request["body"]["steps"];
+    let base = m.base.as_ref().map_or(&Value::Null, |base| &base["steps"]);
     m.collection != OrganizerKind::Tasks
         || !steps.is_array()
-        || !item["steps"].is_array()
-        || crate::store::tasks::same_steps(steps, &item["steps"])
+        || !tasks::steps_to_send(steps, base)
+        || item["steps"].is_array() && tasks::same_steps(steps, &item["steps"])
 }
 /// Whether nothing but its steps is left to send of a change to a task: the
 /// server has the rest, or the user left it as it was.
@@ -446,13 +474,14 @@ fn only_steps_left(m: &OrganizerMutation, item: &Value) -> bool {
                 || m.base.as_ref().is_some_and(|base| holds(&base[field], v))
         })
 }
-/// Those of the steps found with a task that its own create put there.
+/// Those of the steps found with a task that its own create put there. One
+/// since ticked elsewhere may be someone else's, so it is left alone.
 fn created_steps(found: &Value, sent: &Value) -> Value {
     let ours = |step: &&Value| {
         sent.as_array()
             .into_iter()
             .flatten()
-            .any(|s| s["title"] == step["title"])
+            .any(|s| s["title"] == step["title"] && (s["done"] == true) == (step["done"] == true))
     };
     json!(found
         .as_array()
@@ -482,7 +511,8 @@ fn confirm(s: &Store, account: &str, m: &OrganizerMutation, answer: &Value) -> R
 }
 
 /// Takes the server's answer to a write. Steps it was too busy for wait in
-/// line on their own; the task itself has gone.
+/// line on their own; the task itself has gone. Steps it refused stay here,
+/// and what to tell the user of them is returned.
 fn finish(
     s: &Store,
     account: &str,
@@ -490,19 +520,27 @@ fn finish(
     mut answer: Value,
     base_steps: &Value,
     now: i64,
-) -> Result<()> {
-    let steps = &m.request["body"]["steps"];
-    if take_steps_left(&mut answer, steps.is_array()) != Some(StepsLeft::Wait) {
-        return confirm(s, account, m, &answer);
+) -> Result<Option<String>> {
+    let mut steps = m.request["body"]["steps"].clone();
+    let mut known = base_steps.clone();
+    let sent = steps.is_array();
+    let Some(left) = take_steps_left(&mut answer, &mut steps, &mut known, sent) else {
+        return confirm(s, account, m, &answer).map(|()| None);
+    };
+    if sent {
+        answer["steps"] = steps.clone();
+    }
+    if left == StepsLeft::Refused {
+        answer[tasks::REFUSED] = json!(known.as_array().cloned().unwrap_or_default());
+        s.acknowledge_organizer(account, m.sequence, Some(&answer))?;
+        return Ok(Some(steps_refused()));
     }
     let id = val(&answer, "/id");
-    let later = steps_later(account, &answer, steps, base_steps, now)?;
+    let later = steps_later(account, &answer, &steps, &known, now)?;
     // A task made just now goes by another name from here on.
     let _item = (id != m.local_id).then(|| s.lock_event(account, &id));
-    s.acknowledge_organizer(account, m.sequence, Some(&answer))?;
-    let record = s.record(account, "tasks", &id)?;
-    s.queue_organizer(later, Some(record))?;
-    Ok(())
+    s.acknowledge_and_queue_organizer(account, m.sequence, &answer, &later)?;
+    Ok(None)
 }
 
 fn send_one(
@@ -511,7 +549,9 @@ fn send_one(
     m: &OrganizerMutation,
     now: i64,
     send: Send,
-) -> Result<()> {
+) -> Result<Option<String>> {
+    // What is settled without a word to the user.
+    let quiet = |done: Result<()>| done.map(|()| None);
     let request = |id: &str, more: Value| {
         let mut request = m.request.clone();
         request["op"] = json!("organizer");
@@ -552,19 +592,20 @@ fn send_one(
             if answer["ambiguous"] == true {
                 // Any of them may be another's: none is touched, and none added.
                 let next = Utc::now().timestamp() + REFUSED_PAUSE;
-                return s.hold_ambiguous(account, m.sequence, next);
+                return quiet(s.hold_ambiguous(account, m.sequence, next));
             }
             let found = answer["item"].clone();
             match (found.is_object(), m.operation) {
                 (false, MutationKind::Delete) => {
-                    return s.acknowledge_organizer(account, m.sequence, None)
+                    return quiet(s.acknowledge_organizer(account, m.sequence, None))
                 }
                 (false, _) => s.create_anew(account, m.sequence)?,
                 (true, MutationKind::Delete) => {}
                 (true, _) if !m.edited && steps_held(m, &found) => {
-                    return confirm(s, account, m, &found)
+                    return quiet(confirm(s, account, m, &found))
                 }
-                // The task went through before its steps did.
+                // The task went through before its steps did, or without a
+                // word on them.
                 (true, _) => alone = !m.edited,
             }
             if found.is_object() {
@@ -581,18 +622,21 @@ fn send_one(
         } else {
             let there = ask(send, request(&id, json!({"current":true})), false)?;
             if there["missing"] == true {
-                return if m.operation == MutationKind::Delete || m.only_categories() {
-                    s.acknowledge_organizer(account, m.sequence, None)
-                } else {
-                    s.conflict_organizer(account, m.sequence, None)
-                };
+                return quiet(
+                    if m.operation == MutationKind::Delete || m.only_categories() {
+                        s.acknowledge_organizer(account, m.sequence, None)
+                    } else {
+                        s.conflict_organizer(account, m.sequence, None)
+                    },
+                );
             }
             if revision_of(&there["item"]) != revision {
                 if m.operation != MutationKind::Delete && made(m, &there["item"]) {
-                    return confirm(s, account, m, &there["item"]);
+                    return quiet(confirm(s, account, m, &there["item"]));
                 }
                 if m.operation == MutationKind::Delete || !only_steps_left(m, &there["item"]) {
-                    return s.conflict_organizer(account, m.sequence, Some(&there["item"]));
+                    let theirs = Some(&there["item"]);
+                    return quiet(s.conflict_organizer(account, m.sequence, theirs));
                 }
                 alone = true;
             }
@@ -601,13 +645,16 @@ fn send_one(
     let remove = m.operation == MutationKind::Delete;
     if remove && id.is_empty() {
         // Made and merged into another contact before it was ever sent.
-        return s.acknowledge_organizer(account, m.sequence, None);
+        return quiet(s.acknowledge_organizer(account, m.sequence, None));
     }
     let base_steps = base["steps"].clone();
     // Written whatever the version: every step is compared on its own.
     let steps_alone = |list: &Value| {
         let body = json!({"steps":m.request["body"]["steps"]});
-        request(&id, json!({"remove":false,"listId":list,"base":{"steps":base_steps},"body":body}))
+        request(
+            &id,
+            json!({"remove":false,"listId":list,"base":{"steps":base_steps},"body":body}),
+        )
     };
     let mut write = request(&id, json!({"remove":remove}));
     if m.collection == OrganizerKind::Tasks {
@@ -631,34 +678,34 @@ fn send_one(
                 event = "organizer.categories_refused",
                 "The server refused an event's categories"
             );
-            return s.acknowledge_organizer(account, m.sequence, None);
+            return quiet(s.acknowledge_organizer(account, m.sequence, None));
         }
         answer => answer?,
     };
     if let Some(status) = answer["conflict"].as_u64() {
         if remove && status == 404 {
-            return s.acknowledge_organizer(account, m.sequence, None);
+            return quiet(s.acknowledge_organizer(account, m.sequence, None));
         }
         let there = ask(send, request(&id, json!({"current":true})), false)?;
         let server = Some(&there["item"]).filter(|_| there["missing"] != true);
         if server.is_none() && (remove || m.only_categories() || m.only_steps()) {
-            return s.acknowledge_organizer(account, m.sequence, None);
+            return quiet(s.acknowledge_organizer(account, m.sequence, None));
         }
         if let Some(item) = server.filter(|item| !remove && made(m, item)) {
             // An earlier try went through, or the same was done elsewhere.
-            return confirm(s, account, m, item);
+            return quiet(confirm(s, account, m, item));
         }
         if server.is_some_and(|item| !remove && only_steps_left(m, item)) {
             let answer = ask(send, steps_alone(&list), true)?;
             if answer["conflict"].is_number() {
-                return s.conflict_organizer(account, m.sequence, None);
+                return quiet(s.conflict_organizer(account, m.sequence, None));
             }
             return finish(s, account, m, answer, &base_steps, now);
         }
-        return s.conflict_organizer(account, m.sequence, server);
+        return quiet(s.conflict_organizer(account, m.sequence, server));
     }
     if remove {
-        return s.acknowledge_organizer(account, m.sequence, None);
+        return quiet(s.acknowledge_organizer(account, m.sequence, None));
     }
     finish(s, account, m, answer, &base_steps, now)
 }
@@ -668,9 +715,12 @@ pub(super) fn resolve(s: &Store, account: &str, b: &Value) -> Result<Value> {
     let choice = Resolution::parse(&val(b, "/choice"))
         .ok_or(crate::i18n::tr("Choose which version to keep."))?;
     let kind = s.resolve_organizer(account, &required(b, "/operation")?, choice)?;
-    if drain(s, account, &[kind]).is_err() {
+    let mut answer = json!({"ok":true,"resolved":true});
+    match drain(s, account, &[kind]) {
+        Ok(None) => {}
+        Ok(Some(told)) => answer["note"] = json!(told),
         // The choice is saved; it goes with the next sync.
-        tracing::debug!(event = "organizer.resolve_waits", kind = kind.name());
+        Err(_) => tracing::debug!(event = "organizer.resolve_waits", kind = kind.name()),
     }
-    Ok(json!({"ok":true,"resolved":true}))
+    Ok(answer)
 }
