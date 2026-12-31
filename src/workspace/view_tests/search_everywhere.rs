@@ -676,6 +676,47 @@ fn a_message_of_another_mailbox_opens_inside_its_conversation() {
 }
 
 #[test]
+fn a_conversation_found_in_another_folder_is_changed_where_it_is() {
+    let mut v = two_mailboxes();
+    v.store.index_conversations().unwrap();
+    let mut reply = message(
+        "Re: Launch notes",
+        "Lee",
+        "2026-03-04T09:00:00Z",
+        "<d@x>",
+        "<b@x>",
+    );
+    reply["folder"] = json!("Archive");
+    v.store.ingest("a", "d", reply, &[]).unwrap();
+    v.w.conversations = true;
+    find(&mut v, "All folders", "launch");
+    assert_eq!(v.w.folder, "Inbox");
+    let top = v.w.entries.iter().position(|e| e.count == 2).unwrap();
+    assert_eq!(v.w.entries[top].folder, "Archive");
+    v.w.pick(top, &v.ui).unwrap();
+    v.run(Lane::List);
+    v.run(Lane::Detail);
+    let mut jobs = vec![];
+    for action in ["Toggle star", "Recent Trash"] {
+        jobs.push(v.command(action).unwrap().unwrap());
+    }
+    v.command("Move").unwrap();
+    v.w.fields[0].value = "Trash".into();
+    v.w.fields[0].value_key = "Trash".into();
+    jobs.push(v.w.submit("Apply", &v.ui).unwrap().unwrap());
+    for job in &jobs {
+        assert_eq!(job["op"], "conversation", "{job}");
+        assert_eq!(job["body"]["folder"], "Archive", "{job}");
+        assert_eq!(job["body"]["messages"], json!(["d", "b"]), "{job}");
+    }
+    let done = crate::jobs::execute(&v.store, "a", jobs.pop().unwrap()).unwrap();
+    assert_eq!(done["messages"], 2);
+    for id in ["b", "d"] {
+        assert_eq!(v.store.record("a", "Mail", id).unwrap()["folder"], "Trash");
+    }
+}
+
+#[test]
 fn a_search_on_the_server_ends_when_mail_is_left() {
     let mut v = two_mailboxes();
     for section in ["Calendar", "People", "Tasks"] {

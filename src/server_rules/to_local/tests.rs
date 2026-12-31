@@ -837,7 +837,8 @@ fn arabic_names_and_what_was_left_out_are_told_in_arabic() {
     );
     assert_eq!(stored.len(), 1);
     assert_eq!(stored[0]["name"], "فواتير المورّدين");
-    for template in GAP_TEMPLATES {
+    let damaged = gap_template("damaged", false);
+    for template in GAP_TEMPLATES.into_iter().chain([damaged]) {
         let arabic = crate::i18n::tr_str(template);
         assert_ne!(arabic, template, "no Arabic for {template:?}");
         assert_eq!(
@@ -857,6 +858,11 @@ fn gap_template_known(template: &str) -> bool {
         "always",
         "nothing",
         "unread",
+        "damaged",
+        "file",
+        "off",
+        "sieve",
+        "scope",
         "words",
         "stopped",
         "spam",
