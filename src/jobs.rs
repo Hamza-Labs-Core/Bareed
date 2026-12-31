@@ -4,6 +4,7 @@ use std::os::windows::{
     process::CommandExt,
 };
 use crate::{
+    message_view::{Cancellation, Watched},
     provider::bridge,
     store::{val, AckOutcome, Store},
     Result,
@@ -57,6 +58,95 @@ impl std::fmt::Display for SyncBusy {
 }
 impl std::error::Error for SyncBusy {}
 
+/// The user stopped this job, or closed what it was for. Not a failure.
+#[derive(Debug)]
+pub(crate) struct SyncCancelled;
+impl std::fmt::Display for SyncCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(crate::i18n::tr("Sync canceled."))
+    }
+}
+impl std::error::Error for SyncCancelled {}
+
+thread_local! {
+    /// What can stop the job that this thread runs, if anything can.
+    static JOB: std::cell::RefCell<Option<Cancellation>> = const { std::cell::RefCell::new(None) };
+}
+/// While it lives, its token stops what this thread does.
+pub(crate) struct JobScope(Option<Cancellation>);
+impl JobScope {
+    pub(crate) fn enter(token: Option<Cancellation>) -> Self {
+        Self(JOB.replace(token))
+    }
+}
+impl Drop for JobScope {
+    fn drop(&mut self) {
+        JOB.set(self.0.take());
+    }
+}
+fn job_cancelled() -> bool {
+    JOB.with_borrow(|job| job.as_ref().is_some_and(Cancellation::is_cancelled))
+}
+/// Between two steps of a job: an error once it was cancelled. Working offline cancels
+/// too, and the mailbox then shows that instead.
+fn checkpoint() -> Result<()> {
+    if job_cancelled() {
+        require_connection()?;
+        return Err(Box::new(SyncCancelled));
+    }
+    Ok(())
+}
+/// Runs `step` to its end, whatever happens to the job it is part of.
+fn uninterrupted<T>(step: impl FnOnce() -> T) -> T {
+    let _job = JobScope::enter(None);
+    let refresh = REFRESH_WORKER.replace(false);
+    let done = step();
+    REFRESH_WORKER.set(refresh);
+    done
+}
+
+/// The syncs that wait or run, by profile and mailbox.
+static SYNCS: LazyLock<Mutex<HashMap<String, Vec<Watched>>>> = LazyLock::new(Default::default);
+/// The token of a new sync for `account`, which `cancel_sync` reaches from now on.
+pub(crate) fn sync_token(root: &std::path::Path, account: &str) -> Cancellation {
+    let token = Cancellation::default();
+    let mut syncs = SYNCS.lock().unwrap_or_else(|e| e.into_inner());
+    let list = syncs
+        .entry(format!("{}\0{account}", root.display()))
+        .or_default();
+    list.retain(Watched::runs);
+    list.push(token.watch());
+    token
+}
+/// Stops the syncs of one mailbox, also those that still wait for their turn. Returns
+/// how many there were.
+pub(crate) fn cancel_sync(root: &std::path::Path, account: &str) -> usize {
+    let key = format!("{}\0{account}", root.display());
+    cancel_syncs(false, |k| k == key)
+}
+/// Stops the syncs of every mailbox of the profile at `root`.
+pub(crate) fn cancel_all_syncs(root: &std::path::Path) -> usize {
+    let profile = format!("{}\0", root.display());
+    cancel_syncs(true, |k| k.starts_with(&profile))
+}
+fn cancel_syncs(all: bool, which: impl Fn(&str) -> bool) -> usize {
+    let mut syncs = 0;
+    SYNCS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|key, list| {
+            if which(key) {
+                syncs += list.iter().filter(|sync| sync.cancel()).count();
+                return false;
+            }
+            true
+        });
+    if syncs > 0 {
+        tracing::info!(event = "sync.cancel_requested", syncs, all, "Stopping mailbox syncs");
+    }
+    syncs
+}
+
 pub(crate) struct AccountSync(String);
 impl AccountSync {
     /// Claims are per profile: two stores in one process never block each other.
@@ -77,6 +167,9 @@ impl Drop for AccountSync {
 /// Default per-reply deadline for provider IPC reads so a stalled worker
 /// cannot hold a queue drain or sync forever.
 const IPC_READ_TIMEOUT: Duration = Duration::from_secs(180);
+/// How long the removal of a mailbox waits for the sync that it stopped. A sign-in that is
+/// being renewed is finished first.
+const SYNC_ENDS_WITHIN: Duration = Duration::from_secs(5);
 /// Longer IPC deadline for large uploads/downloads (`send`, full `attachments`).
 const IPC_TRANSFER_TIMEOUT: Duration = Duration::from_secs(960);
 /// IPC deadline for interactive/non-grant `connect` (native Proton human
@@ -249,6 +342,7 @@ impl<'a> Transport<'a> {
     #[cfg(not(test))]
     fn open_request(store: &'a Store, config: &Value, request: ProviderRequest<'_>) -> Result<Self> {
         require_connection()?;
+        checkpoint()?;
         let exe = std::env::current_exe()?;
         #[cfg(windows)]
         let job = provider_job()?;
@@ -296,6 +390,7 @@ impl<'a> Transport<'a> {
     #[cfg(test)]
     fn open_request(store: &'a Store, config: &Value, request: ProviderRequest<'_>) -> Result<Self> {
         require_connection()?;
+        checkpoint()?;
         if config["testOffline"] == true {
             return Err("Offline fixture".into());
         }
@@ -352,7 +447,7 @@ impl<'a> Transport<'a> {
     fn read(&mut self) -> Result<Value> {
         self.read_cancelable(None)
     }
-    fn read_cancelable(&mut self, cancel: Option<&crate::message_view::Cancellation>) -> Result<Value> {
+    fn read_cancelable(&mut self, cancel: Option<&Cancellation>) -> Result<Value> {
         let deadline = Instant::now() + self.read_timeout;
         // Separate from the lifecycle lock: only the token exchange and its
         // commit are exclusive. Mail I/O can continue on other workers.
@@ -366,12 +461,17 @@ impl<'a> Transport<'a> {
             // Poll cancellation even while refreshing credentials. An update
             // alone must not interrupt an in-flight token exchange and commit.
             let interruptible = REFRESH_WORKER.get() && refresh_guard.is_none();
+            let cancelable = JOB.with_borrow(Option::is_some) && refresh_guard.is_none();
             if let Some(token) = cancel { token.check()?; }
             if interruptible && crate::updating() {
                 return Err(crate::i18n::tr("Closing Bareed to finish the update...").into());
             }
             require_connection()?;
-            let wait = provider_wait(remaining, cancel.is_some(), interruptible)
+            if interruptible && crate::stopping() {
+                return Err(Box::new(SyncCancelled));
+            }
+            if cancelable { checkpoint()?; }
+            let wait = provider_wait(remaining, cancel.is_some() || cancelable, interruptible)
                 .min(Duration::from_millis(200));
             let buf = match self.lines.recv_timeout(wait) {
                 Ok(IpcLine::Line(buf)) => buf,
@@ -395,8 +495,11 @@ impl<'a> Transport<'a> {
                 )));
             }
             if event["refreshProton"] == true {
-                let next = match refresh_proton(self.store, &self.account, self.refresh.as_deref())
-                {
+                // Its token exchange and what it saves belong together.
+                let renewed = uninterrupted(|| {
+                    refresh_proton(self.store, &self.account, self.refresh.as_deref())
+                });
+                let next = match renewed {
                     Ok(next) => next,
                     Err(e) => {
                         self.write(&json!({"error":e.to_string(),"unreachable":e.is::<Offline>()}))?;
@@ -1984,6 +2087,10 @@ fn drain_tracking(
             }
             let mut i = 0;
             while i < batch.len() {
+                if job_cancelled() {
+                    stop_queue = true;
+                    break;
+                }
                 let (ref key, ref job) = batch[i];
                 let action = &job["action"];
                 if action["job"].is_string() {
@@ -2508,6 +2615,10 @@ fn drain_tracking(
         // File marked messages where the server has them.
         let mut located = false;
         for id in s.rechecks(account)? {
+            if job_cancelled() {
+                stop_queue = true;
+                break;
+            }
             if failed.contains(&id) || looked.contains(&id) || deferred_ids.contains(&id) {
                 continue;
             }
@@ -2547,6 +2658,12 @@ fn drain_tracking(
                 if let Some(raw) = place["error"].as_str() {
                     first_error.get_or_insert_with(|| raw.to_owned());
                 }
+                stop_queue = true;
+                break;
+            }
+            // Nobody looked: the answer was not waited for.
+            if place["disconnected"] == true && job_cancelled() {
+                transport = None;
                 stop_queue = true;
                 break;
             }
@@ -2947,7 +3064,9 @@ fn sync(s: &Store, account: &str, now: DateTime<Utc>) -> Result<Value> {
             let _ = fetch_headers_for_files(s, account);
         }
     }
+    checkpoint()?;
     if s.dav_settings(account)?.is_some() && refresh_organizer(s, account, "calendar").is_err() {
+        checkpoint()?;
         tracing::warn!(provider="caldav","Background calendar refresh failed");
         if synced.is_ok() {
             return Err(crate::i18n::tr("Mail synced. CalDAV refresh failed. Check the calendar connection.").into());
@@ -2990,12 +3109,12 @@ fn fetch_headers_for_files(s: &Store, account: &str) -> Result<()> {
     let since = std::time::Instant::now();
     let mut judged = false;
     for id in s.unjudged_mail(account, at_once)? {
-        if crate::updating() || since.elapsed() >= HEADERS_FOR {
+        if crate::stopping() || job_cancelled() || since.elapsed() >= HEADERS_FOR {
             break;
         }
         match policy_headers_locked(s, account, &id, None, None, false) {
             Ok(_) => judged = true,
-            Err(e) if e.is::<Offline>() || crate::updating() => break,
+            Err(e) if e.is::<Offline>() || crate::stopping() || job_cancelled() => break,
             // Others go first the next time.
             Err(_) => s.headers_did_not_come(account, &id)?,
         }
@@ -3073,6 +3192,7 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
     s.prepare_history(account, months)?;
     crate::diagnostics::set_job_stage("drain_queue");
     let queue_result = drain_at(s, account, &config, now.timestamp());
+    checkpoint()?;
     let overrides_version = s.override_version(account);
     if queue_result.is_ok() {
         s.mail_retries.reset(account, "");
@@ -3089,8 +3209,10 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
             }
         }
     }
+    checkpoint()?;
     crate::diagnostics::set_job_stage("drain_calendar_queue");
     let cal_queue_result = drain_calendar_queue(s, account, &config);
+    checkpoint()?;
     crate::diagnostics::set_job_stage("load_rules_cursors");
     let cat_version = s.category_version(account);
     let rules = s.rules(account)?;
@@ -3533,6 +3655,8 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
             .as_array()
             .and_then(|fs| fs.iter().find(|f| f["role"] == "inbox"))
             .map(|f| val(f, "/id"));
+        // Mail that leaves is not cut off halfway.
+        let _sends = JobScope::enter(None);
         send_for_rules(s, account, &new_inbox_ids, SendFor::Folder(inbox_folder.as_deref()), now, false, false).unwrap_or_else(|e| {
             tracing::warn!(account, error = %e, "rule send execution failed after sync");
             RuleSendReport::default()
@@ -4557,6 +4681,28 @@ fn archive_inbox(s: &Store, account: &str, req: &Value) -> Result<Value> {
 }
 
 pub fn execute(s: &Store, account: &str, req: Value) -> Result<Value> {
+    let op = val(&req, "/op");
+    let syncs = matches!(op.as_str(), "sync" | "refresh-organizer");
+    // One that came through the queue can be cancelled since it was put there.
+    let _scope = (syncs && JOB.with_borrow(Option::is_none))
+        .then(|| JobScope::enter(Some(sync_token(&s.root, account))));
+    match checkpoint().and_then(|()| execute_now(s, account, req)) {
+        Err(e) if e.is::<SyncCancelled>() || (job_cancelled() && !e.is::<Offline>()) => {
+            if syncs {
+                let config = s.try_config(account).ok().flatten().unwrap_or_default();
+                tracing::info!(
+                    event = "sync.cancelled",
+                    provider = %val(&config, "/provider"),
+                    organizer = op != "sync",
+                    "Mailbox sync canceled"
+                );
+            }
+            Err(Box::new(SyncCancelled))
+        }
+        done => done,
+    }
+}
+fn execute_now(s: &Store, account: &str, req: Value) -> Result<Value> {
     // Durable requests belong to the displayed account until claimed.
     // Route local calendar IDs only after claiming, including during recovery.
     let (account, req) = if req["_durableId"].is_string() {
@@ -4573,15 +4719,23 @@ pub fn execute(s: &Store, account: &str, req: Value) -> Result<Value> {
     }
     let lock = lifecycle(&format!("{}\0{account}", s.root.display()));
     if matches!(op.as_str(), "remove-account" | "backup-and-remove-account") {
+        // Its sync has nothing left to do, and ends in a moment.
+        let stopped = cancel_sync(&s.root, account) > 0;
+        let until = Instant::now() + if stopped { SYNC_ENDS_WITHIN } else { Duration::ZERO };
         // The lock guards no data, so a panic that poisoned it leaves nothing to repair.
-        let _only = match lock.try_write() {
-            Ok(guard) => guard,
-            Err(std::sync::TryLockError::Poisoned(e)) => {
-                lock.clear_poison();
-                e.into_inner()
-            }
-            Err(std::sync::TryLockError::WouldBlock) => {
-                return Err(crate::i18n::tr("Wait for this mailbox to finish its current work, then try again.").into());
+        let _only = loop {
+            match lock.try_write() {
+                Ok(guard) => break guard,
+                Err(std::sync::TryLockError::Poisoned(e)) => {
+                    lock.clear_poison();
+                    break e.into_inner();
+                }
+                Err(std::sync::TryLockError::WouldBlock) if Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    return Err(crate::i18n::tr("Wait for this mailbox to finish its current work, then try again.").into());
+                }
             }
         };
         s.inline_cache.lock().unwrap_or_else(|e| e.into_inner()).forget(account);
@@ -4597,6 +4751,8 @@ pub fn execute(s: &Store, account: &str, req: Value) -> Result<Value> {
     }
     let result = run_durable(s, account, req, &Utc::now)?;
     if matches!(op.as_str(), "run-rule-now" | "run" | "rule" | "sync") {
+        // Each is taken off its list before it runs.
+        let _effects = JobScope::enter(None);
         rule_effects::drain(s, account)?;
     }
     Ok(result)
@@ -4768,6 +4924,8 @@ pub(crate) fn run_with_clock(
                 }
             }
             let connected = call(s, &c, json!({"op":"connect"}))?;
+            // The form may be closed by now.
+            checkpoint()?;
             let c = connected["account"].clone();
             required(&c, "/email")?;
             let aid = s.connect_account_matching(c, expected_account.as_deref())?;

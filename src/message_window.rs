@@ -71,6 +71,15 @@ pub fn close(account: Option<&str>) {
     });
 }
 
+/// Adds a window that was not opened by [`open`], which needs a running event loop.
+#[cfg(test)]
+pub fn shown_for_test(account: &str, window: &MessageWindow) {
+    WINDOWS.with(|list| {
+        list.borrow_mut()
+            .push((account.to_owned(), window.as_weak()))
+    });
+}
+
 /// Keep interleaved replies. Only a trailing run of quote lines or an explicit
 /// reply delimiter starts history. Never fold a message consisting only of quotes.
 pub fn preview(body: &str, html: Option<&str>) -> Option<String> {

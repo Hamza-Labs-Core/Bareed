@@ -77,7 +77,7 @@ impl Watchers {
                 .spawn(move || {
                     super::set_refresh_worker(true);
                     let mut retry = 4;
-                    while token.check().is_ok() && !crate::updating() {
+                    while token.check().is_ok() && !crate::stopping() {
                         let started = Instant::now();
                         let Some(store) = db.upgrade() else { break };
                         let result = listen(&store, &account, &token, &signal);

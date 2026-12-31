@@ -534,6 +534,8 @@ struct CapturedCompose {
 #[derive(Clone, Debug)]
 enum SyncNote {
     Offline,
+    /// The user stopped it.
+    Canceled,
     Synced(String),
     Failed(String),
 }
@@ -665,6 +667,8 @@ pub struct Workspace {
     pub reader: crate::reader::Reader,
     pub view_version: u64,
     pub form_version: u64,
+    /// Stops what the open form waits for.
+    form_jobs: crate::message_view::Cancellation,
     pub sign_in: Option<crate::jobs::SignIn>,
     pub accounts: Vec<Account>,
     pub account: usize,
@@ -1029,6 +1033,7 @@ impl Workspace {
             reader,
             view_version: 0,
             form_version: 0,
+            form_jobs: Default::default(),
             sign_in: None,
             accounts,
             account: 0,
@@ -3015,6 +3020,22 @@ impl Workspace {
             ui.set_status(crate::i18n::tr("Offline. Choose Reconnect to retry sync.").into());
         }
     }
+    /// A mail sync for `account` was stopped, by the user or because it is not wanted any
+    /// more. That is no failure.
+    pub fn sync_cancelled(&mut self, account: &str, ui: &Desktop) {
+        self.sync_note.insert(account.to_owned(), SyncNote::Canceled);
+        self.sync_finished(account, None, ui);
+        self.tell_sync_cancelled(account, ui);
+    }
+    pub fn tell_sync_cancelled(&self, account: &str, ui: &Desktop) {
+        if !ui.get_work_offline()
+            && self.connected()
+            && self.current().id == account
+            && ui.get_form().is_empty()
+        {
+            ui.set_status(crate::i18n::tr("Sync canceled.").into());
+        }
+    }
 
     /// The title bar says whether the shown mailbox is syncing and how its
     /// last sync went.
@@ -3051,6 +3072,10 @@ impl Workspace {
                 Some(SyncNote::Synced(at)) => {
                     ui.set_sync_error("".into());
                     ui.set_sync_state(crate::i18n::tr1("Synced {}", at).into());
+                }
+                Some(SyncNote::Canceled) => {
+                    ui.set_sync_error("".into());
+                    ui.set_sync_state(crate::i18n::tr("Sync canceled.").into());
                 }
                 Some(SyncNote::Offline) => {
                     ui.set_sync_error("".into());
@@ -7588,10 +7613,24 @@ impl Workspace {
         true
     }
 
+    /// What a job for the open form is stopped with.
+    pub(crate) fn form_job(&self) -> crate::message_view::Cancellation {
+        self.form_jobs.clone()
+    }
+    /// The form goes, and nobody waits for its answers any more.
+    fn cancel_form_jobs(&mut self) {
+        let jobs = std::mem::take(&mut self.form_jobs);
+        if jobs.in_use() {
+            jobs.cancel();
+            tracing::info!(event = "form.job_cancelled", "Stopped what a closed form waited for");
+        }
+    }
+
     pub fn begin_sign_in(&mut self, ui: &Desktop) -> bool {
         if !self.cancel_sign_in(ui) {
             return false;
         }
+        self.cancel_form_jobs();
         self.form_version += 1;
         self.sign_in = Some(Default::default());
         ui.set_status("".into());
@@ -7700,6 +7739,7 @@ impl Workspace {
             return;
         }
         ui.set_cat_menu_open(false);
+        self.cancel_form_jobs();
         self.form_version += 1;
         self.server.seed=None;
         self.server.editor=None;
@@ -7811,6 +7851,7 @@ impl Workspace {
             return;
         }
         self.editor = Default::default();
+        self.cancel_form_jobs();
         self.form_version += 1;
         self.form_base = None;
         ui.set_preview_blocks(model(vec![]));
@@ -8631,6 +8672,14 @@ impl Workspace {
     }
 
     pub fn command(&mut self, action: &str, ui: &Desktop) -> Result<Option<Value>> {
+        if action == "Cancel sync" {
+            // The sync tells when it ended.
+            let root = crate::DB.with(|db| db.borrow().as_ref().map(|s| s.root.clone()));
+            if let Some(root) = root.filter(|_| self.connected()) {
+                crate::jobs::cancel_sync(&root, &self.current().id);
+            }
+            return Ok(None);
+        }
         if action == exchange::FORM && self.current().provider == "outlook" {
             self.microsoft_resources(ui);
             return Ok(None);
@@ -35295,7 +35344,7 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
         use std::{net::TcpStream, time::Duration};
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let (busy, _other) = std::sync::mpsc::sync_channel(0);
-        let queues = crate::WorkQueues { inspect: tx.clone(), sign_in: tx, local: busy.clone(), provider: busy.clone(), toggles: busy };
+        let queues = crate::WorkQueues { inspect: tx.clone(), sign_in: tx, local: busy.clone(), provider: busy.clone(), background: busy.clone(), toggles: busy };
         let start = |v: &mut View| {
             let job = v.w.submit("Sign in with Google", &v.ui);
             crate::dispatch(&queues, &mut v.w, &v.ui, job);

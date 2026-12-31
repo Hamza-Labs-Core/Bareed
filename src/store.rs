@@ -7049,7 +7049,7 @@ impl Store {
             let mut last: Option<Box<[u8]>> = None;
             let mut rows = self.db.iterator_opt(mode, bounds);
             loop {
-                if crate::updating() { return Err(crate::i18n::tr("Closing Bareed to finish the update...").into()); }
+                if crate::stopping() { return Err(crate::i18n::tr("Closing Bareed to finish the update...").into()); }
                 let row = rows.next().transpose()?;
                 let end = row.is_none();
                 if let Some((k, _)) = row {
@@ -7162,7 +7162,7 @@ impl Store {
                     }
                 }
                 for chunk in ids.chunks(size.max(1)) {
-                    if crate::updating() { return Err(crate::i18n::tr("Closing Bareed to finish the update...").into()); }
+                    if crate::stopping() { return Err(crate::i18n::tr("Closing Bareed to finish the update...").into()); }
                     if chunks_done >= max_chunks {
                         return Ok(false);
                     }
@@ -7245,7 +7245,7 @@ impl Store {
         let mut indexed = false;
         let mut first_error = None;
         for k in keys {
-            if crate::updating() { return Err(crate::i18n::tr("Closing Bareed to finish the update...").into()); }
+            if crate::stopping() { return Err(crate::i18n::tr("Closing Bareed to finish the update...").into()); }
             let parts = split_key(&k);
             if parts.len() != 3 {
                 self.db.delete(&k)?;
@@ -14337,6 +14337,18 @@ impl Store {
         tracing::debug!(on, "Saving automatic read preference");
         self.db.put(
             key(&["settings", "auto-read"]),
+            if on { b"1" } else { b"0" },
+        )?;
+        Ok(())
+    }
+    /// Whether the close button of the title bar keeps Bareed in the tray. Off unless
+    /// the user chose it.
+    pub fn background_enabled(&self) -> Result<bool> {
+        Ok(self.db.get(key(&["settings", "background"]))?.as_deref() == Some(b"1"))
+    }
+    pub fn set_background_enabled(&self, on: bool) -> Result<()> {
+        self.db.put(
+            key(&["settings", "background"]),
             if on { b"1" } else { b"0" },
         )?;
         Ok(())

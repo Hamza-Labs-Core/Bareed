@@ -177,6 +177,10 @@ fn updating() -> bool {
     false
 }
 #[cfg(feature = "fuzz-lib")]
+fn stopping() -> bool {
+    false
+}
+#[cfg(feature = "fuzz-lib")]
 fn pending_writes() -> bool {
     false
 }
