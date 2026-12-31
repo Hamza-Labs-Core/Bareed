@@ -2158,6 +2158,12 @@ fn a_refresh_pairs_a_step_without_an_id_only_when_it_can_be_no_other() {
             json!([milk, milk]),
             vec!["Milk", "Milk", "Milk"],
         ),
+        // Beside one that is known, the new one could be either.
+        (
+            twice(),
+            json!([{"id":"y","title":"Milk","done":false}, milk]),
+            vec!["Milk", "Milk", "Milk"],
+        ),
     ] {
         let (_dir, s, _, _) = known_here_as(steps, ours);
         refresh_organizer(&s, "a", "tasks").unwrap();
@@ -2195,4 +2201,95 @@ fn of_two_steps_with_one_name_the_form_keeps_the_one_in_the_same_state() {
     execute(&s, "a", task_form("t", "Trip", &["Milk"])).unwrap();
     assert_eq!(sent(&log), ["PATCH t", "DELETE a"]);
     assert_eq!(there.lock().unwrap().steps("t"), ["Milk"]);
+}
+
+#[test]
+fn two_steps_of_one_name_that_went_halfway_leave_the_one_added_elsewhere() {
+    for (status, refreshed) in [(503, false), (503, true), (403, false), (403, true)] {
+        let (_dir, s, _, there) = with_todo(Todo::with(vec![task("t", "Trip", vec![])]));
+        on_a_phone(&there, |steps| {
+            steps.push(step("x", "Milk", false, 1));
+        });
+        {
+            let mut there = there.lock().unwrap();
+            (there.refuse_steps, there.take_first) = (status, 1);
+        }
+        execute(&s, "a", task_form("t", "Trip", &["Milk", "Milk"])).unwrap();
+        assert_eq!(there.lock().unwrap().steps("t"), ["Milk", "Milk"]);
+        assert_eq!(steps_of(&s, "t"), ["Milk", "Milk"]);
+        if refreshed {
+            refresh_organizer(&s, "a", "tasks").unwrap();
+        }
+        there.lock().unwrap().refuse_steps = 0;
+        if status == 503 {
+            assert_eq!(queue(&s).len(), 1);
+            sync_at(&s, Utc::now().timestamp() + 7200);
+        } else {
+            // Refused ones go with the next change.
+            let shown = s.record("a", "tasks", "t").unwrap()["steps"].clone();
+            let count = shown.as_array().unwrap().len();
+            assert_eq!(count, if refreshed { 3 } else { 2 });
+            let form = open_form("t", "Trip", &shown, &vec!["Milk"; count]);
+            execute(&s, "a", form).unwrap();
+        }
+        assert!(queue(&s).is_empty(), "{:?}", queue(&s));
+        let all = ["Milk", "Milk", "Milk"];
+        assert_eq!(
+            there.lock().unwrap().steps("t"),
+            all,
+            "{status} {refreshed}"
+        );
+        assert_eq!(steps_of(&s, "t"), all, "{status} {refreshed}");
+        refresh_organizer(&s, "a", "tasks").unwrap();
+        assert_eq!(steps_of(&s, "t"), all, "{status} {refreshed}");
+    }
+}
+
+#[test]
+fn a_renamed_step_leaves_its_old_name_to_no_other() {
+    let of = |id: &str, title: &str| json!({"id":id,"title":title,"done":false});
+    let new = json!({"title":"Milk","done":false});
+    // "Milk" went as `a` and was renamed here. The one there now by that name
+    // is not known to be the new one.
+    let after = crate::store::tasks::rebased(
+        &json!([of("a", "Oat"), new]),
+        &json!([of("a", "Milk")]),
+        &json!([of("a", "Milk"), of("x", "Milk")]),
+    );
+    assert_eq!(after, json!([of("a", "Oat"), new, of("x", "Milk")]));
+}
+
+#[test]
+fn steps_added_offline_are_not_taken_for_equal_ones_added_elsewhere() {
+    // How many of one name were there, are in the form, and came from a phone.
+    for (before, ours, phone, all) in [(0, 2, 2, 4), (1, 2, 1, 3), (0, 1, 1, 1)] {
+        let old = (0..before)
+            .map(|n| step(&format!("old-{n}"), "Milk", false, n))
+            .collect();
+        let (_dir, s, log, there) = with_todo(Todo::with(vec![task("t", "Trip", old)]));
+        unplugged(&s, || {
+            execute(&s, "a", task_form("t", "Trip", &vec!["Milk"; ours])).unwrap();
+        });
+        // A new version of the task, so that the edit meets a conflict.
+        on_a_phone(&there, |steps| {
+            steps.extend((0..phone).map(|n| step(&format!("phone-{n}"), "Milk", false, 5 + n)));
+        });
+        log.lock().unwrap().clear();
+        sync_at(&s, Utc::now().timestamp());
+        assert!(queue(&s).is_empty(), "{:?}", queue(&s));
+        assert_eq!(there.lock().unwrap().steps("t"), vec!["Milk"; all]);
+        assert_eq!(steps_of(&s, "t"), vec!["Milk"; all]);
+        let steps_sent: Vec<_> = sent(&log).into_iter().filter(|r| r != "PATCH t").collect();
+        assert_eq!(
+            steps_sent,
+            vec!["POST checklistItems"; all - before - phone]
+        );
+        // One alone must be the one that is there.
+        let kept = s.record("a", "tasks", "t").unwrap();
+        let named = |s: &Value| s["id"].is_string();
+        assert!(
+            kept["steps"].as_array().unwrap().iter().all(named),
+            "{kept}"
+        );
+    }
 }

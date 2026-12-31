@@ -337,3 +337,35 @@ fn a_step_found_again_after_a_lost_answer_is_not_sent_twice() {
     assert_eq!(saved["steps"], base["steps"]);
     assert_eq!(there.lock().unwrap().steps("t"), ["Milk"]);
 }
+
+#[test]
+fn a_try_that_went_halfway_takes_over_none_that_is_there() {
+    let milk = json!({"title":"Milk","done":false});
+    let went = json!({"id":"s1","title":"Milk","done":false});
+    let renamed = json!({"id":"s1","title":"Oat","done":false});
+    // The first of two new steps went, the second did not. Someone else's was
+    // there all along, also once the first has another name.
+    for (first, after, sent) in [
+        (&went, ["Milk", "Milk", "Milk"], vec!["POST checklistItems"]),
+        (
+            &renamed,
+            ["Milk", "Oat", "Milk"],
+            vec!["PATCH s1", "POST checklistItems"],
+        ),
+    ] {
+        let (url, log, there) = todo(Todo::with(vec![task(
+            "t",
+            "Trip",
+            vec![step("x", "Milk", false, 1), step("s1", "Milk", false, 2)],
+        )]));
+        let saved = ask(
+            &url,
+            json!({"id":"t","base":{"steps":[went]},"body":{"steps":[first, milk]}}),
+        );
+        assert_eq!(there.lock().unwrap().steps("t"), after, "{saved}");
+        assert_eq!(saved["steps"].as_array().unwrap().len(), 3, "{saved}");
+        let writes = writes(&log);
+        let what: Vec<_> = writes.iter().map(|(what, _)| what.as_str()).collect();
+        assert_eq!(what, sent);
+    }
+}
