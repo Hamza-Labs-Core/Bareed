@@ -158,6 +158,11 @@ fn read(msg: &mut Message<'_>) -> Result<Zeroizing<Vec<u8>>> {
 }
 impl Client {
     pub(super) fn unlock(&self, users: &Value) -> Result<Keys> {
+        self.unlock_as(users, "")
+    }
+    /// As `unlock`, with `from` as the address to send from when it is one
+    /// of the account's own that may send; empty takes the first that may.
+    pub(super) fn unlock_as(&self, users: &Value, from: &str) -> Result<Keys> {
         let pass = if self.auth.borrow()["legacyKey"] == true {
             match &self.legacy_pass {
                 Some(pass) => pass.clone(),
@@ -222,6 +227,7 @@ impl Client {
                 })();
                 if let Ok(secret) = result {
                     if keys.email.is_empty()
+                        && (from.is_empty() || addr_email.eq_ignore_ascii_case(from))
                         && yes(&k["Primary"])
                         && yes(&k["Active"])
                         && address["Status"] == 1
@@ -241,6 +247,12 @@ impl Client {
                     }
                 }
             }
+        }
+        if keys.email.is_empty() && !from.is_empty() {
+            return Err(super::super::smtp::Permanent(
+                crate::i18n::tr("Choose an authorized From address.").into(),
+            )
+            .into());
         }
         if keys.email.is_empty() {
             return Err("Cannot unlock a primary Proton address key.".into());

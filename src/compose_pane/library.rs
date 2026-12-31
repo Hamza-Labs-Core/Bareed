@@ -6,13 +6,37 @@ use std::collections::BTreeMap;
 #[derive(Default)]
 pub(super) struct Library {
     pub(super) busy: bool,
-    pub(super) names: ModelRc<SharedString>,
+    pub(super) parts: ModelRc<crate::ComposePart>,
+    pub(super) categories: ModelRc<SharedString>,
+    /// 0 shows the parts of all categories.
+    pub(super) category: usize,
+    summaries: Vec<quick_parts::Summary>,
+    part_query: String,
     pub(super) messages: ModelRc<SharedString>,
     pub(super) page: usize,
     pub(super) more: bool,
     blocks: BTreeMap<String, String>,
     ids: Vec<String>,
     query: String,
+}
+
+impl Library {
+    /// The Quick Parts that the chosen category and the search leave.
+    fn show_parts(&mut self) {
+        let names = quick_parts::categories(&self.summaries);
+        if self.category > names.len() {
+            self.category = 0;
+        }
+        let chosen = self.category.checked_sub(1).map(|i| names[i].as_str());
+        let rows: Vec<_> = quick_parts::matching(&self.summaries, chosen, &self.part_query)
+            .into_iter()
+            .map(quick_parts::row)
+            .collect();
+        self.parts = Rc::new(VecModel::from(rows)).into();
+        let mut tabs: Vec<SharedString> = vec![i18n::tr("All categories").into()];
+        tabs.extend(names.iter().map(|n| SharedString::from(n.as_str())));
+        self.categories = Rc::new(VecModel::from(tabs)).into();
+    }
 }
 
 impl DraftSession {
@@ -45,7 +69,11 @@ enum Request {
     Attach(String),
 }
 enum Response {
-    Templates(BTreeMap<String, String>, &'static str),
+    Templates(
+        BTreeMap<String, String>,
+        Vec<quick_parts::Summary>,
+        &'static str,
+    ),
     Messages(String, usize, Vec<(String, String)>),
     Quote(String),
     File(Arc<Picked>),
@@ -64,7 +92,11 @@ impl Request {
                     account,
                     change.as_ref().map(|(n, t)| (n.as_str(), t.as_deref())),
                 )?;
-                Response::Templates(blocks, note)
+                let summaries = blocks
+                    .iter()
+                    .map(|(name, raw)| quick_parts::summary(name, raw))
+                    .collect();
+                Response::Templates(blocks, summaries, note)
             }
             Self::Search(query, page) => {
                 let filter = crate::search::parse(&query)?;
@@ -107,6 +139,18 @@ pub(super) fn action(id: u64, name: &str, arg: &str) {
     let Some(db) = crate::DB.with(|cell| cell.borrow().clone()) else {
         return;
     };
+    if name == "insert-template" {
+        let part = with_session(id, |s| {
+            let free = !s.is_locked() && !s.is_signature() && !s.library.busy;
+            free.then(|| s.library.blocks.get(arg).cloned()).flatten()
+        })
+        .flatten();
+        if part.is_some_and(|raw| quick_parts::insert(id, &raw)) {
+            queue_spell_debounced(id);
+        }
+        refresh_session(id);
+        return;
+    }
     let work = with_session(id, |s| {
         if s.is_locked() || s.is_signature() || s.library.busy {
             return None;
@@ -114,27 +158,28 @@ pub(super) fn action(id: u64, name: &str, arg: &str) {
         let request = match name {
             "templates" => Request::Templates(None),
             "save-template" => {
-                let text = s.doc.copy().plain;
-                if arg.trim().is_empty() || text.trim().is_empty() {
+                let (name, category) = arg.split_once('\n').unwrap_or((arg, ""));
+                if name.trim().is_empty() || s.doc.selection.is_collapsed() {
                     s.status =
                         i18n::tr("Select text in the message and enter a template name.").into();
                     return None;
                 }
-                Request::Templates(Some((arg.trim().into(), Some(text))))
+                match s.part_of_selection(category) {
+                    Ok(part) => Request::Templates(Some((name.trim().into(), Some(part)))),
+                    Err(e) => {
+                        s.status = i18n::tr(e).into();
+                        return None;
+                    }
+                }
             }
             "delete-template" if s.library.blocks.contains_key(arg) => {
                 Request::Templates(Some((arg.into(), None)))
             }
-            "insert-template" => {
-                let text = s.library.blocks.get(arg)?;
-                match s.doc.try_paste_plain(text) {
-                    Ok(()) => {
-                        s.sync_inline_pictures();
-                        s.mark_dirty();
-                        s.status = i18n::tr("Template inserted.").into();
-                    }
-                    Err(e) => s.status = i18n::tr(e).into(),
-                }
+            "filter-templates" => {
+                let (category, query) = arg.split_once('\n').unwrap_or((arg, ""));
+                s.library.category = category.parse().unwrap_or(0);
+                s.library.part_query = query.to_owned();
+                s.library.show_parts();
                 return None;
             }
             "find-message" => Request::Search(arg.into(), 0),
@@ -161,9 +206,6 @@ pub(super) fn action(id: u64, name: &str, arg: &str) {
     })
     .flatten();
     refresh_session(id);
-    if name == "insert-template" {
-        queue_spell_debounced(id);
-    }
     let Some((request, account, generation)) = work else {
         return;
     };
@@ -202,14 +244,9 @@ pub(super) fn action(id: u64, name: &str, arg: &str) {
                 return;
             }
             with_session(id, |s| match result {
-                Ok(Response::Templates(blocks, note)) => {
-                    s.library.names = Rc::new(VecModel::from(
-                        blocks
-                            .keys()
-                            .map(|n| SharedString::from(n.as_str()))
-                            .collect::<Vec<_>>(),
-                    ))
-                    .into();
+                Ok(Response::Templates(blocks, summaries, note)) => {
+                    s.library.summaries = summaries;
+                    s.library.show_parts();
                     s.library.blocks = blocks;
                     s.status = note.into();
                 }

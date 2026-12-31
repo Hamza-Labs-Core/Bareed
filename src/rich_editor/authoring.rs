@@ -25,15 +25,7 @@ impl RichDocument {
     }
 
     pub fn insert_table(&mut self) -> std::result::Result<(), &'static str> {
-        let pos = self.selection.focus;
-        let at = pos.block + usize::from(!self.blocks[pos.block].text.is_empty());
-        let mut header = Block::paragraph(" | ");
-        header.kind = BlockKind::TableHeader;
-        let mut row = header.clone();
-        row.kind = BlockKind::TableRow;
-        self.replace_blocks(at..at, vec![header, row, Block::default()])?;
-        self.set_selection(DocSelection::collapsed(DocPos::new(at, 0)));
-        Ok(())
+        self.insert_table_sized(2, 2)
     }
 
     pub fn set_selected_alt(&mut self, alt: &str) -> bool {

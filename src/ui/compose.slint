@@ -7,6 +7,7 @@ import { BareedTheme, Icons, FormatIcons, EditIcons, InsertIcons, IconShape, Ico
 import { Colors, Dir, Label, Toolbar, Tips, Action, IconAction, InfoBar, KeyChangeRow, RecipientChip, AutocompleteItem, RecipientChipBar, AutocompleteDropdown } from "widgets.slint";
 import { DropDown } from "dropdown.slint";
 import { ComposeIdentity, ComposeIdentityBar } from "compose_identity.slint";
+import { TableCellFrame, TableTools, ComposePart, ComposeMerge, ComposeMergeRow, QuickParts, MailMerge } from "compose_drawers.slint";
 import { Keys } from "keys.slint";
 
 export struct ComposeTab {
@@ -35,7 +36,8 @@ export struct ComposeRun {
 }
 
 // kind: 0 ListMarker, 1 QuoteBar, 2 CodeBg, 3 HorizontalRule, 4 TextHighlight,
-//       5 Underline, 6 Strikethrough, 7 ImePreedit, 8 SpellWave
+//       5 Underline, 6 Strikethrough, 7 ImePreedit, 8 SpellWave,
+//       9 TableCell, 10 TableHeader, 11 TableFocus, 12 and 13 the first two without lines
 export struct ComposeDecor {
     kind: int,
     x: length,
@@ -116,6 +118,9 @@ export struct ComposeView {
     file-sharing: bool,
     senders: [string],
     sender-index: int,
+    sender-choice: bool,
+    // Encrypt-Only and Do Not Forward, for Microsoft work accounts.
+    rights-supported: bool, rights-index: int, sensitivity-label: string, protection-note: string,
     // Shared mailboxes the message can be sent for, with the user's own address last.
     identities: [ComposeIdentity],
     identity-index: int,
@@ -143,7 +148,10 @@ export struct ComposeView {
     has-quote: bool,
     quote-summary: string,
     library-busy: bool,
-    templates: [string],
+    parts: [ComposePart],
+    part-categories: [string],
+    part-category: int,
+    merge: ComposeMerge,
     messages: [string],
     next-messages: bool,
     previous-messages: bool,
@@ -170,6 +178,7 @@ export struct ComposeView {
     image-alt: string,
     alt-open: bool,
     table-style: int,
+    in-table: bool,
     link-open: bool,
     link-url: string,
     spell-word: string,
@@ -720,9 +729,14 @@ export component ComposePane inherits Rectangle {
     property <bool> schedule-focused: false;
     property <bool> link-focused: false;
     property <bool> library-open;
+    property <int> library-tab;
     property <bool> library-focused;
     property <bool> library-ready: !root.locked && !root.view.library-busy;
-    changed library-open => { root.library-focused = false; }
+    changed library-open => {
+        root.library-focused = false;
+        root.library-tab = 0;
+        if (!root.library-open && root.view.merge.open) { root.action("merge-open", ""); }
+    }
     property <bool> alt-focused: false;
     property <bool> more-tools: false;
     function review(command: string) {
@@ -1394,18 +1408,18 @@ export component ComposePane inherits Rectangle {
 
                 if !root.view.signature && (root.view.identities.length > 1 || (root.view.identities.length == 1 && root.view.identity-index < 0)): identity-bar := ComposeIdentityBar {
                     identities: root.view.identities; index: root.view.identity-index;
-                    on-behalf: root.view.on-behalf; preview: root.view.sender-preview; enabled: !root.locked;
+                    on-behalf: root.view.on-behalf; preview: root.view.sender-preview; enabled: !root.locked && !root.view.merge.busy;
                     pick(id) => { root.field-edited("delegate", id); }
                     mode(way) => { root.field-edited("delegateMode", way); }
                 }
-                if !root.view.signature && root.view.delivery-supported: FlexboxLayout {
+                if !root.view.signature && (root.view.delivery-supported || (root.view.sender-choice && (root.view.senders.length > 1 || root.view.sender-index < 0))): FlexboxLayout {
                     flex-direction: Dir.row; spacing: 6px; height: 30px;
                     if (root.view.senders.length > 1 || root.view.sender-index < 0) && root.view.sender-preview == "": DropDown {
                         label: @tr("From"); model: root.view.senders; index: root.view.sender-index;
-                        enabled: !root.locked;
+                        enabled: !root.locked && !root.view.merge.busy;
                         picked(i, _) => { root.field-edited("deliveryFrom", "" + i); }
                     }
-                    Action {
+                    if root.view.delivery-supported: Action {
                         text: root.delivery-open ? @tr("Hide delivery options") : @tr("Delivery options");
                         enabled: !root.locked;
                         trigger => { root.delivery-open = !root.delivery-open; }
@@ -1437,14 +1451,33 @@ export component ComposePane inherits Rectangle {
                             trigger => { root.action("import-protection", ""); }
                         }
                     }
-                    if root.view.microsoft-mail: Rectangle {
-                        height: 40px;
-                        Text {
-                            x: 0px; y: 0px; width: parent.width; height: parent.height;
-                            text: @tr("Microsoft rights protection and Do Not Forward are unavailable through Graph mail.");
-                            wrap: word-wrap; color: Colors.muted; font-size: 12px; horizontal-alignment: Dir.start;
-                            accessible-role: text; accessible-label: self.text;
+                    if root.view.protection-note != "": Text {
+                        text: root.view.protection-note; wrap: word-wrap; color: Colors.muted; font-size: 12px;
+                        horizontal-alignment: Dir.start; accessible-role: text; accessible-label: self.text; accessible-live-region: polite;
+                    }
+                    if root.view.rights-supported: FlexboxLayout {
+                        flex-direction: Dir.row; spacing: 6px; height: 30px;
+                        DropDown {
+                            label: @tr("Microsoft protection"); enabled: !root.locked;
+                            model: [@tr("No rights protection"), @tr("Encrypt-Only"), @tr("Do Not Forward")];
+                            index: root.view.rights-index;
+                            picked(i, _) => { root.field-edited("rightsPolicy", "" + i); }
                         }
+                        LineEdit {
+                            accessible-label: @tr("Sensitivity label ID");
+                            accessible-description: @tr("Your Microsoft 365 administrator can give you this ID.");
+                            placeholder-text: @tr("Sensitivity label ID");
+                            read-only: root.locked;
+                            property <string> shown: root.view.sensitivity-label;
+                            text: self.shown;
+                            changed shown => { if (self.text != self.shown) { self.text = self.shown; } }
+                            edited(s) => { root.field-edited("sensitivityLabel", s); }
+                        }
+                    }
+                    if root.view.rights-supported && (root.view.rights-index > 0 || root.view.sensitivity-label != ""): Text {
+                        text: @tr("Bareed asks Microsoft 365 to protect this message. Your organization must have a mail flow rule or a label policy that does it. Without one, the message is sent without protection and people can forward it. Ask your administrator before you rely on this.");
+                        wrap: word-wrap; color: Colors.warning; font-size: 12px; horizontal-alignment: Dir.start;
+                        accessible-role: text; accessible-label: self.text; accessible-live-region: polite;
                     }
                     FlexboxLayout {
                         flex-direction: Dir.row; spacing: 6px; height: 30px;
@@ -1932,7 +1965,17 @@ export component ComposePane inherits Rectangle {
 
                 if root.more-tools: FlexboxLayout {
                     flex-direction: Dir.row; flex-wrap: wrap; alignment: start; cross-axis-alignment: center; spacing: 4px;
-                    Action { text: @tr("Insert table"); height: 26px; enabled: !root.locked && !root.view.fmt.plain-text; trigger => { root.review("insert-table"); } }
+                    DropDown {
+                        width: 132px; height: 26px;
+                        enabled: !root.locked && !root.view.fmt.plain-text;
+                        label: @tr("Insert table");
+                        value: @tr("Insert table");
+                        model: ["2 × 2", "3 × 2", "3 × 3", "4 × 3", "4 × 4", "6 × 4"];
+                        picked(at, _) => {
+                            root.action("insert-table", at == 0 ? "2x2" : at == 1 ? "3x2" : at == 2 ? "3x3" : at == 3 ? "4x3" : at == 4 ? "4x4" : "6x4");
+                        }
+                        done => { root.back-to-text(); }
+                    }
                     Action { hint: @tr("Format painter"); text: @tr("Copy format"); height: 26px; enabled: !root.locked && !root.view.fmt.plain-text; trigger => { root.review("copy-format"); } }
                     Action { text: @tr("Apply format"); height: 26px; enabled: !root.locked && !root.view.fmt.plain-text; trigger => { root.review("apply-format"); } }
                     Action { text: @tr("Edit alt text"); height: 26px; enabled: !root.locked && !root.view.fmt.plain-text; trigger => { root.review("edit-alt"); } }
@@ -1941,6 +1984,10 @@ export component ComposePane inherits Rectangle {
                     Action { text: @tr("Ignore suggestion"); height: 26px; enabled: !root.locked && root.view.can-ignore-grammar; trigger => { root.review("grammar-ignore"); } }
                     Action { hint: @tr("Check accessibility") + " (Ctrl+F7)"; text: @tr("Check accessibility"); height: 26px; enabled: !root.locked; trigger => { root.review("check-access"); } }
                     Action { text: @tr("Apply fix"); height: 26px; enabled: !root.locked && root.view.can-apply-fix; trigger => { root.review("review-fix"); } }
+                }
+                if root.view.in-table: TableTools {
+                    enabled: !root.locked;
+                    picked(what) => { root.action("table", what); root.focus-body(); }
                 }
                 if root.view.alt-open && !root.view.fmt.plain-text: FlexboxLayout {
                     flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; spacing: 4px; height: 30px;
@@ -2010,53 +2057,40 @@ export component ComposePane inherits Rectangle {
 
         if root.library-open && !root.view.signature: library := Rectangle {
             background: Colors.list;
-            height: 146px;
-            init => { template-name.focus(); }
-            property <int> template-index: 0;
             property <int> message-index: 0;
-            property <bool> has-template: self.template-index >= 0 && self.template-index < root.view.templates.length;
             property <bool> has-message: self.message-index >= 0 && self.message-index < root.view.messages.length;
             VerticalLayout {
-                padding: 6px; spacing: 4px;
+                padding: 8px; spacing: 6px;
                 FlexboxLayout {
                     flex-direction: Dir.row; cross-axis-alignment: center; spacing: 6px;
-                    template-name := LineEdit {
-                        horizontal-stretch: 1; horizontal-alignment: Dir.start;
-                        accessible-label: @tr("Template name");
-                        placeholder-text: @tr("Template name");
-                        changed has-focus => { root.library-focused = self.has-focus; }
-                        accepted(s) => { if (root.library-ready) { root.action("save-template", s); } }
+                    parts-tab := Action {
+                        text: @tr("Quick Parts"); height: 26px; checkable: true; checked: root.library-tab == 0; selected: self.checked;
+                        init => { self.focus(); }
+                        trigger => { root.library-tab = 0; }
                     }
                     Action {
-                        text: @tr("Save selection");
-                        hint: @tr("Save selected text or replace a template with the same name");
-                        enabled: root.library-ready;
-                        trigger => { root.action("save-template", template-name.text); }
+                        text: @tr("Mail merge"); height: 26px; checkable: true; checked: root.library-tab == 1; selected: self.checked;
+                        trigger => { root.library-tab = 1; if (!root.view.merge.open) { root.action("merge-open", "yes"); } }
                     }
-                    Action { text: @tr("Close"); trigger => { root.library-open = false; root.focus-body(); } }
+                    Action {
+                        text: @tr("Stored messages"); height: 26px; checkable: true; checked: root.library-tab == 2; selected: self.checked;
+                        trigger => { root.library-tab = 2; }
+                    }
+                    Action { text: @tr("Close"); height: 26px; trigger => { root.library-open = false; root.focus-body(); } }
                 }
-                FlexboxLayout {
-                    flex-direction: Dir.row; cross-axis-alignment: center; spacing: 6px;
-                    DropDown {
-                        horizontal-stretch: 1;
-                        model: root.view.templates;
-                        label: @tr("Templates");
-                        index: library.has-template ? library.template-index : -1;
-                        enabled: root.library-ready && root.view.templates.length > 0;
-                        picked(i, name) => { library.template-index = i; template-name.text = name; }
-                    }
-                    Action {
-                        text: @tr("Insert template");
-                        enabled: root.library-ready && library.has-template;
-                        trigger => { root.action("insert-template", root.view.templates[library.template-index]); root.focus-body(); }
-                    }
-                    Action {
-                        text: @tr("Delete template");
-                        enabled: root.library-ready && library.has-template;
-                        trigger => { root.action("delete-template", root.view.templates[library.template-index]); library.template-index = 0; }
-                    }
+                if root.library-tab == 0: QuickParts {
+                    parts: root.view.parts; categories: root.view.part-categories; category: root.view.part-category;
+                    ready: root.library-ready;
+                    action(name, arg) => { root.action(name, arg); }
+                    typing(on) => { root.library-focused = on; }
+                    inserted => { root.focus-body(); }
                 }
-                FlexboxLayout {
+                if root.library-tab == 1 && root.view.merge.open: MailMerge {
+                    merge: root.view.merge; locked: root.locked;
+                    action(name, arg) => { root.action(name, arg); }
+                    typing(on) => { root.library-focused = on; }
+                }
+                if root.library-tab == 2: FlexboxLayout {
                     flex-direction: Dir.row; cross-axis-alignment: center; spacing: 6px;
                     query := LineEdit {
                         horizontal-stretch: 1; horizontal-alignment: Dir.start;
@@ -2069,7 +2103,7 @@ export component ComposePane inherits Rectangle {
                     Action { text: @tr("Previous"); enabled: root.library-ready && root.view.previous-messages; trigger => { library.message-index = 0; root.action("previous-message", ""); } }
                     Action { text: @tr("Next"); enabled: root.library-ready && root.view.next-messages; trigger => { library.message-index = 0; root.action("next-message", ""); } }
                 }
-                FlexboxLayout {
+                if root.library-tab == 2: FlexboxLayout {
                     flex-direction: Dir.row; cross-axis-alignment: center; spacing: 6px;
                     DropDown {
                         horizontal-stretch: 1;
@@ -2193,6 +2227,14 @@ export component ComposePane inherits Rectangle {
                             }
                             return reject;
                         }
+                    }
+
+                    // 0. The cells of tables
+                    for d in root.decor: TableCellFrame {
+                        visible: d.kind >= 9;
+                        x: d.x; y: d.y; width: d.w; height: d.h;
+                        header: d.kind == 10 || d.kind == 13; current: d.kind == 11; bare: d.kind >= 12;
+                        filled: d.has-color; fill: d.color;
                     }
 
                     // 1. Background block decorations (CodeBg, QuoteBar, HR, TextHighlight)

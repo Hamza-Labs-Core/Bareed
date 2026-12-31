@@ -1,8 +1,8 @@
 # Rules on the server
 
-Server rules run on your mail server, even when Bareed is closed. Bareed can show and change them for Microsoft accounts (Outlook), Gmail filters, Proton Mail, and Fastmail and other servers that use ManageSieve.
+Server rules run on your mail server, even when Bareed is closed. Bareed can show and change them for Microsoft accounts (Outlook), Gmail filters, Proton Mail, and Fastmail and other servers that use ManageSieve or JMAP.
 
-They are not available for Proton Mail Bridge, for Gmail added with an app password, or for servers without ManageSieve.
+They are not available for Proton Mail Bridge, for Gmail added with an app password, or for servers without ManageSieve or JMAP.
 
 For rules that Bareed runs on this computer, see [Rules on this computer](06-rules-on-this-computer.md).
 
@@ -25,7 +25,7 @@ A rule shows what it matches and what it does. The rule you pick shows in full b
 - The box next to a rule turns it on or off. Gmail filters have no off state. You can only delete them.
 - **Move up** and **Move down** change the order where the server allows it, as in Outlook. You can also hold <kbd>Alt</kbd> and press the up or down arrow.
 - **Delete** removes a rule from the server. You cannot undo it. **Duplicate** makes a copy.
-- With ManageSieve, the server runs one script at a time. **Activate** on one script turns off the script that ran before.
+- With ManageSieve or JMAP, the server runs one script at a time. **Activate** on one script turns off the script that ran before.
 
 When you edit a rule, Bareed keeps the parts it cannot edit as they are.
 

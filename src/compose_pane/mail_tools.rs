@@ -207,6 +207,63 @@ pub(super) fn upload(id: u64) {
     });
 }
 
+impl DraftSession {
+    /// Looks for the keys again when the recipients or the saved keys changed.
+    pub(super) fn follow_protection(&mut self) {
+        let mode = self.draft_base["mailProtection"].as_str();
+        if !mode.is_some_and(|m| m.ends_with("encrypt")) {
+            self.protection_seen = None;
+            return;
+        }
+        let now = (self.chips_rev, protection::trust::generation());
+        if self.protection_seen != Some(now) {
+            self.note_protection();
+            self.protection_seen = Some(now);
+        }
+    }
+
+    /// Says which recipients of an encrypted message have no key saved. The
+    /// right keys are found by address when the message is sent.
+    pub(super) fn note_protection(&mut self) {
+        self.protection_note.clear();
+        let mode = self.draft_base["mailProtection"]
+            .as_str()
+            .unwrap_or_default();
+        let to = json!({"to":self.combined_recipient(0),"cc":self.combined_recipient(1),"bcc":self.combined_recipient(2)});
+        let (Some(store), Ok(people)) = (
+            crate::DB.with(|c| c.borrow().clone()),
+            protection::recipients(&to),
+        ) else {
+            return;
+        };
+        if !mode.ends_with("encrypt") || people.is_empty() {
+            return;
+        }
+        let Ok(ring) = store.protection_keys(&self.account) else {
+            return;
+        };
+        let missing = protection::trust::uncovered(&ring.0, &people, mode);
+        tracing::info!(
+            event = "protection.coverage",
+            recipients = people.len(),
+            missing = missing.len(),
+            "Matched recipients with saved keys"
+        );
+        self.protection_note = if missing.is_empty() {
+            i18n::tr("Bareed has a key for every recipient.").to_owned()
+        } else {
+            i18n::tr1(
+                "No key is saved for: {}",
+                &missing
+                    .iter()
+                    .map(|a| crate::bidi::safe_address(a))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            )
+        };
+    }
+}
+
 pub(super) fn import(id: u64) {
     let Some(db) = crate::DB.with(|c| c.borrow().clone()) else {
         return;
@@ -253,6 +310,7 @@ pub(super) fn import(id: u64) {
                         "Cannot import. Check the file format and mailbox name."
                     })
                     .into();
+                    s.note_protection();
                 }
             });
             refresh_session(id);

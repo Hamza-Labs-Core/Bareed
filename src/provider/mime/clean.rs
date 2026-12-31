@@ -171,8 +171,25 @@ pub(super) fn clean(html: &str, images: bool, remote: bool) -> String {
         );
         if outgoing_mode {
             for styled_tag in [
-                "span", "p", "div", "li", "ol", "ul", "blockquote", "h1", "h2", "h3", "h4", "h5",
-                "h6", "code", "pre", "hr",
+                "span",
+                "p",
+                "div",
+                "li",
+                "ol",
+                "ul",
+                "blockquote",
+                "h1",
+                "h2",
+                "h3",
+                "h4",
+                "h5",
+                "h6",
+                "code",
+                "pre",
+                "hr",
+                "table",
+                "td",
+                "th",
             ] {
                 attrs.entry(styled_tag).or_default().insert("style");
             }
@@ -372,6 +389,35 @@ fn clean_outgoing_style(style: &str) -> Option<String> {
                 .and_then(|s| s.trim().parse::<u16>().ok())
                 .filter(|&n| n <= 320)
                 .map(|n| format!("{n}px")),
+            // What tables written in Bareed need, and nothing that hides or moves text.
+            "border" => match lower.as_str() {
+                "none" | "0" | "0px" => Some("none".to_owned()),
+                "1px solid #dddddd" => Some(lower.clone()),
+                _ => None,
+            },
+            "border-collapse" => (lower == "collapse").then(|| lower.clone()),
+            "padding" => lower
+                .strip_suffix("px")
+                .and_then(|s| s.trim().parse::<u16>().ok())
+                .filter(|&n| n <= 40)
+                .map(|n| format!("{n}px")),
+            "width" => match lower.strip_suffix('%') {
+                Some(n) => n
+                    .trim()
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|n| (1..=100).contains(n))
+                    .map(|n| format!("{n}%")),
+                None => lower
+                    .strip_suffix("px")
+                    .and_then(|s| s.trim().parse::<u16>().ok())
+                    .filter(|n| (1..=2000).contains(n))
+                    .map(|n| format!("{n}px")),
+            },
+            "font-weight" => (matches!(lower.as_str(), "bold" | "normal")
+                || lower.parse::<u16>().is_ok_and(|n| (100..=900).contains(&n)))
+            .then(|| lower.clone()),
+            "font-style" => matches!(lower.as_str(), "italic" | "normal").then(|| lower.clone()),
             "text-decoration" => matches!(
                 lower.as_str(),
                 "underline" | "line-through" | "underline line-through"

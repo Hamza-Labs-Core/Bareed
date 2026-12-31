@@ -1432,3 +1432,330 @@ fn recent_filters_survive_restart_and_forgetting_only_affects_one_mailbox() {
     assert!(s.recent_searches("personal").unwrap().is_empty());
     assert_eq!(s.recent_searches("work").unwrap(), [query]);
 }
+
+/// Lists mail as the window does when conversations are on.
+fn grouped(
+    s: &Store,
+    query: &str,
+    reach: crate::search::Reach,
+    expanded: &str,
+    prefix: Vec<Entry>,
+) -> Vec<Entry> {
+    use crate::reader::{read, Data, MailWindow, Query};
+    let q = Query::List {
+        account: "a".into(),
+        kind: "Mail".into(),
+        tab: None,
+        inbox_folder: None,
+        reach,
+        after: None,
+        page: 0,
+        window: MailWindow {
+            pages: 1,
+            prefix,
+            ..Default::default()
+        },
+        label: false,
+        conversations: true,
+        folder: "Inbox".into(),
+        query: query.into(),
+        expanded: expanded.into(),
+        sort: crate::list_sort::MailSort::default(),
+        picked: vec![],
+    };
+    let Ok(Data::List(rows, ..)) = read(s, q, 0, &mut None, || false) else {
+        panic!("no list")
+    };
+    rows
+}
+fn threaded(mut m: Value, conversation: &str) -> Value {
+    m["conversationId"] = json!(conversation);
+    m
+}
+
+#[test]
+fn search_results_are_listed_as_conversations() {
+    use crate::search::Reach;
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.save_config(
+        "a",
+        &json!({"id":"a","email":"bo@x.test","provider":"imap","folders":[]}),
+    )
+    .unwrap();
+    s.index_conversations().unwrap();
+    let day = |n: u32| format!("2026-03-{n:02}T12:00:00Z");
+    for (id, m) in [
+        (
+            "1",
+            threaded(
+                message("Inbox", "Plan", "Ann", "Bo", &day(1), true, true, false),
+                "A",
+            ),
+        ),
+        (
+            "2",
+            threaded(
+                message("Archive", "Plan", "Ann", "Bo", &day(2), true, false, false),
+                "A",
+            ),
+        ),
+        (
+            "3",
+            threaded(
+                message("Inbox", "Plan", "Cy", "Bo", &day(3), true, false, false),
+                "B",
+            ),
+        ),
+        (
+            "4",
+            threaded(
+                message(
+                    "Inbox",
+                    "Re: Plan",
+                    "Lee",
+                    "Bo",
+                    &day(4),
+                    false,
+                    false,
+                    true,
+                ),
+                "A",
+            ),
+        ),
+        (
+            "5",
+            threaded(
+                message("Inbox", "Lunch", "Lee", "Bo", &day(5), false, false, false),
+                "A",
+            ),
+        ),
+    ] {
+        s.ingest("a", id, m, &[]).unwrap();
+    }
+    let rows = grouped(&s, "plan", Reach::Mailbox, "", vec![]);
+    let listed: Vec<(&str, usize)> = rows
+        .iter()
+        .map(|r| (r.id.as_str(), r.members.len()))
+        .collect();
+    // One row for each conversation in each folder, the newest message first;
+    // a message that was not found is not counted.
+    assert_eq!(listed, [("4", 2), ("3", 1), ("2", 1)]);
+    let top = &rows[0];
+    assert_eq!((top.count, top.unread_count, top.unread), (2, 1, true));
+    assert!(
+        top.flagged && top.attach,
+        "what one message has, its row shows"
+    );
+    assert!(
+        top.subtitle.contains("Lee") && top.subtitle.contains("Ann"),
+        "{}",
+        top.subtitle
+    );
+    assert_eq!(top.members, ["4", "1"]);
+
+    let open = grouped(&s, "plan", Reach::Mailbox, top.group_key(), vec![]);
+    let listed: Vec<(&str, bool)> = open.iter().map(|r| (r.id.as_str(), r.child)).collect();
+    assert_eq!(listed[..3], [("4", false), ("4", true), ("1", true)]);
+    assert!(
+        !open[1].flagged && open[2].flagged,
+        "a message under it shows its own marks"
+    );
+}
+
+#[test]
+fn conversations_of_two_inboxes_stay_apart() {
+    use crate::search::Reach;
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.index_conversations().unwrap();
+    for account in ["a", "b"] {
+        let config = json!({"id":account,"email":format!("{account}@x.test"),"provider":"imap",
+            "folders":[{"id":"Inbox","name":"Inbox","role":"inbox"}]});
+        s.save_config(account, &config).unwrap();
+        for (n, id) in ["1", "2"].iter().enumerate() {
+            let at = format!("2026-03-0{}T12:00:00Z", n + 1);
+            let m = message("Inbox", "Plan", "Ann", "Bo", &at, n == 0, false, false);
+            s.ingest(account, id, threaded(m, "same"), &[]).unwrap();
+        }
+    }
+    let rows = grouped(&s, "", Reach::Inboxes, "", vec![]);
+    assert_eq!(rows.len(), 2);
+    for row in &rows {
+        assert_eq!((row.count, row.unread_count), (2, 1));
+    }
+    assert_ne!(rows[0].mailbox, rows[1].mailbox);
+    // Both have the same conversation, and only the one chosen is opened.
+    assert_eq!(rows[0].conversation, rows[1].conversation);
+    assert_ne!(rows[0].group_key(), rows[1].group_key());
+    for (chosen, row) in rows.iter().enumerate() {
+        let open = grouped(&s, "", Reach::Inboxes, row.group_key(), vec![]);
+        assert_eq!(open.iter().filter(|r| r.child).count(), 2);
+        let tops: Vec<usize> = (0..open.len()).filter(|i| !open[*i].child).collect();
+        let next = open.get(tops[chosen] + 1).unwrap();
+        assert!(next.child && next.mailbox == row.mailbox);
+    }
+}
+
+#[test]
+fn a_conversation_opens_in_one_folder_of_the_results() {
+    use crate::search::Reach;
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.save_config(
+        "a",
+        &json!({"id":"a","email":"bo@x.test","provider":"imap","folders":[]}),
+    )
+    .unwrap();
+    s.index_conversations().unwrap();
+    for (n, (id, folder)) in [
+        ("1", "Inbox"),
+        ("2", "Inbox"),
+        ("3", "Archive"),
+        ("4", "Archive"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let at = format!("2026-03-0{}T12:00:00Z", n + 1);
+        let m = message(folder, "Plan", "Ann", "Bo", &at, true, false, false);
+        s.ingest("a", id, threaded(m, "one"), &[]).unwrap();
+    }
+    let rows = grouped(&s, "plan", Reach::Mailbox, "", vec![]);
+    assert_eq!(rows.len(), 2);
+    let open = grouped(&s, "plan", Reach::Mailbox, rows[1].group_key(), vec![]);
+    let listed: Vec<(&str, bool)> = open.iter().map(|r| (r.id.as_str(), r.child)).collect();
+    assert_eq!(
+        listed,
+        [("4", false), ("2", false), ("2", true), ("1", true)]
+    );
+}
+
+#[test]
+fn a_search_on_the_server_that_was_left_keeps_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.save_config(
+        "a",
+        &json!({"id":"a","email":"bo@x.test","provider":"imap","folders":[]}),
+    )
+    .unwrap();
+    let cancel = crate::message_view::Cancellation::default();
+    cancel.cancel();
+    let body = json!({"ask":{"words":["plan"]},"folders":null});
+    assert!(crate::jobs::search_online(&s, "a", &body, &cancel).is_err());
+    assert!(ids(&s, &Scope::All, "plan").is_empty());
+}
+
+#[test]
+fn pages_of_conversations_go_on_where_the_last_one_ended() {
+    use crate::search::Reach;
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.save_config(
+        "a",
+        &json!({"id":"a","email":"bo@x.test","provider":"imap","folders":[]}),
+    )
+    .unwrap();
+    s.index_conversations().unwrap();
+    let start = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z").unwrap();
+    let conversations = PAGE * 2 + 20;
+    let messages: Vec<(String, Value)> = (0..conversations * 2)
+        .map(|i| {
+            let at = (start + chrono::Duration::minutes(i as i64)).to_rfc3339();
+            let m = message(
+                "Inbox",
+                &format!("Status {i}"),
+                "Ann",
+                "Bo",
+                &at,
+                true,
+                false,
+                false,
+            );
+            (format!("{i:04}"), threaded(m, &format!("c{}", i / 2)))
+        })
+        .collect();
+    s.ingest_many("a", messages).unwrap();
+    let mut rows = grouped(&s, "status", Reach::Folder, "", vec![]);
+    assert_eq!(
+        rows.len(),
+        PAGE + 1,
+        "one row more tells that there is a next page"
+    );
+    for pages in 2..=3 {
+        rows.truncate(PAGE * (pages - 1));
+        rows = grouped(&s, "status", Reach::Folder, "", rows);
+        assert_eq!(rows.len(), conversations.min(PAGE * pages + 1));
+    }
+    assert!(
+        rows.iter().all(|r| r.count == 2),
+        "no message is missed or counted twice"
+    );
+    let mut names: Vec<&str> = rows.iter().map(|r| r.conversation.as_str()).collect();
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!(names.len(), conversations);
+}
+
+#[test]
+fn pin_and_snooze_say_what_other_devices_see() {
+    use crate::timed::capability::{due, notice, pins, Kept};
+    assert_eq!(pins("imap", true), Kept::Server);
+    for (provider, marks) in [("imap", false), ("outlook", true), ("proton-native", true)] {
+        assert_eq!(pins(provider, marks), Kept::Device, "{provider}");
+        assert_eq!(notice("Pin", provider, marks).unwrap().0, "pin-device");
+    }
+    // No provider wakes a snoozed message while Bareed is closed.
+    for provider in ["imap", "outlook", "proton-native"] {
+        let (name, text) = notice("Snooze", provider, true).unwrap();
+        assert_eq!(name, "snooze");
+        assert!(text.contains("Only this computer"), "{text}");
+    }
+    assert!(notice("Archive", "imap", true).is_none());
+
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let shown = |action: &str| due(Some(&s), "a", "imap", "Inbox", action).map(|n| n.0);
+    // Nothing is promised about a folder that was never read, or that says no.
+    assert_eq!(shown("Pin"), Some("pin-device"));
+    let known = |value: Value| s.set_cursor("a", "Inbox", &value).unwrap();
+    known(json!({"validity":1}));
+    assert_eq!(shown("Pin"), Some("pin-device"));
+    known(json!({"validity":1,"keywords":false}));
+    assert_eq!(shown("Pin"), Some("pin-device"));
+    assert_eq!(
+        due(None, "a", "imap", "Inbox", "Pin").map(|n| n.0),
+        Some("pin-device")
+    );
+    known(json!({"validity":1,"keywords":true}));
+    assert_eq!(shown("Pin"), Some("pin-server"));
+    s.close_notice("pin-server").unwrap();
+    assert_eq!(shown("Pin"), None, "a closed notice stays closed");
+    assert_eq!(shown("Snooze"), Some("snooze"));
+}
+
+#[test]
+fn a_result_names_its_conversation_as_the_index_does() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.save_config(
+        "a",
+        &json!({"id":"a","email":"bo@x.test","provider":"imap","folders":[]}),
+    )
+    .unwrap();
+    s.index_conversations().unwrap();
+    for (id, folder, at) in [
+        ("1", "Inbox", "2026-03-01T12:00:00Z"),
+        ("2", "Archive", "2026-03-02T12:00:00Z"),
+    ] {
+        let mail = message(folder, "Plan", "Ann", "Bo", at, true, false, false);
+        s.ingest("a", id, threaded(mail, "A"), &[]).unwrap();
+    }
+    let rows = grouped(&s, "plan", crate::search::Reach::Mailbox, "", vec![]);
+    assert_eq!(rows.len(), 2, "one for each folder");
+    for row in &rows {
+        assert_eq!(s.thread("a", &row.conversation).unwrap().len(), 2);
+    }
+    assert_eq!(s.conversation_size("a", "1").unwrap(), (2, "2".to_owned()));
+}

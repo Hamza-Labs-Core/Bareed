@@ -8,7 +8,7 @@ use std::ops::Range;
 pub fn same(a: &[Block], b: &[Block]) -> bool {
     a.len() == b.len()
         && a.iter().zip(b).all(|(a, b)| {
-            (a.kind, a.align, a.dir, a.indent) == (b.kind, b.align, b.dir, b.indent)
+            (a.kind, a.align, a.dir, a.indent, a.cell) == (b.kind, b.align, b.dir, b.indent, b.cell)
                 && a.text == b.text
                 && a.spans.len() == b.spans.len()
                 && a.spans.iter().zip(&b.spans).all(|(x, y)| {

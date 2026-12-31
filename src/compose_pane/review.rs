@@ -59,22 +59,19 @@ fn accessibility(doc: &RichDocument, missing_subject: bool, images_only: bool) -
     let mut in_table = false;
     for (i, b) in doc.blocks().iter().enumerate() {
         if !images_only {
-            if b.kind == BlockKind::TableRow && !in_table {
+            let begins = !in_table || b.cell.is_some_and(|c| c.table_start);
+            if b.kind == BlockKind::TableRow && begins {
                 results.push(Finding {
                     range: range(i, 0, b.text.len()),
                     fix: Fix::Header,
                 });
             }
             if b.kind == BlockKind::TableHeader {
-                let mut start = 0;
-                for cell in b.text.split('|') {
-                    if cell.trim().is_empty() {
-                        results.push(Finding {
-                            range: range(i, start, start + cell.len()),
-                            fix: Fix::BlankHeader,
-                        });
-                    }
-                    start += cell.len() + 1;
+                if b.text.trim().is_empty() {
+                    results.push(Finding {
+                        range: range(i, 0, b.text.len()),
+                        fix: Fix::BlankHeader,
+                    });
                 }
             }
             in_table = matches!(b.kind, BlockKind::TableHeader | BlockKind::TableRow);
@@ -212,7 +209,7 @@ impl DraftSession {
         if self.doc.plain_text_mode
             && matches!(
                 name,
-                "insert-table" | "style" | "copy-format" | "apply-format" | "save-alt"
+                "insert-table" | "table" | "style" | "copy-format" | "apply-format" | "save-alt"
             )
         {
             self.status = i18n::tr("Switch to formatted HTML").into();
@@ -248,13 +245,56 @@ impl DraftSession {
                     i18n::tr("Copy a format first.").into()
                 }
             }
-            "insert-table" => match doc.insert_table() {
-                Ok(()) => {
-                    changed = true;
-                    i18n::tr("Table inserted. Separate cells with | and rows with Enter.").into()
+            "insert-table" => {
+                let made = match arg
+                    .split_once('x')
+                    .and_then(|(r, c)| Some((r.parse().ok()?, c.parse().ok()?)))
+                {
+                    Some((rows, columns)) => doc.insert_table_sized(rows, columns),
+                    None => doc.insert_table(),
+                };
+                match made {
+                    Ok(()) => {
+                        changed = true;
+                        i18n::tr("Table inserted. Tab goes to the next cell.").into()
+                    }
+                    Err(e) => i18n::tr(e).into(),
                 }
-                Err(e) => i18n::tr(e).into(),
-            },
+            }
+            "table" => {
+                let edited = match arg {
+                    "row-above" => doc.insert_row(false),
+                    "row-below" => doc.insert_row(true),
+                    "row-delete" => doc.delete_row(),
+                    "column-before" => doc.insert_column(false),
+                    "column-after" => doc.insert_column(true),
+                    "column-delete" => doc.delete_column(),
+                    "column-wider" => doc.resize_column(true),
+                    "column-narrower" => doc.resize_column(false),
+                    "column-start" => doc.align_column(TextAlign::Start),
+                    "column-center" => doc.align_column(TextAlign::Center),
+                    "column-end" => {
+                        let rtl = doc
+                            .block(doc.selection.focus.block)
+                            .is_some_and(|b| b.resolved_rtl(doc.default_rtl));
+                        doc.align_column(if rtl {
+                            TextAlign::Left
+                        } else {
+                            TextAlign::Right
+                        })
+                    }
+                    "delete" => doc.delete_table(),
+                    _ => Ok(false),
+                };
+                match edited {
+                    Ok(true) => {
+                        changed = true;
+                        String::new()
+                    }
+                    Ok(false) => i18n::tr("Place the cursor in a table first.").into(),
+                    Err(e) => i18n::tr(e).into(),
+                }
+            }
             "style" => {
                 let kind = match arg {
                     "1" => BlockKind::Heading(1),

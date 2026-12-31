@@ -17,8 +17,9 @@ use cms::{
 };
 use const_oid::ObjectIdentifier as Oid;
 use der::{
-    Any, Decode, DecodePem, Encode, Sequence,
+    Any, Decode, DecodePem, Encode, EncodePem, Sequence,
     asn1::{OctetString, SetOfVec},
+    pem::LineEnding,
 };
 use rsa::{
     PrivateKey, PublicKey,
@@ -62,6 +63,9 @@ fn public(cert: &Certificate) -> Result<PublicKey> {
 }
 
 pub(super) fn certificate(ring: &Value, address: &str, signing: bool) -> Result<Certificate> {
+    if super::revoked(ring, address, "crt") {
+        return Err(INVALID.into());
+    }
     let cert = Certificate::from_pem(ring[address]["crt"].as_str().ok_or(INVALID)?)?;
     let der = cert.to_der()?;
     let (_, parsed) = parse_x509_certificate(&der).map_err(|_| INVALID)?;
@@ -88,6 +92,52 @@ pub(super) fn certificate(ring: &Value, address: &str, signing: bool) -> Result<
     }
     public(&cert)?;
     Ok(cert)
+}
+
+/// What a certificate says about itself, valid or not.
+pub(super) fn facts(pem: &str) -> Option<super::trust::Facts> {
+    let cert = Certificate::from_pem(pem).ok()?;
+    let der = cert.to_der().ok()?;
+    let (_, parsed) = parse_x509_certificate(&der).ok()?;
+    Some(super::trust::Facts {
+        algorithm: public(&cert)
+            .map(|key| format!("RSA {}", key.size() * 8))
+            .unwrap_or_default(),
+        fingerprint: super::trust::grouped(
+            &Sha256::digest(&der)
+                .iter()
+                .map(|b| format!("{b:02X}"))
+                .collect::<String>(),
+        ),
+        expires: Some(parsed.validity().not_after.timestamp()),
+        issuer: crate::bidi::safe_identity(&parsed.issuer().to_string()),
+    })
+}
+
+/// The certificate alone, whatever else its file held.
+pub(super) fn public_pem(pem: &str) -> Result<String> {
+    Ok(Certificate::from_pem(pem)?.to_pem(LineEnding::LF)?)
+}
+
+/// The signer's own certificate, which a signature carries. It proves nothing
+/// until the user has compared its fingerprint and pinned it.
+pub(super) fn embedded(signature: &[u8]) -> Option<String> {
+    let info = ContentInfo::from_der(signature).ok()?;
+    let signed: SignedData = info.content.decode_as().ok()?;
+    let signer = signed.signer_infos.0.get(0)?;
+    signed
+        .certificates
+        .as_ref()?
+        .0
+        .iter()
+        .find_map(|choice| match choice {
+            CertificateChoices::Certificate(cert)
+                if signer.sid == SignerIdentifier::IssuerAndSerialNumber(identifier(cert)) =>
+            {
+                cert.to_pem(LineEnding::LF).ok()
+            }
+            _ => None,
+        })
 }
 
 pub(super) fn private(ring: &Value, address: &str, cert: &Certificate) -> Result<PrivateKey> {

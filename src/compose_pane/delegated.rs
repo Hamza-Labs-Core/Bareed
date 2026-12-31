@@ -181,3 +181,20 @@ impl DraftSession {
         (rows, index.map_or(-1, |i| i as i32), preview)
     }
 }
+
+impl DraftSession {
+    /// A sender as From lists it: with the name its provider keeps for it.
+    pub(super) fn sender_label(&self, address: &str) -> slint::SharedString {
+        let shown = safe_address(address);
+        self.accounts
+            .iter()
+            .find(|a| a.id == self.account)
+            .and_then(|a| a.alias_names.get(&address.to_lowercase()))
+            .filter(|name| !name.is_empty())
+            .map_or_else(
+                || shown.clone(),
+                |name| format!("{} <{shown}>", safe_identity(name)),
+            )
+            .into()
+    }
+}

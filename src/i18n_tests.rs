@@ -1164,6 +1164,8 @@ fn po_covers_all_slint_and_rust_keys_with_valid_placeholders() {
         "account_switcher.slint",
         "offline_sync.slint",
         "compose_identity.slint",
+        "compose_drawers.slint",
+        "security_parts.slint",
     ]
     .map(|file| std::fs::read_to_string(root.join("src/ui").join(file)).unwrap())
     .join("\n");
@@ -1642,6 +1644,8 @@ fn no_untranslated_user_visible_literals_in_slint() {
         "account_switcher.slint",
         "offline_sync.slint",
         "compose_identity.slint",
+        "compose_drawers.slint",
+        "security_parts.slint",
     ]
     .map(|file| std::fs::read_to_string(root.join("src/ui").join(file)).unwrap())
     .join("\n");

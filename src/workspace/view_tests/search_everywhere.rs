@@ -626,3 +626,137 @@ fn scope_keys_people_and_partial_results_follow_the_current_search() {
         assert_eq!(v.ui.get_form(), "Save search");
     }
 }
+
+#[test]
+fn a_message_of_another_mailbox_opens_inside_its_conversation() {
+    let mut v = two_mailboxes();
+    v.store.index_conversations().unwrap();
+    v.store
+        .ingest(
+            "z",
+            "f",
+            message(
+                "Re: Launch party",
+                "Lee",
+                "2026-04-06T09:00:00Z",
+                "<f@y>",
+                "<z@y>",
+            ),
+            &[],
+        )
+        .unwrap();
+    v.w.conversations = true;
+    v.w.shortcut("All inboxes", &v.ui).unwrap();
+    v.run(Lane::List);
+    v.run(Lane::Detail);
+    let top = v.w.entries.iter().position(|e| e.count == 2).unwrap();
+    assert_eq!(v.w.entries[top].mailbox, "z");
+    v.w.pick(top, &v.ui).unwrap();
+    v.run(Lane::List);
+    v.run(Lane::Detail);
+    let children = |v: &View| v.w.entries.iter().filter(|e| e.child).count();
+    assert_eq!(children(&v), 2);
+    let child = v.w.entries[top + 2].clone();
+    assert!(child.child);
+    let id = crate::reader::search::message_id(&child.id).to_owned();
+    v.w.pick(top + 2, &v.ui).unwrap();
+    v.run(Lane::List);
+    v.run(Lane::Detail);
+    assert_eq!(v.w.current().id, "z");
+    assert_eq!(v.w.selected_id(), id);
+    assert!(v.ui.get_combined_inbox());
+    assert_eq!(v.w.expanded, child.group_key());
+    assert_eq!(children(&v), 2, "its conversation stays open");
+    // The reader has the whole conversation too.
+    assert_eq!(v.w.selected["thread"].as_array().unwrap().len(), 2);
+    // New mail lists it again, still open.
+    v.w.refresh(&v.ui).unwrap();
+    v.run(Lane::List);
+    assert_eq!(children(&v), 2);
+}
+
+#[test]
+fn a_conversation_found_in_another_folder_is_changed_where_it_is() {
+    let mut v = two_mailboxes();
+    v.store.index_conversations().unwrap();
+    let mut reply = message(
+        "Re: Launch notes",
+        "Lee",
+        "2026-03-04T09:00:00Z",
+        "<d@x>",
+        "<b@x>",
+    );
+    reply["folder"] = json!("Archive");
+    v.store.ingest("a", "d", reply, &[]).unwrap();
+    v.w.conversations = true;
+    find(&mut v, "All folders", "launch");
+    assert_eq!(v.w.folder, "Inbox");
+    let top = v.w.entries.iter().position(|e| e.count == 2).unwrap();
+    assert_eq!(v.w.entries[top].folder, "Archive");
+    v.w.pick(top, &v.ui).unwrap();
+    v.run(Lane::List);
+    v.run(Lane::Detail);
+    let mut jobs = vec![];
+    for action in ["Toggle star", "Recent Trash"] {
+        jobs.push(v.command(action).unwrap().unwrap());
+    }
+    v.command("Move").unwrap();
+    v.w.fields[0].value = "Trash".into();
+    v.w.fields[0].value_key = "Trash".into();
+    jobs.push(v.w.submit("Apply", &v.ui).unwrap().unwrap());
+    for job in &jobs {
+        assert_eq!(job["op"], "conversation", "{job}");
+        assert_eq!(job["body"]["folder"], "Archive", "{job}");
+        assert_eq!(job["body"]["messages"], json!(["d", "b"]), "{job}");
+    }
+    let done = crate::jobs::execute(&v.store, "a", jobs.pop().unwrap()).unwrap();
+    assert_eq!(done["messages"], 2);
+    for id in ["b", "d"] {
+        assert_eq!(v.store.record("a", "Mail", id).unwrap()["folder"], "Trash");
+    }
+}
+
+#[test]
+fn a_search_on_the_server_ends_when_mail_is_left() {
+    let mut v = two_mailboxes();
+    for section in ["Calendar", "People", "Tasks"] {
+        v.w.navigate("Mail", &v.ui).unwrap();
+        v.run(Lane::List);
+        let running = v.w.begin_server_search(&v.ui);
+        // New mail lists the same view again.
+        v.w.refresh(&v.ui).unwrap();
+        assert!(!running.is_cancelled());
+        assert!(v.ui.get_server_search_busy());
+        v.w.navigate(section, &v.ui).unwrap();
+        assert!(running.is_cancelled(), "{section}");
+        assert!(!v.ui.get_server_search_busy(), "{section}");
+    }
+}
+
+#[test]
+fn an_incomplete_search_on_the_server_does_not_say_that_there_is_no_more() {
+    use crate::provider::online::Found;
+    for lang in [crate::i18n::Lang::En, crate::i18n::Lang::Ar] {
+        let _lang = crate::i18n::test_support::ScopedLang::new(lang);
+        let v = two_mailboxes();
+        let none = crate::i18n::tr("The server has no more mail that matches.");
+        let shown = |partial: bool| {
+            v.w.begin_server_search(&v.ui);
+            let mut found = Found {
+                asked: 1,
+                ..Default::default()
+            };
+            found.count(&json!({"hits":0,"added":0,"partial":partial}), false);
+            super::super::server_search::end(&found, &v.ui);
+            assert!(!v.ui.get_server_search_busy());
+            v.ui.get_server_search_note().to_string()
+        };
+        assert_eq!(shown(false), none);
+        let partial = shown(true);
+        assert!(!partial.contains(none), "{partial}");
+        assert!(
+            partial.contains(crate::i18n::tr("Some folders could not be searched.")),
+            "{partial}"
+        );
+    }
+}
