@@ -1,5 +1,7 @@
 //! Search on the server for mail that is not on this computer.
 use super::*;
+// `super::online` is this module.
+use crate::provider::online;
 
 fn asked(query: &str) -> Option<Value> {
     online::ask(&crate::search::parse(query).unwrap())
@@ -316,6 +318,89 @@ fn imap_says_which_answers_are_not_of_every_folder() {
     );
     // Where nothing was searched there is no answer at all.
     assert!(search(&["Archive", "INBOX"]).is_err());
+}
+
+#[test]
+fn imap_says_when_a_match_could_not_be_read() {
+    let cert = cert();
+    let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let search = |state: ImapState, folder: &str, wanted: &[String]| {
+        let state = Arc::new(Mutex::new(state));
+        let mut config = proton(&cert, imap(cert.server.clone(), state), 1);
+        config["folders"] = json!([{"id":folder,"role":""}]);
+        let request = json!({"op":"search-online","config":config,
+            "ask":{"words":["invoice-07@example.test"]}});
+        let (events, result) = run_with(request, &[json!(wanted)]);
+        result.unwrap();
+        let read: Vec<String> = events
+            .iter()
+            .filter_map(|e| e["message"]["remote"].as_str().map(str::to_owned))
+            .collect();
+        (read, events.last().unwrap().clone())
+    };
+    let inbox = |uid| imap::remote_key("INBOX", 42, uid);
+    let archive = "[Gmail]/Alle Nachrichten";
+    let copy = |uid| {
+        let date = INVOICE_DATE.to_owned();
+        ("INBOX".to_owned(), uid, INVOICE.to_vec(), date)
+    };
+    // The server leaves the message out, sends only its flags, or sends
+    // nothing in it.
+    let left_out = ImapState {
+        inbox_gone: true,
+        ..Default::default()
+    };
+    let empty = ImapState {
+        empty_bodies: vec![7],
+        ..Default::default()
+    };
+    for (state, folder, wanted) in [
+        (left_out, "INBOX", inbox(7)),
+        (
+            ImapState::default(),
+            archive,
+            imap::remote_key(archive, 99, 12),
+        ),
+        (empty, "INBOX", inbox(7)),
+    ] {
+        let (read, end) = search(state, folder, &[wanted]);
+        assert!(read.is_empty(), "{read:?}");
+        assert_eq!(
+            (&end["ok"], &end["more"], &end["partial"], &end["unread"]),
+            (&json!(true), &json!(false), &json!(true), &json!(1))
+        );
+        let mut found = online::Found {
+            asked: 1,
+            ..Default::default()
+        };
+        let mut answer = end.clone();
+        answer["hits"] = json!(1);
+        answer["added"] = json!(0);
+        found.count(&answer, false);
+        let note = found.note();
+        assert!(note.contains("could not be read"), "{note}");
+        assert!(!note.contains("no more mail"), "{note}");
+        assert!(!note.contains("already on this computer"), "{note}");
+    }
+    // The others are still read.
+    let some = ImapState {
+        extra: vec![copy(8)],
+        empty_bodies: vec![8],
+        ..Default::default()
+    };
+    let (read, end) = search(some, "INBOX", &[inbox(7), inbox(8)]);
+    assert_eq!(read, [inbox(7)]);
+    assert_eq!((&end["partial"], &end["unread"]), (&json!(true), &json!(1)));
+    // One that is here already is not asked for, so it is not missed.
+    let known = ImapState {
+        empty_bodies: vec![7],
+        ..Default::default()
+    };
+    let (_, end) = search(known, "INBOX", &[]);
+    assert_eq!(
+        (&end["partial"], &end["unread"]),
+        (&json!(false), &json!(0))
+    );
 }
 
 #[test]
