@@ -626,3 +626,68 @@ fn scope_keys_people_and_partial_results_follow_the_current_search() {
         assert_eq!(v.ui.get_form(), "Save search");
     }
 }
+
+#[test]
+fn a_message_of_another_mailbox_opens_inside_its_conversation() {
+    let mut v = two_mailboxes();
+    v.store.index_conversations().unwrap();
+    v.store
+        .ingest(
+            "z",
+            "f",
+            message(
+                "Re: Launch party",
+                "Lee",
+                "2026-04-06T09:00:00Z",
+                "<f@y>",
+                "<z@y>",
+            ),
+            &[],
+        )
+        .unwrap();
+    v.w.conversations = true;
+    v.w.shortcut("All inboxes", &v.ui).unwrap();
+    v.run(Lane::List);
+    v.run(Lane::Detail);
+    let top = v.w.entries.iter().position(|e| e.count == 2).unwrap();
+    assert_eq!(v.w.entries[top].mailbox, "z");
+    v.w.pick(top, &v.ui).unwrap();
+    v.run(Lane::List);
+    v.run(Lane::Detail);
+    let children = |v: &View| v.w.entries.iter().filter(|e| e.child).count();
+    assert_eq!(children(&v), 2);
+    let child = v.w.entries[top + 2].clone();
+    assert!(child.child);
+    let id = crate::reader::search::message_id(&child.id).to_owned();
+    v.w.pick(top + 2, &v.ui).unwrap();
+    v.run(Lane::List);
+    v.run(Lane::Detail);
+    assert_eq!(v.w.current().id, "z");
+    assert_eq!(v.w.selected_id(), id);
+    assert!(v.ui.get_combined_inbox());
+    assert_eq!(v.w.expanded, child.group_key());
+    assert_eq!(children(&v), 2, "its conversation stays open");
+    // The reader has the whole conversation too.
+    assert_eq!(v.w.selected["thread"].as_array().unwrap().len(), 2);
+    // New mail lists it again, still open.
+    v.w.refresh(&v.ui).unwrap();
+    v.run(Lane::List);
+    assert_eq!(children(&v), 2);
+}
+
+#[test]
+fn a_search_on_the_server_ends_when_mail_is_left() {
+    let mut v = two_mailboxes();
+    for section in ["Calendar", "People", "Tasks"] {
+        v.w.navigate("Mail", &v.ui).unwrap();
+        v.run(Lane::List);
+        let running = v.w.begin_server_search(&v.ui);
+        // New mail lists the same view again.
+        v.w.refresh(&v.ui).unwrap();
+        assert!(!running.is_cancelled());
+        assert!(v.ui.get_server_search_busy());
+        v.w.navigate(section, &v.ui).unwrap();
+        assert!(running.is_cancelled(), "{section}");
+        assert!(!v.ui.get_server_search_busy(), "{section}");
+    }
+}

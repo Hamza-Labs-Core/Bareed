@@ -229,4 +229,127 @@ fn a_check_with_old_keys_says_nothing_about_the_new_ones() {
     assert_eq!(first, thread(&["2026-05-01"]));
     assert_ne!(first, thread(&["2026-05-02", "2026-05-01"]));
     assert_ne!(first, thread(&["2026-05-02"]));
+    // So it does where the list shows no conversations.
+    let alone = |count: usize, newest: &str| {
+        stamp(&json!({"conversationSize":{"count":count,"newest":newest}}))
+    };
+    assert_eq!(alone(1, "a"), alone(1, "a"));
+    assert_ne!(alone(1, "a"), alone(2, "b"));
+    assert_ne!(alone(2, "a"), alone(2, "b"));
+}
+
+#[test]
+fn a_reply_changes_an_open_message_that_is_shown_without_its_conversation() {
+    use super::super::security::stamp;
+    let mut v = View::new(
+        false,
+        &[(
+            "p",
+            message("Poll", "Ann", "2026-05-01T09:00:00Z", "<p@x>", ""),
+        )],
+    );
+    v.store.index_conversations().unwrap();
+    v.w.pick(0, &v.ui).unwrap();
+    v.run(Lane::Detail);
+    assert!(v.w.selected["thread"].is_null());
+    let before = stamp(&v.w.selected);
+    assert_eq!(before.0, 1);
+    v.store
+        .ingest(
+            "a",
+            "q",
+            message("Yes: Poll", "Bob", "2026-05-02T09:00:00Z", "<q@x>", "<p@x>"),
+            &[],
+        )
+        .unwrap();
+    v.w.refresh(&v.ui).unwrap();
+    v.run(Lane::List);
+    v.run(Lane::Detail);
+    assert_eq!(v.w.selected_id(), "p");
+    assert_eq!(stamp(&v.w.selected), (2, "q".to_owned()));
+}
+
+/// From the form to the server and back, with a server that keeps automatic
+/// replies over JMAP.
+#[test]
+fn a_reply_with_only_an_end_is_shown_changed_and_saved_as_it_is() {
+    use std::sync::{Arc, Mutex};
+    let _lang = ScopedLang::new(Lang::En);
+    let held = Arc::new(Mutex::new(json!({"id":"singleton","isEnabled":true,
+        "textBody":"Away until Monday","fromDate":null,"toDate":"2100-01-08T17:00:00Z"})));
+    let inside = held.clone();
+    let (url, _) = crate::provider::fixtures::http(move |r| {
+        let vacation = "urn:ietf:params:jmap:vacationresponse";
+        if r.path == "/.well-known/jmap" {
+            let session = json!({"capabilities":{"urn:ietf:params:jmap:core":{},(vacation):{}},
+                "primaryAccounts":{(vacation):"u1"},
+                "accounts":{"u1":{"accountCapabilities":{(vacation):{}}}},
+                "apiUrl":"/api","uploadUrl":"/up/{accountId}/",
+                "downloadUrl":"/down/{accountId}/{blobId}/{name}?type={type}"});
+            return (200, session.to_string());
+        }
+        if r.path != "/api" {
+            return (404, "{}".into());
+        }
+        let body: Value = serde_json::from_str(&r.body).unwrap();
+        let call = &body["methodCalls"][0];
+        let mut held = inside.lock().unwrap();
+        let answer = if call[0] == "VacationResponse/get" {
+            json!({"list":[held.clone()]})
+        } else {
+            let change = &call[1]["update"]["singleton"];
+            for (key, value) in change.as_object().unwrap() {
+                held[key] = value.clone();
+            }
+            json!({"updated":{"singleton":null}})
+        };
+        let answer = json!({"methodResponses":[[call[0],answer,"0"]]});
+        (200, answer.to_string())
+    });
+    // Nothing answers where ManageSieve would be.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut v = View::new(false, &[]);
+    v.store
+        .save_config(
+            "a",
+            &json!({"id":"a","email":"me@x.test","provider":"imap","username":"me",
+                "password":"fixture","imapHost":"127.0.0.1","imapPort":port,"imapTls":"STARTTLS",
+                "smtpHost":"127.0.0.1","smtpPort":port,"smtpTls":"STARTTLS","folders":[],
+                "testEnv":{"sievePort":port,"jmap":url}}),
+        )
+        .unwrap();
+    v.w.accounts = v.store.accounts().unwrap();
+    let read = crate::jobs::execute(
+        &v.store,
+        "a",
+        json!({"op":"auto-replies-read","account":"a"}),
+    );
+    let setting = read.unwrap()["autoReplies"].clone();
+    v.w.auto_replies_form("a", &setting, &v.ui);
+    let at = |v: &View, key: &str| v.w.fields.iter().position(|f| f.key == key).unwrap();
+    let (start, end) = (at(&v, AUTO_START), at(&v, AUTO_END));
+    assert_eq!(v.w.fields[start].value, "", "no start is made up");
+    assert_eq!(v.w.fields[end].value, "2100-01-08 17:00");
+    // Only the end is changed: the server still gets the text.
+    v.w.fields[end].value = "2100-02-08 17:00".into();
+    let job = v.w.submit("Save", &v.ui).unwrap().unwrap();
+    assert_eq!(job["body"]["internalReplyMessage"], "Away until Monday");
+    assert_eq!(job["body"]["scheduledStartDateTime"], Value::Null);
+    let saved = crate::jobs::execute(&v.store, "a", job).unwrap();
+    assert_eq!(saved["autoReplies"]["status"], "scheduled");
+    {
+        let held = held.lock().unwrap();
+        assert_eq!(held["isEnabled"], true);
+        assert_eq!(held["textBody"], "Away until Monday");
+        assert_eq!(held["fromDate"], Value::Null);
+        assert_eq!(held["toDate"], "2100-02-08T17:00:00Z");
+    }
+    // Neither time is no schedule.
+    v.w.auto_replies_form("a", &saved["autoReplies"], &v.ui);
+    v.w.fields[end].value = "".into();
+    assert!(v.w.submit("Save", &v.ui).is_err());
 }

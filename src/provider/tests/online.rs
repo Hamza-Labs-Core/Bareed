@@ -268,3 +268,29 @@ fn microsoft_is_asked_only_in_the_folder_that_was_chosen() {
     assert_eq!(search(json!(["gone"]))["unable"], "folder");
     assert!(log.lock().unwrap().is_empty(), "nothing wider is searched");
 }
+
+#[test]
+fn a_first_answer_of_known_mail_does_not_say_that_there_is_no_more() {
+    let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let note = |hits, added, more| {
+        online::Found {
+            asked: 1,
+            hits,
+            added,
+            more,
+            ..Default::default()
+        }
+        .note()
+    };
+    for hits in [0, 60] {
+        let open = note(hits, 0, true);
+        assert!(!open.contains("no more mail"), "{open}");
+        assert!(open.contains("There may be more"), "{open}");
+        let whole = note(hits, 0, false);
+        assert!(whole.contains("no more mail"), "{whole}");
+        assert!(!whole.contains("There may be more"), "{whole}");
+    }
+    assert!(note(60, 0, true).contains("already on this computer"));
+    assert!(!note(0, 0, true).contains("already on this computer"));
+    assert!(note(60, 3, true).contains("Messages added from the server: 3"));
+}

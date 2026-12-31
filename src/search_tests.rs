@@ -1734,3 +1734,28 @@ fn pin_and_snooze_say_what_other_devices_see() {
     assert_eq!(shown("Pin"), None, "a closed notice stays closed");
     assert_eq!(shown("Snooze"), Some("snooze"));
 }
+
+#[test]
+fn a_result_names_its_conversation_as_the_index_does() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.save_config(
+        "a",
+        &json!({"id":"a","email":"bo@x.test","provider":"imap","folders":[]}),
+    )
+    .unwrap();
+    s.index_conversations().unwrap();
+    for (id, folder, at) in [
+        ("1", "Inbox", "2026-03-01T12:00:00Z"),
+        ("2", "Archive", "2026-03-02T12:00:00Z"),
+    ] {
+        let mail = message(folder, "Plan", "Ann", "Bo", at, true, false, false);
+        s.ingest("a", id, threaded(mail, "A"), &[]).unwrap();
+    }
+    let rows = grouped(&s, "plan", crate::search::Reach::Mailbox, "", vec![]);
+    assert_eq!(rows.len(), 2, "one for each folder");
+    for row in &rows {
+        assert_eq!(s.thread("a", &row.conversation).unwrap().len(), 2);
+    }
+    assert_eq!(s.conversation_size("a", "1").unwrap(), (2, "2".to_owned()));
+}

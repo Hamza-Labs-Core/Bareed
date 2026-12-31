@@ -327,3 +327,66 @@ fn a_merge_is_counted_and_what_was_not_sent_can_be_canceled() {
     let (open, _) = store.open_merge("a").unwrap().unwrap();
     assert!(open == batch || open == other);
 }
+
+#[test]
+fn a_message_that_may_have_been_sent_is_not_counted_as_failed() {
+    let _lock = lock_ui_test();
+    let (_tmp, store) = store();
+    let batch = queue(&store, "a", &message(), &people(2), now(), &|| true).unwrap();
+    let mine = queued(&store);
+    for (draft, result) in mine.iter().zip(["uncertain", "permanent"]) {
+        store
+            .store_item("a", "drafts", draft.clone(), true)
+            .unwrap();
+        let id = draft["id"].as_str().unwrap();
+        store
+            .finish_send(
+                "a",
+                id,
+                result,
+                json!({"error":"554 No","neverSent":result == "permanent","outbox":true}),
+            )
+            .unwrap();
+    }
+    let state = store.merge_batch("a", &batch).unwrap();
+    assert_eq!(
+        (state.uncertain, state.failed, state.sent, state.waiting),
+        (1, 1, 0, 0)
+    );
+    // Nothing takes it back, and it is still shown later.
+    assert_eq!(store.cancel_merge("a", &batch).unwrap(), 0);
+    assert_eq!(store.open_merge("a").unwrap(), Some((batch, state)));
+}
+
+#[test]
+fn a_merge_being_prepared_keeps_its_sender_and_ends_with_its_message() {
+    let _lock = lock_ui_test();
+    ensure_headless_slint();
+    let ui = Desktop::new().unwrap();
+    let (_guard, _jobs, _statuses) = install_controlled_host(&ui);
+    let mut init = sample_init("a1", "imap");
+    init.accounts[0].senders = vec!["a1@example.test".into(), "sales@example.test".into()];
+    let id = open_draft(init, None);
+    let begin = || with_session(id, |s| s.begin_merge()).unwrap();
+    let from = || with_session(id, |s| s.draft_base["deliveryFrom"].clone()).unwrap();
+
+    let running = begin();
+    handle_field_edited(id, "deliveryFrom", "1");
+    assert!(from().is_null(), "the sender can't be changed meanwhile");
+    assert!(!with_session(id, |s| s.status.is_empty()).unwrap());
+    refresh_session(id);
+    assert!(!running.is_cancelled());
+    // Changed in another way, nothing of the merge is written.
+    with_session(id, |s| {
+        s.draft_base = json!({"deliveryFrom":"sales@example.test"})
+    });
+    refresh_session(id);
+    assert!(running.is_cancelled());
+
+    // The next one is not stopped by that, but by closing the message.
+    let running = begin();
+    refresh_session(id);
+    assert!(!running.is_cancelled());
+    remove_session(id);
+    assert!(running.is_cancelled());
+}
