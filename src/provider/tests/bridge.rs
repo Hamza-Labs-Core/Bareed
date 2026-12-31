@@ -574,6 +574,28 @@ fn a_certificate_that_replaces_a_known_one_is_always_asked_about() {
 }
 
 #[test]
+fn a_certificate_just_agreed_to_is_not_swapped_for_the_saved_one() {
+    let (old, new) = (Made::bridge(), Made::bridge());
+    let running = Running::new(old.shown_with(&old.key));
+    let (_dir, store) = mailbox();
+    let mut form = running.form();
+    form["certificate"] = json!(old.pem());
+    let account = val(&connect(&store, &form).unwrap(), "/account");
+
+    // The person agreed to the new certificate, and Bridge shows the old again.
+    running.state.lock().unwrap().commands.clear();
+    let mut again = running.form();
+    again["expectedAccount"] = json!(account);
+    again["certificate"] = json!(new.pem());
+    let answer = connect(&store, &again).unwrap();
+    let ask = &answer["bridgeCertificatePrompt"];
+    assert_eq!(ask["pem"], old.pem(), "{answer}");
+    assert_eq!(ask["changed"], true);
+    assert!(!running.signs_in());
+    assert_eq!(store.config(&account).unwrap()["certificate"], old.pem());
+}
+
+#[test]
 fn a_closed_bridge_is_named_instead_of_a_socket_error() {
     let _lang = ScopedLang::new(Lang::En);
     let (_dir, store) = mailbox();
