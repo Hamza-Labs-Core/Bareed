@@ -5099,8 +5099,12 @@ fn drain_pending_actions(
         if let Some(obj) = req.as_object_mut() {
             obj.insert("_durableId".into(), json!(id));
         }
-        let _ = run_durable(s, account, req, clock);
+        let failed = run_durable(s, account, req, clock).is_err();
         ran += 1;
+        // It failed before it was taken off the list, so it is still to run.
+        if timed && failed {
+            timed_busy = s.list_queued_pending_actions(account)?.iter().any(|(left, _)| *left == id);
+        }
     }
     Ok((ran, timed_busy))
 }
@@ -5634,15 +5638,14 @@ pub(crate) fn run_with_clock(
                 return Ok(json!({}));
             };
             // Not under the claim below, which a slow folder change must not hold.
-            let timed_busy = drain_pending_actions(s, account, clock, false)
-                .map(|(_, busy)| busy)
-                .unwrap_or(true);
+            let _ = drain_pending_actions(s, account, clock, false);
             let Some(_guard) = TimedClaim::try_enter(s, account) else {
                 return Ok(json!({}));
             };
-            // A worker that held it is done by now. A cancellation it kept waiting comes
-            // before the message it cancels, which can be due.
-            if timed_busy && matches!(drain_pending_actions(s, account, clock, true), Ok((_, true))) {
+            // A cancellation that a worker kept waiting, or that was listed meanwhile, comes
+            // before the message it cancels, which can be due. Unless none is left for sure,
+            // nothing is sent.
+            if !matches!(drain_pending_actions(s, account, clock, true), Ok((_, false))) {
                 return Ok(json!({}));
             }
             return crate::reminders::Clock::mail_due_with_clock(s, account, clock);
