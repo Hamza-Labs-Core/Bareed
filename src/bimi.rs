@@ -11891,6 +11891,46 @@ mod tests {
     }
 
     #[test]
+    fn mail_server_answers_are_read_with_compressed_names() {
+        let answer = |rdata: &[u8]| {
+            let mut resp = encode_dns_query("example.org", 15).unwrap();
+            resp[2] = 0x81;
+            resp[3] = 0x80;
+            resp[7] = 1; // one answer
+            // Its name points back at the question.
+            resp.extend_from_slice(&[0xC0, 12, 0, 15, 0, 1, 0, 0, 0, 60]);
+            resp.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+            resp.extend_from_slice(rdata);
+            resp
+        };
+        let value = |pkt: &[u8]| decode_dns_mx_response(pkt).map(|r| r.into_iter().map(|r| r.value).collect::<Vec<_>>());
+        assert_eq!(value(&answer(b"\x00\x0a\x04mail\x0aprotonmail\x02ch\x00")), Ok(vec!["10 mail.protonmail.ch".into()]));
+        assert_eq!(value(&answer(b"\x00\x14\x02mx\xc0\x0c")), Ok(vec!["20 mx.example.org".into()]));
+        // A name that points at itself, or past the end, is no name.
+        let own = encode_dns_query("example.org", 15).unwrap().len() as u8 + 14;
+        for bad in [&[0, 10, 0xC0, own][..], &[0, 10, 0xC0, 250], &[0, 10, 9, b'x'], &[0]] {
+            assert_eq!(value(&answer(bad)), Err(DnsError::NoRecords), "{bad:?}");
+        }
+        let mut missing = answer(b"");
+        missing[3] = 0x83;
+        assert_eq!(value(&missing), Err(DnsError::NxDomain));
+    }
+
+    #[test]
+    fn macos_mail_server_replies_are_kept_only_when_asked_for() {
+        let rdata = b"\x00\x0a\x04mail\x0aprotonmail\x02ch\x00";
+        let mut st = DnsSdQueryState { mx: true, ..Default::default() };
+        dns_sd_handle_reply(&mut st, K_DNS_SERVICE_FLAGS_ADD, 0, K_DNS_SERVICE_TYPE_TXT, b"\x01x", 60);
+        assert!(!st.done);
+        dns_sd_handle_reply(&mut st, K_DNS_SERVICE_FLAGS_ADD, 0, 15, rdata, 60);
+        assert!(st.done);
+        assert_eq!(dns_sd_finalize(st).unwrap()[0].value, "10 mail.protonmail.ch");
+        let mut st = DnsSdQueryState::default();
+        dns_sd_handle_reply(&mut st, K_DNS_SERVICE_FLAGS_ADD, 0, 15, rdata, 60);
+        assert!(!st.done && st.records.is_empty());
+    }
+
+    #[test]
     fn tdd_r4_9_dns_wire_rcode_mapping_never_negative_caches_transient() {
         let mk_resp = |rcode: u8| {
             let mut resp = encode_dns_query("_dmarc.rcode.example", 16).unwrap();

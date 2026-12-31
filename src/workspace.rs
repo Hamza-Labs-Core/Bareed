@@ -18440,6 +18440,7 @@ mod view_tests {
     mod meetings;
     mod sorting;
     mod outbox;
+    mod proton_setup;
     mod scrolling;
     mod rules_copy;
     mod rules_link;
@@ -23930,6 +23931,11 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
             "Turn back on",
             "Refresh",
             "Move to Deleted Items",
+            "Choose certificate…",
+            "Detect Bridge",
+            "Direct sign-in",
+            "Trust & Connect",
+            "Use Proton Mail Bridge",
         ] {
             assert!(
                 tr_action_body.contains(&format!("if (id == \"{action}\")")),

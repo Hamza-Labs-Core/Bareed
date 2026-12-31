@@ -626,6 +626,46 @@ mod tests {
     }
 
     #[test]
+    fn a_domain_whose_mail_goes_to_proton_is_recognized() {
+        let mx = |list: &[(u16, &str)]| {
+            let list: Vec<(u16, String)> = list.iter().map(|(p, h)| (*p, (*h).to_owned())).collect();
+            move |_: &str| Some(list)
+        };
+        for list in [
+            &[(10, "mail.protonmail.ch"), (20, "mailsec.protonmail.ch")][..],
+            &[(20, "mailsec.protonmail.ch")],
+            &[(10, "MAIL.ProtonMail.CH.")],
+            &[(20, "backup.example.org"), (10, "mail.protonmail.ch")],
+        ] {
+            assert!(proton_mail("example.org", mx(list)), "{list:?}");
+        }
+        for list in [
+            &[][..],
+            &[(10, "mx.example.org")],
+            // Mail goes to the first server; Proton only stands by here.
+            &[(10, "mx.example.org"), (20, "mail.protonmail.ch")],
+            &[(10, "mail.protonmail.ch.example.org")],
+            &[(10, "evilprotonmail.ch")],
+        ] {
+            assert!(!proton_mail("example.org", mx(list)), "{list:?}");
+        }
+        assert!(!proton_mail("example.org", |_: &str| None));
+        // The question names the domain, never the person.
+        proton_mail("example.org", |domain: &str| {
+            assert_eq!(domain, "example.org");
+            None
+        });
+    }
+
+    #[test]
+    fn mail_server_records_read_from_their_text_form() {
+        assert_eq!(mail_server("10 mail.protonmail.ch."), Some((10, "mail.protonmail.ch".into())));
+        for bad in ["", "10", "x mail.example.org", "70000 mail.example.org", "0 ."] {
+            assert_eq!(mail_server(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
     fn legacy_detection_precedes_authentication_and_prefers_secure_imap() {
         for endpoint in ["pop.example.org", "POP3.example.org:995", "pop3://example.org", "mail.example.org:110"] {
             assert_eq!(unsupported(endpoint, ""), Some(POP));
