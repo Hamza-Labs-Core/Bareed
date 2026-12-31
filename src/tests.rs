@@ -23596,6 +23596,150 @@ fn a_timer_pass_that_leaves_a_listed_cancellation_sends_nothing() {
     }
 }
 
+/// The timer pass sends from the Outbox when the user cancels a message that is due as well.
+/// The worker with the cancellation waits for the pass, which leaves it to that worker and does
+/// not send the message. The window hears that it was cancelled, to be edited.
+#[test]
+fn a_timer_pass_leaves_a_cancellation_to_the_worker_that_waits_with_it() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let hangs = Arc::new(AtomicBool::new(true));
+    let (url, asked) = slow_changes(hangs.clone());
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Arc::new(Store::open(tmp.path()).unwrap());
+    let account = mailbox_with_bills(&s, &url);
+    let stored = |fields: Value| s.store_item(&account, "drafts", fields, false).unwrap();
+    let waits =
+        stored(json!({"to":"friend@example.test","subject":"Waits","body":"Hello","outbox":true}));
+    let due = stored(
+        json!({"to":"friend@example.test","subject":"Due","body":"Hello",
+        "sendAt":chrono::Utc::now().timestamp() - 60}),
+    );
+    let id = val(&due, "/id");
+    let retry = json!({"op":"outbox-retry","id":waits["id"],"revision":waits["revision"]});
+    list_durable(&s, &account, &retry)
+        .unwrap()
+        .expect("it is listed");
+    let run = |request: Value| {
+        let (s, account) = (s.clone(), account.clone());
+        StuckServer::start(|| {}, move || jobs::execute(&s, &account, request))
+    };
+
+    let pass = run(json!({"op":"due"}));
+    let path = asked
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the pass sends");
+    assert!(sends_mail(&path), "{path}");
+    let mut cancel = json!({"op":"schedule-change","id":id,"revision":due["revision"],
+        "cancel":true,"edit":true});
+    let listed = list_durable(&s, &account, &cancel)
+        .unwrap()
+        .expect("it is listed");
+    cancel["_durableId"] = json!(listed);
+    let direct = run(cancel);
+    let until = Instant::now() + Duration::from_secs(20);
+    while !jobs::TimedWaiter::is_waiting(&s, &account, &listed) {
+        assert!(Instant::now() < until, "the worker waits for the pass");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    hangs.store(false, SeqCst);
+
+    let answer = direct
+        .recv_timeout(Duration::from_secs(20))
+        .unwrap()
+        .unwrap();
+    assert_eq!(answer["cancelled"], true, "{answer}");
+    assert_eq!(answer["edit"], true, "{answer}");
+    assert_eq!(val(&answer, "/id"), id);
+    pass.recv_timeout(Duration::from_secs(20)).unwrap().unwrap();
+    jobs::execute(&s, &account, json!({"op":"due"})).unwrap();
+    assert!(waiting_for(&s, &account).is_empty());
+    assert!(s.record(&account, "drafts", &id).unwrap()["sendAt"].is_null());
+    assert_eq!(asked.try_iter().filter(|path| sends_mail(path)).count(), 0);
+}
+
+/// Work offline comes while a worker waits with a cancellation that only Microsoft can make. It
+/// keeps its place on the list.
+#[test]
+fn work_offline_reaches_a_change_that_waits_for_the_timed_mail() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let _lang = i18n::test_support::ScopedLang::new(i18n::Lang::En);
+    let (url, _asked) = slow_changes(Arc::default());
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Arc::new(Store::open(tmp.path()).unwrap());
+    let account = mailbox_with_bills(&s, &url);
+    let fields = json!({"to":"friend@example.test","subject":"Later","body":"Hello",
+        "sendAt":4_000_000_000_i64,"serverSchedule":"later"});
+    let draft = s.store_item(&account, "drafts", fields, false).unwrap();
+    let id = val(&draft, "/id");
+    let mut cancel =
+        json!({"op":"schedule-change","id":id,"revision":draft["revision"],"cancel":true});
+    let listed = list_durable(&s, &account, &cancel)
+        .unwrap()
+        .expect("it is listed");
+    cancel["_durableId"] = json!(listed);
+
+    let sends = jobs::AccountSync::claim(&s, &format!("timed/{account}")).unwrap();
+    let offline = Arc::new(AtomicBool::new(false));
+    let prepare = {
+        let offline = offline.clone();
+        move || connectivity::offline_on_this_thread(offline)
+    };
+    let direct = StuckServer::start(prepare, {
+        let (s, account) = (s.clone(), account.clone());
+        move || jobs::execute(&s, &account, cancel)
+    });
+    let until = Instant::now() + Duration::from_secs(20);
+    while !jobs::TimedWaiter::is_waiting(&s, &account, &listed) {
+        assert!(Instant::now() < until, "the worker waits");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    offline.store(true, SeqCst);
+    drop(sends);
+    let end = direct.recv_timeout(Duration::from_secs(20)).unwrap();
+    assert_eq!(end.unwrap_err().1, "Working offline");
+    assert_eq!(waiting_for(&s, &account), [id.as_str()]);
+    let kept = s.record(&account, "drafts", &id).unwrap();
+    assert_eq!(kept["serverSchedule"], "later");
+}
+
+/// The user is told that the mailbox is busy, and to try again. The change must not be made
+/// later all the same.
+#[test]
+fn a_change_of_timed_mail_that_gave_up_is_not_made_later() {
+    let _lang = i18n::test_support::ScopedLang::new(i18n::Lang::En);
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.seed().unwrap();
+    let fields = json!({"to":"a@example.test","subject":"Later","sendAt":4_000_000_000_i64});
+    let draft = s.store_item("sample", "drafts", fields, false).unwrap();
+    let id = val(&draft, "/id");
+    for (op, busy) in [
+        (
+            "schedule-change",
+            "Scheduled mail is still being processed. Try the change again shortly.",
+        ),
+        (
+            "outbox-retry",
+            "The Outbox is busy sending. Try again shortly.",
+        ),
+    ] {
+        let mut request = json!({"op":op,"id":id,"revision":draft["revision"],"cancel":true});
+        let listed = list_durable(&s, "sample", &request).unwrap();
+        request["_durableId"] = json!(listed.expect("it is listed"));
+        let sends = jobs::AccountSync::claim(&s, "timed/sample").unwrap();
+        let end = jobs::execute(&s, "sample", request.clone()).unwrap_err();
+        assert_eq!(end.to_string(), busy);
+        assert!(waiting_for(&s, "sample").is_empty(), "{op}");
+        drop(sends);
+        jobs::execute(&s, "sample", json!({"op":"due"})).unwrap();
+        let again = jobs::execute(&s, "sample", request).unwrap();
+        assert_eq!(again["alreadyRan"], true, "{op}");
+        assert_eq!(s.record("sample", "drafts", &id).unwrap(), draft, "{op}");
+        // Nothing is known of what became of it, so the window claims nothing.
+        assert_eq!(format_submit_status(op, "outlook", &again), "");
+    }
+}
+
 /// What only the server can do fails at once when the user works offline already, and does not
 /// come back later. A change of the calendar is kept, and sent later.
 #[test]
