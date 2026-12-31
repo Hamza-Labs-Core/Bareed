@@ -23301,25 +23301,168 @@ fn a_change_overtaken_by_work_offline_waits_for_the_connection() {
     }
 }
 
+/// Microsoft holds a message until its time, and the user cancels it just before Work offline.
+/// The timer pass that finds the change later makes it: it does not wait for itself.
+#[test]
+fn an_overtaken_schedule_change_is_made_by_the_timer_pass() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let held = Arc::new(AtomicBool::new(true));
+    let on_server = held.clone();
+    let (url, log) = graph_fixture(move |method, path, _, _, _| match (method, path) {
+        ("GET", "/v1.0/me/messages/later") if on_server.load(SeqCst) => (
+            200,
+            json!({"id":"later","isDraft":true,"parentFolderId":"outbox-id"}),
+        ),
+        ("GET", "/v1.0/me/mailFolders/outbox") => (200, json!({"id":"outbox-id"})),
+        ("DELETE", "/v1.0/me/mailFolders/outbox/messages/later") => {
+            on_server.store(false, SeqCst);
+            (204, Value::Null)
+        }
+        _ => graph_error(404, "ErrorItemNotFound"),
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let account = mailbox_with_bills(&s, &url);
+    let fields = json!({"to":"friend@example.test","subject":"Later","body":"Hello",
+        "sendAt":4_000_000_000_i64,"serverSchedule":"later"});
+    let draft = s.store_item(&account, "drafts", fields, false).unwrap();
+    let id = val(&draft, "/id");
+    let mut change =
+        json!({"op":"schedule-change","id":id,"revision":draft["revision"],"cancel":true});
+    let offline = Arc::new(AtomicBool::new(false));
+    connectivity::offline_on_this_thread(offline.clone());
+    let listed = list_durable(&s, &account, &change).unwrap();
+    change["_durableId"] = json!(listed.expect("it is listed while online"));
+
+    offline.store(true, SeqCst);
+    let end = jobs::execute(&s, &account, change.clone()).unwrap_err();
+    assert!(end.is::<jobs::Offline>(), "{end}");
+    let _ = jobs::execute(&s, &account, json!({"op":"due"}));
+    assert_eq!(waiting_for(&s, &account), [id.as_str()]);
+    assert_eq!(
+        s.record(&account, "drafts", &id).unwrap()["serverSchedule"],
+        "later"
+    );
+    assert!(writes(&log).is_empty());
+
+    offline.store(false, SeqCst);
+    jobs::execute(&s, &account, json!({"op":"due"})).unwrap();
+    assert!(waiting_for(&s, &account).is_empty());
+    assert!(!held.load(SeqCst), "Microsoft no longer sends it");
+    let draft = s.record(&account, "drafts", &id).unwrap();
+    for field in ["serverSchedule", "sendAt", "cancelling", "deliveryNote"] {
+        assert!(draft[field].is_null(), "{field}: {draft}");
+    }
+    assert_eq!(draft["subject"], "Later");
+
+    let again = jobs::execute(&s, &account, change).unwrap();
+    assert_eq!(again["alreadyRan"], true);
+    assert_eq!(writes(&log).len(), 1, "once");
+}
+
+/// Bareed ended between a click on Retry and the worker. The next timer pass sends the message.
+#[test]
+fn a_listed_outbox_retry_is_sent_by_the_timer_pass() {
+    use crate::provider::fixtures;
+    let cert = fixtures::cert();
+    let refuses = fixtures::SmtpState {
+        reject_data: true,
+        ..Default::default()
+    };
+    let smtp = Arc::new(Mutex::new(refuses));
+    let smtp_port = fixtures::smtp(cert.server.clone(), smtp.clone());
+    let imap_port = fixtures::imap(cert.server.clone(), Default::default());
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let mut config = outbox_mailbox(&s, closed_port(), imap_port, &cert.pem);
+    let id = send_offline(&s, "Again");
+    reconnect_smtp(&s, &mut config, smtp_port);
+    s.wake_outbox("box", at(5).timestamp()).unwrap();
+    let due = |seconds| jobs::run_at(&s, "box", json!({"op":"due"}), at(seconds)).unwrap();
+    due(5);
+    let failed = s.record("box", "drafts", &id).unwrap();
+    assert_eq!(failed["deliveryNeverSent"], true, "{failed}");
+    assert_eq!(smtp.lock().unwrap().submissions, 1);
+
+    smtp.lock().unwrap().reject_data = false;
+    due(100);
+    assert_eq!(
+        smtp.lock().unwrap().submissions,
+        1,
+        "nothing goes by itself"
+    );
+    let retry = json!({"op":"outbox-retry","id":id,"revision":failed["revision"]});
+    list_durable(&s, "box", &retry)
+        .unwrap()
+        .expect("it is listed");
+    due(200);
+    assert!(waiting_for(&s, "box").is_empty());
+    assert_eq!(smtp.lock().unwrap().submissions, 2);
+    assert_eq!(s.outbox_count("box"), 0);
+    due(300);
+    assert_eq!(smtp.lock().unwrap().submissions, 2, "once");
+}
+
 /// What only the server can do fails at once when the user works offline already, and does not
 /// come back later. A change of the calendar is kept, and sent later.
 #[test]
 fn nothing_is_replayed_that_failed_offline() {
-    use std::sync::atomic::AtomicBool;
-    let (url, _asked) = slow_changes(Arc::default());
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let _lang = i18n::test_support::ScopedLang::new(i18n::Lang::En);
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = Desktop::new().unwrap();
+    let (url, asked) = slow_changes(Arc::default());
     let tmp = tempfile::tempdir().unwrap();
-    let s = Store::open(tmp.path()).unwrap();
+    let s = Arc::new(Store::open(tmp.path()).unwrap());
     let account = mailbox_with_bills(&s, &url);
-    connectivity::offline_on_this_thread(Arc::new(AtomicBool::new(true)));
-    for request in [
-        json!({"op":"folder","body":{"name":"Later"}}),
-        json!({"op":"copy-message","id":"a","body":{"value":"p"}}),
-    ] {
-        assert_eq!(list_durable(&s, &account, &request).unwrap(), None);
-        let end = jobs::execute(&s, &account, request).unwrap_err();
+    DB.with(|d| *d.borrow_mut() = Some(s.clone()));
+    let mut w = Workspace::new(reader::Reader::manual(), s.accounts().unwrap()).unwrap();
+    let (provider, provider_rx) = mpsc::sync_channel(4);
+    let (other, other_rx) = mpsc::sync_channel(4);
+    let queues = WorkQueues {
+        inspect: other.clone(),
+        sign_in: other.clone(),
+        toggles: other.clone(),
+        local: other.clone(),
+        background: other,
+        provider,
+    };
+    let offline = Arc::new(AtomicBool::new(true));
+    connectivity::offline_on_this_thread(offline.clone());
+    let requests = [
+        json!({"op":"folder","account":account,"body":{"name":"Later"}}),
+        json!({"op":"copy-message","account":account,"id":"a","body":{"value":"p"}}),
+    ];
+    for request in &requests {
+        offline.store(true, SeqCst);
+        assert_eq!(list_durable(&s, &account, request).unwrap(), None);
+        let end = jobs::execute(&s, &account, request.clone()).unwrap_err();
         assert!(end.is::<jobs::Offline>(), "{end}");
-        assert!(waiting_for(&s, &account).is_empty());
+
+        ui.set_status("".into());
+        dispatch(&queues, &mut w, &ui, Ok(Some(request.clone())));
+        // The connection is back before a worker looks at its queue: nothing may be there.
+        offline.store(false, SeqCst);
+        assert!(provider_rx.try_recv().is_err(), "{request}");
+        assert!(other_rx.try_recv().is_err(), "{request}");
+        assert_eq!(ui.get_status(), "Working offline", "{request}");
+        assert!(waiting_for(&s, &account).is_empty(), "{request}");
+        let _ = jobs::execute(&s, &account, json!({"op":"due"}));
+        assert!(asked.try_recv().is_err(), "{request}");
     }
+    // The same clicks with a connection are listed, and go to that queue.
+    for (request, listed) in requests.iter().zip(1..) {
+        dispatch(&queues, &mut w, &ui, Ok(Some(request.clone())));
+        let work = provider_rx.try_recv().expect("it is queued");
+        assert!(work.request["_durableId"].is_string(), "{request}");
+        assert_eq!(waiting_for(&s, &account).len(), listed, "{request}");
+        assert_eq!(ui.get_status(), "Working...", "{request}");
+    }
+    for (id, _) in s.list_queued_pending_actions(&account).unwrap() {
+        s.finish_pending_action(&account, &id).unwrap();
+    }
+    DB.with(|d| d.borrow_mut().take());
+    offline.store(true, SeqCst);
 
     let mut event = json!({"op":"item","kind":"calendar","body":{"title":"Design",
         "start":"2027-03-01T09:00:00Z","end":"2027-03-01T10:00:00Z"}});
