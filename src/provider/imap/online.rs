@@ -2,15 +2,23 @@
 use super::*;
 use crate::provider::{online, Io};
 
+/// What the server had to say about the folders asked for.
+pub(in crate::provider) struct Ran {
+    /// There may be more than it answered with.
+    pub more: bool,
+    /// Some folders could not be searched.
+    pub partial: bool,
+}
+
 /// The newest matching messages of the folders asked for, all of them without
-/// `only`. Answers whether there may be more.
+/// `only`.
 pub(in crate::provider) fn run(
     io: &mut Io,
     config: &Value,
     c: &mut Imap,
     ask: &Value,
     only: Option<&[String]>,
-) -> Result<std::result::Result<bool, online::Unable>> {
+) -> Result<std::result::Result<Ran, online::Unable>> {
     let gmail = c.has("X-GM-EXT-1");
     let keys = online::criteria(ask);
     let raw = online::gmail(ask);
@@ -30,6 +38,9 @@ pub(in crate::provider) fn run(
         .filter(|f| online::searched(f))
         .filter(|f| only.is_none_or(|ids| ids.iter().any(|id| f["id"] == id.as_str())))
         .collect();
+    if folders.is_empty() {
+        return Ok(Err(online::Unable::Folder));
+    }
     folders.sort_by_key(|f| f["role"] != "inbox");
     let mut more = folders.len() > online::FOLDERS;
     folders.truncate(online::FOLDERS);
@@ -57,6 +68,7 @@ pub(in crate::provider) fn run(
     // Every folder gets its share, so a full Inbox does not hide the others.
     let share = (online::HITS / folders.len().max(1)).max(5);
     let mut left = online::HITS * 2;
+    let (mut searched, mut refused) = (0usize, vec![]);
     for folder in folders {
         if left == 0 {
             more = true;
@@ -65,15 +77,23 @@ pub(in crate::provider) fn run(
         let fid = val(folder, "/id");
         let validity = match c.select(&fid, true) {
             Ok(found) => found.validity,
-            // A folder that is gone or closed to this account is passed over.
-            Err(e) if e.is::<No>() => continue,
+            // A folder that is gone or closed to this account is passed over,
+            // and the answer says so.
+            Err(e) if e.is::<No>() => {
+                refused.push(e);
+                continue;
+            }
             Err(e) => return Err(e),
         };
         let mut uids = match c.search(&args) {
             Ok(uids) => uids,
-            Err(e) if e.is::<No>() => continue,
+            Err(e) if e.is::<No>() => {
+                refused.push(e);
+                continue;
+            }
             Err(e) => return Err(e),
         };
+        searched += 1;
         uids.sort_unstable_by(|a, b| b.cmp(a));
         let take = share.min(left);
         more |= uids.len() > take;
@@ -132,5 +152,18 @@ pub(in crate::provider) fn run(
             }
         }
     }
-    Ok(Ok(more))
+    if !refused.is_empty() {
+        tracing::warn!(
+            event = "search.folders_refused",
+            searched,
+            refused = refused.len(),
+            "Some folders could not be searched on the server"
+        );
+    }
+    let partial = !refused.is_empty();
+    match refused.pop() {
+        // Nothing was searched at all.
+        Some(why) if searched == 0 => Err(why),
+        _ => Ok(Ok(Ran { more, partial })),
+    }
 }

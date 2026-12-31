@@ -309,6 +309,8 @@ pub(crate) struct Found {
     pub added: u64,
     /// A server may have more than it answered with.
     pub more: bool,
+    /// A server passed over some of the folders.
+    pub partial: bool,
     pub asked: usize,
     pub failed: usize,
     pub unable: Vec<Unable>,
@@ -316,16 +318,31 @@ pub(crate) struct Found {
     pub proton: bool,
 }
 impl Found {
+    /// Adds what the search of one mailbox came to (`jobs::search_online`).
+    pub(crate) fn count(&mut self, answer: &Value, proton: bool) {
+        self.hits += answer["hits"].as_u64().unwrap_or(0);
+        self.added += answer["added"].as_u64().unwrap_or(0);
+        self.more |= answer["more"] == true;
+        self.partial |= answer["partial"] == true;
+        match answer["unable"].as_str().and_then(Unable::named) {
+            Some(why) => self.unable.push(why),
+            None => self.proton |= proton,
+        }
+    }
+    /// Whether every mailbox and folder asked for gave all it has.
+    fn whole(&self) -> bool {
+        !self.more && !self.partial && self.failed == 0 && self.unable.is_empty()
+    }
     pub(crate) fn note(&self) -> String {
         let answered = self.asked.saturating_sub(self.failed + self.unable.len());
         let mut parts: Vec<String> = vec![];
         if answered > 0 && self.added == 0 {
             // Only a whole answer without news says that there is no more.
             parts.push(
-                tr(match (self.more, self.hits) {
-                    (false, _) => "The server has no more mail that matches.",
-                    (true, 0) => "The server found nothing so far.",
-                    (true, _) => "The newest matches are already on this computer.",
+                tr(match (self.whole(), self.hits) {
+                    (true, _) => "The server has no more mail that matches.",
+                    (false, 0) => "The server found nothing so far.",
+                    (false, _) => "The matches found so far are already on this computer.",
                 })
                 .into(),
             );
@@ -338,6 +355,9 @@ impl Found {
         }
         if answered > 0 && self.failed > 0 {
             parts.push(tr("Some mailboxes could not be searched.").into());
+        }
+        if self.partial {
+            parts.push(tr("Some folders could not be searched.").into());
         }
         for why in Unable::ALL {
             if self.unable.contains(&why) {

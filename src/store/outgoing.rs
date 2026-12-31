@@ -1,6 +1,9 @@
 //! Many outgoing messages written at once, and the contacts they go to.
 use super::*;
 
+/// The store as it was at one moment.
+type Moment<'a> = rocksdb::SnapshotWithThreadMode<'a, rocksdb::TransactionDB>;
+
 /// How long the count of a mail merge is kept.
 const BATCH_KEPT_SECONDS: i64 = 30 * 86400;
 
@@ -123,17 +126,20 @@ impl Store {
         Ok(())
     }
 
-    /// The Outbox messages of a mail merge, by ID.
-    fn merged(&self, account: &str, batch: &str) -> Result<Vec<(String, Value)>> {
+    /// The Outbox messages that a mail merge had at `moment`, by ID.
+    fn merged(&self, moment: &Moment, account: &str, batch: &str) -> Result<Vec<(String, Value)>> {
         let prefix = key(&["record", account, "outboxed"]);
+        let mut only = ReadOptions::default();
+        only.set_iterate_range(rocksdb::PrefixRange(prefix.as_slice()));
         let mut found = vec![];
-        for row in self.rows(prefix.clone()) {
+        for row in moment.iterator_opt(IteratorMode::Start, only) {
             let (k, _) = row?;
             // The rest of each key is the draft's ID, length first.
             let Some(Ok(id)) = k.get(prefix.len() + 4..).map(std::str::from_utf8) else {
                 continue;
             };
-            if let Some(draft) = self.record_if_present(account, "drafts", id)? {
+            if let Some(raw) = moment.get(Self::record_key(account, "drafts", id))? {
+                let draft = self.unpack(&raw)?;
                 if draft["mergeBatchId"] == batch {
                     found.push((id.to_owned(), draft));
                 }
@@ -142,8 +148,14 @@ impl Store {
         Ok(found)
     }
 
+    /// Where the messages of a mail merge stand. The counts and the messages
+    /// are of one moment, so one that is sent meanwhile is never missing.
     pub(crate) fn merge_batch(&self, account: &str, batch: &str) -> Result<MergeBatch> {
-        let kept = self.record(account, "merge-batch", batch)?;
+        let moment = self.db.snapshot();
+        let raw = moment
+            .get(Self::record_key(account, "merge-batch", batch))?
+            .ok_or(crate::i18n::tr("This item is no longer available."))?;
+        let kept = self.unpack(&raw)?;
         let of = |what: &str| kept[what].as_u64().unwrap_or(0) as usize;
         let mut state = MergeBatch {
             total: of("total"),
@@ -151,7 +163,7 @@ impl Store {
             cancelled: of("cancelled"),
             ..Default::default()
         };
-        for (_, draft) in self.merged(account, batch)? {
+        for (_, draft) in self.merged(&moment, account, batch)? {
             if draft["delivery"] == "sending" {
                 state.sending += 1;
             } else if Self::is_uncertain_draft(&draft) {
@@ -188,7 +200,7 @@ impl Store {
         self.retrying(|| {
             let tx = self.synced_tx();
             let mut cancelled = 0;
-            for (id, seen) in self.merged(account, batch)? {
+            for (id, seen) in self.merged(&self.db.snapshot(), account, batch)? {
                 if !unsent(&seen) {
                     continue;
                 }

@@ -1973,7 +1973,7 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                         Err(why) => Err(why),
                     };
                     io.emit(&match ran {
-                        Ok(more) => json!({"ok":true,"more":more}),
+                        Ok(ran) => json!({"ok":true,"more":ran.more,"partial":ran.partial}),
                         Err(why) => why.answer(),
                     })
                 }

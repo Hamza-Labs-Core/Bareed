@@ -1511,7 +1511,8 @@ pub(crate) fn search_online(
         "Searched mail on the server"
     );
     let end = outcome?;
-    Ok(json!({"hits":hits,"added":added,"more":end["more"] == true,"unable":end["unable"]}))
+    Ok(json!({"hits":hits,"added":added,"more":end["more"] == true,
+        "partial":end["partial"] == true,"unable":end["unable"]}))
 }
 
 /// What the reading pane says about a signed or encrypted message: its whole

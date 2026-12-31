@@ -3,7 +3,7 @@
 use super::*;
 use crate::i18n::tr;
 use crate::message_view::Cancellation;
-use crate::provider::online::{self, Found, Unable};
+use crate::provider::online::{self, Found};
 use crate::search::Reach;
 use std::cell::RefCell;
 
@@ -25,6 +25,13 @@ fn stop() -> bool {
         running.cancel.cancel();
     }
     running.is_some()
+}
+
+/// Shows what the search that ran came to.
+pub(super) fn end(found: &Found, ui: &Desktop) {
+    RUNNING.set(None);
+    ui.set_server_search_busy(false);
+    ui.set_server_search_note(found.note().into());
 }
 
 impl Workspace {
@@ -78,29 +85,17 @@ impl Workspace {
                 };
                 let body = json!({"ask":ask,"folders":places});
                 match crate::jobs::search_online(&store, &account, &body, &cancel) {
-                    Ok(v) => {
-                        found.hits += v["hits"].as_u64().unwrap_or(0);
-                        found.added += v["added"].as_u64().unwrap_or(0);
-                        found.more |= v["more"] == true;
-                        match v["unable"].as_str().and_then(Unable::named) {
-                            Some(why) => found.unable.push(why),
-                            None => found.proton |= proton,
-                        }
-                    }
+                    Ok(answer) => found.count(&answer, proton),
                     Err(_) => found.failed += 1,
                 }
             }
-            let note = found.note();
-            let added = found.added > 0;
             let _ = weak.upgrade_in_event_loop(move |ui| {
                 // Cancelled: another search, or none, is shown now.
                 if cancel.is_cancelled() {
                     return;
                 }
-                RUNNING.set(None);
-                ui.set_server_search_busy(false);
-                ui.set_server_search_note(note.into());
-                if added {
+                end(&found, &ui);
+                if found.added > 0 {
                     crate::with_state(|w| w.search_index_ready(&ui));
                 }
             });

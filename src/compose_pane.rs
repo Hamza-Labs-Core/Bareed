@@ -2947,6 +2947,10 @@ pub fn close_given_up() {
 pub fn close_all_at_the_end() {
     REMOVING_ACCOUNTS.with(|r| r.borrow_mut().clear());
     let sessions = SESSIONS.with(|s| std::mem::take(&mut *s.borrow_mut()));
+    // First of all: nothing being prepared may still get into the Outbox.
+    for s in &sessions {
+        s.merge.stop();
+    }
     HOST.with(|h| {
         if let Some(host) = h.borrow().as_ref() {
             for s in &sessions {

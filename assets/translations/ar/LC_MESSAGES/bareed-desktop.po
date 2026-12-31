@@ -12164,8 +12164,11 @@ msgstr "تعذّر البحث في بعض صناديق البريد."
 msgid "The server found nothing so far."
 msgstr "لم يجد الخادم شيئًا حتى الآن."
 
-msgid "The newest matches are already on this computer."
-msgstr "أحدث الرسائل المطابقة موجودة على هذا الكمبيوتر بالفعل."
+msgid "The matches found so far are already on this computer."
+msgstr "الرسائل المطابقة التي عُثر عليها حتى الآن موجودة على هذا الكمبيوتر بالفعل."
+
+msgid "Some folders could not be searched."
+msgstr "تعذّر البحث في بعض المجلدات."
 
 msgid "There may be more. Add words or dates to narrow the search."
 msgstr "قد يوجد المزيد. أضف كلمات أو تواريخ لتضييق البحث."

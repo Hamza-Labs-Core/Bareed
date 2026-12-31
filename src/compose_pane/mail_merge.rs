@@ -432,6 +432,21 @@ pub(crate) fn queue(
     Ok(batch)
 }
 
+/// Holds the messages being made for one form. They are not wanted any more
+/// once it is gone, however it went.
+#[derive(Default)]
+struct Preparing(Cancellation);
+impl Drop for Preparing {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+/// Seconds between two counts of a merge that is still going out, and of one
+/// that only waits for a message to show up in Sent.
+const COUNT_SECONDS: i32 = 5;
+const SETTLE_SECONDS: i32 = 30;
+
 /// Mail merge in one message form.
 #[derive(Default)]
 pub(super) struct Merge {
@@ -446,7 +461,7 @@ pub(super) struct Merge {
     filter: String,
     shown: usize,
     /// Stops the messages being made now from getting into the Outbox.
-    cancel: Cancellation,
+    cancel: Preparing,
     /// Whom the messages being made now are from.
     sender: Value,
     /// The merge whose messages are followed, and where they stand.
@@ -462,7 +477,20 @@ impl Merge {
 
     /// The message is another account's now, or gone.
     pub(super) fn stop(&self) {
-        self.cancel.cancel();
+        self.cancel.0.cancel();
+    }
+
+    /// Shows where the messages of a merge stand, and follows them.
+    pub(super) fn watch(&mut self, batch: Option<(String, MergeBatch)>) {
+        self.batch = batch;
+    }
+    /// Seconds until they are counted again; 0 when nothing can change.
+    pub(super) fn recount(&self) -> i32 {
+        match &self.batch {
+            Some((_, state)) if state.waiting + state.sending > 0 => COUNT_SECONDS,
+            Some((_, state)) if state.uncertain > 0 => SETTLE_SECONDS,
+            _ => 0,
+        }
     }
 
     fn take(&mut self, people: Vec<Person>, columns: Vec<String>, chosen: bool) {
@@ -551,7 +579,7 @@ impl Merge {
                 )
                 .into();
             }
-            view.pending = waiting > 0;
+            view.recount = self.recount();
             view.stoppable = state.waiting > 0;
         }
         if let Some((person, _)) = self.people.get(self.shown) {
@@ -591,9 +619,9 @@ impl DraftSession {
     /// was stopped says nothing about the next.
     pub(super) fn begin_merge(&mut self) -> Cancellation {
         self.merge.busy = true;
-        self.merge.cancel = Cancellation::default();
+        self.merge.cancel = Preparing::default();
         self.merge.sender = sender_of(self);
-        self.merge.cancel.clone()
+        self.merge.cancel.0.clone()
     }
     /// Stops the merge being prepared when the message is from someone else
     /// than when it began.
@@ -800,7 +828,7 @@ fn open(id: u64, wanted: bool) {
                     return;
                 }
                 s.merge.busy = false;
-                s.merge.batch = batch;
+                s.merge.watch(batch);
                 match found {
                     Ok((everyone, lists)) => {
                         s.merge.everyone = everyone;
@@ -955,7 +983,7 @@ fn send(id: u64) {
                         // The same people are not chosen for a second time.
                         s.merge.people.iter_mut().for_each(|p| p.1 = false);
                         s.status = i18n::tr1("Messages waiting in the Outbox: {}", &state.total);
-                        s.merge.batch = Some((batch, state));
+                        s.merge.watch(Some((batch, state)));
                     }
                     Err(e) => s.status = e,
                 }
