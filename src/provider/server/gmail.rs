@@ -1,4 +1,5 @@
-//! Gmail filters through the Gmail API (`users.settings.filters`).
+//! Gmail filters (`users.settings.filters`) and automatic replies
+//! (`users.settings.vacation`) through the Gmail API.
 //!
 //! Gmail filters have no update call. An edit creates the new filter first
 //! and deletes the old one only after that succeeded, so a failure part way
@@ -115,6 +116,57 @@ pub(in crate::provider) fn run(
     }
 }
 
+/// Gmail's automatic replies, after `change` if there is one. They need the
+/// same permission as filters; a sign-in without it is asked for before
+/// anything reaches Gmail.
+pub(in crate::provider) fn vacation(
+    c: &mut Value,
+    change: Option<&Value>,
+    io: &mut Io,
+    env: &Env,
+) -> Result<Value> {
+    let consent = || oauth::ConsentRequired(crate::autoreply::GMAIL_NEEDS_CONSENT.to_owned());
+    if !google::has_filters_scope(c) {
+        return Err(consent().into());
+    }
+    if !oauth::usable(&c["oauth"]) {
+        io.refresh(c, false, |cfg| google::refresh(cfg, env))?;
+        if !google::has_filters_scope(c) {
+            return Err(consent().into());
+        }
+    }
+    let result = match vacation_once(&GmailRules::new(c, env), change) {
+        // The whole setting is replaced, so saving it twice does no harm.
+        Err(e) if status_of(e.as_ref()) == Some(401) => {
+            io.refresh(c, false, |cfg| google::refresh(cfg, env))?;
+            vacation_once(&GmailRules::new(c, env), change)
+        }
+        result => result,
+    };
+    result.map_err(|e| {
+        if oauth::is_consent_required(e.as_ref()) {
+            consent().into()
+        } else {
+            e
+        }
+    })
+}
+fn vacation_once(gmail: &GmailRules, change: Option<&Value>) -> Result<Value> {
+    const PATH: &str = "/settings/vacation";
+    let current = gmail.call("GET", PATH, None)?;
+    let Some(change) = change else {
+        return Ok(crate::autoreply::from_gmail(&current));
+    };
+    let next = crate::autoreply::to_gmail(change, &current)?;
+    let saved = gmail.call("PUT", PATH, Some(&next))?;
+    tracing::info!(
+        event = "vacation.gmail.saved",
+        enabled = next["enableAutoReply"] == true
+    );
+    let saved = if saved.is_object() { saved } else { next };
+    Ok(crate::autoreply::from_gmail(&saved))
+}
+
 pub(super) struct GmailRules {
     agent: ureq::Agent,
     base: String,
@@ -144,6 +196,12 @@ impl GmailRules {
             "POST" => self
                 .agent
                 .post(&url)
+                .header("Authorization", &auth)
+                .content_type("application/json")
+                .send(json.as_bytes()),
+            "PUT" => self
+                .agent
+                .put(&url)
                 .header("Authorization", &auth)
                 .content_type("application/json")
                 .send(json.as_bytes()),

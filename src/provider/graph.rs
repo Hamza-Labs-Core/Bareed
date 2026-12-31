@@ -10,14 +10,17 @@ mod exchange_tests;
 pub(crate) mod mailbox;
 mod offline;
 use offline::{mark_created, normalize, unmark};
-mod sizes;
-pub(crate) mod votes;
-mod notes;
 pub(crate) mod drive;
+mod notes;
+mod sizes;
+mod steps;
+pub(crate) mod votes;
 
 pub(crate) fn check_protected_size(encoded: &str) -> Result<()> {
     if encoded.is_empty() || encoded.len() as u64 > GRAPH_MESSAGE_LIMIT {
-        return Err(crate::i18n::tr("Microsoft requires a protected MIME message under 4 MB.").into());
+        return Err(
+            crate::i18n::tr("Microsoft requires a protected MIME message under 4 MB.").into(),
+        );
     }
     Ok(())
 }
@@ -25,12 +28,26 @@ pub(crate) fn check_protected_size(encoded: &str) -> Result<()> {
 /// Graph mailboxes are hosted by Microsoft. An arbitrary Exchange URL
 /// must never become a Graph authority or a destination for credentials.
 pub(super) fn on_premises(host: &str, path: &str) -> bool {
-    if ["office365.com", "outlook.com", "office.com", "microsoftonline.com"].iter()
-        .any(|domain| host == *domain || host.ends_with(&format!(".{domain}"))) {
+    if [
+        "office365.com",
+        "outlook.com",
+        "office.com",
+        "microsoftonline.com",
+    ]
+    .iter()
+    .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
+    {
         return false;
     }
-    matches!(host.split('.').next(), Some("ews" | "exchange" | "autodiscover" | "owa" | "exch"))
-        || path.split('/').any(|s| matches!(s, "ews" | "owa" | "autodiscover" | "exchange.asmx" | "autodiscover.xml"))
+    matches!(
+        host.split('.').next(),
+        Some("ews" | "exchange" | "autodiscover" | "owa" | "exch")
+    ) || path.split('/').any(|s| {
+        matches!(
+            s,
+            "ews" | "owa" | "autodiscover" | "exchange.asmx" | "autodiscover.xml"
+        )
+    })
 }
 
 pub const BASE: &str = "https://graph.microsoft.com/v1.0";
@@ -58,7 +75,8 @@ const JSON_ALLOWANCE: u64 = 64 << 10;
 /// Upload session chunks must be multiples of 320 KiB.
 const UPLOAD_CHUNK: usize = 320 * 1024 * 12;
 /// Fields Bareed keeps for each calendar and each event.
-const CALENDAR_FIELDS: &str = "id,name,color,hexColor,isDefaultCalendar,canEdit,allowedOnlineMeetingProviders";
+const CALENDAR_FIELDS: &str =
+    "id,name,color,hexColor,isDefaultCalendar,canEdit,allowedOnlineMeetingProviders";
 /// A new event Bareed could not place: Microsoft did not name the default calendar.
 pub const NO_DEFAULT_CALENDAR: &str =
     "Microsoft didn't say which calendar is your default, so the event wasn't created. Try again in a moment.";
@@ -82,16 +100,19 @@ pub(crate) const MAX_BATCH_RETRY_BUDGET_SECS: u64 = 90;
 pub(crate) fn is_replay_safe(method: &str, path: &str, body: Option<&Value>) -> bool {
     match method {
         "GET" | "PATCH" | "DELETE" => true,
-        "POST" if path == "/$batch" => body
-            .and_then(|b| b["requests"].as_array())
-            .is_some_and(|reqs| {
-                !reqs.is_empty()
-                    && reqs.iter().all(|r| {
-                        r["method"]
-                            .as_str()
-                            .is_some_and(|m| ["GET", "PATCH"].iter().any(|safe| m.eq_ignore_ascii_case(safe)))
-                    })
-            }),
+        "POST" if path == "/$batch" => {
+            body.and_then(|b| b["requests"].as_array())
+                .is_some_and(|reqs| {
+                    !reqs.is_empty()
+                        && reqs.iter().all(|r| {
+                            r["method"].as_str().is_some_and(|m| {
+                                ["GET", "PATCH"]
+                                    .iter()
+                                    .any(|safe| m.eq_ignore_ascii_case(safe))
+                            })
+                        })
+                })
+        }
         _ => false,
     }
 }
@@ -125,7 +146,11 @@ fn batch_header(resp: &Value, name: &str) -> Option<String> {
     })
 }
 /// Like Python's quote(id, safe=""): everything but unreserved characters.
-const ID: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');
+const ID: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
 pub fn quote(id: &str) -> String {
     utf8_percent_encode(id, ID).to_string()
 }
@@ -210,7 +235,8 @@ pub struct Graph {
 }
 type Response = ureq::http::Response<ureq::Body>;
 fn missing_item(e: &(dyn std::error::Error + 'static)) -> bool {
-    e.downcast_ref::<Status>().is_some_and(|s| s.0 == 404 || s.1 == "ErrorItemNotFound")
+    e.downcast_ref::<Status>()
+        .is_some_and(|s| s.0 == 404 || s.1 == "ErrorItemNotFound")
 }
 
 /// Binary response from a Graph `/photo/$value` or `/photos/96x96/$value` endpoint.
@@ -249,15 +275,13 @@ impl Graph {
         use std::io::Read;
         let url = self.url(path)?;
         let auth = format!("Bearer {}", self.token);
-        let resp = self
-            .agent
-            .get(&url)
-            .header("Authorization", &auth)
-            .call();
+        let resp = self.agent.get(&url).header("Authorization", &auth).call();
         let mut r = match resp {
             Ok(r) => r,
             Err(ureq::Error::StatusCode(404)) => return Ok(PhotoResponse::NotFound),
-            Err(ureq::Error::StatusCode(code)) => return Err(Box::new(Status(code, String::new()))),
+            Err(ureq::Error::StatusCode(code)) => {
+                return Err(Box::new(Status(code, String::new())))
+            }
             Err(e) => return Err(Box::new(e)),
         };
         let status = r.status().as_u16();
@@ -299,9 +323,7 @@ impl Graph {
             return Ok(None);
         }
         let escaped = clean.replace('\'', "''");
-        let filter = format!(
-            "mail eq '{escaped}' or proxyAddresses/any(p:p eq 'smtp:{escaped}')"
-        );
+        let filter = format!("mail eq '{escaped}' or proxyAddresses/any(p:p eq 'smtp:{escaped}')");
         let url = self.url("/users")?;
         let auth = format!("Bearer {}", self.token);
         let mut r = self
@@ -351,7 +373,10 @@ impl Graph {
     }
     /// The same connection, asking for message bodies as HTML.
     pub fn html(&self) -> Self {
-        Self { body: "html", ..self.clone() }
+        Self {
+            body: "html",
+            ..self.clone()
+        }
     }
     fn url(&self, path: &str) -> Result<String> {
         let url = if path.starts_with('/') {
@@ -374,12 +399,22 @@ impl Graph {
     ) -> Result<std::result::Result<Response, ureq::Error>> {
         self.conditional_call(method, path, query, body, None)
     }
-    fn conditional_call(&self, method: &str, path: &str, query: &[(&str, &str)], body: Option<&Value>, etag: Option<&str>) -> Result<std::result::Result<Response, ureq::Error>> {
+    fn conditional_call(
+        &self,
+        method: &str,
+        path: &str,
+        query: &[(&str, &str)],
+        body: Option<&Value>,
+        etag: Option<&str>,
+    ) -> Result<std::result::Result<Response, ureq::Error>> {
         let (path, body) = self.route(path, body)?;
         let path = path.as_ref();
         let url = self.url(path)?;
         let auth = format!("Bearer {}", self.token);
-        let mut prefer = format!(r#"IdType="ImmutableId", outlook.body-content-type="{}""#, self.body);
+        let mut prefer = format!(
+            r#"IdType="ImmutableId", outlook.body-content-type="{}""#,
+            self.body
+        );
         if path.contains("/messages/delta") {
             prefer.push_str(", odata.maxpagesize=50");
         }
@@ -444,7 +479,10 @@ impl Graph {
         use std::io::Read;
         let mut r = self.call("GET", path, &[], None)??;
         let mut bytes = vec![];
-        r.body_mut().as_reader().take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+        r.body_mut()
+            .as_reader()
+            .take(limit.saturating_add(1))
+            .read_to_end(&mut bytes)?;
         let read = bytes.len() as u64;
         let status = r.status().as_u16();
         if read > limit {
@@ -463,13 +501,25 @@ impl Graph {
         let msg = self.header_properties(remote, "singleValueExtendedProperties($filter=id eq 'String 0x007D' or id eq 'Integer 0x0E08')")?;
         let mut size = None;
         let mut wire = None;
-        for prop in msg["singleValueExtendedProperties"].as_array().into_iter().flatten() {
-            let id = prop["id"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+        for prop in msg["singleValueExtendedProperties"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let id = prop["id"]
+                .as_str()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
             match id.as_str() {
-                "integer 0x0e08" | "integer 0xe08" =>
-                    size = prop["value"].as_u64().or_else(|| prop["value"].as_str()?.trim().parse().ok()),
-                "string 0x007d" | "string 0x7d" =>
-                    wire = prop["value"].as_str().filter(|s| !s.trim().is_empty()),
+                "integer 0x0e08" | "integer 0xe08" => {
+                    size = prop["value"]
+                        .as_u64()
+                        .or_else(|| prop["value"].as_str()?.trim().parse().ok())
+                }
+                "string 0x007d" | "string 0x7d" => {
+                    wire = prop["value"].as_str().filter(|s| !s.trim().is_empty())
+                }
                 _ => {}
             }
         }
@@ -477,9 +527,18 @@ impl Graph {
             return Ok(json!({"headers":format!("{}\r\n\r\n",raw.trim_end()),"size":size}));
         }
         let mut headers = String::new();
-        for field in msg["internetMessageHeaders"].as_array().into_iter().flatten() {
-            let (Some(name), Some(value)) = (field["name"].as_str(), field["value"].as_str()) else { continue };
-            if name.is_empty() || !name.bytes().all(|c| c.is_ascii_graphic() && c != b':') { continue; }
+        for field in msg["internetMessageHeaders"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let (Some(name), Some(value)) = (field["name"].as_str(), field["value"].as_str())
+            else {
+                continue;
+            };
+            if name.is_empty() || !name.bytes().all(|c| c.is_ascii_graphic() && c != b':') {
+                continue;
+            }
             headers.push_str(name);
             headers.push_str(": ");
             // A value with embedded line breaks must not inject another header.
@@ -501,10 +560,19 @@ impl Graph {
             return Err(Box::new(Status(401, String::new())));
         }
         if status != 200 {
-            return Err(crate::i18n::tr1("Could not download message source (HTTP {}).", &response.status()).into());
+            return Err(crate::i18n::tr1(
+                "Could not download message source (HTTP {}).",
+                &response.status(),
+            )
+            .into());
         }
-        if !export && response.headers().get("content-length")
-            .and_then(|v| v.to_str().ok()?.parse::<u64>().ok()).is_some_and(|n| n > super::SOURCE_LIMIT as u64) {
+        if !export
+            && response
+                .headers()
+                .get("content-length")
+                .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
+                .is_some_and(|n| n > super::SOURCE_LIMIT as u64)
+        {
             return io.emit(&json!({"tooLarge":true}));
         }
         super::emit_source(io, response.body_mut().as_reader(), export)
@@ -512,28 +580,54 @@ impl Graph {
 
     /// Copies one message; returns what the copy is called.
     pub fn copy_message(&self, remote: &str, destination: &str) -> Result<String> {
-        let result = self.req("POST", &format!("/me/messages/{}/copy", quote(remote)), &[],
-            Some(&json!({"destinationId":destination})))
-            .map_err(|e| if missing_item(e.as_ref()) { super::Gone(e.to_string()).into() } else { e })?;
+        let result = self
+            .req(
+                "POST",
+                &format!("/me/messages/{}/copy", quote(remote)),
+                &[],
+                Some(&json!({"destinationId":destination})),
+            )
+            .map_err(|e| {
+                if missing_item(e.as_ref()) {
+                    super::Gone(e.to_string()).into()
+                } else {
+                    e
+                }
+            })?;
         match result["id"].as_str() {
             Some(id) if !id.is_empty() => Ok(id.to_owned()),
-            _ => Err(crate::i18n::tr("Microsoft did not confirm the copy. Check the destination before retrying.").into()),
+            _ => Err(crate::i18n::tr(
+                "Microsoft did not confirm the copy. Check the destination before retrying.",
+            )
+            .into()),
         }
     }
 
     pub fn report_phishing(&self, remote: &str) -> Result<()> {
-        if remote.is_empty() { return Err(crate::i18n::tr("No Microsoft message ID.").into()); }
+        if remote.is_empty() {
+            return Err(crate::i18n::tr("No Microsoft message ID.").into());
+        }
         // Keep the message in place. Reporting and moving are separate
         // operations and a submitted report cannot be undone.
-        let result = self.req("POST", &format!("/me/messages/{}/reportMessage", quote(remote)), &[],
-            Some(&json!({"ReportAction":"phish", "IsMessageMoveRequested":false})))?;
+        let result = self.req(
+            "POST",
+            &format!("/me/messages/{}/reportMessage", quote(remote)),
+            &[],
+            Some(&json!({"ReportAction":"phish", "IsMessageMoveRequested":false})),
+        )?;
         if result["id"].as_str().is_none_or(str::is_empty) {
             return Err(crate::i18n::tr("Microsoft did not confirm the report.").into());
         }
         Ok(())
     }
 
-    pub fn req(&self, method: &str, path: &str, query: &[(&str, &str)], body: Option<&Value>) -> Result<Value> {
+    pub fn req(
+        &self,
+        method: &str,
+        path: &str,
+        query: &[(&str, &str)],
+        body: Option<&Value>,
+    ) -> Result<Value> {
         self.req_with_budget(method, path, query, body, None)
     }
     fn req_with_budget(
@@ -555,7 +649,10 @@ impl Graph {
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_owned);
             if replay_safe
-                && (status == 429 || (status == 503 && (retry_after.is_some() || method == "GET" && path.contains("/messages/delta"))))
+                && (status == 429
+                    || (status == 503
+                        && (retry_after.is_some()
+                            || method == "GET" && path.contains("/messages/delta"))))
                 && attempt < MAX_THROTTLE_RETRIES
             {
                 let wait = parse_retry_after(retry_after.as_deref(), attempt);
@@ -580,7 +677,10 @@ impl Graph {
                 }
             }
             let mut value = Self::read(r)?;
-            match body.filter(|_| path == "/$batch").and_then(|b| b["requests"].as_array()) {
+            match body
+                .filter(|_| path == "/$batch")
+                .and_then(|b| b["requests"].as_array())
+            {
                 Some(requests) => self.owned_batch(requests, &mut value)?,
                 None => self.owned(path, &mut value)?,
             }
@@ -594,7 +694,12 @@ impl Graph {
         Ok(value)
     }
     /// Every item of a paged collection, following @odata.nextLink.
-    pub fn pages(&self, path: &str, query: &[(&str, &str)], mut each: impl FnMut(Value) -> Result<()>) -> Result<()> {
+    pub fn pages(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        mut each: impl FnMut(Value) -> Result<()>,
+    ) -> Result<()> {
         let mut next = Some(path.to_owned());
         let mut first = true;
         while let Some(path) = next {
@@ -619,7 +724,12 @@ impl Graph {
             ("drafts", "drafts"),
             ("outbox", "outbox"),
         ] {
-            match self.req("GET", &format!("/me/mailFolders/{name}"), &[("$select", "id,displayName")], None) {
+            match self.req(
+                "GET",
+                &format!("/me/mailFolders/{name}"),
+                &[("$select", "id,displayName")],
+                None,
+            ) {
                 Ok(r) => {
                     let id = val(&r, "/id");
                     if !id.is_empty() {
@@ -632,7 +742,9 @@ impl Graph {
                 Err(e)
                     if role != "inbox"
                         && matches!(status_of(e.as_ref()), Some(400 | 403 | 404))
-                        && !e.downcast_ref::<Status>().is_some_and(|s| super::throttled(&s.1)) => {}
+                        && !e
+                            .downcast_ref::<Status>()
+                            .is_some_and(|s| super::throttled(&s.1)) => {}
                 // Only keeps rules out of it, which its name does too.
                 Err(e) if role == "outbox" && status_of(e.as_ref()) != Some(401) => {}
                 Err(e) => return Err(e),
@@ -645,7 +757,11 @@ impl Graph {
         // the real folder ID rather than falling back to the synthetic alias.
         if !out.iter().any(|f| f["role"] == crate::junk::ROLE) {
             if let Some((id, name)) = junk_folder {
-                let name = if name.is_empty() { "Junk Email".to_owned() } else { name };
+                let name = if name.is_empty() {
+                    "Junk Email".to_owned()
+                } else {
+                    name
+                };
                 out.push(json!({"id":id,"name":name,"role":crate::junk::ROLE,"roleSource":"provider","verified":true}));
             }
         }
@@ -671,7 +787,12 @@ impl Graph {
             if matches!(roles.get(&id), Some(&"trash" | &"junk")) {
                 row["verified"] = json!(true);
             }
-            if val(&f,"/@odata.type").to_lowercase().contains("searchfolder") { row["virtual"] = json!(true); }
+            if val(&f, "/@odata.type")
+                .to_lowercase()
+                .contains("searchfolder")
+            {
+                row["virtual"] = json!(true);
+            }
             out.push(row);
             if f["childFolderCount"].as_u64().unwrap_or(0) > 0 {
                 children.push((id, name));
@@ -697,7 +818,12 @@ impl Graph {
     /// Junk Email folder ID so comparisons and stored folders use the real ID.
     fn resolve_folder(&self, id: &str) -> Result<String> {
         if id.eq_ignore_ascii_case("junkemail") {
-            let r = match self.req("GET", "/me/mailFolders/junkemail", &[("$select", "id")], None) {
+            let r = match self.req(
+                "GET",
+                "/me/mailFolders/junkemail",
+                &[("$select", "id")],
+                None,
+            ) {
                 Ok(r) => r,
                 Err(e) if matches!(status_of(e.as_ref()), Some(404 | 410)) => {
                     return Err(Box::new(super::Refused(e.to_string())));
@@ -729,7 +855,9 @@ impl Graph {
         before_move: impl FnOnce() -> Result<()>,
     ) -> Result<Value> {
         if self.scope.is_none() && crate::store::mailboxes::split(remote).is_some() {
-            return self.for_id(remote)?.apply_with_checkpoint(remote, action, before_move);
+            return self
+                .for_id(remote)?
+                .apply_with_checkpoint(remote, action, before_move);
         }
         if let Some(source) = action["source"].as_str() {
             let lookup = || -> Result<Value> {
@@ -743,10 +871,14 @@ impl Graph {
                         let id = Some(val(&m, "/id"))
                             .filter(|i| !i.is_empty())
                             .unwrap_or_else(|| remote.to_owned());
-                        Ok(json!({"gone":true,"remote":id,"folder":m["parentFolderId"],"isRead":m["isRead"]}))
+                        Ok(
+                            json!({"gone":true,"remote":id,"folder":m["parentFolderId"],"isRead":m["isRead"]}),
+                        )
                     }
                     Ok(_) => Err("Microsoft did not return the current folder.".into()),
-                    Err(e) if super::outcome(e.as_ref()) == super::Outcome::Gone => Ok(json!({"gone":true})),
+                    Err(e) if super::outcome(e.as_ref()) == super::Outcome::Gone => {
+                        Ok(json!({"gone":true}))
+                    }
                     Err(e) => Err(e),
                 }
             };
@@ -767,7 +899,11 @@ impl Graph {
                 }
                 return Ok(current);
             }
-            let path = format!("/me/mailFolders/{}/messages/{}", quote(source), quote(remote));
+            let path = format!(
+                "/me/mailFolders/{}/messages/{}",
+                quote(source),
+                quote(remote)
+            );
             let is_move = action["type"] == "move";
             let result = if is_move {
                 if !attempted && action["checkpoint"] == true {
@@ -816,7 +952,8 @@ impl Graph {
                 },
                 Err(e)
                     if is_move
-                        && status_of(e.as_ref()).is_some_and(|s| (400..500).contains(&s) && s != 408) =>
+                        && status_of(e.as_ref())
+                            .is_some_and(|s| (400..500).contains(&s) && s != 408) =>
                 {
                     Err(Box::new(super::MoveNotExecuted(e)))
                 }
@@ -831,7 +968,11 @@ impl Graph {
         Ok(out)
     }
     fn apply_regular(&self, remote: &str, action: &Value) -> Result<(String, Option<String>)> {
-        self.apply_with_budget(remote, action, std::time::Duration::from_secs(MAX_BATCH_RETRY_BUDGET_SECS))
+        self.apply_with_budget(
+            remote,
+            action,
+            std::time::Duration::from_secs(MAX_BATCH_RETRY_BUDGET_SECS),
+        )
     }
     pub(crate) fn apply_with_budget(
         &self,
@@ -840,7 +981,9 @@ impl Graph {
         mut classify_budget: std::time::Duration,
     ) -> Result<(String, Option<String>)> {
         if self.scope.is_none() && crate::store::mailboxes::split(remote).is_some() {
-            return self.for_id(remote)?.apply_with_budget(remote, action, classify_budget);
+            return self
+                .for_id(remote)?
+                .apply_with_budget(remote, action, classify_budget);
         }
         let path = format!("/me/messages/{}", quote(remote));
         let value = val(action, "/value");
@@ -853,9 +996,16 @@ impl Graph {
                     // whose report (if any) was sent with it.
                     return Ok((remote.to_owned(), Some(dest)));
                 }
-                let moved = self.req("POST", &format!("{path}/move"), &[], Some(&json!({"destinationId":dest})))?;
+                let moved = self.req(
+                    "POST",
+                    &format!("{path}/move"),
+                    &[],
+                    Some(&json!({"destinationId":dest})),
+                )?;
                 let id = val(&moved, "/id");
-                let folder = Some(val(&moved, "/parentFolderId")).filter(|f| !f.is_empty()).unwrap_or(dest);
+                let folder = Some(val(&moved, "/parentFolderId"))
+                    .filter(|f| !f.is_empty())
+                    .unwrap_or(dest);
                 // The user's own Junk or Not junk is also reported to
                 // Microsoft, once: only by the attempt that moved it.
                 if let Some(report) = action["report"].as_str() {
@@ -866,7 +1016,9 @@ impl Graph {
             "categorize" => {
                 let current = self.req("GET", &path, &[("$select", "categories")], None)?;
                 if !current["categories"].is_array() {
-                    return Err("Microsoft didn't return the message's categories. Try again.".into());
+                    return Err(
+                        "Microsoft didn't return the message's categories. Try again.".into(),
+                    );
                 }
                 let mut cats = crate::categories::names_of(&current);
                 if !cats.iter().any(|s| crate::categories::same_name(s, &value)) {
@@ -877,13 +1029,17 @@ impl Graph {
             "uncategorize" => {
                 let current = self.req("GET", &path, &[("$select", "categories")], None)?;
                 if !current["categories"].is_array() {
-                    return Err("Microsoft didn't return the message's categories. Try again.".into());
+                    return Err(
+                        "Microsoft didn't return the message's categories. Try again.".into(),
+                    );
                 }
                 let mut cats = crate::categories::names_of(&current);
                 cats.retain(|s| !crate::categories::same_name(s, &value));
                 json!({"categories":cats})
             }
-            "flag" | "unflag" if action["followUp"].is_object() => json!({"flag":action["followUp"]}),
+            "flag" | "unflag" if action["followUp"].is_object() => {
+                json!({"flag":action["followUp"]})
+            }
             "flag" => json!({"flag":{"flagStatus":"flagged"}}),
             "unflag" => json!({"flag":{"flagStatus":"notFlagged"}}),
             "mark read" => json!({"isRead":true}),
@@ -893,7 +1049,10 @@ impl Graph {
                     return Err("Unknown inbox tab.".into());
                 };
                 self.req_with_budget(
-                    "PATCH", &path, &[], Some(&json!({"inferenceClassification":tab})),
+                    "PATCH",
+                    &path,
+                    &[],
+                    Some(&json!({"inferenceClassification":tab})),
                     Some(&mut classify_budget),
                 )?;
                 return Ok((remote.to_owned(), None));
@@ -917,7 +1076,10 @@ impl Graph {
         match self.req_with_budget(
             "GET",
             &path,
-            &[("$select", "id,parentFolderId,isRead,flag,categories,inferenceClassification")],
+            &[(
+                "$select",
+                "id,parentFolderId,isRead,flag,categories,inferenceClassification",
+            )],
             None,
             Some(&mut no_sleep),
         ) {
@@ -926,10 +1088,16 @@ impl Graph {
                 let is_read = m["isRead"].as_bool();
                 let flagged = m.get("flag").and_then(parse_flag);
                 let categories = m["categories"].as_array();
-                if folder.is_empty() || is_read.is_none() || flagged.is_none() || categories.is_none() {
+                if folder.is_empty()
+                    || is_read.is_none()
+                    || flagged.is_none()
+                    || categories.is_none()
+                {
                     return Ok(json!({"unsure":"Microsoft returned an incomplete message state."}));
                 }
-                let id = Some(val(&m, "/id")).filter(|i| !i.is_empty()).unwrap_or_else(|| remote.to_owned());
+                let id = Some(val(&m, "/id"))
+                    .filter(|i| !i.is_empty())
+                    .unwrap_or_else(|| remote.to_owned());
                 let mut out = json!({
                     "remote": id,
                     "folder": folder,
@@ -944,19 +1112,27 @@ impl Graph {
                     }
                     Some(Value::String(s)) => {
                         let Some(tab) = crate::focused::normalize(s) else {
-                            return Ok(json!({"unsure":"Microsoft returned an invalid inbox classification."}));
+                            return Ok(
+                                json!({"unsure":"Microsoft returned an invalid inbox classification."}),
+                            );
                         };
                         out["inferenceClassification"] = json!(tab);
                     }
                     Some(_) => {
-                        return Ok(json!({"unsure":"Microsoft returned an invalid inbox classification."}));
+                        return Ok(
+                            json!({"unsure":"Microsoft returned an invalid inbox classification."}),
+                        );
                     }
                 }
                 Ok(out)
             }
             Err(e) => match e.downcast_ref::<Status>() {
-                Some(s) if s.0 == 404 && s.1.eq_ignore_ascii_case("ErrorItemNotFound") => Ok(json!({"gone":true})),
-                Some(s) if s.0 == 410 && !s.1.eq_ignore_ascii_case("ErrorFolderNotFound") => Ok(json!({"gone":true})),
+                Some(s) if s.0 == 404 && s.1.eq_ignore_ascii_case("ErrorItemNotFound") => {
+                    Ok(json!({"gone":true}))
+                }
+                Some(s) if s.0 == 410 && !s.1.eq_ignore_ascii_case("ErrorFolderNotFound") => {
+                    Ok(json!({"gone":true}))
+                }
                 Some(s) if s.0 == 404 || (matches!(s.0, 400 | 403) && !super::throttled(&s.1)) => {
                     Ok(json!({"unsure":e.to_string()}))
                 }
@@ -975,7 +1151,12 @@ impl Graph {
             return;
         }
         let body = json!({"IsMessageMoveRequested":false,"ReportAction":action});
-        let _ = self.req("POST", &format!("/me/messages/{}/reportMessage", quote(id)), &[], Some(&body));
+        let _ = self.req(
+            "POST",
+            &format!("/me/messages/{}/reportMessage", quote(id)),
+            &[],
+            Some(&body),
+        );
     }
     /// Replays up to `BATCH_LIMIT` (20) queued `classify` PATCHes in one
     /// Microsoft Graph JSON `$batch` call, honoring `Retry-After` on both outer
@@ -1142,11 +1323,20 @@ impl Graph {
     /// file's base64 and some JSON, within what the message has left, and
     /// every byte that came in counts against the message, kept or not.
     pub fn attachments(&self, remote: &str) -> Result<Value> {
-        self.attachments_within(remote, crate::attachments::MESSAGE_DOWNLOAD_LIMIT, JSON_ALLOWANCE)
+        self.attachments_within(
+            remote,
+            crate::attachments::MESSAGE_DOWNLOAD_LIMIT,
+            JSON_ALLOWANCE,
+        )
     }
     /// [`Self::attachments`] with the per-message limit and the JSON room
     /// for each file given, so tests can reach them with small files.
-    pub(super) fn attachments_within(&self, remote: &str, per_message: u64, allowance: u64) -> Result<Value> {
+    pub(super) fn attachments_within(
+        &self,
+        remote: &str,
+        per_message: u64,
+        allowance: u64,
+    ) -> Result<Value> {
         self.download_files(remote, per_message, allowance, false)
     }
     pub fn inline_pictures(&self, remote: &str) -> Result<Value> {
@@ -1156,9 +1346,17 @@ impl Graph {
     /// domains. `User.Read` covers exactly these fields for a work or school
     /// account; personal accounts have no organization to read.
     pub fn organization(&self) -> Result<Value> {
-        let found = self.req("GET", "/organization", &[("$select", "id,verifiedDomains")], None)?;
+        let found = self.req(
+            "GET",
+            "/organization",
+            &[("$select", "id,verifiedDomains")],
+            None,
+        )?;
         let org = &found["value"][0];
-        let id = org["id"].as_str().ok_or("Organization has no id")?.to_ascii_lowercase();
+        let id = org["id"]
+            .as_str()
+            .ok_or("Organization has no id")?
+            .to_ascii_lowercase();
         let domains: Vec<String> = org["verifiedDomains"]
             .as_array()
             .into_iter()
@@ -1178,7 +1376,7 @@ impl Graph {
     fn header_properties(&self, remote: &str, expand: &str) -> Result<Value> {
         let path = format!("/me/messages/{}", quote(remote));
         let select = ("$select", "id,internetMessageHeaders");
-        match self.req("GET", &path, &[select, ("$expand",expand)], None) {
+        match self.req("GET", &path, &[select, ("$expand", expand)], None) {
             Err(e) if status_of(e.as_ref()) == Some(400) => self.req("GET", &path, &[select], None),
             result => result,
         }
@@ -1194,27 +1392,47 @@ impl Graph {
         }
         Ok(patch)
     }
-    fn download_files(&self, remote: &str, per_message: u64, allowance: u64, inline: bool) -> Result<Value> {
+    fn download_files(
+        &self,
+        remote: &str,
+        per_message: u64,
+        allowance: u64,
+        inline: bool,
+    ) -> Result<Value> {
         use crate::attachments::{decoded_size, size_label, DOWNLOAD_LIMIT};
         let encoded = |size: u64| size.div_ceil(3) * 4;
-        let limit = if inline { crate::pictures::BYTES as u64 } else { DOWNLOAD_LIMIT };
-        let listed_limit = if inline { encoded(limit) + allowance } else { limit };
+        let limit = if inline {
+            crate::pictures::BYTES as u64
+        } else {
+            DOWNLOAD_LIMIT
+        };
+        let listed_limit = if inline {
+            encoded(limit) + allowance
+        } else {
+            limit
+        };
         // What all of one message's answers may add up to on the wire.
         let budget = encoded(per_message) + 16 * allowance;
         let mut spent = 0u64;
         let base = format!("/me/messages/{}/attachments", quote(remote));
         let mut listed = vec![];
-        self.pages(&base, &[("$select", "id,name,contentType,size,isInline")], |a| {
-            listed.push(a);
-            Ok(())
-        })?;
+        self.pages(
+            &base,
+            &[("$select", "id,name,contentType,size,isInline")],
+            |a| {
+                listed.push(a);
+                Ok(())
+            },
+        )?;
         let mut files = vec![];
         let mut skipped = vec![];
         let mut total = 0u64;
         let started = std::time::Instant::now();
         for a in listed {
             if inline {
-                if files.len() >= 16 || started.elapsed().as_secs() >= 15 { break; }
+                if files.len() >= 16 || started.elapsed().as_secs() >= 15 {
+                    break;
+                }
                 if a["isInline"] != true {
                     continue;
                 }
@@ -1230,20 +1448,32 @@ impl Graph {
             match val(&a, "/@odata.type").as_str() {
                 "#microsoft.graph.fileAttachment" => {}
                 "#microsoft.graph.itemAttachment" => {
-                    skipped.push(crate::i18n::tr1("{} is an attached Outlook item. Open it in Outlook on the web.", &name));
+                    skipped.push(crate::i18n::tr1(
+                        "{} is an attached Outlook item. Open it in Outlook on the web.",
+                        &name,
+                    ));
                     continue;
                 }
                 "#microsoft.graph.referenceAttachment" => {
-                    skipped.push(crate::i18n::tr1("{} is a link to a file in the cloud, not a copy.", &name));
+                    skipped.push(crate::i18n::tr1(
+                        "{} is a link to a file in the cloud, not a copy.",
+                        &name,
+                    ));
                     continue;
                 }
                 _ => {
-                    skipped.push(crate::i18n::tr1("{} is a kind of attachment Bareed can't download.", &name));
+                    skipped.push(crate::i18n::tr1(
+                        "{} is a kind of attachment Bareed can't download.",
+                        &name,
+                    ));
                     continue;
                 }
             }
             let Some(size) = size else {
-                skipped.push(crate::i18n::tr1("{} didn't come with its size, so Bareed didn't download it.", &name));
+                skipped.push(crate::i18n::tr1(
+                    "{} didn't come with its size, so Bareed didn't download it.",
+                    &name,
+                ));
                 continue;
             };
             if size > listed_limit {
@@ -1273,15 +1503,25 @@ impl Graph {
                 skipped.push(past_message());
                 continue;
             }
-            let (file, read) = self.get_capped(&format!("{base}/{}", quote(&val(&a, "/id"))), cap)?;
+            let (file, read) =
+                self.get_capped(&format!("{base}/{}", quote(&val(&a, "/id"))), cap)?;
             spent += read;
             let Some(mut file) = file else {
-                skipped.push(crate::i18n::tr1("{} is larger than Microsoft said, so Bareed didn't keep it.", &name));
+                skipped.push(crate::i18n::tr1(
+                    "{} is larger than Microsoft said, so Bareed didn't keep it.",
+                    &name,
+                ));
                 continue;
             };
             // Taken, not copied: a file can be tens of megabytes.
-            let Some(Value::String(bytes)) = file.as_object_mut().and_then(|f| f.remove("contentBytes")) else {
-                return Err(crate::i18n::tr1("Microsoft didn't return the contents of {}. Try again.", &name).into());
+            let Some(Value::String(bytes)) =
+                file.as_object_mut().and_then(|f| f.remove("contentBytes"))
+            else {
+                return Err(crate::i18n::tr1(
+                    "Microsoft didn't return the contents of {}. Try again.",
+                    &name,
+                )
+                .into());
             };
             // The listed size counts the whole attachment record; check the file itself too.
             let actual = decoded_size(bytes.trim());
@@ -1322,7 +1562,9 @@ impl Graph {
     /// `step` hears how far the send has come; if it fails, nothing is sent.
     pub fn send_with(&self, draft: &Value, step: &mut dyn FnMut(Step) -> Result<()>) -> Result<()> {
         if super::protection::requested(draft) {
-            return Err(crate::i18n::tr("Protected mail requires a verified MIME envelope.").into());
+            return Err(
+                crate::i18n::tr("Protected mail requires a verified MIME envelope.").into(),
+            );
         }
         let mut cleared = std::collections::HashSet::new();
         self.remove_leftovers(draft, &mut cleared, step)?;
@@ -1342,8 +1584,16 @@ impl Graph {
         step: &mut dyn FnMut(Step) -> Result<()>,
     ) -> Result<()> {
         // Each lies in the mailbox it was made in, whoever sends the message now.
-        let whole = Self { scope: None, ..self.clone() };
-        for id in draft["serverDrafts"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        let whole = Self {
+            scope: None,
+            ..self.clone()
+        };
+        for id in draft["serverDrafts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
             if !cleared.insert(format!("id:{id}")) {
                 continue;
             }
@@ -1368,12 +1618,19 @@ impl Graph {
                 cleared.remove(&format!("id:{id}"));
             }
         }
-        for tag in draft["serverDraftTags"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        for tag in draft["serverDraftTags"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
             if !cleared.insert(format!("tag:{tag}")) {
                 continue;
             }
             let step_tag = tag;
-            let Ok(home) = whole.for_id(tag) else { continue };
+            let Ok(home) = whole.for_id(tag) else {
+                continue;
+            };
             let tag = crate::store::mailboxes::split(tag).map_or(tag, |(_, raw)| raw);
             if tag.is_empty() || !tag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
                 step(Step::TagRemoved(step_tag))?;
@@ -1439,16 +1696,28 @@ impl Graph {
                 .collect();
             &files_owned
         } else {
-            draft["attachments"].as_array().map(Vec::as_slice).unwrap_or(&[])
+            draft["attachments"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
         };
-        let ids = crate::pictures::references(&mime::outgoing(draft["html"].as_str().unwrap_or("")));
+        let ids =
+            crate::pictures::references(&mime::outgoing(draft["html"].as_str().unwrap_or("")));
         let size = Self::inline_size(draft, files)?;
         if Self::names_its_parent(draft)? {
-            let encoded = if size <= GRAPH_MESSAGE_LIMIT { Self::whole_mime(draft)? } else { String::new() };
+            let encoded = if size <= GRAPH_MESSAGE_LIMIT {
+                Self::whole_mime(draft)?
+            } else {
+                String::new()
+            };
             if check_protected_size(&encoded).is_ok() {
                 return self.send_mime(&encoded, step);
             }
-            tracing::info!(event = "graph.reply_as_draft", size, "A reply too large for one request names its message in a draft");
+            tracing::info!(
+                event = "graph.reply_as_draft",
+                size,
+                "A reply too large for one request names its message in a draft"
+            );
             return self.send_large(draft, files, |_| Ok(()), step).map(drop);
         }
         if size >= INLINE_LIMIT {
@@ -1472,7 +1741,10 @@ impl Graph {
     fn whole_mime(draft: &Value) -> Result<String> {
         use base64::Engine;
         let sender = &draft["mimeSender"];
-        let identity = mime::Identity { name: val(sender, "/name"), reply_to: val(sender, "/replyTo") };
+        let identity = mime::Identity {
+            name: val(sender, "/name"),
+            reply_to: val(sender, "/replyTo"),
+        };
         let bytes = mime::build_for_graph(&identity, &val(sender, "/address"), draft)?;
         Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
     }
@@ -1495,11 +1767,17 @@ impl Graph {
         if Self::reply_method(draft)?.is_some() {
             return Ok(());
         }
-        let (parents, references) = mime::thread_ids(&val(draft, "/inReplyTo"), &val(draft, "/references"));
+        let (parents, references) =
+            mime::thread_ids(&val(draft, "/inReplyTo"), &val(draft, "/references"));
         if parents.is_empty() {
             return Ok(());
         }
-        let header = |ids: Vec<String>| ids.iter().map(|id| format!("<{id}>")).collect::<Vec<_>>().join(" ");
+        let header = |ids: Vec<String>| {
+            ids.iter()
+                .map(|id| format!("<{id}>"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
         let named = [
             json!({"id":"String 0x1042","value":header(parents)}),
             json!({"id":"String 0x1039","value":header(references)}),
@@ -1513,10 +1791,12 @@ impl Graph {
     pub(crate) fn message(draft: &Value) -> Result<Value> {
         let mut msg = json!({"subject":val(draft, "/subject"),"body":{"contentType":"Text","content":val(draft, "/body")}});
         if draft["plainTextOnly"] != true && !val(draft, "/html").is_empty() {
-            msg["body"] = json!({"contentType":"HTML","content":mime::outgoing(&val(draft, "/html"))});
+            msg["body"] =
+                json!({"contentType":"HTML","content":mime::outgoing(&val(draft, "/html"))});
         }
         for field in ["to", "cc", "bcc"] {
-            msg[format!("{field}Recipients")] = mime::graph_recipients(&val(draft, &format!("/{field}")))?;
+            msg[format!("{field}Recipients")] =
+                mime::graph_recipients(&val(draft, &format!("/{field}")))?;
         }
         // Microsoft sends under the mailbox's own display name; a Reply-To
         // set in the account settings goes with every message.
@@ -1526,8 +1806,7 @@ impl Graph {
         }
         if let Some(at) = draft["sendAt"].as_i64() {
             let time = chrono::DateTime::from_timestamp(at, 0).ok_or("Invalid scheduled time")?;
-            msg["singleValueExtendedProperties"] =
-                json!([{"id":"SystemTime 0x3FEF","value":time.to_rfc3339_opts(chrono::SecondsFormat::Secs,true)}]);
+            msg["singleValueExtendedProperties"] = json!([{"id":"SystemTime 0x3FEF","value":time.to_rfc3339_opts(chrono::SecondsFormat::Secs,true)}]);
         }
         super::delivery::graph(draft, &mut msg);
         votes::apply(draft, &mut msg)?;
@@ -1549,12 +1828,18 @@ impl Graph {
         if !bareed_auto.trim().is_empty() && !bareed_auto.contains(['\r', '\n']) {
             let push_unique = |list: &mut Vec<Value>, name: &str, value: &str| {
                 if !list.iter().any(|h| {
-                    h["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name))
+                    h["name"]
+                        .as_str()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(name))
                 }) {
                     list.push(json!({"name": name, "value": value}));
                 }
             };
-            push_unique(&mut extra_headers, crate::rules::BAREED_AUTO_HEADER, bareed_auto.trim());
+            push_unique(
+                &mut extra_headers,
+                crate::rules::BAREED_AUTO_HEADER,
+                bareed_auto.trim(),
+            );
             push_unique(&mut extra_headers, "X-Auto-Response-Suppress", "All");
         }
         if !extra_headers.is_empty() {
@@ -1569,13 +1854,19 @@ impl Graph {
         step: &mut dyn FnMut(Step) -> Result<()>,
     ) -> Result<String> {
         if super::protection::requested(draft) {
-            return Err(crate::i18n::tr("Send protected Microsoft mail now. Server scheduling is unavailable.").into());
+            return Err(crate::i18n::tr(
+                "Send protected Microsoft mail now. Server scheduling is unavailable.",
+            )
+            .into());
         }
         let mut cleared = std::collections::HashSet::new();
         self.remove_leftovers(draft, &mut cleared, step)?;
         let id = self.send_large(
             draft,
-            draft["attachments"].as_array().map(Vec::as_slice).unwrap_or_default(),
+            draft["attachments"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
             prepared,
             step,
         )?;
@@ -1600,7 +1891,12 @@ impl Graph {
                 ("sentitems", "sent"),
                 ("deleteditems", "deleted"),
             ] {
-                let f = match self.req("GET", &format!("/me/mailFolders/{folder}"), &[("$select", "id")], None) {
+                let f = match self.req(
+                    "GET",
+                    &format!("/me/mailFolders/{folder}"),
+                    &[("$select", "id")],
+                    None,
+                ) {
                     Err(e) if status_of(e.as_ref()) == Some(404) => continue,
                     other => other?,
                 };
@@ -1655,7 +1951,11 @@ impl Graph {
         match draft["replyRemote"].as_str().filter(|r| !r.is_empty()) {
             Some(source) => {
                 let method = val(draft, "/replyMethod");
-                let method = if method.is_empty() { "reply".to_owned() } else { method };
+                let method = if method.is_empty() {
+                    "reply".to_owned()
+                } else {
+                    method
+                };
                 if !matches!(method.as_str(), "reply" | "replyAll") {
                     return Err("Invalid reply type.".into());
                 }
@@ -1694,7 +1994,13 @@ impl Graph {
     /// Large files: save a draft on the server, upload each file into it,
     /// then send it. Until the final send nothing has been delivered, so
     /// earlier failures are plain errors and the server draft is removed.
-    fn send_large(&self, draft: &Value, files: &[Value], prepared: impl FnOnce(&str) -> Result<()>, step: &mut dyn FnMut(Step) -> Result<()>) -> Result<String> {
+    fn send_large(
+        &self,
+        draft: &Value,
+        files: &[Value],
+        prepared: impl FnOnce(&str) -> Result<()>,
+        step: &mut dyn FnMut(Step) -> Result<()>,
+    ) -> Result<String> {
         let mut msg = Self::message(draft)?;
         let tag = uuid::Uuid::new_v4().to_string();
         let tag_entry = json!({"id": BAREED_DRAFT_TAG_PROP, "value": tag});
@@ -1716,11 +2022,16 @@ impl Graph {
             None => tag.clone(),
         };
         step(Step::Creating(&known_tag))?;
-        let ids = crate::pictures::references(&mime::outgoing(draft["html"].as_str().unwrap_or("")));
+        let ids =
+            crate::pictures::references(&mime::outgoing(draft["html"].as_str().unwrap_or("")));
         let ids = &ids;
         let created = match reply {
             Some((source, method)) => {
-                let create = if method == "replyAll" { "createReplyAll" } else { "createReply" };
+                let create = if method == "replyAll" {
+                    "createReplyAll"
+                } else {
+                    "createReply"
+                };
                 let body = if patch_reply {
                     // Tag the reply draft at creation so a lost createReply response
                     // is still found and cleaned up on retry, then PATCH the full reply.
@@ -1763,7 +2074,8 @@ impl Graph {
         // A clear refusal means nothing went out: the server draft goes too.
         // An uncertain result keeps the server draft and warns the user
         // to check Sent. Never retry an ambiguous submission automatically.
-        const KEPT: &str = "If it isn't in Sent, the message is still in Drafts in Outlook on the web.";
+        const KEPT: &str =
+            "If it isn't in Sent, the message is still in Drafts in Outlook on the web.";
         let mut discard = |e: Box<dyn std::error::Error>| -> Result<String> {
             if self.req("DELETE", &path, &[], None).is_err() {
                 let _ = step(Step::Created(&id, None));
@@ -1818,15 +2130,26 @@ impl Graph {
     /// Adds one file to a server draft the way Microsoft documents it: a file
     /// under 3 MB in one POST (its base64 request stays under Graph's 4 MB
     /// limit), 3 MB or more through an upload session in chunks.
-    fn upload(&self, message: &str, file: &Value, ids: &std::collections::HashSet<String>) -> Result<()> {
+    fn upload(
+        &self,
+        message: &str,
+        file: &Value,
+        ids: &std::collections::HashSet<String>,
+    ) -> Result<()> {
         let name = val(file, "/name");
-        let kind = crate::attachments::content_type_or(&val(file, "/contentType"), &name).to_owned();
+        let kind =
+            crate::attachments::content_type_or(&val(file, "/contentType"), &name).to_owned();
         let b64 = file["contentBytes"].as_str().unwrap_or("");
         let shell = json!({"@odata.type":"#microsoft.graph.fileAttachment","name":name,"contentType":kind,"contentBytes":""});
         if crate::attachments::decoded_size(b64) < INLINE_LIMIT {
             let mut request = Self::with_cid(shell, file, Some(ids));
             request["contentBytes"] = json!(b64);
-            let r = self.call("POST", &format!("{message}/attachments"), &[], Some(&request))??;
+            let r = self.call(
+                "POST",
+                &format!("{message}/attachments"),
+                &[],
+                Some(&request),
+            )??;
             let status = r.status().as_u16();
             let added = Self::read(r)?;
             // Only 201 Created with the new attachment's id says the file is on the draft.
@@ -1858,7 +2181,12 @@ impl Graph {
                 .content_type("application/octet-stream")
                 .send(chunk)?;
             let status = r.status().as_u16();
-            let body = r.body_mut().with_config().limit(1 << 20).read_to_vec().unwrap_or_default();
+            let body = r
+                .body_mut()
+                .with_config()
+                .limit(1 << 20)
+                .read_to_vec()
+                .unwrap_or_default();
             let reply = serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null);
             if !(200..300).contains(&status) {
                 return Err(Box::new(Status(status, val(&reply, "/error/code"))));
@@ -1881,7 +2209,12 @@ impl Graph {
         }
         Ok(())
     }
-    fn send_inline(&self, draft: &Value, ids: &std::collections::HashSet<String>, step: &mut dyn FnMut(Step) -> Result<()>) -> Result<()> {
+    fn send_inline(
+        &self,
+        draft: &Value,
+        ids: &std::collections::HashSet<String>,
+        step: &mut dyn FnMut(Step) -> Result<()>,
+    ) -> Result<()> {
         let mut msg = Self::message(draft)?;
         msg["attachments"] = json!(draft["attachments"]
             .as_array()
@@ -1908,7 +2241,9 @@ impl Graph {
             let bytes = mime::build(&val(draft, "/receiptSender"), draft)?;
             let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
             let url = self.url(&self.route("/me/sendMail", None)?.0)?;
-            let request = self.agent.post(&url)
+            let request = self
+                .agent
+                .post(&url)
                 .header("Authorization", &format!("Bearer {}", self.token))
                 .content_type("text/plain");
             step(Step::Handover(""))?;
@@ -1920,12 +2255,18 @@ impl Graph {
         Self::send_result(response)
     }
 
-    pub(super) fn send_protected(&self, encoded: &str, step: &mut dyn FnMut(Step) -> Result<()>) -> Result<()> {
+    pub(super) fn send_protected(
+        &self,
+        encoded: &str,
+        step: &mut dyn FnMut(Step) -> Result<()>,
+    ) -> Result<()> {
         check_protected_size(encoded)?;
         self.send_mime(encoded, step)
     }
     fn send_mime(&self, encoded: &str, step: &mut dyn FnMut(Step) -> Result<()>) -> Result<()> {
-        let request = self.agent.post(self.url(&self.route("/me/sendMail", None)?.0)?)
+        let request = self
+            .agent
+            .post(self.url(&self.route("/me/sendMail", None)?.0)?)
             .header("Authorization", &format!("Bearer {}", self.token))
             .content_type("text/plain");
         step(Step::Handover(""))?;
@@ -1964,7 +2305,10 @@ impl Graph {
                     }
                     Ok(())
                 })?;
-                format!("/me/todo/lists/{}/tasks", quote(&default.ok_or("Microsoft To Do has no default list.")?))
+                format!(
+                    "/me/todo/lists/{}/tasks",
+                    quote(&default.ok_or("Microsoft To Do has no default list.")?)
+                )
             }
             "people" => "/me/contacts".into(),
             "calendar" => "/me/events".into(),
@@ -1976,20 +2320,26 @@ impl Graph {
         let (start, end) = (val(data, "/start"), val(data, "/end"));
         let (path, query): (String, Vec<(&str, &str)>) = match kind.as_str() {
             "calendar" => return self.list_calendars(io, &start, &end),
-            "people" => (self.item_path("people")?, vec![("$select", offline::CONTACT_FIELDS)]),
+            "people" => (
+                self.item_path("people")?,
+                vec![("$select", offline::CONTACT_FIELDS)],
+            ),
             "tasks" => {
                 // Project flags from mail, including non-Microsoft mailboxes.
+                let mut known = true;
                 self.pages("/me/todo/lists", &[], |list| {
                     if list["wellknownListName"] == "flaggedEmails" {
                         return Ok(());
                     }
                     let path = format!("/me/todo/lists/{}/tasks", quote(&val(&list, "/id")));
-                    self.pages(
+                    self.tasks_with_steps(
                         &path,
                         &[(
                             "$select",
                             "id,title,status,dueDateTime,reminderDateTime,isReminderOn,importance,body,categories,recurrence",
                         )],
+                        "",
+                        &mut known,
                         |mut task| {
                             match task.pointer("/recurrence/pattern/type").and_then(Value::as_str) {
                                 Some("daily") => task["repeat"] = json!("Daily"),
@@ -2030,22 +2380,37 @@ impl Graph {
         io.emit(&json!({"calendars":calendars}))?;
         for c in &calendars {
             let id = val(c, "/id");
-            let color = crate::calendar::color(&val(c, "/color"), &val(c, "/hexColor")).map(crate::calendar::hex);
-            let query = [("$select", EVENT_FIELDS), ("startDateTime", start), ("endDateTime", end), ("$top", "200")];
+            let color = crate::calendar::color(&val(c, "/color"), &val(c, "/hexColor"))
+                .map(crate::calendar::hex);
+            let query = [
+                ("$select", EVENT_FIELDS),
+                ("startDateTime", start),
+                ("endDateTime", end),
+                ("$top", "200"),
+            ];
             // Only a failed request is this calendar's problem; a broken
             // pipe to the desktop process ends the whole job.
             let mut written = Ok(());
-            let read = self.pages(&format!("/me/calendars/{}/calendarView", quote(&id)), &query, |mut item| {
-                item["calendarId"] = json!(id);
-                item["calendarName"] = c["name"].clone();
-                item["calendarColor"] = json!(color.clone().unwrap_or_default());
-                written = io.emit(&json!({"item":item}));
-                written.as_ref().map(|_| ()).map_err(|e| e.to_string().into())
-            });
+            let read = self.pages(
+                &format!("/me/calendars/{}/calendarView", quote(&id)),
+                &query,
+                |mut item| {
+                    item["calendarId"] = json!(id);
+                    item["calendarName"] = c["name"].clone();
+                    item["calendarColor"] = json!(color.clone().unwrap_or_default());
+                    written = io.emit(&json!({"item":item}));
+                    written
+                        .as_ref()
+                        .map(|_| ())
+                        .map_err(|e| e.to_string().into())
+                },
+            );
             written?;
             match read {
                 Ok(()) => io.emit(&json!({"calendarDone":id}))?,
-                Err(e) => io.emit(&json!({"calendarFailed":id,"name":c["name"],"reason":e.to_string()}))?,
+                Err(e) => {
+                    io.emit(&json!({"calendarFailed":id,"name":c["name"],"reason":e.to_string()}))?
+                }
             }
         }
         io.emit(&json!({"ok":true}))
@@ -2055,7 +2420,10 @@ impl Graph {
     /// invitation message is answered through the event it carries.
     pub fn respond(&self, data: &Value) -> Result<Value> {
         let response = val(data, "/response");
-        if !matches!(response.as_str(), "accept" | "tentativelyAccept" | "decline") {
+        if !matches!(
+            response.as_str(),
+            "accept" | "tentativelyAccept" | "decline"
+        ) {
             return Err("Unknown meeting response.".into());
         }
         let mut event = val(data, "/event");
@@ -2081,13 +2449,22 @@ impl Graph {
                 return Err("Unknown meeting response.".into());
             }
             let at = |field: &str| -> Result<Value> {
-                let time = chrono::DateTime::parse_from_rfc3339(&val(data, field))?.with_timezone(&chrono::Utc);
-                Ok(json!({"dateTime":time.format("%Y-%m-%dT%H:%M:%S").to_string(),"timeZone":"UTC"}))
+                let time = chrono::DateTime::parse_from_rfc3339(&val(data, field))?
+                    .with_timezone(&chrono::Utc);
+                Ok(
+                    json!({"dateTime":time.format("%Y-%m-%dT%H:%M:%S").to_string(),"timeZone":"UTC"}),
+                )
             };
-            body["proposedNewTime"] = json!({"start":at("/proposed/start")?,"end":at("/proposed/end")?});
+            body["proposedNewTime"] =
+                json!({"start":at("/proposed/start")?,"end":at("/proposed/end")?});
             body["sendResponse"] = json!(true);
         }
-        self.req("POST", &format!("/me/events/{}/{response}", quote(&event)), &[], Some(&body))?;
+        self.req(
+            "POST",
+            &format!("/me/events/{}/{response}", quote(&event)),
+            &[],
+            Some(&body),
+        )?;
         Ok(json!({"ok":true,"event":event}))
     }
     /// Whether a message is a meeting request the user can answer, as
@@ -2102,12 +2479,21 @@ impl Graph {
             None,
         )?;
         let mut details = json!({});
-        for field in ["start", "end", "isAllDay", "location", "organizer", "allowNewTimeProposals"] {
+        for field in [
+            "start",
+            "end",
+            "isAllDay",
+            "location",
+            "organizer",
+            "allowNewTimeProposals",
+        ] {
             if !m["event"][field].is_null() {
                 details[field] = m["event"][field].clone();
             }
         }
-        Ok(json!({"invitation":is_meeting_request(&m),"event":val(&m, "/event/id"),"details":details}))
+        Ok(
+            json!({"invitation":is_meeting_request(&m),"event":val(&m, "/event/id"),"details":details}),
+        )
     }
     pub fn calendar_source(&self, data: &Value) -> Result<Value> {
         let id = val(data, "/id");
@@ -2126,6 +2512,9 @@ impl Graph {
         }
     }
     pub fn organizer(&self, data: &Value) -> Result<Value> {
+        if Self::writes_steps(data) {
+            return self.task_with_steps(data);
+        }
         let kind = val(data, "/kind");
         let mut calendar = val(data, "/calendar");
         let id = val(data, "/id");
@@ -2136,7 +2525,9 @@ impl Graph {
         if kind == "calendar" && calendar.is_empty() && id.is_empty() && data["remove"] != true {
             calendar = match self.req("GET", "/me/calendar", &[("$select", "id")], None) {
                 Ok(c) => val(&c, "/id"),
-                Err(e) if status_of(e.as_ref()) == Some(401) || super::unreachable(e.as_ref()) => return Err(e),
+                Err(e) if status_of(e.as_ref()) == Some(401) || super::unreachable(e.as_ref()) => {
+                    return Err(e)
+                }
                 Err(_) => String::new(),
             };
             if calendar.is_empty() {
@@ -2153,7 +2544,12 @@ impl Graph {
                 Ok(())
             })?;
             if list.is_empty() {
-                let created = self.req("POST", "/me/todo/lists", &[], Some(&json!({"displayName":name})))?;
+                let created = self.req(
+                    "POST",
+                    "/me/todo/lists",
+                    &[],
+                    Some(&json!({"displayName":name})),
+                )?;
                 list = val(&created, "/id");
                 if list.is_empty() {
                     return Err(crate::i18n::tr("Microsoft did not return a task list ID.").into());
@@ -2186,25 +2582,38 @@ impl Graph {
         }
         if kind == "calendar" && !id.is_empty() && data["etag"].is_string() {
             let mut body = data["body"].clone();
-            if let Some(o) = body.as_object_mut() { o.remove("id"); }
+            if let Some(o) = body.as_object_mut() {
+                o.remove("id");
+            }
             let (method, payload) = if data["remove"] != true {
                 ("PATCH", Some(&body))
             } else if data["body"]["cancelNote"].is_string() {
                 path.push_str("/cancel");
                 body = json!({"comment":data["body"]["cancelNote"]});
                 ("POST", Some(&body))
-            } else { ("DELETE", None) };
-            let response = self.conditional_call(method, &path, &[], payload, data["etag"].as_str())??;
-            if data["conditional"] == true && matches!(response.status().as_u16(), 404 | 409 | 412) {
+            } else {
+                ("DELETE", None)
+            };
+            let response =
+                self.conditional_call(method, &path, &[], payload, data["etag"].as_str())??;
+            if data["conditional"] == true && matches!(response.status().as_u16(), 404 | 409 | 412)
+            {
                 return Ok(json!({"conflict":response.status().as_u16()}));
             }
             if matches!(response.status().as_u16(), 404 | 409 | 412) {
-                tracing::warn!(provider="graph", "Calendar revision conflict");
-                return Err(crate::i18n::tr("This event changed remotely. Refresh and reopen it before editing.").into());
+                tracing::warn!(provider = "graph", "Calendar revision conflict");
+                return Err(crate::i18n::tr(
+                    "This event changed remotely. Refresh and reopen it before editing.",
+                )
+                .into());
             }
             let result = Self::read(response)?;
-            if data["remove"] == true { return Ok(json!({"ok":true})); }
-            if result.get("id").is_none() || (result.get("@odata.etag").is_none() && result.get("changeKey").is_none()) {
+            if data["remove"] == true {
+                return Ok(json!({"ok":true}));
+            }
+            if result.get("id").is_none()
+                || (result.get("@odata.etag").is_none() && result.get("changeKey").is_none())
+            {
                 return self.req("GET", &path, &[("$select", EVENT_FIELDS)], None);
             }
             return Ok(result);
@@ -2234,7 +2643,12 @@ impl Graph {
         } else {
             unmark(&mut body);
         }
-        let result = self.req(if id.is_empty() { "POST" } else { "PATCH" }, &path, &[], Some(&body))?;
+        let result = self.req(
+            if id.is_empty() { "POST" } else { "PATCH" },
+            &path,
+            &[],
+            Some(&body),
+        )?;
         if !id.is_empty() && result.as_object().is_none_or(|o| o.is_empty()) {
             body["id"] = json!(id);
             if kind == "tasks" && !list.is_empty() {
@@ -2244,6 +2658,9 @@ impl Graph {
             return Ok(body);
         }
         let mut result = normalize(&kind, result, &list, &name);
+        if kind == "tasks" {
+            steps::forget_checklist(&mut result);
+        }
         if kind == "calendar" && id.is_empty() && !calendar.is_empty() {
             if let Some(o) = result.as_object_mut() {
                 o.insert("calendarId".into(), json!(calendar));
@@ -2262,7 +2679,12 @@ impl Graph {
     }
     /// Creates or updates a Focused Inbox override ("Always move to Focused/Other")
     /// for a sender via `/me/inferenceClassification/overrides`.
-    pub fn set_classification_override(&self, address: &str, name: &str, classify_as: &str) -> Result<Value> {
+    pub fn set_classification_override(
+        &self,
+        address: &str,
+        name: &str,
+        classify_as: &str,
+    ) -> Result<Value> {
         let address = address.trim();
         if address.is_empty() {
             return Err("Missing sender address.".into());
@@ -2289,12 +2711,21 @@ impl Graph {
             updated["classifyAs"] = json!(classify_as);
             return Ok(updated);
         }
-        let sender_name = if name.trim().is_empty() { address } else { name.trim() };
+        let sender_name = if name.trim().is_empty() {
+            address
+        } else {
+            name.trim()
+        };
         let body = json!({
             "classifyAs": classify_as,
             "senderEmailAddress": {"name": sender_name, "address": address}
         });
-        self.req("POST", "/me/inferenceClassification/overrides", &[], Some(&body))
+        self.req(
+            "POST",
+            "/me/inferenceClassification/overrides",
+            &[],
+            Some(&body),
+        )
     }
     /// The automatic replies setting: GET /me/mailboxSettings, in Bareed's
     /// shape (see `autoreply`).
@@ -2357,7 +2788,11 @@ impl Graph {
     }
     /// Deletes an Outlook master category: DELETE /me/outlook/masterCategories/{id}.
     pub fn delete_category(&self, id: &str) -> Result<()> {
-        match self.category_write("DELETE", &format!("/me/outlook/masterCategories/{}", quote(id)), None) {
+        match self.category_write(
+            "DELETE",
+            &format!("/me/outlook/masterCategories/{}", quote(id)),
+            None,
+        ) {
             Ok(_) => Ok(()),
             Err(e) if status_of(e.as_ref()) == Some(404) => Ok(()),
             Err(e) => Err(e),
@@ -2372,16 +2807,23 @@ fn parse_flag(flag: &Value) -> Option<bool> {
     if flag.is_null() {
         Some(false)
     } else {
-        flag.get("flagStatus").and_then(Value::as_str).map(|status| status == "flagged")
+        flag.get("flagStatus")
+            .and_then(Value::as_str)
+            .map(|status| status == "flagged")
     }
 }
 
 /// A message Microsoft typed as a meeting request, carrying its event.
 pub fn is_meeting_request(m: &Value) -> bool {
-    let request = val(m, "/@odata.type").ends_with("eventMessageRequest") || m["meetingMessageType"] == "meetingRequest";
+    let request = val(m, "/@odata.type").ends_with("eventMessageRequest")
+        || m["meetingMessageType"] == "meetingRequest";
     let other = matches!(
         val(m, "/meetingMessageType").as_str(),
-        "meetingCancelled" | "meetingAccepted" | "meetingTenativelyAccepted" | "meetingTentativelyAccepted" | "meetingDeclined"
+        "meetingCancelled"
+            | "meetingAccepted"
+            | "meetingTenativelyAccepted"
+            | "meetingTentativelyAccepted"
+            | "meetingDeclined"
     );
     request && !other && !val(m, "/event/id").is_empty()
 }
@@ -2393,11 +2835,19 @@ pub fn is_meeting_request(m: &Value) -> bool {
 /// the same shape IMAP mail has.
 #[cfg(test)]
 pub fn sync(io: &mut Io, g: &Graph, folders: &[Value], cursors: &Value) -> Result<()> {
-    sync_pages(io, &mut g.clone(), folders, cursors, &Value::Null, |_| Err("Expired test token".into()))
+    sync_pages(io, &mut g.clone(), folders, cursors, &Value::Null, |_| {
+        Err("Expired test token".into())
+    })
 }
 
-pub fn sync_pages(io: &mut Io, g: &mut Graph, folders: &[Value], cursors: &Value, skip: &Value,
-    mut refresh: impl FnMut(&mut Io) -> Result<Graph>) -> Result<()> {
+pub fn sync_pages(
+    io: &mut Io,
+    g: &mut Graph,
+    folders: &[Value],
+    cursors: &Value,
+    skip: &Value,
+    mut refresh: impl FnMut(&mut Io) -> Result<Graph>,
+) -> Result<()> {
     let mut mail = g.html();
     let mut ordered: Vec<_> = folders.iter().filter(|f| f["virtual"] != true).collect();
     ordered.sort_by_key(|f| f["role"] != "inbox");
@@ -2405,20 +2855,32 @@ pub fn sync_pages(io: &mut Io, g: &mut Graph, folders: &[Value], cursors: &Value
         let fid = val(folder, "/id");
         let entry = format!("/me/mailFolders/{}/messages/delta", quote(&fid));
         let saved = &cursors[&fid];
-        let mut path = saved["next"].as_str().or_else(|| saved.as_str())
-            .filter(|c| !c.is_empty()).unwrap_or(&entry).to_owned();
+        let mut path = saved["next"]
+            .as_str()
+            .or_else(|| saved.as_str())
+            .filter(|c| !c.is_empty())
+            .unwrap_or(&entry)
+            .to_owned();
         let mut full = path == entry || saved["full"] == true;
         let mut count = saved["count"].as_u64().unwrap_or_default();
         let mut reset = false;
         io.emit(&json!({"begin":fid}))?;
         loop {
             let query: &[(&str, &str)] = if path == entry {
-                &[("$select", SYNC_FIELDS), ("$orderby", "receivedDateTime desc")]
-            } else { &[] };
+                &[
+                    ("$select", SYNC_FIELDS),
+                    ("$orderby", "receivedDateTime desc"),
+                ]
+            } else {
+                &[]
+            };
             // The first pass can outlive several access tokens. Retry only
             // this GET once, preserving the exact continuation URL.
             let mut response = mail.req("GET", &path, query, None);
-            if response.as_ref().is_err_and(|e| status_of(e.as_ref()) == Some(401)) {
+            if response
+                .as_ref()
+                .is_err_and(|e| status_of(e.as_ref()) == Some(401))
+            {
                 *g = refresh(io)?;
                 mail = g.html();
                 response = mail.req("GET", &path, query, None);
@@ -2470,7 +2932,10 @@ pub fn sync_pages(io: &mut Io, g: &mut Graph, folders: &[Value], cursors: &Value
                 // As for IMAP: a message that stopped the process is kept
                 // without its body, then also without its headers.
                 io.emit(&json!({"reading":m["id"]}))?;
-                let attempt = m["id"].as_str().and_then(|id| skip[id].as_u64()).unwrap_or(0);
+                let attempt = m["id"]
+                    .as_str()
+                    .and_then(|id| skip[id].as_u64())
+                    .unwrap_or(0);
                 #[cfg(test)]
                 mime::trip(m.to_string().as_bytes(), attempt);
                 if attempt > 0 {
@@ -2503,21 +2968,27 @@ pub fn sync_pages(io: &mut Io, g: &mut Graph, folders: &[Value], cursors: &Value
                         }
                     }
                 }
-                io.emit(&json!({"message":m,"incoming":folder["role"] == "inbox" && g.scope.is_none()}))?;
+                io.emit(
+                    &json!({"message":m,"incoming":folder["role"] == "inbox" && g.scope.is_none()}),
+                )?;
             }
             match page["@odata.nextLink"].as_str() {
                 Some(next) => {
                     if next == path || !next.starts_with(&format!("{}/", g.base)) {
                         return Err("Invalid Graph continuation URL.".into());
                     }
-                    io.emit(&json!({"cursor":fid,"value":{"next":next,"full":full,"count":count}}))?;
+                    io.emit(
+                        &json!({"cursor":fid,"value":{"next":next,"full":full,"count":count}}),
+                    )?;
                     path = next.to_owned();
                 }
                 None => {
                     // The last page of a delta round always carries the next cursor.
                     let cursor = page["@odata.deltaLink"].as_str().unwrap_or_default();
                     if !cursor.starts_with(&format!("{}/", g.base)) {
-                        return Err("Microsoft ended the mail list without a usable sync cursor.".into());
+                        return Err(
+                            "Microsoft ended the mail list without a usable sync cursor.".into(),
+                        );
                     }
                     if full {
                         io.emit(&json!({"end":fid}))?;
@@ -2541,18 +3012,30 @@ const BACKFILL_PAGE: &str = "500";
 /// complete, so an interrupted backfill resumes with the next folder. A
 /// folder Microsoft refuses ends this round without failing the sync; the
 /// next sync tries it again.
-pub fn backfill_conversations(io: &mut Io, g: &Graph, folders: &[Value], done: &[Value]) -> Result<()> {
+pub fn backfill_conversations(
+    io: &mut Io,
+    g: &Graph,
+    folders: &[Value],
+    done: &[Value],
+) -> Result<()> {
     for folder in folders {
         let fid = val(folder, "/id");
         if fid.is_empty() || done.contains(&json!(fid)) {
             continue;
         }
         let entry = format!("/me/mailFolders/{}/messages", quote(&fid));
-        let mut path = done.iter().find(|v| v["folder"] == fid)
-            .and_then(|v| v["next"].as_str()).unwrap_or(&entry).to_owned();
+        let mut path = done
+            .iter()
+            .find(|v| v["folder"] == fid)
+            .and_then(|v| v["next"].as_str())
+            .unwrap_or(&entry)
+            .to_owned();
         loop {
-            let query: &[(&str, &str)] =
-                if path == entry { &[("$select", "id,conversationId"), ("$top", BACKFILL_PAGE)] } else { &[] };
+            let query: &[(&str, &str)] = if path == entry {
+                &[("$select", "id,conversationId"), ("$top", BACKFILL_PAGE)]
+            } else {
+                &[]
+            };
             let page = match g.req("GET", &path, query, None) {
                 Ok(page) => page,
                 Err(e) if path != entry && matches!(status_of(e.as_ref()), Some(400 | 410)) => {
@@ -2620,9 +3103,11 @@ fn extract_policy_headers(source: &Value, target: &mut Value) -> bool {
                     pairs.extend(mime::header_lines(raw_headers.as_bytes()));
                 }
             } else if id.eq_ignore_ascii_case("Integer 0x4076") {
-                let parsed = prop["value"]
-                    .as_i64()
-                    .or_else(|| prop["value"].as_str().and_then(|s| s.trim().parse::<i64>().ok()));
+                let parsed = prop["value"].as_i64().or_else(|| {
+                    prop["value"]
+                        .as_str()
+                        .and_then(|s| s.trim().parse::<i64>().ok())
+                });
                 if let Some(scl) = parsed {
                     mapi_scl = Some(scl);
                 }
@@ -2633,7 +3118,10 @@ fn extract_policy_headers(source: &Value, target: &mut Value) -> bool {
     if pairs.is_empty() {
         if let Some(headers) = source["internetMessageHeaders"].as_array() {
             for h in headers {
-                if let (Some(n), Some(v)) = (h.get("name").and_then(Value::as_str), h.get("value").and_then(Value::as_str)) {
+                if let (Some(n), Some(v)) = (
+                    h.get("name").and_then(Value::as_str),
+                    h.get("value").and_then(Value::as_str),
+                ) {
                     if !v.trim().is_empty() {
                         pairs.push((n.to_owned(), v.to_owned()));
                     }
@@ -2676,9 +3164,16 @@ mod html_body_tests {
         let mut text = json!({"body":{"contentType":"text","content":"Now plain"}});
         html_body(&mut text);
         assert_eq!(text["html"], "", "an older formatted copy is cleared");
-        for mut odd in [json!({"subject":"x"}), json!({"body":{"contentType":"html"}}), json!({"body":null})] {
+        for mut odd in [
+            json!({"subject":"x"}),
+            json!({"body":{"contentType":"html"}}),
+            json!({"body":null}),
+        ] {
             html_body(&mut odd);
-            assert!(odd.get("body").is_none() && odd.get("html").is_none(), "{odd}");
+            assert!(
+                odd.get("body").is_none() && odd.get("html").is_none(),
+                "{odd}"
+            );
         }
     }
 
@@ -2696,9 +3191,15 @@ mod html_body_tests {
         let msg = super::Graph::message(&draft).unwrap();
         let headers = msg["internetMessageHeaders"].as_array().unwrap();
         assert_eq!(headers.len(), 3);
-        assert!(headers.iter().any(|h| h["name"] == "X-Custom-Tag" && h["value"] == "keep-me"));
-        assert!(headers.iter().any(|h| h["name"] == "X-Bareed-Auto" && h["value"] == "rule-forward"));
-        assert!(headers.iter().any(|h| h["name"] == "X-Auto-Response-Suppress" && h["value"] == "All"));
+        assert!(headers
+            .iter()
+            .any(|h| h["name"] == "X-Custom-Tag" && h["value"] == "keep-me"));
+        assert!(headers
+            .iter()
+            .any(|h| h["name"] == "X-Bareed-Auto" && h["value"] == "rule-forward"));
+        assert!(headers
+            .iter()
+            .any(|h| h["name"] == "X-Auto-Response-Suppress" && h["value"] == "All"));
     }
 }
 impl Graph {
@@ -2717,7 +3218,10 @@ impl Graph {
             None,
         ) {
             Ok(message) => message,
-            Err(e) if missing_item(e.as_ref()) && (a["type"] == "purge" || item["keepServer"] == true) => {
+            Err(e)
+                if missing_item(e.as_ref())
+                    && (a["type"] == "purge" || item["keepServer"] == true) =>
+            {
                 // A scoped 404 alone cannot prove deletion. Finish an independent
                 // source enumeration without changing the normal delta cursor.
                 let path = format!("/me/mailFolders/{}/messages", quote(&val(a, "/source")));
@@ -2772,7 +3276,10 @@ impl Graph {
     pub(super) fn folder_batch(&self, items: &[Value]) -> Result<Vec<Value>> {
         // Every item of a batch comes from one folder, so from one mailbox.
         if self.scope.is_none() {
-            let source = items.first().map(|i| val(i, "/action/source")).unwrap_or_default();
+            let source = items
+                .first()
+                .map(|i| val(i, "/action/source"))
+                .unwrap_or_default();
             if crate::store::mailboxes::split(&source).is_some() {
                 return self.for_id(&source)?.folder_batch(items);
             }
@@ -2826,10 +3333,18 @@ impl Graph {
                     }
                     "move" => {
                         if trash.is_none() {
-                            let known = self.req("GET","/me/mailFolders/deleteditems",&[("$select","id")],None)?;
-                            trash = Some(val(&known,"/id"));
+                            let known = self.req(
+                                "GET",
+                                "/me/mailFolders/deleteditems",
+                                &[("$select", "id")],
+                                None,
+                            )?;
+                            trash = Some(val(&known, "/id"));
                         }
-                        if trash.as_deref().is_none_or(|id| id.is_empty() || a["value"] != id || id == source) {
+                        if trash
+                            .as_deref()
+                            .is_none_or(|id| id.is_empty() || a["value"] != id || id == source)
+                        {
                             return Err("Review changed Deleted Items folder".into());
                         }
                         req["url"] = json!(format!("/me/{path}/move"));
@@ -2870,11 +3385,15 @@ impl Graph {
             if requests.is_empty() {
                 continue;
             }
-            let reply = self.call("POST", "/$batch", &[], Some(&json!({"requests":requests})))??;
+            let reply =
+                self.call("POST", "/$batch", &[], Some(&json!({"requests":requests})))??;
             let outer = reply.status().as_u16();
             if outer != 200 {
                 let delay = parse_retry_after(
-                    reply.headers().get("retry-after").and_then(|h| h.to_str().ok()),
+                    reply
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|h| h.to_str().ok()),
                     0,
                 )
                 .as_secs();
@@ -2901,7 +3420,9 @@ impl Graph {
                 let body = &r["body"];
                 let mut v = json!({"sequence":seq,"status":status});
                 let success = match val(&item["action"], "/type").as_str() {
-                    "mark read" => status == 200 && body["isRead"] == true && body["id"] == item["remote"],
+                    "mark read" => {
+                        status == 200 && body["isRead"] == true && body["id"] == item["remote"]
+                    }
                     "move" => {
                         status == 201
                             && body["id"].as_str().is_some_and(|s| !s.is_empty())
@@ -2935,7 +3456,10 @@ impl Graph {
                 } else {
                     let delay = r["headers"]
                         .as_object()
-                        .and_then(|h| h.iter().find(|(k, _)| k.eq_ignore_ascii_case("retry-after")))
+                        .and_then(|h| {
+                            h.iter()
+                                .find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
+                        })
                         .and_then(|(_, v)| v.as_str());
                     v["retryAfter"] = json!(parse_retry_after(delay, 0).as_secs());
                     v["error"] = json!(format!("Graph did not confirm the change ({status})"));

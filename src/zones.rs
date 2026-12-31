@@ -181,7 +181,10 @@ pub fn zone(name: &str) -> Option<TimeZone> {
     if name.starts_with('<') {
         return TimeZone::posix(name).ok();
     }
-    let iana = WINDOWS.iter().find(|(w, _)| w.eq_ignore_ascii_case(name)).map_or(name, |(_, iana)| iana);
+    let iana = WINDOWS
+        .iter()
+        .find(|(w, _)| w.eq_ignore_ascii_case(name))
+        .map_or(name, |(_, iana)| iana);
     DATABASE.get(iana).ok()
 }
 
@@ -219,8 +222,18 @@ pub fn local() -> TimeZone {
         .and_then(|name| zone(&name))
         .unwrap_or_else(|| {
             let seconds = chrono::Local::now().offset().local_minus_utc();
-            jiff::tz::Offset::from_seconds(seconds).map(TimeZone::fixed).unwrap_or(TimeZone::UTC)
+            jiff::tz::Offset::from_seconds(seconds)
+                .map(TimeZone::fixed)
+                .unwrap_or(TimeZone::UTC)
         })
+}
+
+/// This computer's time zone by name, or UTC when Bareed doesn't know it.
+pub fn local_name() -> String {
+    iana_time_zone::get_timezone()
+        .ok()
+        .filter(|name| zone(name).is_some())
+        .unwrap_or_else(|| "UTC".into())
 }
 
 /// The first instant of a day in `tz`, as microseconds since the epoch:
@@ -228,7 +241,12 @@ pub fn local() -> TimeZone {
 /// Santiago or Havana), the first time the clocks show that day. When
 /// midnight happens twice, the first one.
 pub fn day_start(tz: &TimeZone, day: NaiveDate) -> Option<i64> {
-    let civil = jiff::civil::date(day.year().try_into().ok()?, day.month() as i8, day.day() as i8).to_datetime(jiff::civil::Time::midnight());
+    let civil = jiff::civil::date(
+        day.year().try_into().ok()?,
+        day.month() as i8,
+        day.day() as i8,
+    )
+    .to_datetime(jiff::civil::Time::midnight());
     // `compatible` reads a time in a gap as the instant the gap ends, and a
     // repeated time as its first occurrence.
     let at = tz.to_ambiguous_timestamp(civil).compatible().ok()?;
@@ -237,7 +255,8 @@ pub fn day_start(tz: &TimeZone, day: NaiveDate) -> Option<i64> {
 
 /// An instant as wall-clock time in `tz`.
 pub fn wall_clock_in(at: DateTime<Utc>, tz: &TimeZone) -> Option<NaiveDateTime> {
-    let stamp = jiff::Timestamp::new(at.timestamp(), at.timestamp_subsec_nanos().try_into().ok()?).ok()?;
+    let stamp =
+        jiff::Timestamp::new(at.timestamp(), at.timestamp_subsec_nanos().try_into().ok()?).ok()?;
     let t = tz.to_datetime(stamp);
     NaiveDate::from_ymd_opt(t.year().into(), t.month() as u32, t.day() as u32)?.and_hms_nano_opt(
         t.hour() as u32,
@@ -271,7 +290,9 @@ mod tests {
         DateTime::from_timestamp_micros(micros).unwrap()
     }
     fn hours(zone_name: &str, d: &str) -> i64 {
-        let next = (day(d) + chrono::Duration::days(1)).format("%Y-%m-%d").to_string();
+        let next = (day(d) + chrono::Duration::days(1))
+            .format("%Y-%m-%d")
+            .to_string();
         (start(zone_name, &next) - start(zone_name, d)).num_minutes() / 60
     }
 
@@ -280,26 +301,44 @@ mod tests {
         // Santiago springs forward at midnight (00:00 -> 01:00, 2026-09-06):
         // that day starts at 01:00 -03, the instant the gap ends, not at a
         // UTC guess; it is 23 hours long.
-        assert_eq!(start("America/Santiago", "2026-09-06"), utc("2026-09-06T04:00:00Z"));
-        assert_eq!(wall_clock(start("America/Santiago", "2026-09-06"), "America/Santiago"), Some(local("2026-09-06T01:00")));
+        assert_eq!(
+            start("America/Santiago", "2026-09-06"),
+            utc("2026-09-06T04:00:00Z")
+        );
+        assert_eq!(
+            wall_clock(start("America/Santiago", "2026-09-06"), "America/Santiago"),
+            Some(local("2026-09-06T01:00"))
+        );
         assert_eq!(hours("America/Santiago", "2026-09-06"), 23);
         // It falls back at midnight (2026-04-05 00:00 -03 -> 2026-04-04
         // 23:00 -04): the day before runs 25 hours and the 5th starts at
         // the only midnight it has, 00:00 -04.
         assert_eq!(hours("America/Santiago", "2026-04-04"), 25);
-        assert_eq!(start("America/Santiago", "2026-04-05"), utc("2026-04-05T04:00:00Z"));
+        assert_eq!(
+            start("America/Santiago", "2026-04-05"),
+            utc("2026-04-05T04:00:00Z")
+        );
         // Havana springs forward at midnight too (2026-03-08).
-        assert_eq!(start("America/Havana", "2026-03-08"), utc("2026-03-08T05:00:00Z"));
+        assert_eq!(
+            start("America/Havana", "2026-03-08"),
+            utc("2026-03-08T05:00:00Z")
+        );
         assert_eq!(hours("America/Havana", "2026-03-08"), 23);
         // A zone that falls back from 01:00 to midnight shows midnight
         // twice (2026-11-01 here): the day starts at the first.
         let doubled = TimeZone::posix("CST5CDT,M3.2.0/0,M11.1.0/1").unwrap();
         let at = |d: &str| day_start(&doubled, day(d)).unwrap();
-        assert_eq!(DateTime::from_timestamp_micros(at("2026-11-01")).unwrap(), utc("2026-11-01T04:00:00Z"));
+        assert_eq!(
+            DateTime::from_timestamp_micros(at("2026-11-01")).unwrap(),
+            utc("2026-11-01T04:00:00Z")
+        );
         assert_eq!((at("2026-11-02") - at("2026-11-01")) / 3_600_000_000, 25);
         assert_eq!((at("2026-03-09") - at("2026-03-08")) / 3_600_000_000, 23);
         // Changes at 02:00 leave midnight alone: 23- and 25-hour days.
-        assert_eq!(start("America/New_York", "2026-03-08"), utc("2026-03-08T05:00:00Z"));
+        assert_eq!(
+            start("America/New_York", "2026-03-08"),
+            utc("2026-03-08T05:00:00Z")
+        );
         assert_eq!(hours("America/New_York", "2026-03-08"), 23);
         assert_eq!(hours("America/New_York", "2026-11-01"), 25);
         assert_eq!(hours("America/New_York", "2026-06-01"), 24);
@@ -318,17 +357,44 @@ mod tests {
     #[test]
     fn windows_and_iana_names_resolve_with_daylight_saving_time() {
         // Winter and summer in the same Windows zone.
-        assert_eq!(instant(local("2026-12-20T08:00"), "Pacific Standard Time"), Some(utc("2026-12-20T16:00:00Z")));
-        assert_eq!(instant(local("2026-07-20T08:00"), "Pacific Standard Time"), Some(utc("2026-07-20T15:00:00Z")));
-        assert_eq!(instant(local("2026-07-20T08:00"), "W. Europe Standard Time"), Some(utc("2026-07-20T06:00:00Z")));
-        assert_eq!(instant(local("2026-12-20T08:00"), "india standard time"), Some(utc("2026-12-20T02:30:00Z")));
-        assert_eq!(instant(local("2026-12-20T08:00"), "Europe/Berlin"), Some(utc("2026-12-20T07:00:00Z")));
-        assert_eq!(instant(local("2026-12-20T08:00"), "UTC"), Some(utc("2026-12-20T08:00:00Z")));
+        assert_eq!(
+            instant(local("2026-12-20T08:00"), "Pacific Standard Time"),
+            Some(utc("2026-12-20T16:00:00Z"))
+        );
+        assert_eq!(
+            instant(local("2026-07-20T08:00"), "Pacific Standard Time"),
+            Some(utc("2026-07-20T15:00:00Z"))
+        );
+        assert_eq!(
+            instant(local("2026-07-20T08:00"), "W. Europe Standard Time"),
+            Some(utc("2026-07-20T06:00:00Z"))
+        );
+        assert_eq!(
+            instant(local("2026-12-20T08:00"), "india standard time"),
+            Some(utc("2026-12-20T02:30:00Z"))
+        );
+        assert_eq!(
+            instant(local("2026-12-20T08:00"), "Europe/Berlin"),
+            Some(utc("2026-12-20T07:00:00Z"))
+        );
+        assert_eq!(
+            instant(local("2026-12-20T08:00"), "UTC"),
+            Some(utc("2026-12-20T08:00:00Z"))
+        );
         // 02:30 doesn't exist on the spring-forward day in Los Angeles.
-        assert_eq!(instant(local("2026-03-08T02:30"), "Pacific Standard Time"), Some(utc("2026-03-08T10:30:00Z")));
+        assert_eq!(
+            instant(local("2026-03-08T02:30"), "Pacific Standard Time"),
+            Some(utc("2026-03-08T10:30:00Z"))
+        );
         // 01:30 happens twice in the fall: the first one.
-        assert_eq!(instant(local("2026-11-01T01:30"), "Pacific Standard Time"), Some(utc("2026-11-01T08:30:00Z")));
-        assert_eq!(wall_clock(utc("2026-12-20T16:00:00Z"), "Tokyo Standard Time"), Some(local("2026-12-21T01:00")));
+        assert_eq!(
+            instant(local("2026-11-01T01:30"), "Pacific Standard Time"),
+            Some(utc("2026-11-01T08:30:00Z"))
+        );
+        assert_eq!(
+            wall_clock(utc("2026-12-20T16:00:00Z"), "Tokyo Standard Time"),
+            Some(local("2026-12-21T01:00"))
+        );
         assert!(zone("tzone://Microsoft/Custom").is_none());
         assert!(zone("").is_none());
         assert!(instant(local("2026-12-20T08:00"), "Mars Standard Time").is_none());
@@ -338,7 +404,11 @@ mod tests {
     fn the_bundled_time_zone_data_is_from_2026e_or_later() {
         // tzdb 2026e (Manitoba) is the oldest release with every 2026 rule
         // the tests below rely on. Versions sort as text ("2026e" < "2026f").
-        assert!(jiff_tzdb::VERSION >= "2026e", "bundled tzdb {}", jiff_tzdb::VERSION);
+        assert!(
+            jiff_tzdb::VERSION >= "2026e",
+            "bundled tzdb {}",
+            jiff_tzdb::VERSION
+        );
         assert!(!DATABASE.is_definitively_empty());
     }
 
@@ -349,18 +419,54 @@ mod tests {
         // modelled from 2026-11-01 02:00; Morocco permanent +00 from
         // 2026-09-20 (2026c). Older data has -08, -07, -06 and +01 here.
         let noon = local("2026-12-20T12:00");
-        assert_eq!(instant(noon, "America/Vancouver"), Some(utc("2026-12-20T19:00:00Z")));
-        assert_eq!(instant(noon, "British Columbia Standard Time"), Some(utc("2026-12-20T19:00:00Z")));
-        assert_eq!(instant(noon, "America/Edmonton"), Some(utc("2026-12-20T18:00:00Z")));
-        assert_eq!(instant(noon, "Alberta Standard Time"), Some(utc("2026-12-20T18:00:00Z")));
-        assert_eq!(instant(noon, "America/Winnipeg"), Some(utc("2026-12-20T17:00:00Z")));
-        assert_eq!(instant(noon, "Manitoba Standard Time"), Some(utc("2026-12-20T17:00:00Z")));
-        assert_eq!(instant(noon, "Africa/Casablanca"), Some(utc("2026-12-20T12:00:00Z")));
-        assert_eq!(instant(noon, "Morocco Standard Time"), Some(utc("2026-12-20T12:00:00Z")));
-        assert_eq!(wall_clock(utc("2026-12-20T12:00:00Z"), "America/Vancouver"), Some(local("2026-12-20T05:00")));
-        assert_eq!(wall_clock(utc("2026-12-20T12:00:00Z"), "Africa/Casablanca"), Some(noon));
+        assert_eq!(
+            instant(noon, "America/Vancouver"),
+            Some(utc("2026-12-20T19:00:00Z"))
+        );
+        assert_eq!(
+            instant(noon, "British Columbia Standard Time"),
+            Some(utc("2026-12-20T19:00:00Z"))
+        );
+        assert_eq!(
+            instant(noon, "America/Edmonton"),
+            Some(utc("2026-12-20T18:00:00Z"))
+        );
+        assert_eq!(
+            instant(noon, "Alberta Standard Time"),
+            Some(utc("2026-12-20T18:00:00Z"))
+        );
+        assert_eq!(
+            instant(noon, "America/Winnipeg"),
+            Some(utc("2026-12-20T17:00:00Z"))
+        );
+        assert_eq!(
+            instant(noon, "Manitoba Standard Time"),
+            Some(utc("2026-12-20T17:00:00Z"))
+        );
+        assert_eq!(
+            instant(noon, "Africa/Casablanca"),
+            Some(utc("2026-12-20T12:00:00Z"))
+        );
+        assert_eq!(
+            instant(noon, "Morocco Standard Time"),
+            Some(utc("2026-12-20T12:00:00Z"))
+        );
+        assert_eq!(
+            wall_clock(utc("2026-12-20T12:00:00Z"), "America/Vancouver"),
+            Some(local("2026-12-20T05:00"))
+        );
+        assert_eq!(
+            wall_clock(utc("2026-12-20T12:00:00Z"), "Africa/Casablanca"),
+            Some(noon)
+        );
         // Unchanged neighbours: Los Angeles and Chicago still fall back.
-        assert_eq!(instant(noon, "Pacific Standard Time"), Some(utc("2026-12-20T20:00:00Z")));
-        assert_eq!(instant(noon, "Central Standard Time"), Some(utc("2026-12-20T18:00:00Z")));
+        assert_eq!(
+            instant(noon, "Pacific Standard Time"),
+            Some(utc("2026-12-20T20:00:00Z"))
+        );
+        assert_eq!(
+            instant(noon, "Central Standard Time"),
+            Some(utc("2026-12-20T18:00:00Z"))
+        );
     }
 }

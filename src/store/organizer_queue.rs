@@ -153,6 +153,15 @@ impl OrganizerMutation {
                 .as_object()
                 .is_some_and(|fields| fields.len() == 1 && fields.contains_key("categories"))
     }
+    /// Whether the change is of a task's steps alone. They are compared one
+    /// by one with the server's, so the task's own version says nothing.
+    pub fn only_steps(&self) -> bool {
+        self.collection == OrganizerKind::Tasks
+            && self.operation == MutationKind::Update
+            && self.request["body"]
+                .as_object()
+                .is_some_and(|fields| fields.len() == 1 && fields.contains_key("steps"))
+    }
     /// Whether there is a version of the user's to save beside the server's.
     pub fn can_copy(&self) -> bool {
         self.operation != MutationKind::Delete && self.local.is_some()
@@ -244,6 +253,7 @@ fn whole_body(provider: &str, kind: OrganizerKind, record: &Value) -> Value {
             "body",
             "categories",
             "recurrence",
+            "steps",
         ],
     };
     let mut out = json!({});
@@ -744,44 +754,33 @@ impl Store {
         sequence: u64,
         answer: Option<&Value>,
     ) -> Result<()> {
+        self.acknowledge(account, sequence, answer, None)
+    }
+    /// The server has the change, but still lacks what `later` holds. Both are
+    /// noted in one write, so a crash can't forget what is left to send.
+    pub fn acknowledge_and_queue_organizer(
+        &self,
+        account: &str,
+        sequence: u64,
+        answer: &Value,
+        later: &OrganizerMutation,
+    ) -> Result<()> {
+        self.acknowledge(account, sequence, Some(answer), Some(later))
+    }
+    fn acknowledge(
+        &self,
+        account: &str,
+        sequence: u64,
+        answer: Option<&Value>,
+        later: Option<&OrganizerMutation>,
+    ) -> Result<()> {
         let done = self.retrying(|| {
             let tx = self.synced_tx();
-            let Some(raw) = tx.get_for_update(Self::org_queue_key(account, sequence), true)? else {
+            let Some((m, record)) = self.acknowledge_tx(&tx, account, sequence, answer)? else {
                 return Ok(None);
             };
-            let m: OrganizerMutation = serde_json::from_value(self.unpack(&raw)?)?;
-            Self::drop_org_tx(&tx, &m)?;
-            let mut id = m.local_id.clone();
-            if m.operation == MutationKind::Delete {
-                self.put_org_record_tx(&tx, account, m.collection, &id, None)?;
-                // Nothing may go ahead on the strength of what is now gone.
-                self.undo_merge_tx(&tx, account, &m.operation_id)?;
-            } else {
-                // The record as it is now: other work may have noted something on it.
-                let mut record = match tx
-                    .get_for_update(Self::record_key(account, m.collection.name(), &id), true)?
-                {
-                    Some(raw) => self.unpack(&raw)?,
-                    None => m.local.clone().unwrap_or_else(|| json!({})),
-                };
-                let answer = answer.cloned().unwrap_or_default();
-                extend(&mut record, &answer);
-                let named = val(&answer, "/id");
-                if !named.is_empty() && named != id {
-                    self.put_org_record_tx(&tx, account, m.collection, &id, None)?;
-                    tx.put(
-                        key(&["org-remapped", account, m.collection.name(), &id]),
-                        self.pack(&json!({"id":named})),
-                    )?;
-                    self.remap_dependents_tx(&tx, account, &m, &named)?;
-                    id = named;
-                }
-                self.put_org_record_tx(&tx, account, m.collection, &id, Some(&record))?;
-                // The server has it: what waited for it may go.
-                for mut other in self.waiting_for_tx(&tx, account, &m.operation_id)? {
-                    other.depends_on = None;
-                    self.put_org_tx(&tx, &mut other)?;
-                }
+            if let Some(later) = later {
+                self.queue_org_tx(&tx, later.clone(), record)?;
             }
             self.commit(tx)?;
             Ok(Some(m))
@@ -793,10 +792,68 @@ impl Store {
                 kind = m.collection.name(),
                 operation = ?m.operation,
                 attempts = m.attempts,
+                more = later.is_some(),
                 "A queued change reached the server"
             );
         }
         Ok(())
+    }
+    /// Takes an entry the server has out of the queue. Returns it with the
+    /// record as it is now, or none when the entry was gone already.
+    fn acknowledge_tx(
+        &self,
+        tx: &Tx,
+        account: &str,
+        sequence: u64,
+        answer: Option<&Value>,
+    ) -> Result<Option<(OrganizerMutation, Option<Value>)>> {
+        let Some(raw) = tx.get_for_update(Self::org_queue_key(account, sequence), true)? else {
+            return Ok(None);
+        };
+        let m: OrganizerMutation = serde_json::from_value(self.unpack(&raw)?)?;
+        Self::drop_org_tx(tx, &m)?;
+        let mut id = m.local_id.clone();
+        if m.operation == MutationKind::Delete {
+            self.put_org_record_tx(tx, account, m.collection, &id, None)?;
+            // Nothing may go ahead on the strength of what is now gone.
+            self.undo_merge_tx(tx, account, &m.operation_id)?;
+            return Ok(Some((m, None)));
+        }
+        // The record as it is now: other work may have noted something on it.
+        let mut record =
+            match tx.get_for_update(Self::record_key(account, m.collection.name(), &id), true)? {
+                Some(raw) => self.unpack(&raw)?,
+                None => m.local.clone().unwrap_or_else(|| json!({})),
+            };
+        let mut answer = answer.cloned().unwrap_or_default();
+        if m.collection == OrganizerKind::Tasks && answer["steps"].is_array() {
+            if !m.request["body"]["steps"].is_array() {
+                // This change was not about the steps: what was refused of
+                // them earlier, or never sent, is still only here.
+                tasks::refreshed(&mut answer, &record);
+            }
+            if let Some(fields) = record.as_object_mut() {
+                fields.remove(tasks::REFUSED);
+            }
+        }
+        extend(&mut record, &answer);
+        let named = val(&answer, "/id");
+        if !named.is_empty() && named != id {
+            self.put_org_record_tx(tx, account, m.collection, &id, None)?;
+            tx.put(
+                key(&["org-remapped", account, m.collection.name(), &id]),
+                self.pack(&json!({"id":named})),
+            )?;
+            self.remap_dependents_tx(tx, account, &m, &named)?;
+            id = named;
+        }
+        self.put_org_record_tx(tx, account, m.collection, &id, Some(&record))?;
+        // The server has it: what waited for it may go.
+        for mut other in self.waiting_for_tx(tx, account, &m.operation_id)? {
+            other.depends_on = None;
+            self.put_org_tx(tx, &mut other)?;
+        }
+        Ok(Some((m, Some(record))))
     }
     fn remap_dependents_tx(
         &self,

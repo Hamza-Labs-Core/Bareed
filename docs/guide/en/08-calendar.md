@@ -35,7 +35,9 @@ To change an event, double-click it, or select it and choose **Edit**. Press <kb
 
 ### Repeating events
 
-Bareed shows repeating events from your account, but cannot make, change, delete or answer them. Use your calendar on the web for that.
+In the event form, choose **Daily**, **Weekly**, **Monthly** or **Yearly** in **Repeat**. You can also set how many days, weeks, months or years lie between two events, and a last date.
+
+When you edit a repeating event, choose **This occurrence** or **Entire series** first. In a CalDAV calendar, Bareed shows repeating events but cannot make or change them.
 
 ## Invitations
 
