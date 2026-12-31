@@ -4,6 +4,7 @@
 //! Every outgoing HTML string passes through `crate::provider::mime::outgoing`
 //! before leaving the editor.
 
+use super::table;
 use super::{
     sanitize_font_family, Block, BlockDir, BlockKind, DocPos, DocSelection, InlineStyle,
     PictureSpan, RichDocument, TextAlign, DEFAULT_FONT_SIZE, MAX_BLOCKS, MAX_DOC_BYTES,
@@ -168,8 +169,15 @@ impl RichDocument {
         let blocks = self.committed_blocks();
         let mut out = String::new();
         for (bi, block) in blocks.iter().enumerate() {
-            if bi > 0 {
+            let beside = bi > 0 && block.cell.is_some_and(|c| !c.row_start && !c.table_start);
+            if beside && blocks[bi - 1].cell.is_some() {
+                out.push_str(" | ");
+            } else if bi > 0 {
                 out.push('\n');
+            }
+            if block.cell.is_some() {
+                out.push_str(&block_plain_content(block).replace('\n', " "));
+                continue;
             }
             if block.kind == BlockKind::HorizontalRule {
                 out.push_str("---");
@@ -259,8 +267,13 @@ impl RichDocument {
         let mut open_list: Option<(&'static str, u8)> = None;
 
         let mut table = false;
-        for block in &blocks {
-            let row = matches!(block.kind, BlockKind::TableHeader | BlockKind::TableRow);
+        let mut cells_until = 0;
+        for (bi, block) in blocks.iter().enumerate() {
+            if bi < cells_until {
+                continue;
+            }
+            let row = block.cell.is_none()
+                && matches!(block.kind, BlockKind::TableHeader | BlockKind::TableRow);
             if table && (!row || block.kind == BlockKind::TableHeader) {
                 out.push_str("</table>");
                 table = false;
@@ -283,6 +296,12 @@ impl RichDocument {
                     out.push_str(&format!("<{tag}{style}>"));
                     open_list = Some((tag, indent));
                 }
+            }
+
+            if let Some(cells) = table::range_at(&blocks, bi) {
+                cells_until = cells.end;
+                render_table(&blocks, cells, &mut out)?;
+                continue;
             }
 
             if block.kind == BlockKind::HorizontalRule {
@@ -505,6 +524,56 @@ fn block_style_attr(block: &Block, in_list: bool) -> String {
     }
 }
 
+/// Writes one table with inline styles only: mail programs drop style sheets.
+fn render_table(blocks: &[Block], range: std::ops::Range<usize>, out: &mut String) -> Result<()> {
+    let rows = table::rows(blocks, range.clone());
+    let widths = table::percents(blocks, &rows);
+    let dir = block_dir_attr(&blocks[range.start]);
+    out.push_str(&format!(
+        "<table{dir} style=\"border-collapse:collapse;width:100%\">"
+    ));
+    for row in &rows {
+        out.push_str("<tr>");
+        for (column, block) in blocks[row.clone()].iter().enumerate() {
+            let header = block.kind == BlockKind::TableHeader;
+            let mut css = String::from("border:1px solid #dddddd;padding:6px");
+            match block.align {
+                TextAlign::Start if header => css.push_str(";text-align:start"),
+                TextAlign::Start => {}
+                TextAlign::Left => css.push_str(";text-align:left"),
+                TextAlign::Center => css.push_str(";text-align:center"),
+                TextAlign::Right => css.push_str(";text-align:right"),
+                TextAlign::Justify => css.push_str(";text-align:justify"),
+            }
+            let fill = block.cell.and_then(|c| c.fill);
+            if let Some(fill) = fill.or(header.then_some(0xf5f5f5)) {
+                css.push_str(&format!(";background-color:#{fill:06x}"));
+            }
+            if let Some(width) = widths.as_ref().and_then(|w| w.get(column)) {
+                css.push_str(&format!(";width:{width}%"));
+            }
+            let tag = if header { "th" } else { "td" };
+            let dir = block_dir_attr(block);
+            out.push_str(&format!("<{tag}{dir} style=\"{css}\">"));
+            let mut start = 0;
+            for (i, line) in block.text.split('\n').enumerate() {
+                if i > 0 {
+                    out.push_str("<br>");
+                }
+                render_inline_html(&block.slice(start, start + line.len()), out)?;
+                start += line.len() + 1;
+            }
+            out.push_str(&format!("</{tag}>"));
+            if out.len() > MAX_HTML_BYTES {
+                return Err(crate::i18n::tr("Formatted message is too large.").into());
+            }
+        }
+        out.push_str("</tr>");
+    }
+    out.push_str("</table>");
+    Ok(())
+}
+
 fn render_inline_html(block: &Block, out: &mut String) -> Result<()> {
     let mut cuts = vec![0, block.text.len()];
     for s in &block.spans {
@@ -620,11 +689,15 @@ fn block_plain_content(block: &Block) -> String {
     out
 }
 
-fn sanitize_loaded_blocks(mut blocks: Vec<Block>) -> Vec<Block> {
+fn sanitize_loaded_blocks(blocks: Vec<Block>) -> Vec<Block> {
+    let mut blocks = table::normalize(blocks);
     // Q3: Never silently truncate stored blocks here; limit checks happen in
     // `try_open_from_draft` which refuses cleanly and leaves stored drafts untouched.
     for b in &mut blocks {
         b.indent = b.indent.min(MAX_INDENT);
+        if let Some(cell) = &mut b.cell {
+            cell.fill = cell.fill.map(|c| c & 0x00FF_FFFF);
+        }
         if let BlockKind::Heading(h) = b.kind {
             b.kind = BlockKind::Heading(h.clamp(1, 3));
         }
@@ -803,7 +876,9 @@ pub fn extract_clipboard_html_fragment(raw: &str) -> &str {
 pub fn try_parse_sanitized_external_html(
     raw_html: &str,
 ) -> std::result::Result<Vec<Block>, &'static str> {
-    parse_sanitized_html_inner(extract_clipboard_html_fragment(raw_html), false)
+    let sheet = office::styles(raw_html);
+    let fragment = office::inline(extract_clipboard_html_fragment(raw_html), &sheet);
+    parse_sanitized_html_inner(&fragment, false)
 }
 
 /// Parses untrusted HTML safely into `Vec<Block>` by passing it through
@@ -831,7 +906,7 @@ fn parse_sanitized_html_inner(
     use html5ever::tokenizer::{BufferQueue, EndTag, StartTag, Token, TokenSink, TokenSinkResult, Tokenizer};
     use std::cell::{Cell, RefCell};
 
-    let safe = mime::outgoing(raw_html);
+    let safe = mime::outgoing(&office::prepare(raw_html));
 
     struct Sink {
         blocks: RefCell<Vec<Block>>,
@@ -839,9 +914,29 @@ fn parse_sanitized_html_inner(
         list_stack: RefCell<Vec<BlockKind>>,
         quote_depth: RefCell<u8>,
         in_pre: RefCell<bool>,
+        tables: RefCell<Vec<OpenTable>>,
         allow_bareed_cid_img: bool,
         total_bytes: Cell<usize>,
         overflow: Cell<bool>,
+    }
+
+    /// A table whose end tag has not come yet.
+    #[derive(Default)]
+    struct OpenTable {
+        first: bool,
+        row_first: bool,
+        head: bool,
+        in_cell: bool,
+        new_line: bool,
+        /// Tables open inside the current cell.
+        nested: usize,
+        column: usize,
+        /// For each column, how many more rows a cell above covers.
+        covered: Vec<usize>,
+        pending: usize,
+        pending_kind: BlockKind,
+        /// The length of the style stack outside the cell.
+        styles: usize,
     }
 
     impl Sink {
@@ -860,8 +955,207 @@ fn parse_sanitized_html_inner(
             }
         }
 
+        fn in_cell(&self) -> bool {
+            self.tables.borrow().last().is_some_and(|t| t.in_cell)
+        }
+
+        /// A paragraph, list item or line break inside a cell is a new line of it.
+        fn break_line(&self) {
+            if let Some(table) = self.tables.borrow_mut().last_mut() {
+                table.new_line = true;
+            }
+        }
+
+        fn push_cell(&self, block: Block) {
+            let mut blocks = self.blocks.borrow_mut();
+            if blocks.len() >= MAX_BLOCKS {
+                self.overflow.set(true);
+                return;
+            }
+            // The empty paragraph a wrapper made is not text before the table.
+            if block.cell.is_some_and(|c| c.table_start)
+                && blocks.last().is_some_and(|b| {
+                    b.cell.is_none() && b.kind == BlockKind::Paragraph && b.text.trim().is_empty()
+                })
+            {
+                blocks.pop();
+            }
+            blocks.push(block);
+        }
+
+        /// Starts the next cell of the open row, past those a taller cell above
+        /// still covers. `None` starts nothing and only fills up the row.
+        fn next_cell(&self, cell: Option<(Block, usize, usize)>) {
+            let mut tables = self.tables.borrow_mut();
+            let Some(table) = tables.last_mut() else {
+                return;
+            };
+            let flags = |table: &mut OpenTable| table::TableCell {
+                table_start: std::mem::take(&mut table.first),
+                row_start: std::mem::take(&mut table.row_first),
+                ..Default::default()
+            };
+            while table.covered.get(table.column).is_some_and(|n| *n > 0) {
+                table.covered[table.column] -= 1;
+                table.column += 1;
+                let mut empty = table::empty_cell(BlockKind::TableRow);
+                empty.cell = Some(flags(table));
+                self.push_cell(empty);
+            }
+            let Some((mut block, across, down)) = cell else {
+                return;
+            };
+            let style = block.cell.unwrap_or_default();
+            block.cell = Some(table::TableCell {
+                width: style.width.map(|w| w / across as u16),
+                fill: style.fill,
+                ..flags(table)
+            });
+            let kind = block.kind;
+            let column = table.column;
+            table.column += across;
+            if table.covered.len() < table.column {
+                table.covered.resize(table.column, 0);
+            }
+            for n in &mut table.covered[column..column + across] {
+                *n = down - 1;
+            }
+            // Text goes to the last block, so the other columns it spans are added
+            // when it closes.
+            table.pending = across - 1;
+            table.pending_kind = kind;
+            table.in_cell = true;
+            table.new_line = false;
+            self.push_cell(block);
+        }
+
+        fn close_cell(&self) {
+            let mut tables = self.tables.borrow_mut();
+            let Some(table) = tables.last_mut() else {
+                return;
+            };
+            if !std::mem::take(&mut table.in_cell) {
+                return;
+            }
+            for _ in 0..std::mem::take(&mut table.pending) {
+                self.push_cell(table::empty_cell(table.pending_kind));
+            }
+            let mut stack = self.style_stack.borrow_mut();
+            stack.truncate(table.styles);
+        }
+
+        fn close_row(&self) {
+            self.close_cell();
+            // `</tr>` and the `<tr>` after it close the same row.
+            if self.tables.borrow().last().is_none_or(|t| t.row_first) {
+                return;
+            }
+            self.next_cell(None);
+            if let Some(table) = self.tables.borrow_mut().last_mut() {
+                table.row_first = true;
+                table.column = 0;
+            }
+        }
+
+        /// Tags of tables. False for any other tag, and for those of a table
+        /// within a cell, whose text goes to that cell.
+        fn table_tag(
+            &self,
+            name: &str,
+            start: bool,
+            attr: &dyn Fn(&str) -> Option<String>,
+        ) -> bool {
+            let nested = {
+                let mut tables = self.tables.borrow_mut();
+                match (name, start, tables.last_mut()) {
+                    ("table", true, Some(outer)) if outer.in_cell => {
+                        outer.nested += 1;
+                        true
+                    }
+                    ("table", false, Some(outer)) if outer.nested > 0 => {
+                        outer.nested -= 1;
+                        true
+                    }
+                    (_, _, Some(outer)) => outer.nested > 0,
+                    _ => false,
+                }
+            };
+            if nested {
+                if matches!(name, "table" | "tr" | "td" | "th") {
+                    self.break_line();
+                    return true;
+                }
+                return false;
+            }
+            match (name, start) {
+                ("table", true) => {
+                    self.tables.borrow_mut().push(OpenTable {
+                        first: true,
+                        row_first: true,
+                        ..Default::default()
+                    });
+                }
+                ("table", false) => {
+                    self.close_row();
+                    self.tables.borrow_mut().pop();
+                }
+                ("thead" | "tbody", _) => {
+                    if let Some(table) = self.tables.borrow_mut().last_mut() {
+                        table.head = name == "thead" && start;
+                    }
+                }
+                ("tr", _) => self.close_row(),
+                ("td" | "th", false) => self.close_cell(),
+                ("td" | "th", true) => {
+                    self.close_cell();
+                    let number = |key: &str| {
+                        attr(key)
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(1)
+                            .clamp(1, table::MAX_SIDE)
+                    };
+                    let css = attr("style");
+                    let mut style = self.current_style();
+                    if let Some(table) = self.tables.borrow_mut().last_mut() {
+                        table.styles = self.style_stack.borrow().len();
+                    }
+                    apply_inline_css(&mut style, css.as_deref());
+                    // The fill of a cell is not a highlight behind its text.
+                    let fill = style.highlight.take();
+                    let head = name == "th" || self.tables.borrow().last().is_some_and(|t| t.head);
+                    if head {
+                        // Header cells are bold already.
+                        style.bold = false;
+                    }
+                    self.style_stack.borrow_mut().push((name.to_owned(), style));
+                    let block = Block {
+                        kind: if head {
+                            BlockKind::TableHeader
+                        } else {
+                            BlockKind::TableRow
+                        },
+                        align: parse_block_css(css.as_deref()).0,
+                        dir: parse_dir(attr("dir").as_deref()),
+                        cell: Some(table::TableCell {
+                            width: css.as_deref().and_then(css_width),
+                            fill: fill.filter(|c| *c != 0x00FF_FFFF),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    };
+                    self.next_cell(Some((block, number("colspan"), number("rowspan"))));
+                }
+                _ => return false,
+            }
+            true
+        }
+
         fn push_new_block(&self, kind: BlockKind, align: TextAlign, dir: BlockDir, indent: u8) {
             if self.overflow.get() {
+                return;
+            }
+            if self.in_cell() {
+                self.break_line();
                 return;
             }
             let mut blocks = self.blocks.borrow_mut();
@@ -901,11 +1195,50 @@ fn parse_sanitized_html_inner(
                         return TokenSinkResult::Continue;
                     }
                     let in_pre = *self.in_pre.borrow();
-                    let text = if in_pre {
+                    let mut text = if in_pre {
                         s.replace("\r\n", "\n").replace('\r', "\n")
                     } else {
                         s.replace(['\r', '\n'], " ")
                     };
+                    let blank = text.trim_matches(' ').is_empty();
+                    let in_table = !self.tables.borrow().is_empty();
+                    if self.in_cell() {
+                        let mut tables = self.tables.borrow_mut();
+                        let mut blocks = self.blocks.borrow_mut();
+                        if let (Some(table), Some(cell)) = (tables.last_mut(), blocks.last_mut()) {
+                            if blank && (table.new_line || cell.text.is_empty()) {
+                                return TokenSinkResult::Continue;
+                            }
+                            if std::mem::take(&mut table.new_line) && !cell.text.is_empty() {
+                                let kept = cell.text.trim_end_matches(' ').len();
+                                cell.delete_range(kept, cell.text.len());
+                                text = format!("\n{}", text.trim_start_matches(' '));
+                            } else if cell.text.is_empty() {
+                                text = text.trim_start_matches(' ').to_owned();
+                            }
+                        }
+                    } else {
+                        let below = self
+                            .blocks
+                            .borrow()
+                            .last()
+                            .is_some_and(|b| b.cell.is_some());
+                        // Spaces between the tags of a table are not text.
+                        if blank && (in_table || below) {
+                            return TokenSinkResult::Continue;
+                        }
+                        if below {
+                            self.push_new_block(
+                                BlockKind::Paragraph,
+                                TextAlign::Start,
+                                BlockDir::Auto,
+                                0,
+                            );
+                            if self.overflow.get() {
+                                return TokenSinkResult::Continue;
+                            }
+                        }
+                    }
                     let next_bytes = self.total_bytes.get().saturating_add(text.len());
                     if next_bytes > MAX_DOC_BYTES {
                         self.overflow.set(true);
@@ -935,8 +1268,12 @@ fn parse_sanitized_html_inner(
                             .find(|a| &*a.name.local == key)
                             .map(|a| a.value.to_string())
                     };
+                    if self.table_tag(name, tag.kind == StartTag, &attr) {
+                        return TokenSinkResult::Continue;
+                    }
                     if tag.kind == StartTag {
                         match name {
+                            "br" if self.in_cell() => self.break_line(),
                             "br" => {
                                 let mut blocks = self.blocks.borrow_mut();
                                 if blocks.len() >= MAX_BLOCKS {
@@ -1117,6 +1454,7 @@ fn parse_sanitized_html_inner(
         list_stack: RefCell::new(Vec::new()),
         quote_depth: RefCell::new(0),
         in_pre: RefCell::new(false),
+        tables: RefCell::new(Vec::new()),
         allow_bareed_cid_img,
         total_bytes: Cell::new(0),
         overflow: Cell::new(false),
@@ -1182,6 +1520,23 @@ fn parse_block_css(style: Option<&str>) -> (TextAlign, u8) {
     (align, indent)
 }
 
+/// The width of a cell as a weight against the other columns.
+fn css_width(style: &str) -> Option<u16> {
+    style.split(';').find_map(|decl| {
+        let (key, value) = decl.split_once(':')?;
+        if !key.trim().eq_ignore_ascii_case("width") {
+            return None;
+        }
+        let value = value.trim();
+        let (number, scale) = match value.strip_suffix('%') {
+            Some(n) => (n, 6.0),
+            None => (value.strip_suffix("px")?, 1.0),
+        };
+        let weight = number.trim().parse::<f32>().ok()? * scale;
+        (weight >= 1.0).then(|| weight.min(10_000.0) as u16)
+    })
+}
+
 fn apply_inline_css(target: &mut InlineStyle, style: Option<&str>) {
     let Some(style) = style else { return };
     for decl in style.split(';') {
@@ -1201,6 +1556,11 @@ fn apply_inline_css(target: &mut InlineStyle, style: Option<&str>) {
                     target.highlight = Some(c);
                 }
             }
+            "font-weight" => {
+                target.bold =
+                    v.eq_ignore_ascii_case("bold") || v.parse::<u16>().is_ok_and(|n| n >= 600);
+            }
+            "font-style" => target.italic = v.eq_ignore_ascii_case("italic"),
             "font-family" => {
                 if let Some(fam) = sanitize_font_family(v) {
                     target.font_family = Some(fam);

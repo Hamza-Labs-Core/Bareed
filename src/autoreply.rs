@@ -57,7 +57,7 @@ pub fn value(values: &[&'static str; 3], labels: &[&str; 3], choice: &str) -> &'
 }
 
 /// A reply message as Microsoft keeps it (usually HTML) made plain text.
-fn plain(message: &str) -> String {
+pub(crate) fn plain(message: &str) -> String {
     if message.contains('<') {
         crate::rich::plain(&crate::provider::mime::safe_html(
             &message.replace("<strong>", "**").replace("</strong>", "**"),

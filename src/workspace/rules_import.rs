@@ -34,7 +34,12 @@ pub(super) fn left_out(rule: &Value) -> Option<String> {
     let gaps = rule["source"]["gaps"]
         .as_array()
         .filter(|g| !g.is_empty())?;
-    let mut text = crate::i18n::tr("Copied from a server rule. Left out:").to_string();
+    let mut text = if rule["source"]["file"].is_string() {
+        crate::i18n::tr("Imported from a file. Left out:")
+    } else {
+        crate::i18n::tr("Copied from a server rule. Left out:")
+    }
+    .to_string();
     for gap in gaps {
         text.push_str("\n• ");
         text.push_str(&told(gap));
@@ -102,7 +107,7 @@ impl Workspace {
             .filter_map(|e| {
                 let source: Value = serde_json::from_str(&e.rule_source).unwrap_or_default();
                 let stops: Value = serde_json::from_str(&e.rule_stops).unwrap_or_default();
-                let ours = if source.is_object() {
+                let ours = if source["account"].is_string() {
                     source["account"] == account
                 } else {
                     shown && stops.is_object()

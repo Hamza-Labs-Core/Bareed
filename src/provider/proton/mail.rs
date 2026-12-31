@@ -70,6 +70,28 @@ impl Client {
         }
         Err(crate::i18n::tr("Proton repeatedly returned a stale message page.").into())
     }
+    /// The newest messages the server finds. It has bodies only encrypted, so
+    /// it looks at senders, recipients and subjects.
+    pub(super) fn search_online(&self, io: &mut Io, ask: &Value) -> Result<()> {
+        use crate::provider::online;
+        let mut query = online::proton(ask);
+        query["LabelID"] = json!("5");
+        query["Sort"] = json!("Time");
+        query["Desc"] = json!(1);
+        query["Page"] = json!(0);
+        query["PageSize"] = json!(online::HITS);
+        let page = self.request("LIST", "/mail/v4/messages", query)?;
+        let items = list(&page, "Messages")?;
+        let ids: Vec<String> = items.iter().map(|m| val(m, "/ID")).collect();
+        let wanted = online::missing(io, &ids)?;
+        let mut catalogue = self.labels()?;
+        for item in items.iter().filter(|m| wanted.contains(&val(m, "/ID"))) {
+            let msg = self.describe(io, item, &mut catalogue)?;
+            io.emit(&json!({"message": msg}))?;
+        }
+        let more = page["Total"].as_u64().unwrap_or(0) > items.len() as u64;
+        io.emit(&json!({"ok":true,"more":more}))
+    }
     // Restrict permanent deletion to messages still in Spam or Trash on the
     // server. Snapshot all IDs before deleting so paging cannot skip rows.
     pub(super) fn purge(&self, folder: &str, one: Option<&str>) -> Result<()> {
@@ -163,6 +185,7 @@ impl Client {
             return io.emit(&json!({"providerAliasesAttemptedAt": now_ts}));
         };
         let mut aliases: Vec<String> = Vec::new();
+        let mut names = json!({});
         for a in all["Addresses"].as_array().into_iter().flatten() {
             let addr = val(a, "/Email");
             if a["Status"] == 1
@@ -170,6 +193,10 @@ impl Client {
                 && crate::avatar::address_photo_eligible(&addr)
             {
                 if let Some(norm) = crate::junk::normalize_address(&addr) {
+                    // Only an address that may send is offered in From.
+                    if yes(&a["Send"]) {
+                        names[&norm] = json!(val(a, "/DisplayName"));
+                    }
                     if !aliases.contains(&norm) {
                         aliases.push(norm);
                     }
@@ -178,6 +205,7 @@ impl Client {
         }
         io.emit(&json!({
             "providerAliases": aliases,
+            "aliasNames": names,
             "providerAliasesFetchedAt": now_ts,
         }))
     }

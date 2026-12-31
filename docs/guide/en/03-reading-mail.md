@@ -25,8 +25,8 @@ The ribbon acts on the message you opened, or on the messages you picked.
 - **Delete** moves the message to the deleted folder. **Archive** moves it to the archive.
 - **Read** and **Unread** change how the message is marked.
 - **Flag** marks a message for follow-up. The arrow next to it has **Today**, **Tomorrow**, **This week**, **Next week**, **No date** and **Custom...**. **Mark complete** and **Clear flag** take the flag away.
-- **Pin** keeps a message at the top of the folder. **Unpin** takes it off.
-- **Snooze** hides a message in the Inbox until **Tomorrow 08:00**, **Monday 08:00** or a time you choose. It comes back to the top of the Inbox, unread. If Bareed is closed at that time, it comes back the next time you open Bareed. To bring it back sooner, open the **Snoozed** folder and choose **Unsnooze**.
+- **Pin** keeps a message at the top of the folder. **Unpin** takes it off. The first time you pin, a notice says where your pins are kept. On many IMAP servers they are saved in the mailbox, so Bareed shows them on your other computers. In other accounts they stay on this computer.
+- **Snooze** hides a message in the Inbox until **Tomorrow 08:00**, **Monday 08:00** or a time you choose. It comes back to the top of the Inbox, unread. Only this computer brings it back, and only while Bareed is open. If Bareed is closed at that time, it comes back the next time you open Bareed. To bring it back sooner, open the **Snoozed** folder and choose **Unsnooze**.
 - **Move to** offers your recent folders. Choose **Other folder...** for the rest.
 - **Categorize** adds a color category.
 - **Sweep** cleans up mail from one sender, now or for new mail too.
@@ -48,7 +48,26 @@ In the deleted folder and in Junk, **Permanently delete** and **Empty folder** d
 - **Report junk** or **Not junk**, **Block sender**, **Never block sender** and **Junk email options…**
 - **Ignore conversation** moves the conversation, and later replies to it, to the deleted folder. It makes a rule that you can turn off in **Rules**.
 - **Message details** and **View message source**.
+- **Recall message**, on a message you sent. See [Recall a message](#recall-a-message).
 - **New folder**, **Run on folder** and **Create rule from this message**.
+
+## Signed and encrypted messages
+
+A card above the text says what Bareed found:
+
+- **Signature verified** or **Encrypted and signed**: the signature matches the key you trust for this sender.
+- **Signer not trusted yet**: you have not saved a key for this sender.
+- **Signer's certificate expired**, **You stopped trusting this key** or **Signature is not valid**: do not rely on the signature.
+- **Encrypted, not signed**: nothing proves who wrote the message.
+- **Encrypted message**: the keys saved for this account cannot open it.
+
+The card shows the signer, the kind of key and its fingerprint. **Copy fingerprint** copies it. To trust a signer, choose **Trust this signer…** and compare the fingerprint with them in person or by phone first. **Manage keys** opens the keys of the account. See [Manage your keys](04-writing-and-sending.md#manage-your-keys).
+
+## Protected Microsoft messages
+
+A sender can limit what you do with a message, for example with **Do Not Forward**. A banner then says so, and shows the sensitivity label when there is one. Bareed turns off **Forward**, **Print** and saving the message as a file when the sender does not allow them.
+
+Bareed cannot decrypt a message that Microsoft encrypted. Choose **Open in Outlook** in the banner to read it, if your organization gives you access.
 
 ## Attachments
 
@@ -103,6 +122,17 @@ Choose **My Microsoft 365 groups** to see the groups this account belongs to. To
 For an eligible work or school message, open **Microsoft message options**. Choose **Add a reaction in Outlook** or **Remove a reaction in Outlook**. In the opened message, choose the reaction or select your current reaction again to remove it. Outlook applies the change. Shared mailboxes and messages that disallow reactions do not offer these commands. Automated summaries are unavailable.
 
 For a voting message, choose a vote under **Microsoft message options**, review the reply and select **Send**. Open the same options on a response to see the vote.
+
+The **Voting summary** above a voting message or a reply shows how many people chose each option, and who chose what. Bareed counts the replies that are in this mailbox. When someone votes twice, the latest vote counts.
+
+### Recall a message
+
+Only Outlook can recall a message, and only for Microsoft 365 work and school accounts. Bareed takes you there:
+
+1. Open the message in **Sent** and choose **More**, then **Recall message**.
+2. Confirm. The message opens in Outlook on the web. Choose **Recall Message** there.
+
+A recall works only for recipients in your organization, and only when its settings allow it. Outlook sends you a report about each recipient. Bareed cannot tell whether the recall worked.
 
 ## Translate and read aloud
 

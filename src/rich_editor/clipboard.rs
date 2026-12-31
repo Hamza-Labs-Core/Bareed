@@ -107,6 +107,12 @@ impl RichDocument {
             };
             blocks.push(block.slice(a, b));
         }
+        // Text copied out of one cell is text, not a table.
+        if let [only] = blocks.as_mut_slice() {
+            if only.cell.take().is_some() {
+                only.kind = BlockKind::Paragraph;
+            }
+        }
         let mut temp = RichDocument::new();
         temp.plain_text_mode = self.plain_text_mode;
         temp.set_loaded_blocks(blocks.clone());
@@ -199,6 +205,9 @@ impl RichDocument {
     fn try_insert_blocks(&mut self, incoming: &[Block]) -> std::result::Result<(), &'static str> {
         if incoming.is_empty() {
             return Ok(());
+        }
+        if self.post_delete_geometry().in_cell || incoming.iter().any(|b| b.cell.is_some()) {
+            return self.try_insert_cells(incoming);
         }
         // R4, R6, T5 & T10: Compute exact resulting block count and byte count BEFORE
         // cancelling active IME or mutating `self`, and commit through `commit_checked_edit`.

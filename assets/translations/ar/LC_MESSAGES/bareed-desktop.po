@@ -11824,3 +11824,651 @@ msgstr "استخدم **نصًا عريضًا** في الردود. يبقى ال�
 
 msgid "Task saved, but Microsoft To Do didn't accept its steps. They stay on this computer."
 msgstr "حُفظت المهمة، لكن Microsoft To Do لم يقبل خطواتها. ستبقى الخطوات على هذا الجهاز."
+
+msgid "No valid address"
+msgstr "لا يوجد عنوان صالح"
+
+msgid "Missing: {}"
+msgstr "ناقص: {}"
+
+msgid "Choose a UTF-8 CSV file with column names in its first row."
+msgstr "اختر ملف CSV بترميز UTF-8 تحمل صفّه الأول أسماء الأعمدة."
+
+msgid "The CSV file needs an Email column."
+msgstr "يحتاج ملف CSV إلى عمود باسم Email."
+
+msgid "Mail merge takes up to {} recipients at a time."
+msgstr "يقبل دمج المراسلات حتى {} مستلم في المرة الواحدة."
+
+msgid "The files are too large to send to this many recipients. Remove files or choose fewer recipients."
+msgstr "الملفات أكبر من أن تُرسل إلى هذا العدد من المستلمين. أزل بعض الملفات أو اختر مستلمين أقل."
+
+msgid "A recipient has missing fields. Nothing was sent."
+msgstr "تنقص أحد المستلمين بعض الحقول. لم يُرسل شيء."
+
+msgid "Contacts"
+msgstr "جهات الاتصال"
+
+msgid "Wait until the message is saved, then try again."
+msgstr "انتظر حتى تُحفظ الرسالة، ثم حاول مرة أخرى."
+
+msgid "Mail merge needs a new message, not a reply or a forward."
+msgstr "يحتاج دمج المراسلات إلى رسالة جديدة، لا إلى رد أو إعادة توجيه."
+
+msgid "Clear To, Cc and Bcc first. Each merged message goes to one recipient."
+msgstr "أفرغ حقول إلى ونسخة ونسخة مخفية أولًا. تذهب كل رسالة مدمجة إلى مستلم واحد."
+
+msgid "Could not load your contacts."
+msgstr "تعذّر تحميل جهات اتصالك."
+
+msgid "Choose a CSV file of recipients"
+msgstr "اختر ملف CSV للمستلمين"
+
+msgid "Preparing the messages…"
+msgstr "جارٍ تجهيز الرسائل…"
+
+msgid "Messages waiting in the Outbox: {}"
+msgstr "الرسائل المنتظرة في صندوق الصادر: {}"
+
+msgid "Table"
+msgstr "جدول"
+
+msgid "Pictures: {}"
+msgstr "الصور: {}"
+
+msgid "Rule from a file"
+msgstr "قاعدة من ملف"
+
+msgid "This conversation is too long to count its votes."
+msgstr "هذه المحادثة أطول من أن تُعدّ أصواتها."
+
+msgid "Only Microsoft 365 work and school accounts can recall a message."
+msgstr "حسابات العمل والمدرسة في Microsoft 365 وحدها تستطيع استرجاع رسالة."
+
+msgid "Outlook can recall only a message you sent from this mailbox."
+msgstr "لا يسترجع Outlook إلا رسالة أرسلتها من صندوق البريد هذا."
+
+msgid "Do Not Forward, Encrypt-Only and sensitivity labels need a Microsoft 365 work or school account."
+msgstr "تحتاج خيارات منع إعادة التوجيه والتشفير فقط وتسميات الحساسية إلى حساب عمل أو مدرسة في Microsoft 365."
+
+msgid "Enter the ID of the sensitivity label, as your administrator gave it."
+msgstr "أدخل معرّف تسمية الحساسية كما أعطاك إياه المسؤول."
+
+msgid "Choose the protection again."
+msgstr "اختر الحماية من جديد."
+
+msgid "Choose either Microsoft protection or S/MIME and OpenPGP, not both."
+msgstr "اختر حماية Microsoft أو S/MIME وOpenPGP، لا كليهما."
+
+msgid "Bareed can't read rules from this file."
+msgstr "لا يستطيع بريد قراءة قواعد من هذا الملف."
+
+msgid "This file is too large."
+msgstr "هذا الملف كبير جدًا."
+
+msgid "Sieve rule"
+msgstr "قاعدة Sieve"
+
+msgid "This file comes from a newer version of Bareed."
+msgstr "هذا الملف من إصدار أحدث من بريد."
+
+msgid "Rows"
+msgstr "الصفوف"
+
+msgid "Insert row above"
+msgstr "إدراج صف فوق"
+
+msgid "Insert row below"
+msgstr "إدراج صف تحت"
+
+msgid "Delete row"
+msgstr "حذف الصف"
+
+msgid "Columns"
+msgstr "الأعمدة"
+
+msgid "Insert column before"
+msgstr "إدراج عمود قبل"
+
+msgid "Insert column after"
+msgstr "إدراج عمود بعد"
+
+msgid "Delete column"
+msgstr "حذف العمود"
+
+msgid "Wider column"
+msgstr "توسيع العمود"
+
+msgid "Narrower column"
+msgstr "تضييق العمود"
+
+msgid "Align column"
+msgstr "محاذاة العمود"
+
+msgid "Align column to start"
+msgstr "محاذاة العمود إلى البداية"
+
+msgid "Center column"
+msgstr "توسيط العمود"
+
+msgid "Align column to end"
+msgstr "محاذاة العمود إلى النهاية"
+
+msgid "Delete table"
+msgstr "حذف الجدول"
+
+msgid "Search Quick Parts"
+msgstr "البحث في الأجزاء السريعة"
+
+msgid "No Quick Parts here. Select text in the message, name it and save it."
+msgstr "لا أجزاء سريعة هنا. حدّد نصًا في الرسالة وسمّه واحفظه."
+
+msgid "Quick Part category"
+msgstr "فئة الجزء السريع"
+
+msgid "Merge recipients"
+msgstr "مستلمو الدمج"
+
+msgid "Choose recipients"
+msgstr "اختيار المستلمين"
+
+msgid "Import CSV…"
+msgstr "استيراد CSV…"
+
+msgid "Filter recipients"
+msgstr "تصفية المستلمين"
+
+msgid "Select none"
+msgstr "إلغاء تحديد الكل"
+
+msgid "Insert field"
+msgstr "إدراج حقل"
+
+msgid "Insert the field {}"
+msgstr "إدراج الحقل {}"
+
+msgid "{} more. Use the filter to find them."
+msgstr "يوجد {} آخرون. استخدم التصفية للعثور عليهم."
+
+msgid "Preview for {}"
+msgstr "معاينة لـ{}"
+
+msgid "{} selected recipients are left out. Fill their missing fields to include them."
+msgstr "استُبعد من المحددين {} مستلم. أكمل حقولهم الناقصة لإضافتهم."
+
+msgid "Each recipient gets their own message. The messages wait in the Outbox."
+msgstr "يتلقى كل مستلم رسالته الخاصة. تنتظر الرسائل في صندوق الصادر."
+
+msgid "Send {} messages"
+msgstr "إرسال {} رسالة"
+
+msgid "Sensitivity label: {}"
+msgstr "تسمية الحساسية: {}"
+
+msgid "Signer: {}"
+msgstr "الموقّع: {}"
+
+msgid "Fingerprint: {}"
+msgstr "البصمة: {}"
+
+msgid "{} · valid until {}"
+msgstr "{} · صالح حتى {}"
+
+msgid "Copy fingerprint"
+msgstr "نسخ البصمة"
+
+msgid "Trust this signer…"
+msgstr "الوثوق بهذا الموقّع…"
+
+msgid "Trust this signer"
+msgstr "الوثوق بهذا الموقّع"
+
+msgid "Manage keys"
+msgstr "إدارة المفاتيح"
+
+msgid "Voting summary"
+msgstr "ملخص التصويت"
+
+msgid "And {} more"
+msgstr "و{} آخرون"
+
+msgid "Older mail may be only on the server."
+msgstr "قد يكون البريد الأقدم على الخادم فقط."
+
+msgid "Search on server"
+msgstr "البحث على الخادم"
+
+msgid "Sends the words you typed to your mail provider."
+msgstr "يرسل الكلمات التي كتبتها إلى مزوّد بريدك."
+
+msgid "No rules were added."
+msgstr "لم تُضف أي قواعد."
+
+msgid "Import rules"
+msgstr "استيراد القواعد"
+
+msgid "Rules files"
+msgstr "ملفات القواعد"
+
+msgid "Couldn't import the rules. {}"
+msgstr "تعذّر استيراد القواعد. {}"
+
+msgid "Export rules"
+msgstr "تصدير القواعد"
+
+msgid "Sieve script"
+msgstr "نص Sieve"
+
+msgid "There are no rules to export."
+msgstr "لا توجد قواعد لتصديرها."
+
+msgid "Rules exported."
+msgstr "صُدّرت القواعد."
+
+msgid "Couldn't export the rules. {}"
+msgstr "تعذّر تصدير القواعد. {}"
+
+msgid "Bareed can't decrypt this message. Outlook opens it when your organization gives you access. Forward, Print and Export are off here."
+msgstr "لا يستطيع بريد فك تشفير هذه الرسالة. يفتحها Outlook إذا منحتك مؤسستك حق الوصول. إعادة التوجيه والطباعة والتصدير متوقفة هنا."
+
+msgid "The sender doesn't allow this message to be forwarded, printed or exported."
+msgstr "لا يسمح المرسل بإعادة توجيه هذه الرسالة أو طباعتها أو تصديرها."
+
+msgid "The sender doesn't allow some actions on this message."
+msgstr "لا يسمح المرسل ببعض الإجراءات على هذه الرسالة."
+
+msgid "{} of {} people voted. Counted from the replies in this mailbox."
+msgstr "صوّت {} من {}. العدد من الردود الموجودة في صندوق البريد هذا."
+
+msgid "Fingerprint copied"
+msgstr "نُسخت البصمة"
+
+msgid "Compare this fingerprint with {} in person or by phone. Trust it only if it is the same.\n\n{}"
+msgstr "قارن هذه البصمة مع {} وجهًا لوجه أو بالهاتف. لا تثق بها إلا إذا تطابقت.\n\n{}"
+
+msgid "Microsoft lets only Outlook recall a message. Bareed opens this message in Outlook on the web, where you choose Recall Message.\n\nA recall works only for recipients in your organization, and only when its settings allow it. Outlook then sends you a recall report. Bareed can't tell you whether the recall worked."
+msgstr "لا تسمح Microsoft باسترجاع رسالة إلا من Outlook. يفتح بريد هذه الرسالة في Outlook على الويب، وهناك تختار استرجاع الرسالة.\n\nلا ينجح الاسترجاع إلا مع مستلمين داخل مؤسستك، وعندما تسمح إعداداتها بذلك. ثم يرسل إليك Outlook تقرير الاسترجاع. لا يستطيع بريد أن يخبرك هل نجح الاسترجاع."
+
+msgid "This account doesn't use saved keys."
+msgstr "لا يستخدم هذا الحساب مفاتيح محفوظة."
+
+msgid "Private key"
+msgstr "مفتاح خاص"
+
+msgid "Revoked"
+msgstr "مُلغى"
+
+msgid "Expired"
+msgstr "منتهي الصلاحية"
+
+msgid "Import keys…"
+msgstr "استيراد مفاتيح…"
+
+msgid "Export public key…"
+msgstr "تصدير المفتاح العام…"
+
+msgid "Revoke"
+msgstr "إلغاء الثقة"
+
+msgid "Trust again"
+msgstr "الوثوق من جديد"
+
+msgid "Key"
+msgstr "المفتاح"
+
+msgid "No keys are saved for this account. Import files named with the email address and .crt, .key or .asc."
+msgstr "لا مفاتيح محفوظة لهذا الحساب. استورد ملفات اسمها عنوان البريد بامتداد ‎.crt أو ‎.key أو ‎.asc."
+
+msgid "Bareed picks a recipient's key by email address when you encrypt a message."
+msgstr "يختار بريد مفتاح المستلم حسب عنوان بريده عندما تشفّر رسالة."
+
+msgid "Cannot trust this certificate. It may be expired or belong to another address."
+msgstr "لا يمكن الوثوق بهذه الشهادة. قد تكون منتهية أو تخص عنوانًا آخر."
+
+msgid "Signer trusted for this account."
+msgstr "أصبح الموقّع موثوقًا في هذا الحساب."
+
+msgid "Cannot export this key."
+msgstr "لا يمكن تصدير هذا المفتاح."
+
+msgid "Cannot change this key."
+msgstr "لا يمكن تغيير هذا المفتاح."
+
+msgid "Protected by Microsoft Purview"
+msgstr "محمية بواسطة Microsoft Purview"
+
+msgid "Do Not Forward"
+msgstr "ممنوع إعادة التوجيه"
+
+msgid "Restricted message"
+msgstr "رسالة مقيّدة"
+
+msgid "Labeled message"
+msgstr "رسالة عليها تسمية"
+
+msgid "Public key exported."
+msgstr "صُدّر المفتاح العام."
+
+msgid "Could not search on the server. Check your connection, then try again."
+msgstr "تعذّر البحث على الخادم. تحقق من اتصالك ثم حاول مرة أخرى."
+
+msgid "The server has no more mail that matches."
+msgstr "لا يوجد على الخادم بريد مطابق آخر."
+
+msgid "Messages added from the server: {}."
+msgstr "الرسائل المضافة من الخادم: {}."
+
+msgid "Some mailboxes could not be searched."
+msgstr "تعذّر البحث في بعض صناديق البريد."
+
+msgid "There may be more. Add words or dates to narrow the search."
+msgstr "قد يوجد المزيد. أضف كلمات أو تواريخ لتضييق البحث."
+
+msgid "Proton can't search inside messages on its server."
+msgstr "لا يستطيع Proton البحث داخل الرسائل على خادمه."
+
+msgid "Type words, a sender or a date to search on the server."
+msgstr "اكتب كلمات أو مرسلًا أو تاريخًا للبحث على الخادم."
+
+msgid "Searching on the server…"
+msgstr "جارٍ البحث على الخادم…"
+
+msgid "All categories"
+msgstr "كل الفئات"
+
+msgid "Bareed has a key for every recipient."
+msgstr "لدى بريد مفتاح لكل مستلم."
+
+msgid "No key is saved for: {}"
+msgstr "لا يوجد مفتاح محفوظ لـ: {}"
+
+msgid "Table inserted. Tab goes to the next cell."
+msgstr "أُدرج الجدول. ينتقل مفتاح Tab إلى الخلية التالية."
+
+msgid "Place the cursor in a table first."
+msgstr "ضع المؤشر في جدول أولًا."
+
+msgid "Place the cursor outside the table to add a line."
+msgstr "ضع المؤشر خارج الجدول لإضافة خط."
+
+msgid "Microsoft protection"
+msgstr "حماية Microsoft"
+
+msgid "No rights protection"
+msgstr "بلا حماية حقوق"
+
+msgid "Encrypt-Only"
+msgstr "التشفير فقط"
+
+msgid "Sensitivity label ID"
+msgstr "معرّف تسمية الحساسية"
+
+msgid "Your Microsoft 365 administrator can give you this ID."
+msgstr "يمكن لمسؤول Microsoft 365 لديك أن يعطيك هذا المعرّف."
+
+msgid "Bareed asks Microsoft 365 to protect this message. Your organization must have a mail flow rule or a label policy that does it. Without one, the message is sent without protection and people can forward it. Ask your administrator before you rely on this."
+msgstr "يطلب بريد من Microsoft 365 حماية هذه الرسالة. يجب أن يكون لدى مؤسستك قاعدة لتدفق البريد أو سياسة تسميات تنفّذ ذلك. ومن دونها تُرسل الرسالة بلا حماية ويمكن إعادة توجيهها. اسأل المسؤول قبل الاعتماد على هذا."
+
+msgid "Quick Parts"
+msgstr "الأجزاء السريعة"
+
+msgid "Mail merge"
+msgstr "دمج المراسلات"
+
+msgid "Recall message"
+msgstr "استرجاع الرسالة"
+
+msgid "Encryption keys"
+msgstr "مفاتيح التشفير"
+
+msgid "Encryption keys for {}"
+msgstr "مفاتيح التشفير لـ{}"
+
+msgid "{} unread"
+msgstr "{} غير مقروء"
+
+msgid "Asking Microsoft for this message…"
+msgstr "جارٍ طلب هذه الرسالة من Microsoft…"
+
+msgid "In Outlook, choose Recall Message. Outlook sends you a report about each recipient."
+msgstr "اختر في Outlook استرجاع الرسالة. يرسل إليك Outlook تقريرًا عن كل مستلم."
+
+msgid "Imported from a file. Left out:"
+msgstr "استُوردت من ملف. لم يُنقل:"
+
+msgid "This account can't send with the chosen message protection."
+msgstr "لا يستطيع هذا الحساب الإرسال بحماية الرسالة المختارة."
+
+msgid "Bareed couldn't read the rest of this file"
+msgstr "تعذّر على بريد قراءة بقية هذا الملف"
+
+msgid "It is turned off, and a Sieve script has no rules that are off"
+msgstr "القاعدة متوقفة، ولا توجد في نص Sieve قواعد متوقفة"
+
+msgid "{} isn't available in a Sieve script"
+msgstr "{} غير متاح في نص Sieve"
+
+msgid "A Sieve script runs only on arriving mail, and this rule covers other folders"
+msgstr "يعمل نص Sieve على البريد الوارد فقط، وهذه القاعدة تشمل مجلدات أخرى"
+
+msgid "Close notice"
+msgstr "إغلاق الإشعار"
+
+msgid "A picture in this text is no longer available."
+msgstr "لم تعد صورة في هذا النص متاحة."
+
+msgid "The pictures in a Quick Part can take up to 5 MB."
+msgstr "يمكن أن تبلغ صور الجزء السريع 5 م.ب. على الأكثر."
+
+msgid "This message is protected. It can't be forwarded from Bareed."
+msgstr "هذه الرسالة محمية. لا يمكن إعادة توجيهها من بريد."
+
+msgid "This message is protected. It can't be printed from Bareed."
+msgstr "هذه الرسالة محمية. لا يمكن طباعتها من بريد."
+
+msgid "This message is protected. It can't be exported from Bareed."
+msgstr "هذه الرسالة محمية. لا يمكن تصديرها من بريد."
+
+msgid "Pins are saved in this mailbox. Bareed shows them on your other computers. Other mail apps may not."
+msgstr "تُحفظ الرسائل المثبتة في صندوق البريد هذا. يعرضها بريد على أجهزتك الأخرى، وقد لا تعرضها تطبيقات بريد أخرى."
+
+msgid "Pins in this account are saved only on this computer."
+msgstr "يُحفظ التثبيت في هذا الحساب على هذا الجهاز فقط."
+
+msgid "Only this computer brings snoozed mail back, and only while Bareed is open. If Bareed is closed at that time, the message comes back when you next open it."
+msgstr "هذا الجهاز وحده يعيد الرسائل المؤجلة، وفقط عندما يكون بريد مفتوحًا. إذا كان بريد مغلقًا وقتها، تعود الرسالة عندما تفتحه لاحقًا."
+
+msgid "Encrypted and signed"
+msgstr "مشفّرة وموقّعة"
+
+msgid "The signature matches the key you trust for this sender."
+msgstr "يطابق التوقيع المفتاح الذي تثق به لهذا المرسل."
+
+msgid "Encrypted, not signed"
+msgstr "مشفّرة وغير موقّعة"
+
+msgid "Nothing proves who wrote this message."
+msgstr "لا شيء يثبت من كتب هذه الرسالة."
+
+msgid "Signer not trusted yet"
+msgstr "الموقّع غير موثوق بعد"
+
+msgid "The message is signed, but you haven't saved a key for this sender. Compare the fingerprint with the sender before you trust it."
+msgstr "الرسالة موقّعة، لكنك لم تحفظ مفتاحًا لهذا المرسل. قارن البصمة مع المرسل قبل أن تثق بها."
+
+msgid "Signer's certificate expired"
+msgstr "انتهت صلاحية شهادة الموقّع"
+
+msgid "Ask the sender for a current certificate or key."
+msgstr "اطلب من المرسل شهادة أو مفتاحًا ساريًا."
+
+msgid "You stopped trusting this key"
+msgstr "ألغيت ثقتك بهذا المفتاح"
+
+msgid "The message is signed with a key you marked as revoked."
+msgstr "الرسالة موقّعة بمفتاح وضعت عليه علامة مُلغى."
+
+msgid "Signature is not valid"
+msgstr "التوقيع غير صالح"
+
+msgid "The message was changed, or someone else signed it."
+msgstr "تغيّرت الرسالة، أو وقّعها شخص آخر."
+
+msgid "Encrypted message"
+msgstr "رسالة مشفّرة"
+
+msgid "It can't be opened with the keys saved for this account."
+msgstr "لا يمكن فتحها بالمفاتيح المحفوظة لهذا الحساب."
+
+msgid "Checking the signature…"
+msgstr "جارٍ التحقق من التوقيع…"
+
+msgid "Outlook: from people"
+msgstr "Outlook: من أشخاص"
+
+msgid "Outlook: sent to people"
+msgstr "Outlook: مرسلة إلى أشخاص"
+
+msgid "Outlook: flagged for action"
+msgstr "Outlook: عليها علامة لإجراء"
+
+msgid "Outlook: meeting sent to me"
+msgstr "Outlook: اجتماع مرسل إليّ"
+
+msgid "Outlook: automatic replies"
+msgstr "Outlook: الردود التلقائية"
+
+msgid "Outlook: uses a form"
+msgstr "Outlook: تستخدم نموذجًا"
+
+msgid "Outlook: size range"
+msgstr "Outlook: نطاق الحجم"
+
+msgid "Outlook: received dates"
+msgstr "Outlook: تواريخ الاستلام"
+
+msgid "Outlook: words in the message header"
+msgstr "Outlook: كلمات في ترويسة الرسالة"
+
+msgid "Outlook: through an account"
+msgstr "Outlook: عبر حساب محدد"
+
+msgid "Outlook: sender in an address book"
+msgstr "Outlook: المرسل في دفتر عناوين"
+
+msgid "Outlook: from RSS feeds"
+msgstr "Outlook: من موجزات RSS"
+
+msgid "Outlook: forward to people"
+msgstr "Outlook: إعادة التوجيه إلى أشخاص"
+
+msgid "Outlook: reply with a template"
+msgstr "Outlook: الرد بقالب"
+
+msgid "Outlook: alert text"
+msgstr "Outlook: نص التنبيه"
+
+msgid "Outlook: sound file"
+msgstr "Outlook: ملف الصوت"
+
+msgid "Outlook: set sensitivity"
+msgstr "Outlook: تعيين الحساسية"
+
+msgid "Outlook: notify when read or delivered"
+msgstr "Outlook: الإشعار عند القراءة أو التسليم"
+
+msgid "Outlook: copy the message to people"
+msgstr "Outlook: إرسال نسخة إلى أشخاص"
+
+msgid "Outlook: delay delivery"
+msgstr "Outlook: تأخير التسليم"
+
+msgid "Outlook: print"
+msgstr "Outlook: الطباعة"
+
+msgid "Outlook: run an app or script"
+msgstr "Outlook: تشغيل تطبيق أو نص برمجي"
+
+msgid "Outlook: follow-up date"
+msgstr "Outlook: تاريخ المتابعة"
+
+msgid "Outlook: clear categories"
+msgstr "Outlook: مسح الفئات"
+
+msgid "Outlook: retention policy"
+msgstr "Outlook: سياسة الاستبقاء"
+
+msgid "Outlook: rule for sent mail"
+msgstr "Outlook: قاعدة للبريد المرسل"
+
+msgid "Outlook: another option"
+msgstr "Outlook: خيار آخر"
+
+msgid "Added {0} rule."
+msgid_plural "Added {0} rules."
+msgstr[0] "لم تُضف أي قواعد."
+msgstr[1] "أُضيفت قاعدة واحدة."
+msgstr[2] "أُضيفت قاعدتان."
+msgstr[3] "أُضيفت {0} قواعد."
+msgstr[4] "أُضيفت {0} قاعدة."
+msgstr[5] "أُضيفت {0} قاعدة."
+
+msgid "{0} is turned off. Check it before you turn it on."
+msgid_plural "{0} are turned off. Check them before you turn them on."
+msgstr[0] "لا توجد قواعد متوقفة."
+msgstr[1] "قاعدة واحدة متوقفة. راجعها قبل تشغيلها."
+msgstr[2] "قاعدتان متوقفتان. راجعهما قبل تشغيلهما."
+msgstr[3] "{0} قواعد متوقفة. راجعها قبل تشغيلها."
+msgstr[4] "{0} قاعدة متوقفة. راجعها قبل تشغيلها."
+msgstr[5] "{0} قاعدة متوقفة. راجعها قبل تشغيلها."
+
+msgid "{0} was already there."
+msgid_plural "{0} were already there."
+msgstr[0] "لم توجد أي قاعدة من قبل."
+msgstr[1] "قاعدة واحدة كانت موجودة."
+msgstr[2] "قاعدتان كانتا موجودتين."
+msgstr[3] "{0} قواعد كانت موجودة."
+msgstr[4] "{0} قاعدة كانت موجودة."
+msgstr[5] "{0} قاعدة كانت موجودة."
+
+msgid "{0} rule left something out."
+msgid_plural "{0} rules left something out."
+msgstr[0] "لم تفقد أي قاعدة شيئًا."
+msgstr[1] "قاعدة واحدة لم تُنقل كاملة."
+msgstr[2] "قاعدتان لم تُنقلا كاملتين."
+msgstr[3] "{0} قواعد لم تُنقل كاملة."
+msgstr[4] "{0} قاعدة لم تُنقل كاملة."
+msgstr[5] "{0} قاعدة لم تُنقل كاملة."
+
+msgid "Set importance"
+msgstr "تعيين الأهمية"
+
+msgid "Play sound"
+msgstr "تشغيل صوت"
+
+msgid "Show alert"
+msgstr "عرض تنبيه"
+
+msgid "Forward as file"
+msgstr "إعادة التوجيه كملف"
+
+msgid "Remove category"
+msgstr "إزالة الفئة"
+
+msgid "Conversation"
+msgstr "المحادثة"
+
+msgid "Size at least"
+msgstr "الحجم بالبايت لا يقل عن"
+
+msgid "Size at most"
+msgstr "الحجم بالبايت لا يزيد عن"
+
+msgid "Received between"
+msgstr "تاريخ الاستلام بين"
+
+msgid "Meeting request"
+msgstr "طلب اجتماع"
+
+msgid "Reference"
+msgstr "رسالة سابقة في المحادثة"

@@ -14,16 +14,10 @@ pub fn single(raw: &str) -> Option<String> {
     Some(address.clone())
 }
 
-// Graph sendMail has no enforceable IRM/Do Not Forward flags. A sensitivity
-// header is informational and must never stand in for a rights policy.
 fn protection_unavailable(config: &Value, draft: &Value) -> bool {
-    ["doNotForward", "microsoftProtection"].iter().any(|field| {
-        let v = &draft[*field];
-        !v.is_null() && v.as_bool() != Some(false) && v != ""
-    })
-        || (super::protection::requested(draft)
-            && (!matches!(config["provider"].as_str(), Some("imap" | "outlook"))
-                || draft["rawMime"].is_string()))
+    super::protection::requested(draft)
+        && (!matches!(config["provider"].as_str(), Some("imap" | "outlook"))
+            || draft["rawMime"].is_string())
 }
 
 /// The mailbox a message is sent for, when it is not the user's own.
@@ -111,13 +105,16 @@ pub fn validate(config: &Value, draft: &Value) -> Result<()> {
             }
         }
     }
+    super::rights::validate(config, draft)?;
     if protection_unavailable(config, draft) {
         return Err(i18n::tr(super::protection::RIGHTS_UNAVAILABLE).into());
     }
     let selected = val(draft, "/deliveryFrom");
     if !selected.is_empty()
-        && (!matches!(config["provider"].as_str(), Some("imap" | "outlook"))
-            || single(&selected).as_deref() != Some(selected.as_str())
+        && (!matches!(
+            config["provider"].as_str(),
+            Some("imap" | "outlook" | "proton-native")
+        ) || single(&selected).as_deref() != Some(selected.as_str())
             || !(selected.eq_ignore_ascii_case(&val(config, "/email"))
                 || config["providerAliases"]
                     .as_array()
@@ -138,8 +135,31 @@ pub fn validate(config: &Value, draft: &Value) -> Result<()> {
     Ok(())
 }
 
+/// The names of the addresses an account sends from, by address in lower
+/// case. An address without a name of its own has an empty one.
+pub(crate) fn alias_names(config: &Value) -> std::collections::BTreeMap<String, String> {
+    config["aliasNames"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(address, name)| {
+            let address = crate::junk::normalize_address(address)?;
+            Some((address, mime::clean_name(name.as_str()?)))
+        })
+        .collect()
+}
+
 pub fn identity(config: &Value, draft: &Value) -> mime::Identity {
     let mut identity = mime::Identity::of(config);
+    // An alias has the name its provider keeps for it.
+    let from = val(draft, "/deliveryFrom");
+    if !from.is_empty() {
+        let found =
+            crate::junk::normalize_address(&from).and_then(|a| alias_names(config).remove(&a));
+        if let Some(name) = found.filter(|name| !name.is_empty()) {
+            identity.name = name;
+        }
+    }
     if let Ok(Some(d)) = delegated(draft) {
         // Answers go to the shared mailbox, not to the user's own Reply-To.
         identity.reply_to.clear();
@@ -153,6 +173,7 @@ pub fn identity(config: &Value, draft: &Value) -> mime::Identity {
 }
 
 pub fn graph(d: &Value, msg: &mut Value) {
+    super::rights::apply(d, msg);
     if let Some(address) = d["deliveryFrom"].as_str().filter(|s| !s.is_empty()) {
         msg["from"] = json!({"emailAddress":{"address":address}});
     }

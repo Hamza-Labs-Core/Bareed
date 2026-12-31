@@ -11,6 +11,9 @@ use super::{Node, Script};
 use crate::store::val;
 use serde_json::{json, Value};
 
+pub mod interchange;
+mod outlook;
+
 /// A folder of the account the rules are copied in.
 pub struct Folder {
     pub id: String,
@@ -229,6 +232,10 @@ pub fn gap_template(kind: &str, named: bool) -> &'static str {
         ("always", _) => "It runs on every message, and Bareed rules need a condition",
         ("nothing", _) => "Nothing it does is available in Bareed rules",
         ("unread", _) => "Bareed couldn't read this script",
+        ("file", _) => "Bareed couldn't read the rest of this file",
+        ("off", _) => "It is turned off, and a Sieve script has no rules that are off",
+        ("sieve", _) => "{} isn't available in a Sieve script",
+        ("scope", _) => "A Sieve script runs only on arriving mail, and this rule covers other folders",
         ("words", _) => {
             "Gmail matches {} in the subject as whole words, and Bareed rules match it anywhere in the subject"
         }
@@ -257,7 +264,7 @@ pub fn server_forwards_gap() -> Value {
 }
 /// Every sentence `gap_template` can give.
 #[cfg(test)]
-pub const GAP_TEMPLATES: [&str; 16] = [
+pub const GAP_TEMPLATES: [&str; 20] = [
     "The folder {} wasn't found on this account",
     "The folder it moves mail to wasn't found on this account",
     "{} can't be combined with the other conditions in Bareed rules",
@@ -265,6 +272,10 @@ pub const GAP_TEMPLATES: [&str; 16] = [
     "It runs on every message, and Bareed rules need a condition",
     "Nothing it does is available in Bareed rules",
     "Bareed couldn't read this script",
+    "Bareed couldn't read the rest of this file",
+    "It is turned off, and a Sieve script has no rules that are off",
+    "{} isn't available in a Sieve script",
+    "A Sieve script runs only on arriving mail, and this rule covers other folders",
     "Gmail matches {} in the subject as whole words, and Bareed rules match it anywhere in the subject",
     "An earlier rule stops the rules after it on its mail, and this copy can't tell which mail that is",
     "On the server it leaves spam alone, and Bareed rules run on spam too",

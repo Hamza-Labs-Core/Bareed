@@ -1,0 +1,318 @@
+// The parts of the message form that open beside the text: the frames and
+// tools of tables, Quick Parts, and mail merge.
+import { LineEdit } from "std-widgets.slint";
+import { Colors, Dir, Action, Words } from "widgets.slint";
+import { DropDown } from "dropdown.slint";
+import { ScrollView } from "scroller.slint";
+
+/// One Quick Part: `about` is the start of its text and what else it holds.
+export struct ComposePart { name: string, category: string, about: string }
+
+/// Someone a merged message goes to. `problem` says why they are left out.
+export struct ComposeMergeRow { at: int, name: string, address: string, chosen: bool, problem: string }
+
+export struct ComposeMerge {
+    open: bool,
+    busy: bool,
+    sources: [string],
+    source: int,
+    rows: [ComposeMergeRow],
+    // How many the filter hides from `rows`.
+    hidden: int,
+    fields: [string],
+    // The recipient whose message the preview shows, or -1.
+    shown: int,
+    preview-to: string,
+    preview-subject: string,
+    preview-body: string,
+    ready: int,
+    skipped: int,
+}
+
+// A cell of a table in the message.
+export component TableCellFrame inherits Rectangle {
+    in property <bool> header;
+    in property <bool> current;
+    in property <bool> filled;
+    in property <color> fill;
+    background: Colors.high-contrast ? transparent
+        : root.current ? Colors.accent.with-alpha(0.08)
+        : root.filled ? root.fill
+        : root.header ? Colors.toolbar : transparent;
+    border-width: root.current ? 2px : 1px;
+    border-color: root.current ? Colors.accent : Colors.edge;
+    accessible-role: none;
+}
+
+// What can be done to the table the cursor is in.
+export component TableTools inherits FlexboxLayout {
+    in property <bool> enabled: true;
+    callback picked(string);
+    flex-direction: Dir.row; flex-wrap: wrap; alignment: start; cross-axis-alignment: center; spacing: 4px;
+    DropDown {
+        width: 150px; height: 26px; enabled: root.enabled;
+        label: @tr("Rows"); value: @tr("Rows");
+        model: [@tr("Insert row above"), @tr("Insert row below"), @tr("Delete row")];
+        picked(at, _) => { root.picked(at == 0 ? "row-above" : at == 1 ? "row-below" : "row-delete"); }
+    }
+    DropDown {
+        width: 170px; height: 26px; enabled: root.enabled;
+        label: @tr("Columns"); value: @tr("Columns");
+        model: [@tr("Insert column before"), @tr("Insert column after"), @tr("Delete column"), @tr("Wider column"), @tr("Narrower column")];
+        picked(at, _) => {
+            root.picked(at == 0 ? "column-before" : at == 1 ? "column-after" : at == 2 ? "column-delete" : at == 3 ? "column-wider" : "column-narrower");
+        }
+    }
+    DropDown {
+        width: 170px; height: 26px; enabled: root.enabled;
+        label: @tr("Align column"); value: @tr("Align column");
+        model: [@tr("Align column to start"), @tr("Center column"), @tr("Align column to end")];
+        picked(at, _) => { root.picked(at == 0 ? "column-start" : at == 1 ? "column-center" : "column-end"); }
+    }
+    Action { text: @tr("Delete table"); height: 26px; enabled: root.enabled; trigger => { root.picked("delete"); } }
+}
+
+// A name in a row of tabs, underlined when it is the one shown.
+component CategoryTab inherits Rectangle {
+    in property <string> text;
+    in property <bool> chosen;
+    callback choose();
+    width: words.preferred-width + 16px; height: 26px;
+    accessible-role: tab; accessible-label: root.text;
+    accessible-item-selectable: true; accessible-item-selected: root.chosen;
+    accessible-action-default => { root.choose(); }
+    border-radius: 4px;
+    border-width: keys.has-focus ? 2px : 0px; border-color: Colors.accent;
+    background: hit.has-hover ? Colors.hover : transparent;
+    forward-focus: keys;
+    keys := FocusScope {
+        key-pressed(e) => {
+            if (e.text == " " || e.text == Key.Return) { if (!e.repeat) { root.choose(); } return accept; }
+            return reject;
+        }
+    }
+    words := Words {
+        x: 8px; height: 100%; text: root.text; font-size: 11.5px; accessible-role: none;
+        font-weight: root.chosen ? 700 : 400;
+        color: Colors.high-contrast ? Colors.ink : root.chosen ? Colors.ink : Colors.muted;
+    }
+    Rectangle { visible: root.chosen; y: parent.height - 2px; height: 2px; background: Colors.accent; }
+    hit := TouchArea { mouse-cursor: pointer; clicked => { root.choose(); } }
+}
+
+component PartCard inherits Rectangle {
+    in property <ComposePart> part;
+    in property <bool> chosen;
+    callback choose();
+    callback insert();
+    height: 48px; border-radius: 8px;
+    border-width: root.chosen || keys.has-focus ? 2px : 1px;
+    border-color: root.chosen || keys.has-focus ? Colors.accent : Colors.edge;
+    background: Colors.high-contrast ? transparent : hit.has-hover ? Colors.hover : Colors.paper;
+    accessible-role: list-item; accessible-label: root.part.name; accessible-description: root.part.about;
+    accessible-item-selectable: true; accessible-item-selected: root.chosen;
+    accessible-action-default => { root.choose(); }
+    forward-focus: keys;
+    keys := FocusScope {
+        key-pressed(e) => {
+            if (e.text == " ") { root.choose(); return accept; }
+            if (e.text == Key.Return) { if (!e.repeat) { root.choose(); root.insert(); } return accept; }
+            return reject;
+        }
+    }
+    Words { x: 10px; y: 6px; width: parent.width - 20px; height: 17px; text: root.part.name; font-size: 12px; font-weight: 600; color: Colors.ink; accessible-role: none; }
+    Words { x: 10px; y: 24px; width: parent.width - 20px; height: 16px; text: root.part.about; font-size: 11px; color: Colors.muted; accessible-role: none; }
+    hit := TouchArea { mouse-cursor: pointer; clicked => { root.choose(); } double-clicked => { root.insert(); } }
+}
+
+export component QuickParts inherits VerticalLayout {
+    in property <[ComposePart]> parts;
+    // The first is "all of them".
+    in property <[string]> categories;
+    in property <int> category;
+    in property <bool> ready;
+    callback action(string, string);
+    callback typing(bool);
+    callback inserted();
+    public function start() { search.focus(); }
+    property <int> at: -1;
+    property <bool> has-part: root.at >= 0 && root.at < root.parts.length;
+    function filter(category: int) { root.at = -1; root.action("filter-templates", "" + category + "\n" + search.text); }
+    function put(name: string) { if (root.ready) { root.action("insert-template", name); root.inserted(); } }
+    spacing: 6px;
+    FlexboxLayout {
+        flex-direction: Dir.row; cross-axis-alignment: center; spacing: 6px;
+        search := LineEdit {
+            horizontal-stretch: 1; horizontal-alignment: Dir.start;
+            accessible-label: @tr("Search Quick Parts"); placeholder-text: @tr("Search Quick Parts");
+            changed has-focus => { root.typing(self.has-focus); }
+            edited(_) => { root.filter(root.category); }
+        }
+        for name[i] in root.categories: CategoryTab {
+            text: name; chosen: i == root.category;
+            choose => { root.filter(i); }
+        }
+    }
+    if root.parts.length == 0: Words {
+        height: 40px; text: @tr("No Quick Parts here. Select text in the message, name it and save it.");
+        color: Colors.muted; font-size: 12px;
+    }
+    if root.parts.length > 0: ScrollView {
+        height: min(156px, ceil(root.parts.length / 2) * 52px); content-width: self.width;
+        content-height: ceil(root.parts.length / 2) * 52px;
+        for one[i] in root.parts: PartCard {
+            property <length> wide: (parent.width - 18px) / 2;
+            width: self.wide;
+            x: (mod(i, 2) == 0) != Dir.rtl ? 0px : self.wide + 6px;
+            y: floor(i / 2) * 52px;
+            part: one; chosen: i == root.at;
+            choose => { root.at = i; name-input.text = one.name; category-input.text = one.category; }
+            insert => { root.put(one.name); }
+        }
+    }
+    FlexboxLayout {
+        flex-direction: Dir.row; cross-axis-alignment: center; spacing: 6px;
+        name-input := LineEdit {
+            horizontal-stretch: 2; horizontal-alignment: Dir.start;
+            accessible-label: @tr("Template name"); placeholder-text: @tr("Template name");
+            changed has-focus => { root.typing(self.has-focus); }
+        }
+        category-input := LineEdit {
+            horizontal-stretch: 1; horizontal-alignment: Dir.start;
+            accessible-label: @tr("Quick Part category"); placeholder-text: @tr("Quick Part category");
+            changed has-focus => { root.typing(self.has-focus); }
+        }
+        Action {
+            text: @tr("Save selection"); height: 26px; enabled: root.ready;
+            hint: @tr("Save selected text or replace a template with the same name");
+            trigger => { root.action("save-template", name-input.text + "\n" + category-input.text); }
+        }
+        Action {
+            text: @tr("Insert template"); height: 26px; primary: true; enabled: root.ready && root.has-part;
+            trigger => { root.put(root.parts[root.at].name); }
+        }
+        Action {
+            text: @tr("Delete template"); height: 26px; enabled: root.ready && root.has-part;
+            trigger => { root.action("delete-template", root.parts[root.at].name); root.at = -1; }
+        }
+    }
+}
+
+component MergePerson inherits Rectangle {
+    in property <ComposeMergeRow> person;
+    in property <bool> shown;
+    callback show();
+    callback toggle();
+    height: 30px; border-radius: 6px;
+    background: Colors.high-contrast ? transparent : root.shown ? Colors.chip : hit.has-hover ? Colors.hover : transparent;
+    border-width: keys.has-focus ? 2px : 0px; border-color: Colors.accent;
+    accessible-role: checkbox; accessible-label: root.person.name + " " + root.person.address;
+    accessible-description: root.person.problem; accessible-checkable: true; accessible-checked: root.person.chosen;
+    accessible-action-default => { root.toggle(); }
+    forward-focus: keys;
+    keys := FocusScope {
+        key-pressed(e) => {
+            if (e.text == " ") { if (!e.repeat) { root.toggle(); } return accept; }
+            if (e.text == Key.Return) { if (!e.repeat) { root.show(); } return accept; }
+            return reject;
+        }
+    }
+    hit := TouchArea { mouse-cursor: pointer; clicked => { root.show(); } }
+    box := Rectangle {
+        x: Dir.rtl ? parent.width - 24px : 8px; width: 16px; height: 16px; border-radius: 4px;
+        border-width: 1px; border-color: Colors.muted;
+        background: root.person.chosen ? Colors.accent : transparent;
+        Text { visible: root.person.chosen; text: "✓"; font-size: 11px; color: Colors.high-contrast ? Colors.highlighted-text : Colors.paper; accessible-role: none; }
+        TouchArea { mouse-cursor: pointer; clicked => { root.toggle(); } }
+    }
+    badge := Rectangle {
+        visible: root.person.problem != "" && root.person.chosen;
+        x: Dir.rtl ? 6px : parent.width - self.width - 6px;
+        width: min(parent.width * 0.45, badge-words.preferred-width + 14px); height: 18px; border-radius: 5px;
+        background: Colors.high-contrast ? transparent : Colors.danger.with-alpha(0.1);
+        border-width: 1px; border-color: Colors.danger;
+        badge-words := Words { x: 7px; width: parent.width - 14px; height: 100%; text: root.person.problem; font-size: 10.5px; color: Colors.danger; accessible-role: none; }
+    }
+    Words {
+        property <length> taken: badge.visible ? badge.width + 10px : 0px;
+        x: Dir.rtl ? 6px + self.taken : 32px; width: max(0px, parent.width - 38px - self.taken); height: 100%;
+        text: root.person.name == "" ? root.person.address : root.person.name + "  " + root.person.address;
+        font-size: 12px; color: Colors.high-contrast ? Colors.ink : root.shown ? Colors.chip-ink : Colors.body; accessible-role: none;
+    }
+}
+
+export component MailMerge inherits VerticalLayout {
+    in property <ComposeMerge> merge;
+    in property <bool> locked;
+    callback action(string, string);
+    callback typing(bool);
+    property <bool> ready: !root.locked && !root.merge.busy;
+    spacing: 6px;
+    FlexboxLayout {
+        flex-direction: Dir.row; cross-axis-alignment: center; spacing: 6px;
+        DropDown {
+            width: 200px; height: 26px; enabled: root.ready;
+            label: @tr("Merge recipients"); model: root.merge.sources; index: root.merge.source;
+            value: root.merge.source < 0 ? @tr("Choose recipients") : root.merge.sources[root.merge.source];
+            picked(at, _) => { root.action("merge-source", "" + at); }
+        }
+        Action { text: @tr("Import CSV…"); height: 26px; enabled: root.ready; trigger => { root.action("merge-csv", ""); } }
+        LineEdit {
+            horizontal-stretch: 1; horizontal-alignment: Dir.start;
+            accessible-label: @tr("Filter recipients"); placeholder-text: @tr("Filter recipients");
+            changed has-focus => { root.typing(self.has-focus); }
+            edited(s) => { root.action("merge-filter", s); }
+        }
+        Action { text: @tr("Select all"); height: 26px; enabled: root.ready && root.merge.rows.length > 0; trigger => { root.action("merge-all", "yes"); } }
+        Action { text: @tr("Select none"); height: 26px; enabled: root.ready && root.merge.rows.length > 0; trigger => { root.action("merge-all", ""); } }
+    }
+    if root.merge.fields.length > 0: FlexboxLayout {
+        flex-direction: Dir.row; flex-wrap: wrap; cross-axis-alignment: center; spacing: 4px;
+        Words { height: 24px; text: @tr("Insert field"); font-size: 11.5px; color: Colors.muted; }
+        for name in root.merge.fields: Action {
+            text: "{{" + name + "}}"; height: 24px; enabled: root.ready;
+            hint: @tr("Insert the field {}", name);
+            trigger => { root.action("merge-field", name); }
+        }
+    }
+    if root.merge.rows.length > 0: ScrollView {
+        height: min(120px, root.merge.rows.length * 30px); content-width: self.width;
+        content-height: root.merge.rows.length * 30px;
+        for one[i] in root.merge.rows: MergePerson {
+            x: 0px; y: i * 30px; width: parent.width - 12px;
+            person: one; shown: one.at == root.merge.shown;
+            show => { root.action("merge-show", "" + one.at); }
+            toggle => { root.action("merge-toggle", "" + one.at); }
+        }
+    }
+    if root.merge.hidden > 0: Words { height: 18px; font-size: 11px; color: Colors.muted; text: @tr("{} more. Use the filter to find them.", root.merge.hidden); }
+    if root.merge.shown >= 0: Rectangle {
+        border-radius: 8px; border-width: 1px; border-color: Colors.edge;
+        background: Colors.paper;
+        accessible-role: groupbox; accessible-label: @tr("Preview for {}", root.merge.preview-to);
+        VerticalLayout {
+            padding: 9px; spacing: 3px;
+            Words { height: 16px; text: @tr("Preview for {}", root.merge.preview-to); font-size: 11px; color: Colors.muted; }
+            Words { height: 18px; text: root.merge.preview-subject; font-size: 12.5px; font-weight: 700; color: Colors.accent; }
+            Text {
+                height: 64px; text: root.merge.preview-body; font-size: 12px; color: Colors.body; wrap: word-wrap; overflow: elide;
+                horizontal-alignment: Dir.start; vertical-alignment: top;
+                accessible-role: text; accessible-label: self.text;
+            }
+        }
+    }
+    FlexboxLayout {
+        flex-direction: Dir.row; cross-axis-alignment: center; spacing: 6px;
+        Words {
+            horizontal-stretch: 1; height: 26px; font-size: 11.5px;
+            color: root.merge.skipped > 0 ? Colors.danger : Colors.muted;
+            text: root.merge.skipped > 0 ? @tr("{} selected recipients are left out. Fill their missing fields to include them.", root.merge.skipped)
+                : @tr("Each recipient gets their own message. The messages wait in the Outbox.");
+        }
+        Action {
+            text: @tr("Send {} messages", root.merge.ready); height: 26px; primary: true;
+            enabled: root.ready && root.merge.ready > 0;
+            trigger => { root.action("merge-send", ""); }
+        }
+    }
+}

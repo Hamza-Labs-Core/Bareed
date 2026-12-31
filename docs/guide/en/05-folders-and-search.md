@@ -47,7 +47,21 @@ Tick the check boxes, or hold <kbd>Ctrl</kbd> or <kbd>Shift</kbd> and click, to 
 2. Type words. Every word must appear in the subject, the sender, the address, the body or an attachment.
 3. Press <kbd>Esc</kbd> to leave the search.
 
-Bareed searches the mail that is on this computer. Mail it has not downloaded yet does not appear.
+Bareed searches the mail that is on this computer. Mail it has not downloaded yet does not appear until you search for it on the server.
+
+### Search on the server
+
+At the end of the results, choose **Search on server** to look for older mail. Bareed sends the words you typed to your mail provider and adds what it finds to the results, up to 60 messages at a time. Messages you already have are not shown twice.
+
+- If there may be more, add words or dates and search again.
+- Open a message to download it in full.
+- Mail found this way does not run your rules or show an alert.
+- Proton cannot search inside messages on its server. It finds words in the subject and addresses.
+- Some filters work only on this computer.
+
+### Conversations in results
+
+With **Conversations** on, results and all inboxes are grouped by conversation when they are sorted by date. Each row shows how many messages it holds and how many are unread. Open the arrow to see them. In any other order, each message has its own row.
 
 Choose **Search filters** above the list for more:
 

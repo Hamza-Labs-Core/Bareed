@@ -487,6 +487,7 @@ pub(super) fn run(io: &mut Io, data: &Value, env: &Env) -> Result<()> {
     let users = api.get("/core/v4/users")?;
     match op.as_str() {
         "sync" => api.sync(io, &data["cursors"], c),
+        "search-online" => api.search_online(io, &data["ask"]),
         "purge" => {
             api.purge(&required(data, "/folder")?, data["remote"].as_str())?;
             io.emit(&json!({"ok":true}))

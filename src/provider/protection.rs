@@ -19,11 +19,11 @@ use std::{collections::BTreeSet, io::Read, path::PathBuf};
 mod smime;
 #[cfg(test)]
 mod tests;
+pub(crate) mod trust;
 
 pub const OPTIONS: [&str; 5] = ["", "smime-sign", "smime-encrypt", "pgp-sign", "pgp-encrypt"];
 const INVALID: &str = "Invalid protected message.";
-pub const RIGHTS_UNAVAILABLE: &str =
-    "Microsoft rights protection and Do Not Forward are unavailable through Graph mail.";
+pub const RIGHTS_UNAVAILABLE: &str = "This account can't send with the chosen message protection.";
 
 /// Wipe imported secrets on every return path, including a failed batch.
 pub(crate) struct KeyRing(pub(crate) Value);
@@ -39,7 +39,15 @@ pub fn requested(draft: &Value) -> bool {
         .is_some_and(|v| v != "" && !v.is_null())
 }
 
+/// A key the user has marked as no longer to be used, in the key manager.
+fn revoked(ring: &Value, address: &str, slot: &str) -> bool {
+    ring[address][format!("{slot}Revoked")].is_string()
+}
+
 fn pgp_secret(ring: &Value, email: &str) -> Result<SignedSecretKey> {
+    if revoked(ring, email, "asc") {
+        return Err(INVALID.into());
+    }
     let (key, _) = SignedSecretKey::from_string(ring[email]["asc"].as_str().ok_or(INVALID)?)?;
     if key.primary_key.secret_params().is_encrypted()
         || key
@@ -70,6 +78,9 @@ fn check_user(key: &SignedPublicKey, email: &str) -> Result<()> {
 }
 
 fn pgp_public(ring: &Value, email: &str) -> Result<SignedPublicKey> {
+    if revoked(ring, email, "asc") {
+        return Err(INVALID.into());
+    }
     let armor = ring[email]["asc"].as_str().ok_or(INVALID)?;
     let key = if armor.starts_with("-----BEGIN PGP PRIVATE KEY BLOCK") {
         pgp_secret(ring, email)?.to_public_key()
@@ -110,6 +121,9 @@ pub fn import(ring: &mut Value, paths: Vec<PathBuf>) -> Result<()> {
             .read_to_string(&mut text)?;
         if text.len() > 1024 * 1024 {
             return Err(INVALID.into());
+        }
+        if let Some(entry) = ring[&address].as_object_mut() {
+            entry.remove(&format!("{ext}Revoked"));
         }
         let slot = &mut ring[&address][&ext];
         proton::wipe(slot);

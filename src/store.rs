@@ -946,6 +946,8 @@ pub struct Entry {
     /// A conversation's row: the IDs of all its messages in the folder when
     /// it was listed, newest first. Its actions cover these and no others.
     pub members: Vec<String>,
+    /// How many messages of a conversation's row are unread.
+    pub unread_count: usize,
     /// Category names assigned to the message (or aggregated across a conversation's newest).
     pub categories: Vec<String>,
     /// Sender email address of the row's representative message (newest in folder/tab).
@@ -1088,6 +1090,8 @@ pub struct Account {
     pub aliases_version: u64,
     /// Read-only email aliases synced from the provider (replaced on provider sync/reconnect).
     pub provider_aliases: Vec<String>,
+    /// The names the provider keeps for addresses this account sends from.
+    pub alias_names: std::collections::BTreeMap<String, String>,
     /// Messages waiting in, or stopped in, this account's Outbox.
     pub outbox_count: u64,
     /// The name mail goes out under, and the Reply-To address, if set.
@@ -1493,6 +1497,7 @@ mod organizer;
 pub mod organizer_queue;
 #[cfg(test)]
 mod organizer_tests;
+mod outgoing;
 mod search_more;
 mod sizes;
 mod storage;
@@ -3780,6 +3785,7 @@ impl Store {
                 aliases,
                 aliases_version,
                 provider_aliases,
+                alias_names: crate::provider::delivery::alias_names(&v),
                 outbox_count,
                 sender_name: crate::provider::mime::clean_name(&val(&v, "/displayName")),
                 receipt_policy: val(&v, "/receiptPolicy"),
@@ -3813,10 +3819,21 @@ impl Store {
     }
 
     pub(crate) fn import_protection(&self, account: &str, paths: Vec<PathBuf>) -> Result<()> {
+        self.change_protection(account, |ring| {
+            crate::provider::protection::import(ring, paths)
+        })
+    }
+
+    /// Changes the saved keys of an account, unless they changed meanwhile.
+    pub(crate) fn change_protection(
+        &self,
+        account: &str,
+        change: impl FnOnce(&mut Value) -> Result<()>,
+    ) -> Result<()> {
         let k = key(&["mailProtection", account]);
         let prior = self.db.get(&k)?;
         let mut ring = self.decode_protection(prior.as_deref())?;
-        crate::provider::protection::import(&mut ring.0, paths)?;
+        change(&mut ring.0)?;
         let tx = self.tx();
         if tx
             .get_for_update(key(&["account", account]), true)?
@@ -4327,6 +4344,9 @@ impl Store {
                         // Only a complete `/me` response replaces `providerAliases`.
                         // A transient `/me` error preserves existing aliases; a reduced HTTP 400
                         // fallback merges into existing aliases so known proxies are never wiped.
+                        if !next_cfg["aliasNames"].is_object() && old_cfg["aliasNames"].is_object() {
+                            next_cfg["aliasNames"] = old_cfg["aliasNames"].clone();
+                        }
                         if !next_cfg["providerAliases"].is_array() {
                             if old_cfg["providerAliases"].is_array() {
                                 next_cfg["providerAliases"] = old_cfg["providerAliases"].clone();
@@ -5280,6 +5300,13 @@ impl Store {
     ) -> impl Iterator<Item = Result<Option<Value>>> + '_ {
         self.rows(key(&["record", account, kind]))
             .map(move |hit| -> Result<Option<Value>> { Ok(self.unpack(&hit?.1).ok()) })
+    }
+    /// The conversation a stored message is in, as its folder's list groups it.
+    pub fn conversation_tag(&self, account: &str, id: &str) -> Result<String> {
+        Ok(self
+            .record_if_present(account, "Mail", id)?
+            .map(|m| conversation_of(&m, id))
+            .unwrap_or_else(|| format!("m:{id}")))
     }
     pub fn record_if_present(&self, account: &str, kind: &str, id: &str) -> Result<Option<Value>> {
         self.db
@@ -8297,6 +8324,7 @@ impl Store {
             } else {
                 row.count = if total > 0 { total as usize } else { ids.len() };
                 row.unread = if total > 0 { unread > 0 } else { row.unread };
+                row.unread_count = unread as usize;
             }
             // The leading thread key may represent a pin older than the
             // bounded set of member summaries above.
@@ -10185,6 +10213,7 @@ impl Store {
         } else {
             row.count = if total > 0 { total as usize } else { ids.len() };
             row.unread = if total > 0 { unread > 0 } else { row.unread };
+            row.unread_count = unread as usize;
         }
         if tab.is_none() || use_tab_index {
             row.pinned |= lead_pinned;
@@ -13254,6 +13283,26 @@ impl Store {
             Ok(())
         })?;
         Ok(out)
+    }
+    /// Keeps the names the provider has for the addresses `account` may send from.
+    pub fn set_alias_names(&self, account: &str, names: &Value) -> Result<()> {
+        let names = json!(crate::provider::delivery::alias_names(
+            &json!({ "aliasNames": names })
+        ));
+        self.retrying(|| {
+            let tx = self.tx();
+            let ak = key(&["account", account]);
+            let Some(raw) = tx.get_for_update(&ak, true)? else {
+                return Ok(());
+            };
+            let mut cfg = self.unpack(&raw)?;
+            if cfg["aliasNames"] != names {
+                cfg["aliasNames"] = names.clone();
+                tx.put(&ak, self.pack(&cfg))?;
+                self.commit(tx)?;
+            }
+            Ok(())
+        })
     }
     /// Records the timestamp of a failed provider-alias refresh attempt so subsequent syncs
     /// back off instead of retrying every minute, without disturbing existing `providerAliases`.
@@ -16409,6 +16458,7 @@ impl Store {
                 .iter()
                 .copied()
                 .chain(crate::rules::LOOP_HEADER_FIELDS)
+                .chain(["rights"])
             {
                 if let Some(value) = patch.get(field) {
                     msg[field] = value.clone();

@@ -10,6 +10,8 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
 };
 
+pub(super) mod online;
+
 /// Largest single server response Bareed accepts (a whole message included).
 const MAX_RESPONSE: usize = 256 * 1024 * 1024;
 /// The most one command's answer may hold, unless it asks for whole messages.

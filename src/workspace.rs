@@ -568,7 +568,9 @@ mod contacts;
 pub mod finding;
 mod message_actions;
 mod saved_searches;
+mod security;
 mod server;
+mod server_search;
 pub(crate) use saved_searches::show_missing;
 mod availability;
 mod calendar_sources;
@@ -579,6 +581,7 @@ pub(crate) mod long_lists;
 mod meetings;
 mod offline_sync;
 mod organizer;
+mod rules_files;
 mod rules_import;
 mod rules_link;
 mod rules_view;
@@ -1457,6 +1460,8 @@ impl Workspace {
                             .filter(|v| {
                                 !v.eq_ignore_ascii_case(&a.email)
                                     && crate::provider::delivery::single(v).as_ref() == Some(*v)
+                                    // Proton names just those that may send.
+                                    && (a.provider != "proton-native" || a.alias_names.contains_key(*v))
                             })
                             .cloned(),
                     )
@@ -1465,6 +1470,8 @@ impl Workspace {
                 provider: a.provider.clone(),
                 signature: a.signature.clone(),
                 shared: a.shared.clone(),
+                alias_names: a.alias_names.clone(),
+                work: crate::avatar::is_microsoft_work_account(&json!({"provider":a.provider,"homeId":a.home_id})),
             })
             .collect()
     }
@@ -4668,7 +4675,10 @@ impl Workspace {
             label,
             // Proton's All Mail and Starred are secondary views of the same
             // message, so they share the single-message indexes.
-            conversations: self.conversations && mail && !proton_view && !combined,
+            // A search and the combined inbox group their results themselves.
+            conversations: self.conversations
+                && mail
+                && (!proton_view || combined || !query.trim().is_empty()),
             expanded: self.expanded.clone(),
             tab,
             inbox_folder: (in_inbox && self.focused_enabled).then(|| self.folder.clone()),
@@ -6049,6 +6059,7 @@ impl Workspace {
                         },
                         preview: preview.into(),
                         count: e.count.min(i32::MAX as usize) as i32,
+                        unread_count: e.unread_count.min(i32::MAX as usize) as i32,
                         child: e.child,
                         expanded: !e.child && e.count > 1 && e.conversation == self.expanded,
                         chips: row_chips(&e.categories, &master),
@@ -6922,6 +6933,9 @@ impl Workspace {
         ui.set_mail_active(false);
         self.clear_extra_rows(ui);
         if self.elsewhere(i) {
+            if self.open_elsewhere_group(i, ui)? {
+                return Ok(());
+            }
             return self.open_elsewhere(i, ui);
         }
         let Some(row) = self.entries.get(i).cloned() else {
@@ -7300,6 +7314,7 @@ impl Workspace {
         ui.set_flyout(ModelRc::default());
         ui.set_reading_chips(model(vec![]));
         ui.set_meeting(Default::default());
+        security::clear(ui);
         ui.set_cat_menu_open(false);
         self.selected = Value::Null;
         self.selected_id.clear();
@@ -7812,6 +7827,7 @@ impl Workspace {
                         );
                         ui.set_junk_message(is_junk);
                         ui.set_meeting(meetings::card(&v, is_junk));
+                        self.show_security(&v, ui);
                         ui.set_multiple_from_banner(!is_junk && v["multipleFrom"] == true);
                         let mut lookalike_note = crate::LookalikeNote::default();
                         if !is_junk {
@@ -8331,7 +8347,7 @@ impl Workspace {
                     "Restore backup…",
                 ],
                 ("Rules", true) => rule_tools.as_slice(),
-                ("Rules", false) => &["New"],
+                ("Rules", false) => &["New", rules_files::IMPORT, rules_files::EXPORT],
                 ("Drafts", true) if self.folder == "@scheduled" => {
                     &["Edit time", "Cancel & edit", "Send now", "Cancel send"]
                 }
@@ -9558,6 +9574,21 @@ impl Workspace {
         Ok(())
     }
 
+    /// Says once what a pin or a snooze does on other devices.
+    fn show_place_note(&self, action: &str, ui: &Desktop) {
+        let store = crate::DB.with(|c| c.borrow().clone());
+        let acc = self.current();
+        let folder = self
+            .picked_row()
+            .and_then(|i| self.entries.get(i))
+            .map_or(self.folder.as_str(), |row| self.row_folder(row));
+        if let Some((name, text)) =
+            crate::timed::capability::due(store.as_deref(), &acc.id, &acc.provider, folder, action)
+        {
+            ui.set_place_note_name(name.into());
+            ui.set_place_note(crate::i18n::tr(text).into());
+        }
+    }
     pub fn command(&mut self, action: &str, ui: &Desktop) -> Result<Option<Value>> {
         if action == "Cancel sync" {
             let root = crate::DB.with(|db| db.borrow().as_ref().map(|s| s.root.clone()));
@@ -9568,9 +9599,27 @@ impl Workspace {
             }
             return Ok(None);
         }
+        if action == server_search::COMMAND {
+            self.search_on_server(ui)?;
+            return Ok(None);
+        }
         if action == exchange::FORM && self.current().provider == "outlook" {
             self.microsoft_resources(ui);
             return Ok(None);
+        }
+        if action == "Close notice" {
+            let name = ui.get_place_note_name();
+            if let Some(store) = crate::DB.with(|c| c.borrow().clone()) {
+                store.close_notice(&name)?;
+            }
+            ui.set_place_note("".into());
+            return Ok(None);
+        }
+        if let Some(done) = self.security_command(action, ui) {
+            return done;
+        }
+        if self.section == "Mail" && self.extra_rows.is_empty() {
+            security::allow(&self.selected, action)?;
         }
         if self.section == "People"
             && matches!(
@@ -9606,6 +9655,9 @@ impl Workspace {
             return self.rule_from_message(None, ui);
         }
         if let Some(done) = self.rules_import_command(action, ui) {
+            return done;
+        }
+        if let Some(done) = self.rules_files_command(action, ui) {
             return done;
         }
         if let Some(done) = self.rules_link_command(action, ui) {
@@ -10415,11 +10467,13 @@ impl Workspace {
                 return Ok(Some(json!({"op":"undo-mail"})));
             }
             "Tomorrow 08:00" | "Monday 08:00" => {
+                self.show_place_note(action, ui);
                 return Ok(Some(self.timed_job("snooze", json!(chosen_time(action, "")?))?));
             }
             "Pin" | "Unpin" | "Archive" | "Trash" | "Toggle read" | "Toggle star" | "Mark read" | "Mark unread" => {
                 // Reconcile multi-selection against the current model before dispatching.
                 self.reconcile_extra_rows(ui);
+                self.show_place_note(action, ui);
                 // The picked list row, whichever message the reading pane shows.
                 let target = self.list_target().ok_or(crate::i18n::tr("Select an item first."))?;
                 let all_folders_search =
@@ -10480,6 +10534,7 @@ impl Workspace {
             }
             "Edit time" | "Snooze" => {
                 if action == "Snooze" {
+                    self.show_place_note(action, ui);
                     self.reconcile_extra_rows(ui);
                     let job = self.timed_job("snooze", Value::Null)?;
                     self.dialog(ui, action, time_fields(&v["sendAt"]), None, &["Cancel", "Confirm"]);
@@ -11094,6 +11149,9 @@ impl Workspace {
         let form = ui.get_form().to_string();
         if form == exchange::FORM {
             return self.submit_exchange(ui);
+        }
+        if form == security::FORM {
+            return self.submit_security(ui);
         }
         if form == "Event" && action == "Find times" {
             return self.find_times().map(Some);
@@ -13261,6 +13319,10 @@ impl Workspace {
                 .into(),
             );
             return Ok(Some(json!({"op":"auto-replies-read","account":acc.id})));
+        }
+        if action == security::FORM {
+            self.key_manager(id, ui)?;
+            return Ok(None);
         }
         if action == "Sender name" {
             if acc.provider == "proton-native" {
@@ -17122,6 +17184,7 @@ impl Workspace {
         let Some(action) = intent.action.as_deref() else {
             return Ok(None);
         };
+        security::allow(record, action)?;
         if action == "Print" {
             if !intent.child
                 && intent.captured_ids.len() > 1
@@ -17765,6 +17828,14 @@ impl Workspace {
             if !spans_folders {
                 target.message_folders.clear();
             }
+        } else if !target.conversation.is_empty()
+            && distinct_folders.iter().any(|f| *f != self.folder.as_str())
+        {
+            // A conversation found in another folder than the one shown: its
+            // messages are changed where they are.
+            target.selection = true;
+            target.cross_folder = true;
+            target.conversation.clear();
         } else {
             target.message_folders.clear();
         }

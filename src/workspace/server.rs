@@ -613,7 +613,8 @@ impl Workspace {
                 )
                 .into(),
             );
-            sync_tools(ui, &["New"]);
+            use super::rules_files::{EXPORT, IMPORT};
+            sync_tools(ui, &["New", IMPORT, EXPORT]);
             return Ok(());
         }
         let account_id = row.folder.clone();

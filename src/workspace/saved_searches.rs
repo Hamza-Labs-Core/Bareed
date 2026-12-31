@@ -250,6 +250,26 @@ impl Workspace {
         self.entries.get(i).is_some_and(|e| !e.mailbox.is_empty())
     }
 
+    /// Lists or folds the messages of a conversation in another mailbox. It
+    /// is not picked by that: nothing here can act on it yet.
+    pub(super) fn open_elsewhere_group(&mut self, i: usize, ui: &Desktop) -> Result<bool> {
+        let Some(tag) = self
+            .entries
+            .get(i)
+            .filter(|e| !e.child && e.count > 1)
+            .map(|e| e.conversation.clone())
+        else {
+            return Ok(false);
+        };
+        if self.expanded == tag {
+            self.expanded.clear();
+        } else {
+            self.expanded = tag;
+        }
+        self.refresh(ui)?;
+        Ok(true)
+    }
+
     /// Opens a result in another mailbox: that mailbox is shown, with the same
     /// search, and then the message.
     pub(super) fn open_elsewhere(&mut self, i: usize, ui: &Desktop) -> Result<()> {
@@ -266,9 +286,14 @@ impl Workspace {
         self.focus.clear();
         self.focus_open = true;
         self.thread_open.clear();
-        self.expanded.clear();
+        // Its conversation stays open, so that the row is there to be picked.
+        self.expanded = if row.child {
+            row.conversation.clone()
+        } else {
+            String::new()
+        };
         self.row_id = id.clone();
-        self.row_child = false;
+        self.row_child = row.child;
         self.open_intent = Some(OpenIntent::open(id));
         self.sync_category_ui(ui);
         // The list is read again as this mailbox's, and then opens the row.
