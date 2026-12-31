@@ -8465,7 +8465,9 @@ pub(crate) fn run_with_clock(
                 return Ok(json!({"ok":true,"preview":result["preview"],"change":b}));
             }
             let (request, read_at) = if op == "auto-replies" {
-                if config["google"] == true {
+                if config["provider"] == "imap" {
+                    // Gmail and JMAP need only one of the two times. A server
+                    // with Sieve needs both, and says so itself.
                     crate::autoreply::check_gmail(b)?;
                 } else {
                     crate::autoreply::to_graph(b)?;

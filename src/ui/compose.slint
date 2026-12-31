@@ -1408,7 +1408,7 @@ export component ComposePane inherits Rectangle {
 
                 if !root.view.signature && (root.view.identities.length > 1 || (root.view.identities.length == 1 && root.view.identity-index < 0)): identity-bar := ComposeIdentityBar {
                     identities: root.view.identities; index: root.view.identity-index;
-                    on-behalf: root.view.on-behalf; preview: root.view.sender-preview; enabled: !root.locked;
+                    on-behalf: root.view.on-behalf; preview: root.view.sender-preview; enabled: !root.locked && !root.view.merge.busy;
                     pick(id) => { root.field-edited("delegate", id); }
                     mode(way) => { root.field-edited("delegateMode", way); }
                 }
@@ -1416,7 +1416,7 @@ export component ComposePane inherits Rectangle {
                     flex-direction: Dir.row; spacing: 6px; height: 30px;
                     if (root.view.senders.length > 1 || root.view.sender-index < 0) && root.view.sender-preview == "": DropDown {
                         label: @tr("From"); model: root.view.senders; index: root.view.sender-index;
-                        enabled: !root.locked;
+                        enabled: !root.locked && !root.view.merge.busy;
                         picked(i, _) => { root.field-edited("deliveryFrom", "" + i); }
                     }
                     if root.view.delivery-supported: Action {

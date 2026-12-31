@@ -4463,6 +4463,8 @@ impl Workspace {
         if self.section == "Mail" {
             self.take_folder_sort(ui);
         }
+        // Every part of Bareed ends it, the calendar too.
+        self.leave_server_search(ui);
         let acc = self.current();
         if self.section == "Settings" {
             crate::alerts::show(ui, acc);
@@ -4578,7 +4580,6 @@ impl Workspace {
             self.loading.list_asked(token, view);
             return Ok(());
         }
-        self.leave_server_search(ui);
         // Without a mailbox, still read the account list: it supersedes any
         // outstanding read and notices a mailbox connected from this view.
         let disconnected = self.needs_mailbox() && !self.connected();
@@ -13664,9 +13665,10 @@ impl Workspace {
         .find(|z| !z.trim().is_empty())
         .unwrap_or_else(|| "UTC".into());
         let tomorrow = Local::now().date_naive() + chrono::Duration::days(1);
-        // Gmail takes a schedule without a start or without an end: one it
-        // doesn't have stays empty.
-        let open = acc.google && status == "scheduled";
+        // Gmail and JMAP take a schedule without a start or without an end:
+        // one it doesn't have stays empty.
+        let optional = acc.google || setting["openEnded"] == true;
+        let open = optional && status == "scheduled";
         // Both times show in that one zone, each converted from its own.
         let time = |key: &str, default: String| {
             let shown = shown_in(&setting[key], &zone);
@@ -13760,7 +13762,9 @@ impl Workspace {
         };
         self.draft_base = json!({"internal":internal,"external":external,
             "start":pair("scheduledStartDateTime"),"end":pair("scheduledEndDateTime"),
-            "shownStart":start,"shownEnd":end,"shownZone":zone,"optionalBounds":acc.google || setting["openEnded"] == true});
+            "shownStart":start,"shownEnd":end,"shownZone":zone,"optionalBounds":optional,
+            // These servers replace the whole reply, its text too.
+            "wholeReply":acc.provider == "imap" && !acc.google});
         ui.set_form_title(
             crate::i18n::tr1(
                 "Automatic replies for {}",
@@ -18378,7 +18382,8 @@ const AUTO_EXTERNAL: &str = "Reply outside your organization (leave empty to sen
 /// to the form's zone, so editing it never moves it to another zone); a time
 /// left as shown (zone included) goes back exactly as Microsoft had it, so a
 /// start and end kept in different zones never move. A reply message is sent only
-/// when it was edited, so formatting set in Outlook survives other changes.
+/// when it was edited, so formatting set in Outlook survives other changes, or
+/// where the server needs the whole reply each time.
 fn auto_reply_change(fields: &[Field], internal: &str, original: &Value) -> Result<Value> {
     use crate::autoreply::*;
     let get = |key: &str| {
@@ -18415,7 +18420,7 @@ fn auto_reply_change(fields: &[Field], internal: &str, original: &Value) -> Resu
         if zone.is_empty() {
             return Err(crate::i18n::tr("Enter the time zone of the start and end times.").into());
         }
-        // Gmail needs only one of the two.
+        // Gmail and JMAP need only one of the two.
         let optional = original["optionalBounds"] == true;
         if optional && get(AUTO_START).is_empty() && get(AUTO_END).is_empty() {
             return Err(crate::i18n::tr("Enter when automatic replies start or end.").into());
@@ -18460,7 +18465,9 @@ fn auto_reply_change(fields: &[Field], internal: &str, original: &Value) -> Resu
         interval(&change)?;
         change["calendar"] = json!({"block":block,"decline":decline,"cancel":cancel});
     }
-    if internal != val(original, "/internal") {
+    if internal != val(original, "/internal")
+        || original["wholeReply"] == true && status != "disabled"
+    {
         change["internalReplyMessage"] = json!(internal);
     }
     if external != val(original, "/external") {

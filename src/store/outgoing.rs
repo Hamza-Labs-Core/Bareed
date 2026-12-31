@@ -13,6 +13,8 @@ pub(crate) struct MergeBatch {
     pub sending: usize,
     pub sent: usize,
     pub failed: usize,
+    /// The connection was lost while they were sent: they may have arrived.
+    pub uncertain: usize,
     pub cancelled: usize,
 }
 
@@ -152,6 +154,8 @@ impl Store {
         for (_, draft) in self.merged(account, batch)? {
             if draft["delivery"] == "sending" {
                 state.sending += 1;
+            } else if Self::is_uncertain_draft(&draft) {
+                state.uncertain += 1;
             } else if draft["deliveryNote"].is_string() {
                 state.failed += 1;
             } else {
@@ -171,7 +175,7 @@ impl Store {
         all.sort();
         for (_, id) in all.into_iter().rev() {
             let state = self.merge_batch(account, &id)?;
-            if state.waiting + state.sending + state.failed > 0 {
+            if state.waiting + state.sending + state.failed + state.uncertain > 0 {
                 return Ok(Some((id, state)));
             }
         }

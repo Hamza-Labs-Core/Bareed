@@ -3547,6 +3547,8 @@ fn remove_session(id: u64) {
         Some(list.remove(idx))
     });
     if let Some(mut s) = removed {
+        // A mail merge still being prepared ends with its message.
+        s.merge.stop();
         s.drop_copies();
         if let Some(win) = s.window.take() {
             close_compose_window(win);
@@ -4349,6 +4351,12 @@ fn handle_field_edited(id: u64, field: &str, value: &str) {
 
     with_session(id, |s| {
         if s.is_locked() {
+            return;
+        }
+        // Its messages are being made for the sender chosen before.
+        if s.merge.busy() && matches!(field, "deliveryFrom" | "delegate" | "delegateMode") {
+            s.status =
+                i18n::tr("Wait until the mail merge is in the Outbox, then try again.").into();
             return;
         }
         match field {
@@ -6369,6 +6377,7 @@ fn refresh_session_with(id: u64, workspace: Option<&crate::workspace::Workspace>
 
     let built = with_session(id, |s| {
         s.follow_protection();
+        s.follow_merge_sender();
         let w = s.layout.viewport_width();
         s.ensure_layout(w);
         // N14: paint only blocks intersecting the visible viewport (+400px overscan).

@@ -103,7 +103,7 @@ Mail merge sends each person their own message, with their own name in it. It ta
 
 The messages wait in the **Outbox** and go out one after the other. Keep Bareed open until they are sent. Your mail provider may limit how many messages you send in a day.
 
-Below the list, Bareed shows how many messages wait, were sent, failed or were canceled. Choose **Cancel unsent** to take back those that have not started to go out. You see the same count when you open **Mail merge** again later.
+Below the list, Bareed shows how many messages wait, were sent, failed or were canceled. Choose **Cancel unsent** to take back those that have not started to go out. If the connection is lost while a message goes out, Bareed counts it as one that may have been sent. Check your Sent folder before you send that one again. You see the same count when you open **Mail merge** again later.
 
 ## Sign and encrypt mail
 

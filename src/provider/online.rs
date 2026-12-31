@@ -304,7 +304,10 @@ pub(crate) fn places(
 /// What the searches of one or more mailboxes came to.
 #[derive(Default)]
 pub(crate) struct Found {
+    /// What the servers found, and what of it was not here yet.
+    pub hits: u64,
     pub added: u64,
+    /// A server may have more than it answered with.
     pub more: bool,
     pub asked: usize,
     pub failed: usize,
@@ -317,7 +320,15 @@ impl Found {
         let answered = self.asked.saturating_sub(self.failed + self.unable.len());
         let mut parts: Vec<String> = vec![];
         if answered > 0 && self.added == 0 {
-            parts.push(tr("The server has no more mail that matches.").into());
+            // Only a whole answer without news says that there is no more.
+            parts.push(
+                tr(match (self.more, self.hits) {
+                    (false, _) => "The server has no more mail that matches.",
+                    (true, 0) => "The server found nothing so far.",
+                    (true, _) => "The newest matches are already on this computer.",
+                })
+                .into(),
+            );
         } else if answered > 0 {
             parts.push(tr1("Messages added from the server: {}.", &self.added));
         } else if self.failed > 0 {

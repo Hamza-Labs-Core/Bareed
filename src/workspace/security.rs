@@ -9,6 +9,7 @@ use crate::provider::{
 };
 use crate::{MessageRights, MessageTrust, VoteOption, VoteRow, VoteTally};
 use std::cell::RefCell;
+use std::collections::HashMap;
 
 pub(super) const FORM: &str = "Encryption keys";
 const RECALL: &str = "Recall message";
@@ -83,6 +84,11 @@ pub(super) fn evidence(v: &Value) -> usize {
 }
 
 pub(super) fn stamp(v: &Value) -> Stamp {
+    // Without conversations in the list no messages are shown to count.
+    let size = &v["conversationSize"];
+    if let Some(count) = size["count"].as_u64() {
+        return (count as usize, val(size, "/newest"));
+    }
     let messages: Vec<&Value> = v["thread"].as_array().into_iter().flatten().collect();
     let latest = messages.iter().map(|m| val(m, "/date")).max();
     (messages.len(), latest.unwrap_or_default())

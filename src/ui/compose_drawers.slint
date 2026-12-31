@@ -29,6 +29,8 @@ export struct ComposeMerge {
     skipped: int,
     // Where the messages sent before stand; empty when there are none.
     progress: string,
+    // Says that some may have arrived; empty when that is true of none.
+    uncertain: string,
     // Some of them still wait or are being sent.
     pending: bool,
     // Some of them can still be canceled.
@@ -334,5 +336,10 @@ export component MailMerge inherits VerticalLayout {
             text: @tr("Cancel unsent"); height: 26px; enabled: root.merge.stoppable;
             trigger => { root.action("merge-cancel", ""); }
         }
+    }
+    if root.merge.uncertain != "": Words {
+        font-size: 11.5px; color: Colors.danger; wrap: word-wrap;
+        text: root.merge.uncertain;
+        accessible-role: text; accessible-label: self.text;
     }
 }

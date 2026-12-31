@@ -447,6 +447,8 @@ pub(super) struct Merge {
     shown: usize,
     /// Stops the messages being made now from getting into the Outbox.
     cancel: Cancellation,
+    /// Whom the messages being made now are from.
+    sender: Value,
     /// The merge whose messages are followed, and where they stand.
     batch: Option<(String, MergeBatch)>,
     /// They are being counted; the next count waits for this one.
@@ -542,6 +544,13 @@ impl Merge {
                 &[&waiting, &state.sent, &state.failed, &state.cancelled],
             )
             .into();
+            if state.uncertain > 0 {
+                view.uncertain = i18n::tr1(
+                    "May have been sent: {}. Check Sent before you send them again.",
+                    &state.uncertain,
+                )
+                .into();
+            }
             view.pending = waiting > 0;
             view.stoppable = state.waiting > 0;
         }
@@ -565,10 +574,53 @@ impl Merge {
     }
 }
 
+/// Whom a message is from: the account, its address, or a shared mailbox.
+fn sender_of(s: &DraftSession) -> Value {
+    let base = &s.draft_base;
+    json!([
+        s.account,
+        base["deliveryFrom"].as_str().unwrap_or_default(),
+        base[delegated::FIELD],
+        base[delegated::KIND],
+    ])
+}
+
+impl DraftSession {
+    /// Marks that the messages of a merge are being made, for the sender of
+    /// now. What it gives says when they are not wanted any more; one that
+    /// was stopped says nothing about the next.
+    pub(super) fn begin_merge(&mut self) -> Cancellation {
+        self.merge.busy = true;
+        self.merge.cancel = Cancellation::default();
+        self.merge.sender = sender_of(self);
+        self.merge.cancel.clone()
+    }
+    /// Stops the merge being prepared when the message is from someone else
+    /// than when it began.
+    pub(super) fn follow_merge_sender(&self) {
+        if self.merge.busy && !self.merge.sender.is_null() && self.merge.sender != sender_of(self) {
+            self.merge.stop();
+        }
+    }
+}
+
 /// Why this message can't be merged now.
-fn refusal(s: &DraftSession) -> Option<&'static str> {
+fn refusal(s: &DraftSession) -> Option<String> {
     if s.is_locked() || s.attaching > 0 || s.lifecycle.has_active_io() {
-        return Some(i18n::tr("Wait until the message is saved, then try again."));
+        return Some(i18n::tr("Wait until the message is saved, then try again.").into());
+    }
+    let from = s.draft_base["deliveryFrom"].as_str().unwrap_or_default();
+    let known = s
+        .accounts
+        .iter()
+        .filter(|a| a.id == s.account)
+        .flat_map(|a| &a.senders)
+        .any(|v| v.eq_ignore_ascii_case(from));
+    if !from.is_empty() && !known {
+        return Some(i18n::tr("Choose an authorized From address.").into());
+    }
+    if let Some(problem) = s.sender_problem() {
+        return Some(problem);
     }
     let answers = [
         "replySource",
@@ -577,14 +629,13 @@ fn refusal(s: &DraftSession) -> Option<&'static str> {
         "attachedMessages",
     ];
     if s.has_quote || answers.iter().any(|k| !s.draft_base[*k].is_null()) {
-        return Some(i18n::tr(
-            "Mail merge needs a new message, not a reply or a forward.",
-        ));
+        return Some(i18n::tr("Mail merge needs a new message, not a reply or a forward.").into());
     }
     if (0..3).any(|i| !s.combined_recipient(i).trim().is_empty()) {
-        return Some(i18n::tr(
-            "Clear To, Cc and Bcc first. Each merged message goes to one recipient.",
-        ));
+        return Some(
+            i18n::tr("Clear To, Cc and Bcc first. Each merged message goes to one recipient.")
+                .into(),
+        );
     }
     None
 }
@@ -652,7 +703,7 @@ fn follow(id: u64, cancel: bool) {
     let Some(db) = crate::DB.with(|c| c.borrow().clone()) else {
         return;
     };
-    let work = with_session(id, |s| {
+    let work: Option<(String, u64, String)> = with_session(id, |s| {
         if s.merge.counting && !cancel {
             return None;
         }
@@ -675,6 +726,7 @@ fn follow(id: u64, cancel: bool) {
                 messages = done.unwrap_or(0),
                 sent = state.sent,
                 failed = state.failed,
+                uncertain = state.uncertain,
                 sending = state.sending,
                 "Canceled the unsent messages of a mail merge"
             );
@@ -836,7 +888,7 @@ fn send(id: u64) {
             return None;
         }
         if let Some(why) = refusal(s) {
-            s.status = why.into();
+            s.status = why;
             return None;
         }
         if s.doc.is_composing() {
@@ -851,7 +903,7 @@ fn send(id: u64) {
             s.status = too_many();
             return None;
         }
-        s.merge.busy = true;
+        let cancel = s.begin_merge();
         s.status = i18n::tr("Preparing the messages…").into();
         let (req, _) = s.build_job("send", false, None);
         Some((
@@ -860,7 +912,7 @@ fn send(id: u64) {
             req["body"].clone(),
             people,
             s.held_files(),
-            s.merge.cancel.clone(),
+            cancel,
         ))
     })
     .flatten();
@@ -897,6 +949,7 @@ fn send(id: u64) {
                     return;
                 }
                 s.merge.busy = false;
+                s.merge.sender = Value::Null;
                 match result {
                     Ok((state, batch)) => {
                         // The same people are not chosen for a second time.

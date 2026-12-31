@@ -1501,6 +1501,7 @@ pub mod organizer_queue;
 #[cfg(test)]
 mod organizer_tests;
 mod outgoing;
+pub(crate) use outgoing::MergeBatch;
 mod search_more;
 mod sizes;
 mod storage;
@@ -5306,13 +5307,31 @@ impl Store {
         self.rows(key(&["record", account, kind]))
             .map(move |hit| -> Result<Option<Value>> { Ok(self.unpack(&hit?.1).ok()) })
     }
-    /// The conversation a stored message is in, as its folder's list groups
-    /// it, and that folder.
+    /// The tag of the conversation a stored message is in, as its folder's
+    /// list groups it, and that folder.
     pub fn conversation_place(&self, account: &str, id: &str) -> Result<(String, String)> {
-        Ok(match self.record_if_present(account, "Mail", id)? {
+        let (conversation, folder) = match self.record_if_present(account, "Mail", id)? {
             Some(m) => (conversation_of(&m, id), val(&m, "/folder")),
             None => (format!("m:{id}"), String::new()),
-        })
+        };
+        let tag = self.root_tag(|k| Ok(self.db.get(k)?), account, &self.tag(&conversation))?;
+        Ok((tag, folder))
+    }
+    /// How many messages the conversation of a stored message has here, in all
+    /// folders, and the newest of them. Both come from the index alone, so it
+    /// tells of a new reply where the list shows no conversations too.
+    pub(crate) fn conversation_size(&self, account: &str, id: &str) -> Result<(usize, String)> {
+        let (tag, _) = self.conversation_place(account, id)?;
+        let mut members = vec![];
+        for row in self.rows(key(&["members", account, &tag])) {
+            members.push(row?.0);
+        }
+        // The newest comes first.
+        let newest = members.first().and_then(|k| {
+            let id = split_key(k).get(4)?.to_vec();
+            Some(String::from_utf8_lossy(&id).into_owned())
+        });
+        Ok((members.len(), newest.unwrap_or_default()))
     }
     pub fn record_if_present(&self, account: &str, kind: &str, id: &str) -> Result<Option<Value>> {
         self.db

@@ -49,14 +49,7 @@ impl Workspace {
             .map(|a| (a.id.clone(), a.provider == "proton-native"))
             .collect();
         let (shown, named) = (self.folder.clone(), filter.folder.clone());
-        stop();
-        let cancel = Cancellation::default();
-        let running = Running {
-            view: self.server_search_view(ui),
-            cancel: cancel.clone(),
-        };
-        RUNNING.set(Some(running));
-        ui.set_server_search_busy(true);
+        let cancel = self.begin_server_search(ui);
         ui.set_server_search_query(query.as_str().into());
         ui.set_server_search_note(tr("Searching on the server…").into());
         let weak = ui.as_weak();
@@ -86,6 +79,7 @@ impl Workspace {
                 let body = json!({"ask":ask,"folders":places});
                 match crate::jobs::search_online(&store, &account, &body, &cancel) {
                     Ok(v) => {
+                        found.hits += v["hits"].as_u64().unwrap_or(0);
                         found.added += v["added"].as_u64().unwrap_or(0);
                         found.more |= v["more"] == true;
                         match v["unable"].as_str().and_then(Unable::named) {
@@ -114,16 +108,30 @@ impl Workspace {
         Ok(())
     }
 
-    /// What a search on the server is of. Opening a result of all mailboxes
+    /// Makes the view shown now the one that is searched on the server, in
+    /// place of any before. What it gives says when that is over.
+    pub(super) fn begin_server_search(&self, ui: &Desktop) -> Cancellation {
+        stop();
+        let cancel = Cancellation::default();
+        RUNNING.set(Some(Running {
+            view: self.server_search_view(ui),
+            cancel: cancel.clone(),
+        }));
+        ui.set_server_search_busy(true);
+        cancel
+    }
+
+    /// What a search on the server is of, in which part of Bareed. Opening a result of all mailboxes
     /// changes the mailbox shown, not the search.
     fn server_search_view(&self, ui: &Desktop) -> String {
         let query = ui.get_search();
         let scope = ui.get_search_scope();
+        let section = &self.section;
         if crate::search::reach(&scope, &query) == Reach::Everywhere {
-            return format!("{scope}\u{1}{query}");
+            return format!("{section}\u{1}{scope}\u{1}{query}");
         }
         format!(
-            "{scope}\u{1}{query}\u{1}{}\u{1}{}",
+            "{section}\u{1}{scope}\u{1}{query}\u{1}{}\u{1}{}",
             self.current().id,
             self.folder
         )

@@ -531,6 +531,11 @@ fn read_selected(
                 }
                 record["thread"] = Value::Array(cards);
             }
+            // Where no conversation is shown, this still tells of a new reply.
+            if kind == "Mail" && thread.is_empty() {
+                let (count, newest) = store.conversation_size(&account, &id)?;
+                record["conversationSize"] = serde_json::json!({"count":count,"newest":newest});
+            }
             // When, where and what clashes: read from the message each time, so
             // it is right after an answer or a change in the calendar.
             if kind == "Mail" {

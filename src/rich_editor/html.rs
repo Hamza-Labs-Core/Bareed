@@ -4,7 +4,7 @@
 //! Every outgoing HTML string passes through `crate::provider::mime::outgoing`
 //! before leaving the editor.
 
-use super::table;
+use super::{office, table};
 use super::{
     sanitize_font_family, Block, BlockDir, BlockKind, DocPos, DocSelection, InlineStyle,
     PictureSpan, RichDocument, TextAlign, DEFAULT_FONT_SIZE, MAX_BLOCKS, MAX_DOC_BYTES,

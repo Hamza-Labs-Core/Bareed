@@ -12161,6 +12161,12 @@ msgstr "الرسائل المضافة من الخادم: {}."
 msgid "Some mailboxes could not be searched."
 msgstr "تعذّر البحث في بعض صناديق البريد."
 
+msgid "The server found nothing so far."
+msgstr "لم يجد الخادم شيئًا حتى الآن."
+
+msgid "The newest matches are already on this computer."
+msgstr "أحدث الرسائل المطابقة موجودة على هذا الكمبيوتر بالفعل."
+
 msgid "There may be more. Add words or dates to narrow the search."
 msgstr "قد يوجد المزيد. أضف كلمات أو تواريخ لتضييق البحث."
 
@@ -12484,6 +12490,9 @@ msgstr "تغيّر الحساب. لم يُرسل شيء."
 
 msgid "Waiting: {} · Sent: {} · Failed: {} · Canceled: {}"
 msgstr "قيد الانتظار: {} · أُرسل: {} · فشل: {} · أُلغي: {}"
+
+msgid "May have been sent: {}. Check Sent before you send them again."
+msgstr "ربما أُرسل: {}. تحقق من العناصر المرسلة قبل أن تعيد الإرسال."
 
 msgid "Messages canceled: {}"
 msgstr "الرسائل الملغاة: {}"

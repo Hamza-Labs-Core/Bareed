@@ -53,8 +53,8 @@ fn pgp_facts(ring: &Value, email: &str) -> Option<Facts> {
         .iter()
         .flat_map(|u| &u.signatures)
         .chain(key.details.direct_signatures.iter())
-        .filter_map(|s| s.key_expiration_time())
-        .map(|t| i64::from(t.as_secs()))
+        .filter_map(|s| s.key_expiration_time()?.as_secs())
+        .map(i64::from)
         .filter(|t| *t > 0)
         .min()
         .map(|t| created + t);

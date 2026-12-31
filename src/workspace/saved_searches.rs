@@ -287,14 +287,12 @@ impl Workspace {
         self.focus_open = true;
         self.thread_open.clear();
         // Its conversation stays open, so that the row is there to be picked.
-        // The results of a search stay grouped by mailbox and folder, and the
-        // list of one inbox by conversation alone.
-        self.expanded = if !row.child {
-            String::new()
-        } else if ui.get_search().trim().is_empty() {
-            row.conversation.clone()
-        } else {
+        // Search results and all inboxes stay one list, grouped by mailbox and
+        // folder, also when the mailbox shown is another one.
+        self.expanded = if row.child {
             row.group_key().to_owned()
+        } else {
+            String::new()
         };
         self.row_id = id.clone();
         self.row_child = row.child;
