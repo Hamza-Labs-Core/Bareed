@@ -96,7 +96,9 @@ fn gmail_replies_read_in_bareeds_shape() {
     // Gmail takes a first day without a last one, and the other way round.
     let begun =
         read(json!({"enableAutoReply":true,"responseBodyPlainText":"Out","startTime":"1000"}));
-    assert_eq!(begun["status"], "alwaysEnabled");
+    assert_eq!(begun["status"], "scheduled", "on since its start");
+    assert_eq!(pair_instant(&begun["scheduledStartDateTime"]), at(1000));
+    assert_eq!(begun["scheduledEndDateTime"], Value::Null);
     let to_come = read(
         json!({"enableAutoReply":true,"responseBodyPlainText":"Out","startTime":START.to_string()}),
     );
@@ -282,4 +284,20 @@ fn a_rejected_token_is_renewed_once() {
     assert_eq!(saved["status"], "alwaysEnabled");
     assert_eq!(*renewed.lock().unwrap(), 1);
     assert_eq!(puts(&log), 1);
+}
+
+#[test]
+fn a_schedule_that_has_begun_keeps_its_start() {
+    let (url, _, there) =
+        responder(json!({"enableAutoReply":true,"responseBodyPlainText":"Out","startTime":"1000"}));
+    let config = account(&url, SCOPES);
+    let shown = ask(config.clone(), None).unwrap();
+    // Only the message is edited: the times go back as they were shown.
+    let change = json!({"status":shown["status"],"internalReplyMessage":"Back soon.",
+        "scheduledStartDateTime":shown["scheduledStartDateTime"],"scheduledEndDateTime":null});
+    let saved = ask(config, Some(change)).unwrap();
+    assert_eq!(saved["internalReplyMessage"], "Back soon.");
+    let now = there.lock().unwrap();
+    assert_eq!(now["startTime"], "1000", "{now}");
+    assert!(now.get("endTime").is_none(), "{now}");
 }

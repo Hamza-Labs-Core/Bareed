@@ -6657,6 +6657,11 @@ fn the_not_supported_page_is_current_and_alike_in_both_languages() {
         assert!(!en.contains(old), "{old}");
         assert!(!ar.contains(arabic), "{arabic}");
     }
+    // CalDAV events that repeat or have attendees are shown, not made here.
+    for (text, shown) in [(&en, "Bareed shows them"), (&ar, "يعرضها بريد")] {
+        let line = text.lines().find(|line| line.contains("CalDAV")).unwrap();
+        assert!(line.contains(shown), "{line}");
+    }
     // Still true, with the reason Exchange gives.
     assert!(en.contains("Message Recall"));
     // Automatic replies are no longer for Microsoft accounts alone.

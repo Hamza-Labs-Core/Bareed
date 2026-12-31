@@ -2059,3 +2059,113 @@ fn steps_that_went_before_a_failure_are_known_by_their_ids() {
     assert_eq!(there.lock().unwrap().steps(&id), all);
     assert_eq!(steps_of(&s, &id), all);
 }
+
+#[test]
+fn a_lost_create_claims_none_of_two_steps_that_could_be_its_own() {
+    let packs = |ids: &[&str]| -> Vec<Value> {
+        ids.iter()
+            .map(|id| json!({"id":id,"title":"Pack","done":false}))
+            .collect()
+    };
+    let pack = json!({"title":"Pack","done":false});
+    let book = json!({"title":"Book","done":true});
+    for (sent, found, known) in [
+        (
+            vec![pack.clone(), book.clone()],
+            packs(&["s1", "s2"]),
+            vec![],
+        ),
+        (vec![pack.clone(), pack.clone()], packs(&["s1"]), vec![]),
+        (vec![pack, book], packs(&["s1"]), packs(&["s1"])),
+    ] {
+        let (_dir, s) = offline();
+        let body = json!({"title":"Trip","steps":sent});
+        let request = json!({"op":"organizer","kind":"tasks","id":"","listId":"L","remove":false,"body":body});
+        s.queue_organizer(
+            waiting("a", "tasks", &request, &Value::Null, true).unwrap(),
+            Some(body),
+        )
+        .unwrap();
+        let asked = round(&s, NOW, |request| {
+            let mut there = item("tasks", "server", "Trip");
+            if request["probe"] == true {
+                there["steps"] = json!(found);
+                return json!({"item":there});
+            }
+            there["steps"] = request["body"]["steps"].clone();
+            there
+        });
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        // What is named here and not wanted would be deleted there.
+        assert_eq!(asked[1]["base"]["steps"], json!(known));
+    }
+}
+
+/// A task `t` with these steps on the server, and here with `ours`.
+fn known_here_as(steps: Vec<Value>, ours: Value) -> (tempfile::TempDir, Store, Log, SharedTodo) {
+    let (dir, s, log, there) = with_todo(Todo::with(vec![task("t", "Trip", steps)]));
+    let mut kept = s.record("a", "tasks", "t").unwrap();
+    kept["steps"] = ours;
+    s.save_item("a", "tasks", kept).unwrap();
+    (dir, s, log, there)
+}
+
+#[test]
+fn a_refresh_pairs_a_step_without_an_id_only_when_it_can_be_no_other() {
+    let milk = json!({"title":"Milk","done":false});
+    let twice = || vec![step("x", "Milk", false, 1), step("y", "Milk", false, 2)];
+    for (steps, ours, shown) in [
+        (
+            vec![step("x", "Milk", false, 1)],
+            json!([milk]),
+            vec!["Milk"],
+        ),
+        (
+            vec![step("x", "Milk", true, 1)],
+            json!([milk]),
+            vec!["Milk", "x Milk"],
+        ),
+        (twice(), json!([milk]), vec!["Milk", "Milk", "Milk"]),
+        (
+            vec![step("x", "Milk", false, 1)],
+            json!([milk, milk]),
+            vec!["Milk", "Milk", "Milk"],
+        ),
+    ] {
+        let (_dir, s, _, _) = known_here_as(steps, ours);
+        refresh_organizer(&s, "a", "tasks").unwrap();
+        assert_eq!(steps_of(&s, "t"), shown);
+    }
+}
+
+#[test]
+fn a_form_takes_away_only_the_step_it_showed() {
+    // The form showed one "Milk" that had no ID yet. It is taken away, while
+    // the task has others by that name since.
+    let shown = json!([{"title":"Milk","done":false}]);
+    for (steps, left) in [
+        (vec![step("x", "Milk", true, 1)], vec!["x Milk"]),
+        (
+            vec![step("x", "Milk", false, 1), step("y", "Milk", false, 2)],
+            vec!["Milk", "Milk"],
+        ),
+        (vec![step("x", "Milk", false, 1)], vec![]),
+    ] {
+        let (_dir, s, _, there) = with_todo(Todo::with(vec![task("t", "Trip", steps)]));
+        execute(&s, "a", open_form("t", "Trip", &shown, &[])).unwrap();
+        assert_eq!(there.lock().unwrap().steps("t"), left);
+        assert_eq!(steps_of(&s, "t"), left);
+    }
+}
+
+#[test]
+fn of_two_steps_with_one_name_the_form_keeps_the_one_in_the_same_state() {
+    let (_dir, s, log, there) = with_todo(Todo::with(vec![task(
+        "t",
+        "Trip",
+        vec![step("a", "Milk", true, 1), step("b", "Milk", false, 2)],
+    )]));
+    execute(&s, "a", task_form("t", "Trip", &["Milk"])).unwrap();
+    assert_eq!(sent(&log), ["PATCH t", "DELETE a"]);
+    assert_eq!(there.lock().unwrap().steps("t"), ["Milk"]);
+}

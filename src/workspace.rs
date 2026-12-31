@@ -38819,6 +38819,68 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
     }
 
     #[test]
+    fn a_reply_gmail_did_not_take_is_back_after_reconnect() {
+        let mut v = View::new(false, &[]);
+        for id in ["g", "h"] {
+            let email = format!("{id}@gmail.com");
+            v.store
+                .save_config(
+                    id,
+                    &json!({"id":id,"email":email,"provider":"imap","google":true}),
+                )
+                .unwrap();
+        }
+        v.w.accounts = v.store.accounts().unwrap();
+        let setting = json!({"status":"scheduled","internalReplyMessage":"Away.","externalAudience":"all",
+            "canSchedule":true,"mailboxTimeZone":"UTC","scheduledStartDateTime":null,
+            "scheduledEndDateTime":{"dateTime":"2100-01-08T17:00:00","timeZone":"UTC"}});
+        let typed = |v: &mut View| {
+            v.w.auto_replies_form("g", &setting, &v.ui);
+            let start = v.w.fields.iter().position(|f| f.key == AUTO_START).unwrap();
+            v.w.fields[start].value = "2100-01-01 08:00".into();
+            v.ui.set_editor_body("Back **Monday**.".into());
+            let title = v.ui.get_form_title();
+            let job = v.w.submit("Save", &v.ui).unwrap().unwrap();
+            assert_eq!(job["body"]["internalReplyMessage"], "Back **Monday**.");
+            // Google says no.
+            v.w.offer_gmail_auto_replies_reconnect("g", &v.ui);
+            assert_eq!(v.ui.get_form(), "Reconnect account");
+            (job, title)
+        };
+        let is_back = |v: &mut View, (job, title): (Value, slint::SharedString)| {
+            assert_eq!(v.ui.get_form(), "Automatic replies");
+            assert_eq!(v.ui.get_form_title(), title);
+            assert_eq!(v.w.submit("Save", &v.ui).unwrap().unwrap(), job);
+        };
+        // Not now.
+        let job = typed(&mut v);
+        assert_eq!(v.w.submit("Cancel", &v.ui).unwrap(), None);
+        is_back(&mut v, job);
+        // Agreed, but the browser was closed first.
+        let job = typed(&mut v);
+        v.w.submit("Reconnect", &v.ui).unwrap().unwrap();
+        assert!(v.w.begin_sign_in(&v.ui));
+        v.w.submit("Cancel", &v.ui).unwrap();
+        is_back(&mut v, job);
+        // Allowed: ready to save.
+        let job = typed(&mut v);
+        v.w.submit("Reconnect", &v.ui).unwrap().unwrap();
+        assert!(v.w.begin_sign_in(&v.ui));
+        let form = v.w.form_version;
+        let done = v.w.finish_sign_in(form, Ok(json!({"account":"g"})), &v.ui);
+        assert!(done.is_none());
+        is_back(&mut v, job);
+        // It belongs to its own mailbox, and ends with its form.
+        typed(&mut v);
+        v.w.offer_gmail_auto_replies_reconnect("h", &v.ui);
+        v.w.submit("Cancel", &v.ui).unwrap();
+        assert!(v.ui.get_form().is_empty(), "{}", v.ui.get_form());
+        v.w.offer_gmail_auto_replies_reconnect("g", &v.ui);
+        v.w.submit("Cancel", &v.ui).unwrap();
+        assert!(v.ui.get_form().is_empty(), "{}", v.ui.get_form());
+    }
+
+    #[test]
     fn a_gmail_schedule_may_leave_out_its_start_or_end() {
         let mut v = View::new(false, &[]);
         v.store
