@@ -6,7 +6,7 @@ use crate::provider::{online, Io};
 pub(in crate::provider) struct Ran {
     /// There may be more than it answered with.
     pub more: bool,
-    /// Some folders could not be searched, or some matches not read.
+    /// Some folders could not be searched.
     pub partial: bool,
     /// Matches asked for that the server did not send.
     pub unread: usize,
@@ -173,7 +173,7 @@ pub(in crate::provider) fn run(
             "The server did not send some of the messages it found"
         );
     }
-    let partial = !refused.is_empty() || unread > 0;
+    let partial = !refused.is_empty();
     match refused.pop() {
         // Nothing was searched at all.
         Some(why) if searched == 0 => Err(why),

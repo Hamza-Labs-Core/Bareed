@@ -325,11 +325,8 @@ impl Found {
         self.hits += answer["hits"].as_u64().unwrap_or(0);
         self.added += answer["added"].as_u64().unwrap_or(0);
         self.more |= answer["more"] == true;
-        // An answer is partial for matches left unread too: those have their
-        // own words.
-        let unread = answer["unread"].as_u64().unwrap_or(0);
-        self.partial |= answer["partial"] == true && unread == 0;
-        self.unread += unread;
+        self.partial |= answer["partial"] == true;
+        self.unread += answer["unread"].as_u64().unwrap_or(0);
         match answer["unable"].as_str().and_then(Unable::named) {
             Some(why) => self.unable.push(why),
             None => self.proton |= proton,
