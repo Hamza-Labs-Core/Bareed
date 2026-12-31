@@ -1,8 +1,18 @@
 //! Interactive Microsoft 365 operations. Delegated data never enters a personal
 //! sync cursor, retry queue, sender alias list or cached calendar.
 use super::*;
-use crate::{calendar::availability::Window, i18n::tr, provider::delivery};
-use chrono::Utc;
+use crate::{
+    calendar::{
+        horizon::{self, Answer, Search},
+        shared,
+    },
+    i18n::tr,
+    provider::delivery,
+};
+
+/// The rooms compared at once, and the pages read to find them.
+const MAX_ROOMS: usize = 200;
+const MAX_ROOM_PAGES: usize = 50;
 
 fn address(raw: &str) -> Result<String> {
     delivery::single(raw)
@@ -71,7 +81,7 @@ impl Graph {
         if b.get("owner").is_some()
             && !matches!(
                 action.as_str(),
-                "mailbox" | "mount" | "read" | "send" | "calendar" | "addEvent"
+                "mailbox" | "mount" | "read" | "send" | "calendar"
             )
         {
             return Err(tr("Select a Microsoft resource.").into());
@@ -126,43 +136,16 @@ impl Graph {
                     Some(&json!({"emailAddress":{"address":guest},"role":role})),
                 )?;
             }
-            "calendar" | "addEvent" => {
+            "calendar" => {
                 let owner = delegated()?;
-                let path = format!("/users/{}/calendar", quote(&owner));
-                let calendar = self.req("GET", &path, &[("$select", "id,name,canEdit")], None)?;
-                if action == "addEvent" {
-                    if calendar["canEdit"] != true {
-                        return Err(tr("This calendar cannot be changed.").into());
-                    }
-                    if !b["transactionId"]
-                        .as_str()
-                        .is_some_and(|s| uuid::Uuid::parse_str(s).is_ok())
-                    {
-                        return Err(tr("Select a Microsoft resource.").into());
-                    }
-                    let mut event =
-                        crate::calendar::editor::patch(&b["event"], &Value::Null, true)?;
-                    event["transactionId"] = b["transactionId"].clone();
-                    self.req("POST", &format!("{path}/events"), &[], Some(&event))?;
-                } else {
-                    let start = Utc::now();
-                    let end = start + chrono::Duration::days(30);
-                    let events = self.req(
-                        "GET",
-                        &format!("/users/{}/calendarView", quote(&owner)),
-                        &[
-                            ("startDateTime", &start.to_rfc3339()),
-                            ("endDateTime", &end.to_rfc3339()),
-                            ("$select", "subject,start,end"),
-                            ("$orderby", "start/dateTime"),
-                            ("$top", "50"),
-                        ],
-                        None,
-                    )?;
-                    return Ok(
-                        json!({"action":action,"owner":owner,"edit":calendar["canEdit"]==true,"items":Self::items(&events)?}),
-                    );
-                }
+                let calendar = self.shared_calendar(&owner)?;
+                let write = crate::provider::oauth::has_exchange_scope(
+                    config,
+                    "Calendars.ReadWrite.Shared",
+                );
+                return Ok(json!({"action":action,"owner":owner,
+                    "edit":calendar["canEdit"]==true && write,
+                    "calendar":{"id":calendar["id"],"name":calendar["name"]}}));
             }
             "mount" => {
                 let owner = delegated()?;
@@ -264,25 +247,34 @@ impl Graph {
         Ok(json!({"action":action,"items":items}))
     }
 
-    fn schedules(&self, window: Window, people: &[String]) -> Result<Vec<Value>> {
-        let mut results = Vec::new();
-        for batch in people.chunks(20) {
-            let page = self.req(
-                "POST",
-                "/me/calendar/getSchedule",
-                &[],
-                Some(&window.query(batch)),
-            )?;
-            for item in Self::items(&page)? {
-                // Do not send private calendar details to the desktop.
-                results.push(json!({"scheduleId":item["scheduleId"],"availabilityView":item["availabilityView"],"error":item["error"]}));
+    fn schedules(&self, search: &Search, people: &[String]) -> Result<Vec<Answer>> {
+        let mut answers = Vec::new();
+        for span in search.spans() {
+            let mut results = Vec::new();
+            for batch in people.chunks(20) {
+                let page = self.req(
+                    "POST",
+                    "/me/calendar/getSchedule",
+                    &[],
+                    Some(&span.query(batch)),
+                )?;
+                for item in Self::items(&page)? {
+                    // Do not send private calendar details to the desktop.
+                    results.push(json!({"scheduleId":item["scheduleId"],"availabilityView":item["availabilityView"],"error":item["error"]}));
+                }
             }
+            answers.push(Answer { span, results });
         }
-        Ok(results)
+        Ok(answers)
     }
 
     fn schedule_options(&self, b: &Value, own: &str) -> Result<Value> {
-        let w = Window::parse(b)?;
+        let started = std::time::Instant::now();
+        let search = Search::parse(b)?;
+        // A meeting in someone else's calendar is theirs: it is their time
+        // that has to be free.
+        let calendar = val(b, "/calendar");
+        let own = shared::parts(&calendar).map_or(own, |(owner, _)| owner);
         let mut people = Vec::new();
         for raw in b["people"]
             .as_array()
@@ -300,60 +292,85 @@ impl Graph {
             }
         }
         let mut rooms = Vec::new();
+        let mut more_rooms = false;
         let mut all = people.clone();
         if b["rooms"] == true {
             let building = val(b, "/building").trim().to_lowercase();
             let capacity = b["capacity"].as_u64().unwrap_or(0);
-            self.pages(
+            let (_, unread) = self.some_pages(
                 "/places/microsoft.graph.room",
-                &[("$select", "displayName,emailAddress,building,capacity")],
+                &[
+                    ("$select", "displayName,emailAddress,building,capacity"),
+                    ("$top", "100"),
+                ],
+                MAX_ROOM_PAGES,
                 |room| {
-                    let Ok(mail) = address(&val(&room, "/emailAddress")) else {
-                        return Ok(());
+                    let Ok(mail) = address(&val(room, "/emailAddress")) else {
+                        return true;
                     };
                     if (building.is_empty()
-                        || val(&room, "/building").trim().to_lowercase() == building)
+                        || val(room, "/building").to_lowercase().contains(&building))
                         && room["capacity"].as_u64().unwrap_or_default() >= capacity
                         && !all.iter().any(|s| s.eq_ignore_ascii_case(&mail))
-                        && rooms.len() < 100
                     {
+                        if rooms.len() == MAX_ROOMS {
+                            more_rooms = true;
+                            return false;
+                        }
                         rooms.push(json!({
                             "address": mail, "name": room["displayName"],
                             "building": room["building"], "capacity": room["capacity"]
                         }));
                         all.push(mail);
                     }
-                    Ok(())
+                    true
                 },
             )?;
+            more_rooms |= unread;
         }
-        let results = self.schedules(
-            Window {
-                start: w.start,
-                end: w.shifted(8).end,
-            },
-            &all,
-        )?;
-        let slots: Vec<_> = (0..=8)
-            .map(|i| {
-                let slot = w.shifted(i);
-                let states: Vec<_> = all.iter().map(|a| w.state(&results, a, i)).collect();
-                json!({"start":slot.start,"end":slot.end,"states":states})
+        let answers = self.schedules(&search, &all)?;
+        let slots: Vec<_> = search
+            .candidates
+            .iter()
+            .map(|c| {
+                let found: Vec<_> = all.iter().map(|a| horizon::state(c, &answers, a)).collect();
+                let states: Vec<_> = found.iter().map(|(state, _)| *state).collect();
+                let kinds: Vec<_> = all.iter().map(|a| horizon::kind(c, &answers, a)).collect();
+                let mut slot = json!({"start":c.window.start,"end":c.window.end,"states":states,"kinds":kinds});
+                if !c.repeats.is_empty() {
+                    let busy: Vec<_> = found.iter().map(|(_, days)| *days).collect();
+                    slot["conflicts"] = json!(busy);
+                    slot["of"] = json!(c.repeats.len() + 1);
+                }
+                slot
             })
             .collect();
         tracing::info!(
+            event = "calendar.schedule.compared",
+            provider = "graph",
             attendees = people.len(),
             rooms = rooms.len(),
-            "Compared meeting availability"
+            more_rooms,
+            delegated = shared::is_shared(&calendar),
+            slots = slots.len(),
+            requests = answers.len() * all.len().div_ceil(20),
+            repeating = b["occurrences"].is_array(),
+            elapsed_ms = started.elapsed().as_millis() as u64
         );
-        Ok(json!({"action":"schedule","people":people,"rooms":rooms,"slots":slots}))
+        Ok(
+            json!({"action":"schedule","people":people,"rooms":rooms,"moreRooms":more_rooms,"slots":slots}),
+        )
     }
 
     pub(super) fn check_room(&self, check: &Value) -> Result<()> {
-        let w = Window::parse(check)?;
+        let search = Search::exact(check)?;
         let room = address(&val(check, "/address"))?;
-        let results = self.schedules(w, std::slice::from_ref(&room))?;
-        if w.state(&results, &room, 0) != "free" {
+        let answers = self.schedules(&search, std::slice::from_ref(&room))?;
+        let free = search
+            .candidates
+            .iter()
+            .all(|c| horizon::state(c, &answers, &room).0 == "free");
+        if !free {
             tracing::warn!("Room check failed before calendar write");
             return Err(tr("The room is busy or unavailable. Find times again.").into());
         }

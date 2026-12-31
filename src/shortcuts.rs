@@ -361,6 +361,30 @@ pub fn for_scheme(scheme: i32, p: Press, c: &Context, reading_or_menu: bool) -> 
     }
     Some(cmd)
 }
+/// The keys that move through the hours of the calendar's day and week views.
+pub fn in_grid(p: &Press, c: &Context) -> Option<&'static str> {
+    if c.mode != "Calendar" || c.help || c.typing || !c.form.is_empty() || p.ctrl || p.alt || p.shift {
+        return None;
+    }
+    let t = p.text;
+    if is(t, Key::UpArrow) {
+        Some("Slot up")
+    } else if is(t, Key::DownArrow) {
+        Some("Slot down")
+    } else if is(t, Key::Return) {
+        Some("Slot open")
+    } else if is(t, Key::Escape) && !c.searching {
+        Some("Slot hide")
+    } else if is(t, Key::LeftArrow) || is(t, Key::RightArrow) {
+        Some(if is(t, Key::LeftArrow) == crate::i18n::is_rtl() {
+            "Slot next day"
+        } else {
+            "Slot previous day"
+        })
+    } else {
+        None
+    }
+}
 /// Whether `command` may run from the keyboard while a draft beside the list
 /// has it. The commands that act on the list or its messages may not: whoever
 /// writes does not look at what they would delete, move, flag or open.
@@ -464,6 +488,10 @@ pub fn help(mac: bool) -> Vec<(String, &'static str)> {
         ("Enter".into(), tr("Open the row; expands a conversation")),
         (k("Ctrl+1  2  3  4"), tr("Mail, Calendar, People, Tasks")),
         (k("Shift+↑ / Shift+↓, F2"), tr("Calendar: select an event on the chosen day, then edit it")),
+        (
+            "\u{2066}← → ↑ ↓ Enter Delete Esc\u{2069}".into(),
+            tr("Calendar hours: move by half an hour or a day, open or add an event, delete it, or leave"),
+        ),
         (k("1..5 or Ctrl+Alt+1..5"), tr("Calendar views: Day, Work week, Week, Month, Agenda")),
         if crate::i18n::is_rtl() {
             ("→ ← ↑ ↓ PgUp PgDn T".into(), tr("Calendar: → previous day, ← next day, ↑ ↓ week, PgUp/PgDn period, T Today"))

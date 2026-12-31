@@ -24,6 +24,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/ui/desktop.slint");
     println!("cargo:rerun-if-changed=src/ui/compose.slint");
     println!("cargo:rerun-if-changed=src/ui/widgets.slint");
+    println!("cargo:rerun-if-changed=src/ui/calendar.slint");
     println!("cargo:rerun-if-changed=src/ui/account_switcher.slint");
     println!("cargo:rerun-if-changed=src/ui/offline_sync.slint");
     println!("cargo:rerun-if-changed=src/ui/compose_identity.slint");

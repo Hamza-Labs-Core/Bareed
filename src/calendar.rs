@@ -14,6 +14,14 @@ pub const LOCAL: &str = "local";
 pub(crate) mod availability;
 pub mod editor;
 pub mod extras;
+pub mod grid;
+pub(crate) mod horizon;
+pub mod ics;
+pub mod meeting_link;
+pub mod recurrence;
+#[cfg(test)]
+mod series_tests;
+pub mod shared;
 
 #[derive(Clone, Debug)]
 pub struct Event {
@@ -50,7 +58,7 @@ pub fn join_link(event: &Value) -> Option<String> {
     if event["isCancelled"] == true {
         return None;
     }
-    meeting_url(event.pointer("/onlineMeeting/joinUrl")?.as_str()?)
+    meeting_link::find(event).map(|l| l.url)
 }
 
 /// One of the account's calendars, as the calendar list shows it.
@@ -215,6 +223,9 @@ pub fn details(v: &Value) -> String {
     }
     if v["organizer"].is_object() {
         lines.push(tr1("Organizer: {}", &person(&v["organizer"])));
+    }
+    if let Some(name) = meeting_link::find(v).map(|l| l.service.name()).filter(|n| !n.is_empty()) {
+        lines.push(tr1("Online meeting: {}", &name));
     }
     if v["isOrganizer"] == false {
         lines.push(tr1("Your response: {}", &response_label(&val(v, "/responseStatus/response"))));

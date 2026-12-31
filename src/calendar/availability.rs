@@ -4,7 +4,7 @@ use crate::{Result, i18n::tr, store::val};
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Window {
     pub start: DateTime<Utc>,
     pub end: DateTime<Utc>,
@@ -42,7 +42,20 @@ impl Window {
         json!({"schedules":schedules,"startTime":utc(self.start),"endTime":utc(self.end),"availabilityViewInterval":5})
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn state(self, results: &[Value], address: &str, half_hours: usize) -> &'static str {
+        self.state_from(results, address, half_hours * 6)
+    }
+    /// The same, `from` five-minute steps into what was asked for.
+    pub fn state_from(self, results: &[Value], address: &str, from: usize) -> &'static str {
+        match self.kind_from(results, address, from) {
+            "tentative" | "busy" | "oof" => "busy",
+            "free" => "free",
+            _ => "unknown",
+        }
+    }
+    /// What the calendar says of the time, as Microsoft tells it apart.
+    pub fn kind_from(self, results: &[Value], address: &str, from: usize) -> &'static str {
         let mut matches = results.iter().filter(|r| {
             r["scheduleId"]
                 .as_str()
@@ -54,7 +67,6 @@ impl Window {
         if matches.next().is_some() || !item["error"].is_null() {
             return "unknown";
         }
-        let from = half_hours * 6;
         let size = ((self.end - self.start).num_seconds() + 299) / 300;
         let Some(bytes) = item["availabilityView"]
             .as_str()
@@ -62,10 +74,15 @@ impl Window {
         else {
             return "unknown";
         };
-        if bytes.iter().any(|&v| matches!(v, b'1'..=b'3')) {
-            "busy"
-        } else if bytes.iter().all(|&v| v == b'0') {
+        for (code, kind) in [(b'2', "busy"), (b'3', "oof"), (b'1', "tentative")] {
+            if bytes.contains(&code) {
+                return kind;
+            }
+        }
+        if bytes.iter().all(|&v| v == b'0') {
             "free"
+        } else if bytes.iter().all(|&v| matches!(v, b'0' | b'4')) {
+            "workingElsewhere"
         } else {
             "unknown"
         }

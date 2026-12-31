@@ -4,6 +4,7 @@ mod bridge;
 mod delegated;
 mod folders;
 mod gmail_vacation;
+mod google_tasks;
 mod jmap;
 mod offline;
 mod online;

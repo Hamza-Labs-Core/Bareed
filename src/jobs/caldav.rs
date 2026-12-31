@@ -7,6 +7,9 @@ use roxmltree::{Document, Node};
 use serde_json::{json, Value};
 use url::Url;
 
+mod series;
+pub(super) mod vtodo;
+
 fn failed() -> &'static str {
     i18n::tr("CalDAV request failed. Check the calendar home URL, credentials and permissions.")
 }
@@ -221,12 +224,22 @@ impl Home {
             });
             let color = text(n, "calendar-color");
             let name = text(n, "displayname");
-            list.push(json!({"id":format!("dav:{url}"),"name":if name.is_empty(){i18n::tr("Calendar")}else{&name},"canEdit":can,"hexColor":color.get(..7).unwrap_or_default()}));
+            // A server that doesn't say what a calendar holds takes everything
+            // in it (RFC 4791, 5.2.3).
+            let holds: Vec<String> = props
+                .iter()
+                .flat_map(|p| p.descendants())
+                .filter(|e| e.has_tag_name(("urn:ietf:params:xml:ns:caldav", "comp")))
+                .filter_map(|e| e.attribute("name").map(str::to_ascii_uppercase))
+                .collect();
+            let events = holds.is_empty() || holds.iter().any(|h| h == "VEVENT");
+            let tasks = holds.is_empty() || holds.iter().any(|h| h == "VTODO");
+            list.push(json!({"events":events,"tasks":tasks,"assumed":holds.is_empty(),"id":format!("dav:{url}"),"name":if name.is_empty(){i18n::tr("Calendar")}else{&name},"canEdit":can,"hexColor":color.get(..7).unwrap_or_default()}));
         }
         Ok(list)
     }
     fn list(&self) -> Result<Vec<Value>> {
-        self.sources(&self.request("PROPFIND",&self.url,r#"<propfind xmlns="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:a="http://apple.com/ns/ical/"><prop><resourcetype/><displayname/><current-user-privilege-set/><a:calendar-color/></prop></propfind>"#,None)?.0)
+        self.sources(&self.request("PROPFIND",&self.url,r#"<propfind xmlns="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:a="http://apple.com/ns/ical/"><prop><resourcetype/><displayname/><current-user-privilege-set/><c:supported-calendar-component-set/><a:calendar-color/></prop></propfind>"#,None)?.0)
     }
     fn collection(&self, id: &str) -> Result<Url> {
         self.child(&self.url, id.strip_prefix("dav:").ok_or_else(failed)?)
@@ -241,7 +254,7 @@ impl Home {
             .filter(|e| e.has_tag_name(("DAV:", "response")))
         {
             let href = self.child(&url, &text(n, "href"))?;
-            rows.push(event(
+            rows.extend(events_of(
                 c,
                 &href,
                 &text(n, "calendar-data"),
@@ -251,7 +264,13 @@ impl Home {
         Ok(rows)
     }
 }
+/// The event in a file, or the series.
 fn event(c: &Value, url: &Url, raw: &str, tag: &str) -> Result<Value> {
+    Ok(events_of(c, url, raw, tag)?.remove(0))
+}
+/// Everything a file holds: an event, or a series followed by the occurrences
+/// it changes or leaves out.
+fn events_of(c: &Value, url: &Url, raw: &str, tag: &str) -> Result<Vec<Value>> {
     let m = crate::invitation::read(raw.as_bytes()).ok_or_else(failed)?;
     if m.uid.is_empty() || m.start.is_none() || m.end.is_none() {
         return Err(failed().into());
@@ -262,29 +281,64 @@ fn event(c: &Value, url: &Url, raw: &str, tag: &str) -> Result<Value> {
     v["calendarName"] = c["name"].clone();
     v["calendarColor"] = c["hexColor"].clone();
     v["davRaw"] = json!(raw);
+    let mine = m.organizer.as_ref().is_some_and(|o| {
+        c["own"].as_array().into_iter().flatten().any(|a| {
+            a.as_str()
+                .is_some_and(|a| a.eq_ignore_ascii_case(&o.address))
+        })
+    });
     v["@odata.etag"] = json!(tag);
     v["davReadOnly"] = json!(
         !tag.starts_with('"')
-            || m.repeats
+            || m.repeats && (m.extra_dates || m.recurrence().is_none())
             || m.occurrence.is_some()
-            || !m.attendees.is_empty()
-            || m.organizer.is_some()
+            || m.organizer.is_some() && !mine
     );
+    if m.organizer.is_some() {
+        v["isOrganizer"] = json!(mine);
+        // Answers go through the server's own calendar, not from here.
+        v["responseRequested"] = json!(false);
+    }
     if let Some(rule) = m.recurrence() {
         v["recurrence"] = rule;
     }
-    Ok(v)
+    let mut out = series::occurrences(&v, &m);
+    out.insert(0, v);
+    Ok(out)
+}
+/// The user as this server's meetings name them.
+fn me(c: &Value) -> crate::invitation::Person {
+    crate::invitation::Person {
+        name: val(c, "/ownName"),
+        address: val(c, "/own/0"),
+        ..Default::default()
+    }
+}
+/// A calendar's record with who the user is, which is never stored with it.
+fn with_owner(s: &Store, account: &str, settings: &Value, c: &Value) -> Result<Value> {
+    let mut c = c.clone();
+    c["own"] = json!(series::own_addresses(s, account, settings)?);
+    c["ownName"] = s.try_config(account)?.unwrap_or_default()["displayName"].clone();
+    Ok(c)
 }
 pub(super) fn refresh(s: &Store, account: &str, settings: &Value) -> Result<()> {
     checkpoint()?;
     let home = Home::new(settings)?;
     let version = s.organizer_version(account, "calendar")?;
-    let list = home.list()?;
+    let mut list = home.list()?;
+    list.retain(|c| c["events"] != false);
+    for c in &mut list {
+        if let Some(fields) = c.as_object_mut() {
+            for field in ["events", "tasks", "assumed"] {
+                fields.remove(field);
+            }
+        }
+    }
     let mut seen = std::collections::HashSet::new();
     let _batch = s.calendar_batch();
     for c in &list {
         checkpoint()?;
-        for v in home.events(c)? {
+        for v in home.events(&with_owner(s, account, settings, c)?)? {
             let id = val(&v, "/id");
             s.cache_organizer(account, "calendar", &version, &id, Some(&v))?;
             seen.insert(id);
@@ -344,11 +398,6 @@ pub(super) fn change(settings: &Value, id: &str, action: &str, props: &Value) ->
 // Replace only fields controlled by the editor. Keep server extensions,
 // notes, VTIMEZONE and alarms intact, including folded content lines.
 fn render(old: &Value, v: &mut Value, operation: &str) -> Result<String> {
-    if v["recurrence"].is_object() || v["attendees"].as_array().is_some_and(|a| !a.is_empty()) {
-        return Err(
-            i18n::tr("Use the CalDAV provider to edit invitations or recurring events.").into(),
-        );
-    }
     v["iCalUId"] = old
         .get("iCalUId")
         .cloned()
@@ -455,7 +504,11 @@ fn write_as(
     if remove {
         home.request("DELETE", &url, "", Some(tag))?;
     } else {
-        let data = render(old, v, operation)?;
+        let data = if series::applies(old, v) {
+            series::render(old, v, operation, &me(c))?
+        } else {
+            render(old, v, operation)?
+        };
         let (_, saved) = home.request("PUT", &url, &data, Some(tag))?;
         *v = match home.request("GET", &url, "", None) {
             Ok((raw, tag)) => event(c, &url, &raw, &tag)?,
@@ -529,6 +582,7 @@ fn carry_out(s: &Store, account: &str, request: &Value) -> Result<Value> {
         .iter()
         .find(|c| c["id"] == calendar && c["canEdit"] == true)
         .ok_or(i18n::tr("This calendar cannot be changed."))?;
+    let source = &with_owner(s, account, &settings, source)?;
     let home = Home::new(&settings)?;
     let parent = home.collection(&calendar)?;
     let read = |url: &Url| -> Result<Option<Value>> {
@@ -543,6 +597,57 @@ fn carry_out(s: &Store, account: &str, request: &Value) -> Result<Value> {
         Some(status @ (404 | 409 | 412)) => Ok(json!({"conflict":status})),
         _ => Err(e),
     };
+    if request["occurrence"].is_object() {
+        let master = val(&request["occurrence"], "/master");
+        let url = home.child(&parent, master.strip_prefix("dav:").ok_or_else(failed)?)?;
+        let Some(old) = read(&url)? else {
+            return Ok(json!({"conflict":404}));
+        };
+        let tag = old["@odata.etag"].as_str().unwrap_or_default();
+        if old["@odata.etag"] != request["etag"] || !tag.starts_with('"') {
+            return Ok(json!({"conflict":412}));
+        }
+        let data = series::changed(&old, request, &edited(&request["body"]), &me(source))?;
+        let Some(data) = data else {
+            return match home.request("DELETE", &url, "", Some(tag)) {
+                Ok(_) => {
+                    super::meetings::drop_occurrences(s, account, &master)?;
+                    s.remove(account, "calendar", &master)?;
+                    Ok(json!({"ok":true}))
+                }
+                Err(e) => conflicted(e),
+            };
+        };
+        let saved = match home.request("PUT", &url, &data, Some(tag)) {
+            Ok((_, saved)) => saved,
+            Err(e) => return conflicted(e),
+        };
+        let records = match home.request("GET", &url, "", None) {
+            Ok((raw, tag)) => match events_of(source, &url, &raw, &tag) {
+                Ok(records) => records,
+                // Written it is, whatever came back.
+                Err(_) => events_of(source, &url, &data, &saved)?,
+            },
+            Err(_) => events_of(source, &url, &data, &saved)?,
+        };
+        tracing::info!(
+            event = "calendar.occurrence.written",
+            provider = "caldav",
+            remove = request["remove"] == true,
+            exceptions = records.len().saturating_sub(1)
+        );
+        // The file is one version: its series and occurrences change together.
+        let _batch = s.calendar_batch();
+        super::meetings::drop_occurrences(s, account, &master)?;
+        let mut answer = json!({"ok":true});
+        for record in records {
+            if record["id"] == id {
+                answer = record.clone();
+            }
+            s.save_item(account, "calendar", record)?;
+        }
+        return Ok(answer);
+    }
     if id.is_empty() {
         let operation = val(request, "/operation");
         uuid::Uuid::parse_str(&operation).map_err(|_| failed())?;
@@ -588,6 +693,9 @@ fn carry_out(s: &Store, account: &str, request: &Value) -> Result<Value> {
         Err(e) => conflicted(e),
     }
 }
+
+#[cfg(test)]
+mod sync_tests;
 
 #[cfg(test)]
 mod tests {

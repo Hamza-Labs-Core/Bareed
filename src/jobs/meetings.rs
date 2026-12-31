@@ -137,6 +137,8 @@ fn conflicts(s: &Store, account: &str, meeting: &Value) -> Result<Vec<String>> {
     let (Some(first), Some(last)) = (day(from), day(to)) else { return Ok(vec![]) };
     let (uid, event) = (val(meeting, "/iCalUId"), val(meeting, "/event"));
     let mut events = s.events(account)?;
+    let out_of_view = s.out_of_view(account)?;
+    events.retain(|e| !out_of_view.hides(e));
     if account != crate::calendar::LOCAL {
         events.extend(s.events(crate::calendar::LOCAL)?);
     }

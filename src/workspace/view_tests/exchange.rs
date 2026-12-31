@@ -1,6 +1,6 @@
 use super::*;
-use crate::i18n::{Lang, test_support::ScopedLang};
-use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+use crate::i18n::{test_support::ScopedLang, Lang};
+use i_slint_backend_testing::{AccessibleRole, ElementHandle, ElementQuery};
 use slint::platform::{Key, WindowEvent};
 
 fn work_view() -> View {
@@ -65,15 +65,13 @@ fn arabic_delegation_keeps_mailbox_and_focus_separate() {
         ),
         &v.ui,
     );
-    assert!(
-        v.ui.get_form_message()
-            .contains("\u{2066}team12@example.test\u{2069}")
-    );
-    assert!(
-        v.w.fields[0]
-            .value
-            .contains("\u{2066}user1@example.test\u{2069}")
-    );
+    assert!(v
+        .ui
+        .get_form_message()
+        .contains("\u{2066}team12@example.test\u{2069}"));
+    assert!(v.w.fields[0]
+        .value
+        .contains("\u{2066}user1@example.test\u{2069}"));
     assert_eq!(v.w.current().email, "me@x.test");
     v.w.finish_exchange(Err("private@example.test".into()), &v.ui);
     assert!(!v.ui.get_form_message().contains('@'));
@@ -108,11 +106,9 @@ fn suggestions_exclude_unknown_and_expire_on_an_attendee_change() {
         format!("field-{picks}")
     );
     assert_eq!(v.w.fields[picks].choices.row_count(), 3);
-    assert!(
-        v.w.fields[field(&v, "Availability by time")]
-            .value
-            .contains("Unknown availability")
-    );
+    assert!(v.w.fields[field(&v, "Availability by time")]
+        .value
+        .contains("Unknown availability"));
     v.w.edit_field(picks, "1".into(), &v.ui);
     let mut event = v.w.event_data().unwrap();
     v.w.apply_slot(&mut event).unwrap();
@@ -131,12 +127,10 @@ fn received_votes_create_a_reviewable_reply_and_disallowed_reactions_are_absent(
     v.command("Microsoft resources").unwrap();
     let message = json!({"action":"message","choices":["Yes","No"],"reactions":false});
     v.w.finish_exchange(Ok(message.clone()), &v.ui);
-    assert!(
-        !v.w.fields[0]
-            .choice_keys
-            .iter()
-            .any(|k| k == "react" || k == "remove")
-    );
+    assert!(!v.w.fields[0]
+        .choice_keys
+        .iter()
+        .any(|k| k == "react" || k == "remove"));
     let mut enabled = message;
     enabled["reactions"] = json!(true);
     v.w.finish_exchange(Ok(enabled), &v.ui);
@@ -151,25 +145,21 @@ fn received_votes_create_a_reviewable_reply_and_disallowed_reactions_are_absent(
 }
 
 #[test]
-fn delegated_event_never_becomes_a_personal_calendar_job() {
+fn a_shared_calendar_is_added_to_the_calendar_list_by_its_owner() {
     let _lang = ScopedLang::new(Lang::En);
     let mut v = work_view();
     v.command("Microsoft resources").unwrap();
-    let mut calendar =
-        json!({"action":"calendar","owner":"other@example.test","edit":false,"items":[]});
-    v.w.finish_exchange(Ok(calendar.clone()), &v.ui);
-    assert_eq!(v.ui.get_form_actions().row_count(), 1);
-    calendar["edit"] = json!(true);
-    v.w.finish_exchange(Ok(calendar), &v.ui);
-    v.w.submit("New event", &v.ui).unwrap();
-    assert!(v.ui.get_form_message().contains("other@example.test"));
-    v.w.edit_field(0, "Planning".into(), &v.ui);
-    let job = v.w.submit("Save", &v.ui).unwrap().unwrap();
+    v.w.edit_field(0, "mountCalendar".into(), &v.ui);
+    assert!(v.w.submit("Continue", &v.ui).unwrap().is_none());
+    v.w.edit_field(0, "other@example.test".into(), &v.ui);
+    let job = v.w.submit("Continue", &v.ui).unwrap().unwrap();
     assert_eq!(job["op"], "exchange");
+    assert_eq!(job["body"]["action"], "mountCalendar");
     assert_eq!(job["body"]["owner"], "other@example.test");
-    assert_eq!(job["body"]["action"], "addEvent");
-    v.w.finish_exchange(Ok(json!({"action":"addEvent"})), &v.ui);
+    assert!(job["body"]["visible"]["start"].is_string());
+    v.w.finish_exchange(Ok(json!({"action":"mountCalendar","edit":false})), &v.ui);
     assert!(v.ui.get_form().is_empty());
+    assert!(v.ui.get_status().contains("not change"));
     assert_eq!(v.w.current().id, "a");
 }
 
@@ -186,6 +176,133 @@ fn delegated_mail_is_written_in_the_full_editor() {
     let sender = &v.w.draft_base["delegatedSender"];
     assert_eq!(sender["owner"], "team@example.test");
     assert_eq!(sender["mode"], "as");
+}
+
+/// The form of a new meeting that looks for a time and a room.
+fn looking(v: &mut View) -> Value {
+    v.command("Calendar").unwrap();
+    v.run(Lane::List);
+    v.command("New event").unwrap();
+    let field = |v: &View, key: &str| v.w.fields.iter().position(|f| f.key == key).unwrap();
+    v.w.edit_field(0, "Meeting".into(), &v.ui);
+    v.w.edit_field(field(v, INVITE), "guest@example.test".into(), &v.ui);
+    v.w.edit_field(field(v, "Building"), "North".into(), &v.ui);
+    v.w.submit("Find times", &v.ui).unwrap().unwrap()["body"].clone()
+}
+
+#[test]
+fn every_time_on_the_board_can_be_picked_however_many_rooms_there_are() {
+    let _lang = ScopedLang::new(Lang::En);
+    let mut v = work_view();
+    let asked = looking(&mut v);
+    // Which day a time is on depends on whose clock it is.
+    assert!(asked["zone"].is_string(), "{asked}");
+    let rooms: Vec<_> = (0..40)
+        .map(|n| json!({"name":format!("Oak {n}"),"address":format!("oak{n}@example.test"),"capacity":8,"building":"North"}))
+        .collect();
+    let slots: Vec<_> = (0..10)
+        .map(|n| {
+            json!({"start":format!("2026-12-28T{:02}:00:00Z", n + 8),"end":format!("2026-12-28T{:02}:30:00Z", n + 8),
+                "states":vec!["free"; 42]})
+        })
+        .collect();
+    v.w.finish_exchange(
+        Ok(
+            json!({"action":"schedule","people":["guest@example.test","me@x.test"],
+                "rooms":rooms,"moreRooms":true,"slots":slots}),
+        ),
+        &v.ui,
+    );
+    assert!(v.ui.get_form_message().contains("Only the first 40 rooms"));
+    let picks =
+        v.w.fields
+            .iter()
+            .position(|f| f.key == "Suggested time and room")
+            .unwrap();
+    let keys: Vec<_> = v.w.fields[picks].choice_keys.iter().collect();
+    let board = v.ui.get_schedule_slots();
+    assert_eq!(board.row_count(), 8);
+    for (n, slot) in board.iter().enumerate() {
+        assert!(slot.open && keys.contains(&slot.key), "{}", slot.key);
+        v.w.pick_schedule(&slot.key, &v.ui);
+        let mut event = v.w.event_data().unwrap();
+        v.w.apply_slot(&mut event).unwrap();
+        assert_eq!(event["start"], format!("2026-12-28T{:02}:00:00Z", n + 8));
+        assert!(event["room"].is_null());
+    }
+}
+
+/// Only what shows is found, and the board is below all the fields of the
+/// event: the form gets the room to show them whole, without scrolling.
+fn whole_form(v: &View) {
+    v.ui.window().set_size(slint::PhysicalSize::new(1180, 4000));
+    v.ui.set_form_height(3800.);
+    settled(v);
+}
+
+/// What the window has of the board, for a cell that is not found.
+fn board_as_shown(v: &View) -> String {
+    let place = |e: &ElementHandle| (e.absolute_position(), e.size());
+    let form = ElementHandle::find_by_element_id(&v.ui, "Desktop::form-scroll")
+        .next()
+        .map(|e| place(&e));
+    let labels: Vec<_> = ElementQuery::from_root(&v.ui)
+        .match_descendants()
+        .match_predicate(|e| e.accessible_label().is_some())
+        .find_all()
+        .iter()
+        .map(|e| (e.accessible_label(), e.accessible_role(), place(e)))
+        .collect();
+    let spoken: Vec<Vec<_>> =
+        v.ui.get_schedule_rows()
+            .iter()
+            .map(|r| r.spoken.iter().collect())
+            .collect();
+    format!(
+        "form {:?} at {form:?}, {} times, spoken {spoken:?}, labels {labels:#?}",
+        v.ui.get_form(),
+        v.ui.get_schedule_slots().row_count()
+    )
+}
+
+#[test]
+fn each_time_on_the_board_says_who_when_and_how() {
+    for lang in [Lang::En, Lang::Ar] {
+        let _lang = ScopedLang::new(lang);
+        let mut v = work_view();
+        v.ui.show().unwrap();
+        v.ui.window().set_size(slint::PhysicalSize::new(1180, 1400));
+        looking(&mut v);
+        v.w.finish_exchange(
+            Ok(json!({"action":"schedule","people":["guest@example.test"],"rooms":[],"slots":[
+                {"start":"2026-12-28T10:00:00Z","end":"2026-12-28T10:30:00Z","states":["busy"],"kinds":["tentative"]},
+                {"start":"2026-12-28T10:30:00Z","end":"2026-12-28T11:00:00Z","states":["busy"],"kinds":["oof"]},
+                {"start":"2026-12-28T11:00:00Z","end":"2026-12-28T11:30:00Z","states":["unknown"],"kinds":["unknown"]}]})),
+            &v.ui,
+        );
+        dressed(&v, false, matches!(lang, Lang::Ar));
+        whole_form(&v);
+        let board = v.w.draft_base["board"].clone();
+        // An address and a pair of times read left to right in Arabic too.
+        let name = val(&board, "/rows/0/name");
+        assert_eq!(name, crate::bidi::isolate_ltr("guest@example.test"));
+        for (n, said) in ["Tentative", "Out of office", "Unknown availability"]
+            .into_iter()
+            .enumerate()
+        {
+            let when = val(&board, &format!("/times/{n}/when"));
+            assert!(when.contains(" – "), "{when}");
+            assert_eq!(when, crate::bidi::isolate_ltr(&when));
+            let label = format!("{name}, {when}, {}", crate::i18n::tr(said));
+            let cell = ElementHandle::find_by_accessible_label(&v.ui, &label).next();
+            assert_eq!(
+                cell.unwrap_or_else(|| panic!("no cell {label}: {}", board_as_shown(&v)))
+                    .accessible_role(),
+                Some(AccessibleRole::Text)
+            );
+        }
+        v.ui.hide().unwrap();
+    }
 }
 
 #[test]

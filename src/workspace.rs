@@ -319,6 +319,8 @@ const RESPOND: &str = "Respond to invitation";
 pub(crate) const UNSAVED_DRAFTS: &str = "Unsaved drafts";
 const JUNK_BLOCKED: &str = "Blocked senders (one per line or comma-separated)";
 const JUNK_SAFE: &str = "Safe senders (one per line or comma-separated)";
+/// Asks Google for the permission to sync its tasks.
+const GOOGLE_TASKS: &str = "Sync Google Tasks";
 const EXPANDED_OCCURRENCE_MSG: &str =
     "This is an expanded occurrence of a recurring series. Manage the series in your calendar provider.";
 /// A message Microsoft confirmed is a meeting request the user can answer.
@@ -573,7 +575,10 @@ mod server;
 mod server_search;
 pub(crate) use saved_searches::show_missing;
 mod availability;
+mod calendar_grid;
+mod calendar_series;
 mod calendar_sources;
+mod directory;
 mod event_form;
 mod exchange;
 mod local_editor;
@@ -819,6 +824,11 @@ pub struct Workspace {
     cal_scroll_needed: bool,
     pending_cal_selection: Option<String>,
     last_move: Option<(String, String, calendar::Event, String, String)>,
+    /// The last move was saved without a form, and is undone without one.
+    moved_at_once: bool,
+    /// Where the keyboard is in the hour grid.
+    cal_slot: Option<calendar::grid::Slot>,
+    /// The day and the minute of it a new event starts.
     new_event_slot: Option<(NaiveDate, u32)>,
     /// Account the Accounts page has selected, which may differ from `current`.
     pub picked_account: String,
@@ -1208,6 +1218,8 @@ impl Workspace {
             cal_scroll_needed: true,
             pending_cal_selection: None,
             last_move: None,
+            moved_at_once: false,
+            cal_slot: None,
             new_event_slot: None,
             picked_account: String::new(),
             setup_email: String::new(),
@@ -4998,6 +5010,7 @@ impl Workspace {
 
         // Mini-month calendar grid (42 days) with visible range highlight & event dots.
         self.redraw_mini_days(ui);
+        self.draw_slot(ui);
 
         let Some(range) = &self.cal_range else { return };
         match self.cal_view {
@@ -5270,6 +5283,11 @@ impl Workspace {
                 .unwrap_or_default()
                 .into(),
         );
+        ui.set_cal_service(
+            calendar::meeting_link::find(&self.selected)
+                .map_or("", |l| l.service.name())
+                .into(),
+        );
         ui.set_cal_detail(
             picked
                 .map(|_| calendar::details(&self.selected))
@@ -5349,6 +5367,8 @@ impl Workspace {
                     actions.push("Delete");
                 }
             }
+        } else if writable {
+            actions.push("Delete");
         }
         ui.set_cal_actions(strings(&actions));
         sync_tools(
@@ -5356,7 +5376,9 @@ impl Workspace {
             if picked.is_some() && !expanded {
                 &["New event", "Edit", "Delete"]
             } else if expanded && can_edit {
-                &["New event", "Edit"]
+                &["New event", "Edit", "Delete"]
+            } else if expanded && writable {
+                &["New event", "Delete"]
             } else {
                 &["New event"]
             },
@@ -5541,6 +5563,7 @@ impl Workspace {
             return Ok(());
         };
         self.pending_cal_selection = None;
+        self.cal_slot = None;
         self.day = date;
         self.selected_id = id.to_string();
         self.draw_calendar(ui);
@@ -5592,7 +5615,8 @@ impl Workspace {
             return Ok(());
         };
         self.day = date;
-        self.new_event_slot = Some((date, hour.min(23)));
+        self.cal_slot = None;
+        self.new_event_slot = Some((date, hour.min(23) * 60));
         self.command("New", ui)?;
         Ok(())
     }
@@ -8287,6 +8311,7 @@ impl Workspace {
             && has
             && confirmed_invitation(&self.selected)
             && !self.in_junk();
+        let offer_google = self.current().google && !self.current().google_tasks;
         let dir_consent_missing = self.section == "Accounts"
             && self
                 .accounts
@@ -8378,6 +8403,9 @@ impl Workspace {
                     "Snooze 10 minutes",
                     "Delete",
                 ],
+                ("Tasks", false) if offer_google => {
+                    &["New", "Sticky notes", "Task lists", GOOGLE_TASKS]
+                }
                 ("Tasks", false) => &["New", "Sticky notes", "Task lists"],
                 (_, true) => &["New", "Edit", "Delete"],
                 (_, false) => &["New"],
@@ -8574,6 +8602,8 @@ impl Workspace {
         ui.set_rule_reconcile_hint("".into());
         ui.set_form_focus_target("".into());
         ui.set_form_focus_tick(0);
+        ui.set_schedule_slots(model(vec![]));
+        ui.set_schedule_rows(model(vec![]));
         self.fields = fields;
         // Size the dialog to its content: title, actions, fields and an optional body.
         let fields_height: f32 = self
@@ -9293,8 +9323,15 @@ impl Workspace {
             self.edit_event_time(i, value, ui);
             return;
         }
+        if ui.get_form() == "Event" && self.toggle_weekday(i, &value, ui) {
+            return;
+        }
         change_field(&mut self.fields, i, value, model_rc.clone());
         let form = ui.get_form();
+        if form.as_str() == "Event" {
+            self.event_field_changed(i, ui);
+            return;
+        }
         if form.as_str() == BRIDGE && self.setup_keys.get(i) == Some(&"certificateFile") {
             let file = self.fields[i].value.to_string();
             self.certificate_chosen(&file);
@@ -9484,15 +9521,27 @@ impl Workspace {
     pub fn edit_calendar_master(&mut self, mut master: Value, ui: &Desktop) {
         master["id"] = self.draft_base["seriesMasterId"].clone();
         master["calendarId"] = self.draft_base["calendarId"].clone();
-        if let Err(error) = self.edit_calendar_event(master, ui) {
+        let opened = if self.draft_base["following"] == true {
+            self.edit_following(&master, ui)
+        } else {
+            Ok(false)
+        };
+        let result = opened.and_then(|opened| {
+            if opened {
+                return Ok(());
+            }
+            self.edit_calendar_event(master, ui)
+        });
+        if let Err(error) = result {
             ui.set_status(error.to_string().into());
         }
     }
 
     fn edit_calendar_event(&mut self, v: Value, ui: &Desktop) -> Result<()> {
         self.editing = val(&v, "/id");
-        let new_event = self.editing.is_empty();
+        let new_event = v.is_null();
         let mut fields = self.event_fields(&v)?;
+        self.remember_rule(&v);
         // A new event goes to the calendar picked here; an existing one stays put.
         // Labels never repeat, so the choice maps back to one
         // calendar ID, and they are the sidebar's labels.
@@ -9535,6 +9584,8 @@ impl Workspace {
                 self.draft_base["calendarLabels"] = json!(labels);
             }
         }
+        // Whose calendar it is in: a search for a time asks about its owner.
+        self.draft_base["calendarId"] = v["calendarId"].clone();
         if v["seriesMasterId"].is_string() {
             self.draft_base["seriesMasterId"] = v["seriesMasterId"].clone();
             self.draft_base["originalStart"] = if v["originalStart"].is_null() {
@@ -9567,6 +9618,7 @@ impl Workspace {
             };
             fields.push(field("Repeat until (YYYY-MM-DD, optional)", until));
         }
+        self.online_fields(&v, &mut fields);
         let actions: &[&str] = if self.schedule_fields(&mut fields) {
             &["Cancel", "Find times", "Save"]
         } else {
@@ -9937,7 +9989,7 @@ impl Workspace {
         }
         if self.section == "Calendar"
             && !id.is_empty()
-            && (action == "Edit" || !calendar::is_expanded_occurrence(&v))
+            && (matches!(action, "Edit" | "Delete") || !calendar::is_expanded_occurrence(&v))
         {
             let offered = |name: &str| ui.get_cal_actions().iter().any(|a| a.as_str() == name);
             match action {
@@ -9950,6 +10002,9 @@ impl Workspace {
                 }
                 "Reschedule" => return self.command("Edit", ui),
                 "Undo move" => {
+                    if let Some(job) = self.undo_move_at_once()? {
+                        return Ok(Some(job));
+                    }
                     let old = self
                         .undo_event()
                         .cloned()
@@ -10414,6 +10469,9 @@ impl Workspace {
                     return Ok(None);
                 }
                 if self.connected() {
+                    if self.section == "Tasks" && self.current().syncs_tasks {
+                        return Ok(Some(json!({"op":"refresh-organizer","kind":"tasks"})));
+                    }
                     return Ok(Some(refresh_request(&self.section, &self.current().provider)));
                 }
             }
@@ -10790,8 +10848,9 @@ impl Workspace {
                 return self.open_compose_action(action, id, v, ui);
             }
             "Delete" => {
-                if self.section == "Calendar" && calendar::is_expanded_occurrence(&v) {
-                    return Err(crate::i18n::tr(EXPANDED_OCCURRENCE_MSG).into());
+                if self.section == "Calendar" && v["seriesMasterId"].is_string() {
+                    self.ask_series(v, true, ui);
+                    return Ok(None);
                 }
                 // The row picked now, even if its detail has not arrived:
                 // the dialog deletes this item and no other.
@@ -10804,6 +10863,18 @@ impl Workspace {
                     &["Cancel", "Delete"],
                 );
                 self.delete_target = Some((self.kind().to_owned(), target));
+            }
+            GOOGLE_TASKS if self.section == "Tasks" => {
+                let acc = self.current().clone();
+                if !acc.google {
+                    return Err(crate::i18n::tr("Select an account first.").into());
+                }
+                let job = self.reconnect_account_with(&acc, false, ui)?;
+                ui.set_status(crate::i18n::tr("Sign in with this Google account in your browser and allow Bareed to see and change your tasks.").into());
+                return Ok(job.map(|mut job| {
+                    job["body"]["tasksConsent"] = json!(true);
+                    job
+                }));
             }
             "Task lists" if self.section=="Tasks"=>{
                 self.dialog(ui,"Task lists",vec![
@@ -10848,14 +10919,7 @@ impl Workspace {
                 let v = if self.kind() == "people" { crate::contacts::hydrated(&v) } else { v };
                 if self.kind() == "calendar" {
                     if v["seriesMasterId"].is_string() {
-                        self.draft_base = v;
-                        self.dialog(
-                            ui,
-                            "Edit recurring event",
-                            vec![choose("Apply changes to", &["This occurrence", "Entire series"])],
-                            None,
-                            &["Cancel", "Continue"],
-                        );
+                        self.ask_series(v, false, ui);
                     } else {
                         self.edit_calendar_event(v, ui)?;
                     }
@@ -11200,15 +11264,8 @@ impl Workspace {
                 self.refresh(ui)?;
                 return Ok(None);
             }
-            "Edit recurring event" => {
-                if f(0) == "Entire series" {
-                    return Ok(Some(
-                        json!({"op":"calendar-master","id":self.draft_base["seriesMasterId"],
-                        "calendar":self.draft_base["calendarId"]}),
-                    ));
-                }
-                self.edit_calendar_event(self.draft_base.clone(), ui)?;
-                return Ok(None);
+            calendar_series::EDIT_SERIES | calendar_series::DELETE_SERIES => {
+                return self.submit_series(&form, ui)
             }
             "Unsubscribe" => {
                 let target = crate::junk::newsletter::destination(&self.selected)
@@ -12431,19 +12488,10 @@ impl Workspace {
             }
             "Event" => {
                 let mut event = self.event_data()?;
-                if let Some(owner) = self.draft_base["sharedOwner"].as_str() {
-                    if self.draft_base["account"] != self.current().id {
-                        return Err(crate::i18n::tr("Select a Microsoft resource.").into());
-                    }
-                    if val(&event, "/title").trim().is_empty() {
-                        return Err(crate::i18n::tr("Enter a subject.").into());
-                    }
-                    return Ok(Some(
-                        self.exchange_job(json!({"action":"addEvent","owner":owner,
-                        "transactionId":self.draft_base["transactionId"],"event":event})),
-                    ));
-                }
                 self.apply_slot(&mut event)?;
+                if self.draft_base["split"].is_object() {
+                    return Ok(Some(self.split_job(event)));
+                }
                 event
             }
             "Calendar settings" => {
@@ -12538,6 +12586,7 @@ impl Workspace {
                 if start != old.start.format("%Y-%m-%d %H:%M").to_string()
                     || end != old.end.format("%Y-%m-%d %H:%M").to_string()
                 {
+                    self.moved_at_once = false;
                     self.last_move = Some((
                         self.current().id.clone(),
                         self.editing.clone(),
@@ -16890,6 +16939,10 @@ impl Workspace {
     /// Runs a keyboard shortcut's command (see `shortcuts::command`): list
     /// movement and leaving search here, the rest as the toolbar runs them.
     pub fn shortcut(&mut self, command: &str, ui: &Desktop) -> Result<Option<Value>> {
+        if command.starts_with("Slot ") {
+            self.slot_command(command, ui)?;
+            return Ok(None);
+        }
         match command {
             "Folders" | "Inbox" | "Outbox" | "Go to folder" => {
                 if !self.connected() {
@@ -21627,6 +21680,7 @@ fn compose_height_accounts_for_schedule_fields_and_files() {
 #[cfg(test)]
 mod view_tests {
     mod account_switcher;
+    mod calendar_work;
     mod contacts;
     mod drop_down;
     mod exchange;
@@ -44754,7 +44808,7 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
                 "never carries master ID silently"
             );
             assert!(calendar::is_expanded_occurrence(&v.w.selected));
-            assert_eq!(v.tools(), vec!["New event", "Edit"]);
+            assert_eq!(v.tools(), vec!["New event", "Edit", "Delete"]);
             assert!(v.ui.get_cal_actions().iter().any(|a| a == "Edit"));
             assert!(!v.ui.get_cal_actions().iter().any(|a| a == "Reschedule"));
             assert!(
@@ -44765,7 +44819,7 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
                 !v.ui.get_cal_invite(),
                 "RSVP hidden for expanded occurrence"
             );
-            for action in ["Delete", "Categorize", "Accept", "Tentative", "Decline"] {
+            for action in ["Categorize", "Accept", "Tentative", "Decline"] {
                 let err = v.command(action).unwrap_err();
                 assert!(err.contains("recurring series"), "{action}: {err}");
             }
@@ -44776,6 +44830,10 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
             assert!(err.contains("recurring series"), "toggle_category: {err}");
             assert_eq!(v.ui.get_form(), "", "no modal opened for blocked actions");
             assert!(!v.ui.get_cat_menu_open());
+            // A deletion asks which part of the series it is for.
+            assert!(v.command("Delete").unwrap().is_none());
+            assert_eq!(v.ui.get_form(), "Delete recurring event");
+            v.w.close_form(&v.ui);
         }
         v.command("Edit").unwrap();
         assert_eq!(v.ui.get_form(), "Edit recurring event");

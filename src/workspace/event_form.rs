@@ -143,14 +143,14 @@ impl Workspace {
 
     pub(super) fn event_fields(&mut self, v: &Value) -> Result<Vec<Field>> {
         let p = editor::preferences();
-        let (day, hour) = self
+        let (day, minute) = self
             .new_event_slot
             .take()
-            .unwrap_or((self.day, p.work_start));
+            .unwrap_or((self.day, p.work_start * 60));
         let (start, mut end) = if v.is_null() {
             let start = Boundary {
                 wall: day
-                    .and_hms_opt(hour, 0, 0)
+                    .and_hms_opt(minute / 60, minute % 60, 0)
                     .ok_or(tr("Check the event's dates."))?,
                 zone: p.zone_name(),
             };
@@ -271,6 +271,9 @@ impl Workspace {
                 crate::i18n::tr1("Ends {}", &shown)
             };
             ui.set_status(announcement.into());
+        }
+        if i == 1 {
+            self.follow_weekday(old_start.wall.date(), start.wall.date(), ui);
         }
         // Recenter the sliding date window so keyboard navigation can keep going.
         if matches!(i, 1 | 3) {
@@ -394,7 +397,7 @@ impl Workspace {
                     event["keepSchedule"] = json!(&rule == old);
                     event["recurrence"] = rule;
                 } else {
-                    event["recurrence"] = calendar::recurrence_rule(&choice, &every, day, &until)?;
+                    self.new_rule(&mut event, &choice, &every)?;
                 }
             }
             if event["recurrence"].is_object() {
@@ -418,6 +421,7 @@ impl Workspace {
         {
             event["etag"] = self.draft_base["etag"].clone();
         }
+        self.online_data(&mut event)?;
         Ok(event)
     }
 
@@ -470,6 +474,12 @@ impl Workspace {
                 ),
                 zone_field("Default time zone", &p.zone, Some("System time zone")),
                 zone_field("Second time zone", &p.second, Some("None")),
+                field("Name of the default time zone", p.label.clone()),
+                field("Name of the second time zone", p.second_label.clone()),
+                zone_field("Third time zone", &p.third, Some("None")),
+                field("Name of the third time zone", p.third_label.clone()),
+                zone_field("Fourth time zone", &p.fourth, Some("None")),
+                field("Name of the fourth time zone", p.fourth_label.clone()),
             ],
             None,
             &["Cancel", "Save"],
@@ -484,6 +494,8 @@ impl Workspace {
                 f(i)
             }
         };
+        // A name longer than its column would only be cut there.
+        let name = |i| f(i).trim().chars().take(24).collect::<String>();
         let p = Preferences {
             week: f(0),
             work_start: f(1).parse()?,
@@ -496,6 +508,12 @@ impl Workspace {
             date: f(8),
             zone: zone(9),
             second: zone(10),
+            label: name(11),
+            second_label: name(12),
+            third: zone(13),
+            third_label: name(14),
+            fourth: zone(15),
+            fourth_label: name(16),
         };
         if p.work_end <= p.work_start {
             return Err(tr("Work hours must end after they start.").into());
@@ -578,6 +596,8 @@ pub(super) fn draw_preferences(ui: &Desktop, p: &Preferences, day: NaiveDate, an
             secondary.push(converted.map(|t| p.clock(t)).unwrap_or_default().into());
         }
     }
+    ui.set_cal_twelve(p.twelve);
+    ui.set_cal_gutters(model(calendar_grid::gutters(p, day)));
     ui.set_cal_hours(model(primary));
     ui.set_cal_secondary_hours(model(secondary));
 }

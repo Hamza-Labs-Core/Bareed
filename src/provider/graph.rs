@@ -4,6 +4,10 @@ use crate::{store::val, Result};
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use serde_json::{json, Value};
 
+mod delegated;
+#[cfg(test)]
+mod delegated_tests;
+mod directory;
 pub(crate) mod exchange;
 #[cfg(test)]
 mod exchange_tests;
@@ -78,7 +82,7 @@ const JSON_ALLOWANCE: u64 = 64 << 10;
 const UPLOAD_CHUNK: usize = 320 * 1024 * 12;
 /// Fields Bareed keeps for each calendar and each event.
 const CALENDAR_FIELDS: &str =
-    "id,name,color,hexColor,isDefaultCalendar,canEdit,allowedOnlineMeetingProviders";
+    "id,name,color,hexColor,isDefaultCalendar,canEdit,canViewPrivateItems,allowedOnlineMeetingProviders";
 /// A new event Bareed could not place: Microsoft did not name the default calendar.
 pub const NO_DEFAULT_CALENDAR: &str =
     "Microsoft didn't say which calendar is your default, so the event wasn't created. Try again in a moment.";
@@ -424,7 +428,7 @@ impl Graph {
             ($b:expr) => {{
                 let mut b = $b.header("Authorization", &auth).header("Prefer", &prefer);
                 // Directory casts require this header on every page, including nextLink.
-                if path.contains("/memberOf/microsoft.graph.group") {
+                if directory::needs_eventual(path, &self.base) {
                     b = b.header("ConsistencyLevel", "eventual");
                 }
                 if let Some(tag) = etag {
@@ -2330,7 +2334,7 @@ impl Graph {
         let kind = val(data, "/kind");
         let (start, end) = (val(data, "/start"), val(data, "/end"));
         let (path, query): (String, Vec<(&str, &str)>) = match kind.as_str() {
-            "calendar" => return self.list_calendars(io, &start, &end),
+            "calendar" => return self.list_calendars(io, &start, &end, data),
             "people" => (
                 self.item_path("people")?,
                 vec![("$select", offline::CONTACT_FIELDS)],
@@ -2379,7 +2383,10 @@ impl Graph {
     /// a passing outage) is reported with `calendarFailed` and the rest still
     /// refresh. `calendarDone` marks a calendar read in full, the only kind
     /// whose missing events may be pruned.
-    fn list_calendars(&self, io: &mut Io, start: &str, end: &str) -> Result<()> {
+    ///
+    /// The calendars other people share, `mounted`, come after the user's own.
+    fn list_calendars(&self, io: &mut Io, start: &str, end: &str, data: &Value) -> Result<()> {
+        let started = std::time::Instant::now();
         let mut calendars = vec![];
         self.pages("/me/calendars", &[("$select", CALENDAR_FIELDS)], |c| {
             calendars.push(c);
@@ -2388,9 +2395,27 @@ impl Graph {
         if calendars.iter().any(|c| val(c, "/id").is_empty()) {
             return Err("Microsoft returned a calendar without an ID.".into());
         }
+        let mut unread = std::collections::HashMap::new();
+        for (record, failed) in self.mounted_calendars(&data["config"], &data["mounted"])? {
+            if let Some(failed) = failed {
+                unread.insert(val(&record, "/id"), failed);
+            }
+            calendars.push(record);
+        }
+        let mounted = calendars
+            .iter()
+            .filter(|c| crate::calendar::shared::is_shared(&val(c, "/id")))
+            .count();
+        let (mut events, mut failures) = (0usize, unread.len());
         io.emit(&json!({"calendars":calendars}))?;
         for c in &calendars {
             let id = val(c, "/id");
+            if let Some(e) = unread.remove(&id) {
+                let revoked = delegated::access_lost(&id, e.as_ref());
+                let e = delegated::explained::<()>(&id, Err(e)).unwrap_err();
+                io.emit(&json!({"calendarFailed":id,"name":c["name"],"reason":e.to_string(),"revoked":revoked}))?;
+                continue;
+            }
             let color = crate::calendar::color(&val(c, "/color"), &val(c, "/hexColor"))
                 .map(crate::calendar::hex);
             let query = [
@@ -2402,13 +2427,18 @@ impl Graph {
             // Only a failed request is this calendar's problem; a broken
             // pipe to the desktop process ends the whole job.
             let mut written = Ok(());
+            let open = crate::calendar::shared::shows_private(c);
             let read = self.pages(
-                &format!("/me/calendars/{}/calendarView", quote(&id)),
+                &format!("{}/calendarView", delegated::root(&id)),
                 &query,
                 |mut item| {
                     item["calendarId"] = json!(id);
                     item["calendarName"] = c["name"].clone();
                     item["calendarColor"] = json!(color.clone().unwrap_or_default());
+                    if !open {
+                        crate::calendar::shared::conceal(&mut item);
+                    }
+                    events += 1;
                     written = io.emit(&json!({"item":item}));
                     written
                         .as_ref()
@@ -2417,13 +2447,24 @@ impl Graph {
                 },
             );
             written?;
-            match read {
+            match delegated::explained(&id, read) {
                 Ok(()) => io.emit(&json!({"calendarDone":id}))?,
                 Err(e) => {
-                    io.emit(&json!({"calendarFailed":id,"name":c["name"],"reason":e.to_string()}))?
+                    failures += 1;
+                    let revoked = delegated::access_lost(&id, e.as_ref());
+                    io.emit(&json!({"calendarFailed":id,"name":c["name"],"reason":e.to_string(),"revoked":revoked}))?
                 }
             }
         }
+        tracing::info!(
+            event = "calendar.sync",
+            provider = "graph",
+            calendars = calendars.len(),
+            mounted,
+            events,
+            failures,
+            elapsed_ms = started.elapsed().as_millis() as u64
+        );
         io.emit(&json!({"ok":true}))
     }
     /// Answers a meeting invitation: accept, tentativelyAccept or decline,
@@ -2470,12 +2511,19 @@ impl Graph {
                 json!({"start":at("/proposed/start")?,"end":at("/proposed/end")?});
             body["sendResponse"] = json!(true);
         }
-        self.req(
+        let calendar = val(data, "/calendar");
+        let mailbox = if crate::calendar::shared::is_shared(&calendar) {
+            delegated::root(&calendar)
+        } else {
+            "/me".into()
+        };
+        let answered = self.req(
             "POST",
-            &format!("/me/events/{}/{response}", quote(&event)),
+            &format!("{mailbox}/events/{}/{response}", quote(&event)),
             &[],
             Some(&body),
-        )?;
+        );
+        delegated::explained(&calendar, answered)?;
         Ok(json!({"ok":true,"event":event}))
     }
     /// Whether a message is a meeting request the user can answer, as
@@ -2523,6 +2571,26 @@ impl Graph {
         }
     }
     pub fn organizer(&self, data: &Value) -> Result<Value> {
+        let calendar = val(data, "/calendar");
+        if data["kind"] != "calendar" || !crate::calendar::shared::is_shared(&calendar) {
+            return self.organize(data);
+        }
+        let started = std::time::Instant::now();
+        let result = self.organize(data);
+        tracing::info!(
+            event = "calendar.shared.write",
+            provider = "graph",
+            remove = data["remove"] == true,
+            status = result
+                .as_ref()
+                .err()
+                .and_then(|e| status_of(e.as_ref()))
+                .unwrap_or(if result.is_ok() { 200 } else { 0 }),
+            elapsed_ms = started.elapsed().as_millis() as u64
+        );
+        delegated::explained(&calendar, result)
+    }
+    fn organize(&self, data: &Value) -> Result<Value> {
         if Self::writes_steps(data) {
             return self.task_with_steps(data);
         }
@@ -2570,7 +2638,7 @@ impl Graph {
         let mut path = if kind == "tasks" && !list.is_empty() {
             format!("/me/todo/lists/{}/tasks", quote(&list))
         } else if kind == "calendar" && !calendar.is_empty() {
-            format!("/me/calendars/{}/events", quote(&calendar))
+            format!("{}/events", delegated::root(&calendar))
         } else if kind == "calendar" {
             "/me/calendar/events".to_owned()
         } else {
@@ -2587,6 +2655,24 @@ impl Graph {
         }
         if kind == "calendar" && data["readMaster"] == true && !id.is_empty() {
             return self.req("GET", &path, &[("$select", EVENT_FIELDS)], None);
+        }
+        if kind == "calendar" && data["instances"] == true && !id.is_empty() {
+            // The occurrences of a series between two moments, by their own IDs.
+            let (start, end) = (val(data, "/start"), val(data, "/end"));
+            let mut instances = vec![];
+            self.pages(
+                &format!("{path}/instances"),
+                &[
+                    ("startDateTime", start.as_str()),
+                    ("endDateTime", end.as_str()),
+                    ("$select", EVENT_FIELDS),
+                ],
+                |one| {
+                    instances.push(one);
+                    Ok(())
+                },
+            )?;
+            return Ok(json!({"instances":instances}));
         }
         if kind == "calendar" && data["remove"] != true && data["roomCheck"].is_object() {
             self.check_room(&data["roomCheck"])?;
@@ -2630,9 +2716,14 @@ impl Graph {
             return Ok(result);
         }
         if kind == "calendar" && data["remove"] == true && data["body"]["cancelNote"].is_string() {
+            let cancel = if crate::calendar::shared::is_shared(&calendar) {
+                format!("{path}/cancel")
+            } else {
+                format!("/me/events/{}/cancel", quote(&id))
+            };
             self.req(
                 "POST",
-                &format!("/me/events/{}/cancel", quote(&id)),
+                &cancel,
                 &[],
                 Some(&json!({"comment":data["body"]["cancelNote"]})),
             )?;

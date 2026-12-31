@@ -15,6 +15,12 @@ pub fn restore_local(item: &mut Value, old: &Value) {
             item[k] = x.clone();
         }
     }
+    // What the task's own service has no place for.
+    for k in super::task_steps::kept_here(&val(item, "/id")) {
+        if let Some(x) = old.get(k) {
+            item[*k] = x.clone();
+        }
+    }
 }
 /// What a refresh keeps of the task here: the fields Microsoft has no word
 /// for, the order of its steps, steps it was never sent, and every change to

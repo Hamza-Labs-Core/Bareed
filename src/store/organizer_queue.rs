@@ -256,6 +256,11 @@ fn whole_body(provider: &str, kind: OrganizerKind, record: &Value) -> Value {
             "steps",
         ],
     };
+    let fields = if kind == OrganizerKind::Tasks && provider != "outlook" {
+        super::task_steps::synced(provider)
+    } else {
+        fields
+    };
     let mut out = json!({});
     // What only a CardDAV card holds.
     let more: &[&str] = if provider == "carddav" {

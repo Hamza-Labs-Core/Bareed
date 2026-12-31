@@ -1124,6 +1124,10 @@ pub struct Account {
     /// Whether its Google sign-in may change Gmail's settings: filters and
     /// automatic replies.
     pub gmail_settings: bool,
+    /// Google Tasks may be read and changed.
+    pub google_tasks: bool,
+    /// A service other than Outlook keeps the account's tasks.
+    pub syncs_tasks: bool,
     /// The account's non-secret server settings (IMAP, SMTP, username and
     /// CardDAV address), as text, so a reconnect form starts from them.
     pub connection: Value,
@@ -1503,8 +1507,10 @@ mod organizer_tests;
 mod outgoing;
 pub(crate) use outgoing::MergeBatch;
 mod search_more;
+mod shared_calendars;
 mod sizes;
 mod storage;
+pub mod task_steps;
 pub mod tasks;
 pub mod unsaved_copy;
 pub use search_more::Missing;
@@ -3771,6 +3777,10 @@ impl Store {
                 directory_consent_missing: v["directoryConsentMissing"] == true,
                 google: v["google"] == true,
                 gmail_settings: crate::provider::google::has_filters_scope(&v),
+                google_tasks: crate::provider::google::has_tasks_scope(&v),
+                syncs_tasks: v["provider"] != "outlook"
+                    && (crate::provider::google::has_tasks_scope(&v)
+                        || !self.task_lists(&id)?.is_empty()),
                 connection: connection_settings(&v),
                 quick_steps: self.quick_steps_in(&snapshot, &id)?,
                 templates: self.templates_in(&snapshot, &id)?,
@@ -11813,6 +11823,7 @@ impl Store {
     ) -> Result<crate::calendar::Month> {
         // Events in calendars switched off in the calendar list stay out of the grid.
         let hidden = self.hidden_calendars(account)?;
+        let out_of_view = self.out_of_view(account)?;
         let calendars = self.calendars(account)?;
         let mut held_invites = Vec::new();
         let mut visible = Vec::new();
@@ -11821,7 +11832,7 @@ impl Store {
             .take_while(|_| !cancelled())
         {
             let v = self.unpack(&row?.1)?;
-            if hidden.contains(&val(&v, "/calendarId")) {
+            if hidden.contains(&val(&v, "/calendarId")) || out_of_view.hides(&v) {
                 continue;
             }
             if self.is_held_unknown_invite(account, &v, &calendars) {
@@ -11858,6 +11869,7 @@ impl Store {
         cancelled: &dyn Fn() -> bool,
     ) -> Result<crate::calendar::CalendarRange> {
         let hidden = self.hidden_calendars(account)?;
+        let out_of_view = self.out_of_view(account)?;
         let calendars = self.calendars(account)?;
         let mut held_invites = Vec::new();
         let mut visible = Vec::new();
@@ -11866,7 +11878,7 @@ impl Store {
             .take_while(|_| !cancelled())
         {
             let v = self.unpack(&row?.1)?;
-            if hidden.contains(&val(&v, "/calendarId")) {
+            if hidden.contains(&val(&v, "/calendarId")) || out_of_view.hides(&v) {
                 continue;
             }
             if self.is_held_unknown_invite(account, &v, &calendars) {
@@ -14190,11 +14202,18 @@ impl Store {
             self.rows(key(&["record", a, kind]))
                 .map(move |hit| (*a, hit))
         });
+        let mut out_of_view = std::collections::HashMap::new();
+        for account in accounts.iter().filter(|_| kind == "calendar") {
+            out_of_view.insert(*account, self.out_of_view(account)?);
+        }
         for (owner, hit) in rows {
             if cancelled() {
                 break;
             }
             let v = self.unpack(&hit?.1)?;
+            if out_of_view.get(owner).is_some_and(|out| out.hides(&v)) {
+                continue;
+            }
             if kind == "drafts" {
                 // Each draft shows in one list: the Outbox, Scheduled or Drafts.
                 let outbox = v["outbox"] == true;

@@ -83,7 +83,7 @@ impl Workspace {
         ]);
         if work {
             entries.extend(options(&[
-                ("calendar", "Open a shared calendar"),
+                ("mountCalendar", "Add a shared calendar"),
                 ("mount", "Add a shared mailbox to the folder pane"),
                 ("mailbox", "Open a shared mailbox"),
                 ("send", "Send as or on behalf of a mailbox"),
@@ -164,10 +164,10 @@ impl Workspace {
                         tr("Complete the change in Outlook with the selected account.").into(),
                     );
                 }
-                "calendar" | "mailbox" | "send" | "mount" => {
+                "mountCalendar" | "mailbox" | "send" | "mount" => {
                     self.draft_base["operation"] = json!(choice);
                     let mut fields = vec![field("Mailbox address", String::new())];
-                    if choice == "mount" {
+                    if matches!(choice.as_str(), "mount" | "mountCalendar") {
                         fields.push(field("Name", String::new()));
                     }
                     self.resource_page(ui, "owner", "Delegated access", fields, "Continue");
@@ -242,8 +242,15 @@ impl Workspace {
                     );
                 } else {
                     request = json!({"action":self.draft_base["operation"],"owner":mailbox});
-                    if self.draft_base["operation"] == "mount" {
+                    if matches!(
+                        self.draft_base["operation"].as_str(),
+                        Some("mount" | "mountCalendar")
+                    ) {
                         request["name"] = json!(self.form_value(1));
+                    }
+                    if self.draft_base["operation"] == "mountCalendar" {
+                        let (from, to) = self.cal_view.visible_range(self.anchor, self.agenda_days);
+                        request["visible"] = json!({"start":from.to_string(),"end":to.to_string()});
                     }
                 }
             }
@@ -252,21 +259,6 @@ impl Workspace {
             }
             "share" => {
                 request = json!({"action":"share","calendar":choice,"recipient":self.form_value(1),"role":self.form_value(2)})
-            }
-            "calendar" if self.draft_base["edit"] == true => {
-                self.editing.clear();
-                let fields = self.event_fields(&Value::Null)?;
-                self.draft_base["account"] = json!(self.current().id);
-                self.draft_base["sharedOwner"] = json!(owner);
-                self.draft_base["transactionId"] = json!(uuid::Uuid::new_v4().to_string());
-                self.dialog(ui, "Event", fields, None, &["Cancel", "Save"]);
-                ui.set_form_message(
-                    tr1(
-                        "Create an event on the shared calendar of {}",
-                        &safe_address(&owner),
-                    )
-                    .into(),
-                );
             }
             "mailbox" if choice == "policy" => {
                 open_outlook(&format!(
@@ -329,12 +321,7 @@ impl Workspace {
             self.show_availability(&reply, ui);
             return;
         }
-        let shared_event = action == "addEvent"
-            && ui.get_form() == "Event"
-            && self.draft_base["sharedOwner"].is_string();
-        if (!shared_event && ui.get_form() != FORM)
-            || self.draft_base["account"] != self.current().id
-        {
+        if ui.get_form() != FORM || self.draft_base["account"] != self.current().id {
             return;
         }
         let items = reply["items"]
@@ -364,49 +351,6 @@ impl Workspace {
                     ],
                     "Share",
                 );
-            }
-            "calendar" => {
-                self.draft_base["edit"] = reply["edit"].clone();
-                let events: Vec<_> = items
-                    .iter()
-                    .enumerate()
-                    .map(|(i, e)| {
-                        (
-                            i.to_string(),
-                            format!(
-                                "{} UTC · {}",
-                                safe_identity(&val(e, "/start/dateTime").replace('T', " ")),
-                                safe_identity(&val(e, "/subject"))
-                            ),
-                        )
-                    })
-                    .collect();
-                let fields = if events.is_empty() {
-                    vec![]
-                } else {
-                    vec![choose_mapped("Next 30 days", &events)]
-                };
-                let edit = reply["edit"] == true;
-                self.resource_page(
-                    ui,
-                    "calendar",
-                    if edit {
-                        "Shared calendar · Can edit"
-                    } else {
-                        "Shared calendar · Read only"
-                    },
-                    fields,
-                    if edit { "New event" } else { "" },
-                );
-                if events.is_empty() {
-                    ui.set_form_message(
-                        tr1(
-                            "No events in the next 30 days for {}",
-                            &safe_address(&val(&reply, "/owner")),
-                        )
-                        .into(),
-                    )
-                }
             }
             "mailbox" => {
                 let mut list: Vec<_> = items
@@ -521,6 +465,19 @@ impl Workspace {
                     )
                 }
             }
+            "mountCalendar" => {
+                self.close_form(ui);
+                self.invalidate_calendar_range(ui);
+                let _ = self.refresh(ui);
+                ui.set_status(
+                    if reply["edit"] == true {
+                        tr("Shared calendar added. You can change its events.")
+                    } else {
+                        tr("Shared calendar added. You can see its events but not change them.")
+                    }
+                    .into(),
+                );
+            }
             "recall" => {
                 self.close_form(ui);
                 let link = val(&reply, "/link");
@@ -539,7 +496,7 @@ impl Workspace {
                     .into(),
                 );
             }
-            "share" | "addEvent" | "mount" | "unmount" => {
+            "share" | "mount" | "unmount" => {
                 self.close_form(ui);
                 ui.set_status(
                     match action.as_str() {
@@ -547,8 +504,7 @@ impl Workspace {
                         "mount" => {
                             tr("Shared mailbox added. Its mail appears after the next sync.")
                         }
-                        "unmount" => tr("Shared mailbox removed."),
-                        _ => tr("Shared calendar event created."),
+                        _ => tr("Shared mailbox removed."),
                     }
                     .into(),
                 );

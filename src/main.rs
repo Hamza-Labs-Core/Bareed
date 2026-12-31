@@ -629,7 +629,8 @@ fn only_looks_up(request: &Value) -> bool {
     match request["op"].as_str() {
         Some(
             "autoconfig" | "detect-bridge" | "auto-replies-read" | "rule-preview"
-            | "local-rule-preview" | "sweep-preview" | "inspect-backup" | "recover-list",
+            | "local-rule-preview" | "sweep-preview" | "inspect-backup" | "recover-list"
+            | "people-directory" | "directory-members",
         ) => true,
         // A sign-in in the browser has its own way to stop.
         Some("account") => body["google"] != true && body["provider"] != "outlook",
@@ -648,6 +649,8 @@ fn mutates(op: &str) -> bool {
             | "organizer-periodic"
             | "calendar-master"
             | "calendar-range"
+            | "people-directory"
+            | "directory-members"
             | "refresh-organizer"
             | "categories-sync"
             | "auto-replies-read"
@@ -1007,7 +1010,7 @@ impl WorkQueues {
                 | "sync" | "refresh-organizer" | "calendar-source" | "exchange"
                 | "resolve-conflict" | "server-rules" | "server-rules-batch" | "sweep-server"
                 | "undo-server-rule" | "run-rule-now" | "rule-check" | "check-invitation"
-                | "auto-replies-read" | "auto-replies",
+                | "auto-replies-read" | "auto-replies" | "people-directory" | "directory-members",
             ) => true,
             // Copying server rules reads them from the server again first.
             Some("import-server-rules") => true,
@@ -1038,9 +1041,16 @@ impl WorkQueues {
                 provider == "proton-native"
             }
             Some("classification-override") => provider == "outlook",
-            Some("send" | "folder" | "item" | "remove-item" | "download-attachments" | "rsvp") => {
-                provider != "local"
-            }
+            Some(
+                "send"
+                | "folder"
+                | "item"
+                | "remove-item"
+                | "series-remove"
+                | "series-split"
+                | "download-attachments"
+                | "rsvp",
+            ) => provider != "local",
             _ => false,
         };
         if work.request["op"] == "due" {
@@ -1526,7 +1536,7 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
             let lock_dismiss = (work.request["op"] == "exchange"
                 && matches!(
                     work.request["body"]["action"].as_str(),
-                    Some("send" | "addEvent" | "share" | "mount" | "unmount")
+                    Some("send" | "mountCalendar" | "share" | "mount" | "unmount")
                 ))
                 || work.request["op"] == "server-rules"
                     && matches!(
@@ -2658,6 +2668,8 @@ fn workers(
                         }
                         Ok(v) if op == "organizer-tools" && v["panel"].is_string() => w.organizer_panel(&account, v, &ui),
                         Ok(v) if op == "calendar-master" => w.edit_calendar_master(v, &ui),
+                        Ok(v) if op == "people-directory" => w.show_directory(v, &ui),
+                        Ok(v) if op == "directory-members" => w.show_members(&v, &ui),
                         Ok(v) if matches!(op.as_str(), "run-rule-now" | "rule") && v["confirmSends"] == true => {
                             w.confirm_rule_sends_for_rule(
                                 &store::val(&v, "/ruleId"),
@@ -2948,17 +2960,19 @@ pub(crate) fn handle_shortcut(
         help: ui.get_help_open(),
         mac: cfg!(target_os = "macos"),
     };
-    let Some(command) = shortcuts::for_scheme(
-        ui.get_shortcut_scheme(),
-        shortcuts::Press {
-            text,
-            ctrl,
-            shift,
-            alt,
-        },
-        &context,
-        reading,
-    ) else {
+    let press = shortcuts::Press {
+        text,
+        ctrl,
+        shift,
+        alt,
+    };
+    let hours = matches!(ui.get_cal_view().as_str(), "day" | "work-week" | "week");
+    let slot = hours
+        .then(|| shortcuts::in_grid(&press, &context))
+        .flatten();
+    let Some(command) =
+        slot.or_else(|| shortcuts::for_scheme(ui.get_shortcut_scheme(), press, &context, reading))
+    else {
         return "".into();
     };
     // The draft pane keeps such keys itself. This holds when one gets past it.
@@ -6013,6 +6027,40 @@ fn start_with_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                         ui.set_status(e.to_string().into());
                     }
                 });
+            }
+        }
+    });
+    ui.on_move_event({
+        let weak = ui.as_weak();
+        let send = send.clone();
+        move |id, date, days, minutes, resize| {
+            leaving::person_works();
+            if let Some(ui) = weak.upgrade().filter(workspace_available) {
+                with_state(|w| {
+                    let result = w.move_event(&id, &date, days, minutes, resize, &ui);
+                    dispatch(&send, w, &ui, result);
+                });
+            }
+        }
+    });
+    ui.on_directory_command({
+        let weak = ui.as_weak();
+        let send = send.clone();
+        move |command, id| {
+            leaving::person_works();
+            if let Some(ui) = weak.upgrade().filter(workspace_available) {
+                with_state(|w| {
+                    let result = w.directory_command(&command, &id, &ui);
+                    dispatch(&send, w, &ui, result);
+                });
+            }
+        }
+    });
+    ui.on_pick_schedule({
+        let weak = ui.as_weak();
+        move |key| {
+            if let Some(ui) = weak.upgrade().filter(workspace_available) {
+                with_state(|w| w.pick_schedule(&key, &ui));
             }
         }
     });

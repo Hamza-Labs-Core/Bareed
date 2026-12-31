@@ -37,8 +37,12 @@ pub fn directory(s: &Store, account: &str, query: &str, explicit: bool) -> Resul
     {
         return Err(unavailable().into());
     }
-    let response = crate::jobs::call(s, &c, json!({"op":"search-directory","query":q}))
-        .map_err(|_| unavailable())?;
+    let response = crate::jobs::call(
+        s,
+        &c,
+        json!({"op":"search-directory","query":q,"all":explicit}),
+    )
+    .map_err(|_| unavailable())?;
     let rows = response["matches"]
         .as_array()
         .ok_or_else(unavailable)?
@@ -74,20 +78,24 @@ pub fn append_directory(items: &mut Vec<(String, String, bool)>, rows: Vec<Conta
     items.extend(matches.into_iter().take(6 - items.len()));
 }
 pub fn show_directory(s: &Store, account: &str, q: &str) -> Result<Value> {
-    let rows = directory(s, account, q, true)?;
-    let note = i18n::tr_fmt("Read-only directory matches: {}", &[&rows.len()]);
-    let mut body = note.clone();
-    for c in rows {
-        body.push_str(&format!(
-            "\n\u{2068}{}\u{2069}  \u{2066}{}\u{2069}",
-            c.name, c.email
-        ))
+    let q = q.trim();
+    if q.chars().count() < 2 {
+        return Err(i18n::tr("Enter at least two characters in Search.").into());
     }
-    rfd::MessageDialog::new()
-        .set_title(i18n::tr("Organization directory (read-only)"))
-        .set_description(body)
-        .show();
-    Ok(json!({"ok":true,"note":note}))
+    let config = s
+        .try_config(account)?
+        .filter(crate::avatar::is_microsoft_work_account)
+        .ok_or_else(unavailable)?;
+    let found = crate::jobs::call(
+        s,
+        &config,
+        json!({"op":"search-directory","query":q,"all":true}),
+    )
+    .map_err(|_| unavailable())?;
+    let refused = found["groupsRefused"] == true
+        || !crate::provider::oauth::has_exchange_scope(&config, "GroupMember.Read.All");
+    let matches = found["matches"].as_array().ok_or_else(unavailable)?;
+    Ok(json!({"matches":matches,"refused":refused}))
 }
 
 fn invalid() -> &'static str {

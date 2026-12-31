@@ -93,7 +93,9 @@ In **Settings → Keyboard shortcuts**, choose Outlook, Outlook on the web, Gmai
 | --- | --- |
 | <kbd>1</kbd> to <kbd>5</kbd>, or <kbd>Ctrl+Alt+1</kbd> to <kbd>Ctrl+Alt+5</kbd> | Day, Work week, Week, Month, Agenda |
 | Left and right arrow keys | Previous day, next day. In Arabic: next day, previous day |
-| Up and down arrow keys | Previous week, next week |
+| Up and down arrow keys | In Month and Agenda: previous week, next week. In Day, Work week and Week: half an hour earlier or later |
+| <kbd>Enter</kbd> | In Day, Work week and Week: add an event at the marked time, or open the one there |
+| <kbd>Esc</kbd> | Hide the marked time |
 | <kbd>PgUp</kbd>, <kbd>PgDn</kbd> | Previous period, next period |
 | <kbd>Home</kbd> or <kbd>T</kbd> | Today |
 

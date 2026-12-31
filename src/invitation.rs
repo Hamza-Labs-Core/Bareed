@@ -131,7 +131,7 @@ impl Moment {
             crate::zones::instant(self.at, &self.zone)
         }
     }
-    fn to_json(&self) -> Value {
+    pub(crate) fn to_json(&self) -> Value {
         // All-day events keep their written dates, as the calendar stores
         // them; a time without a zone is one of the reader's own clock.
         let floating = (self.zone.is_empty() && !self.all_day).then(|| self.instant()).flatten();
@@ -193,7 +193,7 @@ impl Meeting {
 }
 
 /// `text` with its line breaks and marks as a calendar file escapes them.
-fn unescape(text: &str) -> String {
+pub(crate) fn unescape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars();
     while let Some(c) = chars.next() {
@@ -208,7 +208,7 @@ fn unescape(text: &str) -> String {
     }
     out
 }
-fn escape(text: &str) -> String {
+pub(crate) fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.replace("\r\n", "\n").chars() {
         match c {
@@ -918,7 +918,8 @@ fn envelope(method: &str, zones: &[String], event: &[String]) -> String {
 /// cancellation. `event` is the calendar's record of it, whose times are UTC
 /// unless it lasts whole days.
 pub fn organize(event: &Value, me: &Person, people: &[Person], cancel: bool, now: DateTime<Utc>) -> Option<String> {
-    render_event(event, Some(me), people, cancel, now)
+    let text = render_event(event, Some(me), people, cancel, now)?;
+    Some(crate::calendar::ics::with_series(text, event))
 }
 
 /// A forwarded file is a separate appointment, never an organizer request.

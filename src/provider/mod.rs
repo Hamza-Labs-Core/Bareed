@@ -7,6 +7,7 @@ pub mod autoconfig;
 pub mod bridge;
 pub mod delivery;
 pub mod google;
+mod google_tasks;
 pub mod graph;
 pub mod imap;
 pub mod mime;
@@ -497,6 +498,9 @@ fn failure_passes(e: &(dyn std::error::Error + 'static), only_unreachable: bool)
         if let Some(refused) = err.downcast_ref::<address_book::Refused>() {
             return !only_unreachable && matches!(refused.0, 408 | 429 | 500..=599);
         }
+        if let Some(status) = google_tasks::status_of(err) {
+            return !only_unreachable && matches!(status, 408 | 429 | 500..=599);
+        }
         if let Some(status) = proton::status_of(err) {
             return !only_unreachable && (status == 429 || status >= 500);
         }
@@ -515,7 +519,9 @@ pub fn provider_error(e: &(dyn std::error::Error + 'static)) -> Value {
         "uncertain":e.downcast_ref::<Uncertain>().is_some(),
         "transient":transient(e),
         "unreachable":unreachable(e),
-        "status":graph::status_of(e).or_else(|| e.downcast_ref::<address_book::Refused>().map(|r| r.0)),
+        "status":graph::status_of(e)
+            .or_else(|| e.downcast_ref::<address_book::Refused>().map(|r| r.0))
+            .or_else(|| google_tasks::status_of(e)),
         "permanent":e.is::<smtp::Permanent>() || certificate,
         "certificate":certificate,
         "needsConsent":oauth::is_consent_required(e)
@@ -1707,19 +1713,15 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                     }
                     let directory =
                         graph::Graph::with_timeout(&val(&config, "/oauth/accessToken"), env, 5);
-                    let q = val(&data, "/query").replace('\'', "''");
-                    let filter = format!("startswith(displayName,'{q}') or startswith(mail,'{q}')");
-                    let results = directory.req(
-                        "GET",
-                        "/users",
-                        &[
-                            ("$select", "displayName,mail"),
-                            ("$filter", &filter),
-                            ("$top", "10"),
-                        ],
-                        None,
-                    )?;
-                    io.emit(&json!({"matches":results["value"]}))
+                    let groups = oauth::has_exchange_scope(&config, "GroupMember.Read.All");
+                    let q = val(&data, "/query");
+                    io.emit(&directory.search_directory(&q, data["all"] == true, groups)?)
+                }
+                "directory-members" => {
+                    let out = with_graph_auth(io, &mut config, &mut g, env, None, |g| {
+                        g.group_members(&val(&data, "/group"))
+                    })?;
+                    io.emit(&out)
                 }
                 "shared-folders" => {
                     let mount = val(&data, "/mailbox");
@@ -1864,6 +1866,12 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                 && crate::contacts::dav(&config)
             {
                 return address_book::run(io, &config, env, &data).map_err(address_book::explained);
+            }
+            if data["kind"] == "tasks"
+                && matches!(op.as_str(), "list-organizer" | "organizer")
+                && config["google"] == true
+            {
+                return google_tasks::run(io, &mut config, env, &op, &data);
             }
             if op == "connect" && config["google"] == true {
                 config = google::sign_in_with(env, grant(&config)?, &config)?;
