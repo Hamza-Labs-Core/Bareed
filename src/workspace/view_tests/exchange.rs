@@ -1,6 +1,6 @@
 use super::*;
-use crate::i18n::{Lang, test_support::ScopedLang};
-use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+use crate::i18n::{test_support::ScopedLang, Lang};
+use i_slint_backend_testing::{AccessibleRole, ElementHandle, ElementQuery};
 use slint::platform::{Key, WindowEvent};
 
 fn work_view() -> View {
@@ -65,15 +65,13 @@ fn arabic_delegation_keeps_mailbox_and_focus_separate() {
         ),
         &v.ui,
     );
-    assert!(
-        v.ui.get_form_message()
-            .contains("\u{2066}team12@example.test\u{2069}")
-    );
-    assert!(
-        v.w.fields[0]
-            .value
-            .contains("\u{2066}user1@example.test\u{2069}")
-    );
+    assert!(v
+        .ui
+        .get_form_message()
+        .contains("\u{2066}team12@example.test\u{2069}"));
+    assert!(v.w.fields[0]
+        .value
+        .contains("\u{2066}user1@example.test\u{2069}"));
     assert_eq!(v.w.current().email, "me@x.test");
     v.w.finish_exchange(Err("private@example.test".into()), &v.ui);
     assert!(!v.ui.get_form_message().contains('@'));
@@ -108,11 +106,9 @@ fn suggestions_exclude_unknown_and_expire_on_an_attendee_change() {
         format!("field-{picks}")
     );
     assert_eq!(v.w.fields[picks].choices.row_count(), 3);
-    assert!(
-        v.w.fields[field(&v, "Availability by time")]
-            .value
-            .contains("Unknown availability")
-    );
+    assert!(v.w.fields[field(&v, "Availability by time")]
+        .value
+        .contains("Unknown availability"));
     v.w.edit_field(picks, "1".into(), &v.ui);
     let mut event = v.w.event_data().unwrap();
     v.w.apply_slot(&mut event).unwrap();
@@ -131,12 +127,10 @@ fn received_votes_create_a_reviewable_reply_and_disallowed_reactions_are_absent(
     v.command("Microsoft resources").unwrap();
     let message = json!({"action":"message","choices":["Yes","No"],"reactions":false});
     v.w.finish_exchange(Ok(message.clone()), &v.ui);
-    assert!(
-        !v.w.fields[0]
-            .choice_keys
-            .iter()
-            .any(|k| k == "react" || k == "remove")
-    );
+    assert!(!v.w.fields[0]
+        .choice_keys
+        .iter()
+        .any(|k| k == "react" || k == "remove"));
     let mut enabled = message;
     enabled["reactions"] = json!(true);
     v.w.finish_exchange(Ok(enabled), &v.ui);
@@ -238,34 +232,37 @@ fn every_time_on_the_board_can_be_picked_however_many_rooms_there_are() {
     }
 }
 
-/// The board is below the fields of the event, and only what shows is found:
-/// the wheel over the bar of the form brings its end into view.
-fn to_the_end_of_the_form(v: &View) {
+/// Only what shows is found, and the board is below all the fields of the
+/// event: the form gets the room to show them whole, without scrolling.
+fn whole_form(v: &View) {
+    v.ui.window().set_size(slint::PhysicalSize::new(1180, 4000));
+    v.ui.set_form_height(3800.);
+    settled(v);
+}
+
+/// What the window has of the board, for a cell that is not found.
+fn board_as_shown(v: &View) -> String {
+    let place = |e: &ElementHandle| (e.absolute_position(), e.size());
     let form = ElementHandle::find_by_element_id(&v.ui, "Desktop::form-scroll")
         .next()
-        .expect("the form");
-    let (at, size) = (form.absolute_position(), form.size());
-    let bar = ElementHandle::find_by_element_type_name(&v.ui, "ScrollBar")
-        .find(|b| {
-            let x = b.absolute_position().x;
-            b.size().height > 100.
-                && (b.absolute_position().y - at.y).abs() < 1.
-                && x + b.size().width > at.x - 20.
-                && x < at.x + size.width + 20.
-        })
-        .expect("the bar of the form");
-    let position = slint::LogicalPosition::new(
-        bar.absolute_position().x + bar.size().width / 2.,
-        at.y + 60.,
-    );
-    let window = v.ui.window();
-    window.dispatch_event(WindowEvent::PointerMoved { position });
-    window.dispatch_event(WindowEvent::PointerScrolled {
-        position,
-        delta_x: 0.,
-        delta_y: -10_000.,
-    });
-    settled(v);
+        .map(|e| place(&e));
+    let labels: Vec<_> = ElementQuery::from_root(&v.ui)
+        .match_descendants()
+        .match_predicate(|e| e.accessible_label().is_some())
+        .find_all()
+        .iter()
+        .map(|e| (e.accessible_label(), e.accessible_role(), place(e)))
+        .collect();
+    let spoken: Vec<Vec<_>> =
+        v.ui.get_schedule_rows()
+            .iter()
+            .map(|r| r.spoken.iter().collect())
+            .collect();
+    format!(
+        "form {:?} at {form:?}, {} times, spoken {spoken:?}, labels {labels:#?}",
+        v.ui.get_form(),
+        v.ui.get_schedule_slots().row_count()
+    )
 }
 
 #[test]
@@ -274,8 +271,7 @@ fn each_time_on_the_board_says_who_when_and_how() {
         let _lang = ScopedLang::new(lang);
         let mut v = work_view();
         v.ui.show().unwrap();
-        v.ui.window()
-            .set_size(slint::PhysicalSize::new(1180, 1400));
+        v.ui.window().set_size(slint::PhysicalSize::new(1180, 1400));
         looking(&mut v);
         v.w.finish_exchange(
             Ok(json!({"action":"schedule","people":["guest@example.test"],"rooms":[],"slots":[
@@ -285,7 +281,7 @@ fn each_time_on_the_board_says_who_when_and_how() {
             &v.ui,
         );
         dressed(&v, false, matches!(lang, Lang::Ar));
-        to_the_end_of_the_form(&v);
+        whole_form(&v);
         let board = v.w.draft_base["board"].clone();
         // An address and a pair of times read left to right in Arabic too.
         let name = val(&board, "/rows/0/name");
@@ -300,7 +296,7 @@ fn each_time_on_the_board_says_who_when_and_how() {
             let label = format!("{name}, {when}, {}", crate::i18n::tr(said));
             let cell = ElementHandle::find_by_accessible_label(&v.ui, &label).next();
             assert_eq!(
-                cell.unwrap_or_else(|| panic!("no cell {label}"))
+                cell.unwrap_or_else(|| panic!("no cell {label}: {}", board_as_shown(&v)))
                     .accessible_role(),
                 Some(AccessibleRole::Text)
             );

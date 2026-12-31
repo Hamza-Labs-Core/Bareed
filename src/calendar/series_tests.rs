@@ -483,3 +483,30 @@ fn a_busy_time_stands_out_from_what_is_under_it() {
         assert!(a.max(b) / a.min(b) >= 3., "{}", a.max(b) / a.min(b));
     }
 }
+
+#[test]
+fn a_link_that_goes_on_from_the_old_one_is_put_in_once() {
+    let (room, longer) = (
+        "https://call.example.test/room",
+        "https://call.example.test/room2",
+    );
+    let named = format!("<p>Meeting link: <a href=\"{room}\">{room}</a></p>");
+    for (kind, text, times) in [
+        ("text", format!("Join {room} now, or {room}"), 2),
+        ("html", named, 2),
+    ] {
+        let old =
+            json!({"location":{"displayName":room},"body":{"contentType":kind,"content":text}});
+        let mut change = json!({});
+        meeting_link::attach(&mut change, &old, longer).unwrap();
+        assert_eq!(change["location"]["displayName"], longer);
+        let body = change["body"]["content"].as_str().unwrap();
+        assert_eq!(body.matches(longer).count(), times, "{body}");
+        assert!(!body.contains("room22"), "{body}");
+        // And back to the shorter one.
+        let mut back = json!({});
+        meeting_link::attach(&mut back, &change, room).unwrap();
+        assert_eq!(back["location"]["displayName"], room);
+        assert!(!back.to_string().contains("room2"), "{back}");
+    }
+}

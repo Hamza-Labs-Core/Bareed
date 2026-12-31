@@ -16,8 +16,9 @@ fn step(uid: &str, title: &str) -> String {
 
 /// A server with a calendar and a task list whose versions count up. Files
 /// outside its home change how it answers: `/undeclared` leaves out what a
-/// calendar holds, `/bare` names no calendar, `/down` fails, and `/blank`
-/// gives nothing back of a file that was written.
+/// calendar holds, `/bare` names no calendar, `/down` fails, `/blank` gives
+/// nothing back of a file that was written, and with `/refuses` the calendar
+/// has no answer about tasks.
 fn server() -> (tempfile::TempDir, Store, Files, String) {
     let files: Files = Arc::default();
     let own = files.clone();
@@ -49,6 +50,9 @@ fn server() -> (tempfile::TempDir, Store, Files, String) {
                         r#"<multistatus xmlns="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">{rows}</multistatus>"#
                     ),
                 )
+            }
+            "REPORT" if is("/refuses") && r.path == "/home/cal/" && r.body.contains("VTODO") => {
+                (403, vec![], String::new())
             }
             "REPORT" => {
                 let rows: String = files
@@ -331,4 +335,32 @@ fn a_step_that_cannot_be_read_stays_and_is_never_made_twice() {
     let saved = vtodo::dispatch(&s, "a", &new).unwrap();
     assert_eq!(saved["stepsLeft"], "wait", "{saved}");
     assert_eq!(files.lock().unwrap().len(), 4);
+}
+
+#[test]
+fn a_calendar_that_refuses_tasks_keeps_none_in_another_list() {
+    let (_tmp, s, files, url) = server();
+    put(&files, "/undeclared", "");
+    put(&files, "/refuses", "");
+    put(&files, "/home/todo/t.ics", TODO);
+    let settings = s.dav_settings("a").unwrap().unwrap();
+    // Known from when that calendar still answered.
+    let (gone, kept) = (
+        format!("dav:{url}/home/todo/t.ics"),
+        format!("dav:{url}/home/cal/x.ics"),
+    );
+    s.save_item(
+        "a",
+        "tasks",
+        json!({"id":kept,"listId":format!("dav:{url}/home/cal/"),"title":"Kept"}),
+    )
+    .unwrap();
+    let there = |id: &str| s.record_if_present("a", "tasks", id).unwrap().is_some();
+    vtodo::refresh(&s, "a", &settings).unwrap();
+    assert!(there(&gone) && there(&kept));
+    // Deleted on another device.
+    files.lock().unwrap().remove("/home/todo/t.ics");
+    vtodo::refresh(&s, "a", &settings).unwrap();
+    assert!(!there(&gone));
+    assert!(there(&kept), "nothing was said of that list");
 }

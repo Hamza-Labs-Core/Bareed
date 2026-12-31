@@ -2373,6 +2373,7 @@ fn expanded() -> (tempfile::TempDir, Store, Log) {
             ("GET", "/v1.0/me/calendars/own/events/s/instances") => {
                 (200, json!({"value":[real(2), real(3), real(4)]}))
             }
+            ("GET", "/v1.0/me/calendars/own/events/s") => (200, series()),
             ("PATCH", _) => {
                 let mut now = real(3);
                 now["subject"] = body["subject"].clone();
@@ -2388,16 +2389,14 @@ fn expanded() -> (tempfile::TempDir, Store, Log) {
     });
     s.set_calendars("a", &json!([{"id":"own","name":"Calendar","canEdit":true}]))
         .unwrap();
-    s.save_item(
-        "a",
-        "calendar",
-        json!({"id":"s","type":"seriesMaster","subject":"Sync","@odata.etag":"W/\"1\"","isOrganizer":true,
-            "calendarId":"own","start":time("2027-03-01", 9),"end":time("2027-03-01", 10),
-            "recurrence":{"pattern":{"type":"daily","interval":1},
-                "range":{"type":"numbered","startDate":"2027-03-01","numberOfOccurrences":10,"recurrenceTimeZone":"UTC"}}}),
-    )
-    .unwrap();
+    s.save_item("a", "calendar", series()).unwrap();
     (dir, s, log)
+}
+fn series() -> Value {
+    json!({"id":"s","type":"seriesMaster","subject":"Sync","@odata.etag":"W/\"1\"","isOrganizer":true,
+        "calendarId":"own","start":time("2027-03-01", 9),"end":time("2027-03-01", 10),
+        "recurrence":{"pattern":{"type":"daily","interval":1},
+            "range":{"type":"numbered","startDate":"2027-03-01","numberOfOccurrences":10,"recurrenceTimeZone":"UTC"}}})
 }
 /// The user's word on one date of it.
 fn on_date(day: &str, delete: bool) -> Value {
@@ -2472,4 +2471,236 @@ fn a_series_is_not_split_without_a_connection() {
     assert!(queue(&s).is_empty(), "no half of it waits");
     assert_eq!(s.events("a").unwrap().len(), 1);
     assert!(sent(&log).is_empty());
+}
+
+/// What the calendar shows on each day from `from`, up to `to`.
+fn drawn(s: &Store, from: NaiveDate, to: NaiveDate) -> Vec<Vec<String>> {
+    let range = s
+        .calendar_range("a", from, to, from, "", &|| false)
+        .unwrap();
+    let days = range.days.iter();
+    days.map(|d| d.events.iter().map(|e| e.subject.clone()).collect())
+        .collect()
+}
+
+#[test]
+fn access_that_ends_between_two_pages_leaves_nothing_of_the_first() {
+    use crate::reminders::Backend;
+    use std::sync::{
+        atomic::{AtomicU16, Ordering},
+        Arc, Mutex,
+    };
+    for refusal in [403, 404] {
+        let calendar = crate::calendar::shared::id("lead@example.test", "c1");
+        let (status, base) = (
+            Arc::new(AtomicU16::new(200)),
+            Arc::new(Mutex::new(String::new())),
+        );
+        let (now, link) = (status.clone(), base.clone());
+        let tomorrow = Utc::now().date_naive() + chrono::Duration::days(1);
+        let day = tomorrow.to_string();
+        let (_dir, s, _) = online(move |_, path, _| {
+            let event = |id: &str| {
+                json!({"id":id,"subject":"Merger","start":time(&day, 9),"end":time(&day, 10),
+                    "isReminderOn":true,"reminderMinutesBeforeStart":15})
+            };
+            if path.starts_with("/v1.0/me/calendars?") {
+                return (200, json!({"value":[]}));
+            }
+            if path.contains("page=2") {
+                let status = now.load(Ordering::SeqCst);
+                if status != 200 {
+                    return (status, json!({"error":{"code":"Refused"}}));
+                }
+                return (200, json!({"value":[event("second")]}));
+            }
+            if path.contains("/calendarView") {
+                let next = format!(
+                    "{}/users/lead@example.test/calendars/c1/calendarView?page=2",
+                    link.lock().unwrap()
+                );
+                return (
+                    200,
+                    json!({"value":[event("first")],"@odata.nextLink":next}),
+                );
+            }
+            (200, json!({"id":"c1","name":"Lead","canEdit":true}))
+        });
+        *base.lock().unwrap() = val(&s.config("a").unwrap(), "/testEnv/graph");
+        s.mount_calendar("a", &calendar).unwrap();
+        let ids = || -> Vec<String> {
+            let events = s.events("a").unwrap();
+            events.iter().map(|e| val(e, "/id")).collect()
+        };
+        let shown = || {
+            let days = drawn(&s, tomorrow, tomorrow + chrono::Duration::days(1));
+            (days[0].len(), s.reminders("a").unwrap().len())
+        };
+        let lost = || s.lost_calendars("a").unwrap().contains(&calendar);
+        refresh_organizer(&s, "a", "calendar").unwrap();
+        assert_eq!(ids(), ["first", "second"]);
+        assert_eq!(shown(), (2, 2));
+
+        status.store(refusal, Ordering::SeqCst);
+        assert!(refresh_organizer(&s, "a", "calendar").is_err());
+        assert!(ids().is_empty(), "{refusal}: {:?}", ids());
+        assert!(lost());
+        // Even one that is still here is neither shown nor reminded of.
+        let mut left = json!({"id":"left","subject":"Merger","calendarId":calendar,
+            "isReminderOn":true,"reminderMinutesBeforeStart":15});
+        left["start"] = time(&tomorrow.to_string(), 9);
+        left["end"] = time(&tomorrow.to_string(), 10);
+        s.save_item("a", "calendar", left).unwrap();
+        assert_eq!(shown(), (0, 0));
+
+        // Given back, it is seen again.
+        status.store(200, Ordering::SeqCst);
+        refresh_organizer(&s, "a", "calendar").unwrap();
+        assert!(!lost());
+        assert_eq!(ids(), ["first", "second"]);
+        assert_eq!(shown(), (2, 2));
+    }
+}
+
+#[test]
+fn private_events_stop_telling_even_when_the_events_cannot_be_read() {
+    use std::sync::{
+        atomic::{AtomicU8, Ordering},
+        Arc,
+    };
+    // All is well, the mailbox is out of reach, private events are closed.
+    const WELL: u8 = 0;
+    const AWAY: u8 = 1;
+    const CLOSED: u8 = 2;
+    let calendar = crate::calendar::shared::id("lead@example.test", "c1");
+    let state = Arc::new(AtomicU8::new(WELL));
+    let now = state.clone();
+    let day = Utc::now().date_naive().to_string();
+    let private = |id: &str, day: &str| {
+        json!({"id":id,"subject":"Salary review","sensitivity":"private","body":{"content":"Numbers"},
+            "location":{"displayName":"Clinic"},"start":time(day, 9),"end":time(day, 10)})
+    };
+    let (_dir, s, _) = online(move |_, path, _| {
+        let state = now.load(Ordering::SeqCst);
+        let refused = (500, json!({"error":{"code":"Busy"}}));
+        if path.starts_with("/v1.0/me/calendars?") {
+            return (200, json!({"value":[]}));
+        }
+        if state == AWAY {
+            return refused;
+        }
+        if path.contains("/calendarView") {
+            if state == CLOSED {
+                return refused;
+            }
+            let open = json!({"id":"open","subject":"Stand-up","sensitivity":"normal","start":time(&day, 11),"end":time(&day, 12)});
+            return (200, json!({"value":[private("near", &day), open]}));
+        }
+        (
+            200,
+            json!({"id":"c1","name":"Lead","canEdit":true,"canViewPrivateItems":state == WELL}),
+        )
+    });
+    s.mount_calendar("a", &calendar).unwrap();
+    // One far outside what a refresh reads.
+    let mut far = private("far", "2020-01-01");
+    far["calendarId"] = json!(calendar);
+    s.save_item("a", "calendar", far).unwrap();
+    let one = |id: &str| s.record("a", "calendar", id).unwrap();
+    refresh_organizer(&s, "a", "calendar").unwrap();
+    state.store(AWAY, Ordering::SeqCst);
+    assert!(refresh_organizer(&s, "a", "calendar").is_err());
+    for id in ["near", "far"] {
+        assert_eq!(
+            one(id)["subject"],
+            "Salary review",
+            "an outage says nothing"
+        );
+    }
+    let open = one("open");
+    state.store(CLOSED, Ordering::SeqCst);
+    assert!(refresh_organizer(&s, "a", "calendar").is_err());
+    for id in ["near", "far"] {
+        let kept = one(id);
+        let text = kept.to_string();
+        for word in ["Salary", "Numbers", "Clinic"] {
+            assert!(!text.contains(word), "{id}: {text}");
+        }
+        assert_eq!(kept["concealed"], true);
+        assert!(kept["start"].is_object(), "when it is may be told");
+    }
+    assert_eq!(one("open"), open);
+}
+
+#[test]
+fn a_deleted_date_of_a_series_kept_here_stays_away_after_a_refresh() {
+    let day = |d: u32| NaiveDate::from_ymd_opt(2027, 3, d).unwrap();
+    let shown = |s: &Store| -> Vec<usize> {
+        let days = drawn(s, day(3), day(6));
+        days.iter().map(Vec::len).collect()
+    };
+    let read = |from: &str, to: &str| json!({"op":"calendar-range","start":from,"end":to});
+    // Under the name this computer gave it, and under Microsoft's own.
+    for named_there in [false, true] {
+        let (_dir, s, log) = expanded();
+        if named_there {
+            s.save_item(
+                "a",
+                "calendar",
+                json!({"id":"real-2027-03-04","type":"occurrence","seriesMasterId":"s","subject":"Sync",
+                    "@odata.etag":"W/\"9\"","isOrganizer":true,"calendarId":"own",
+                    "start":time("2027-03-04", 9),"end":time("2027-03-04", 10)}),
+            )
+            .unwrap();
+        }
+        assert_eq!(shown(&s), [1, 1, 1]);
+        let request = if named_there {
+            json!({"op":"remove-item","kind":"calendar","id":"real-2027-03-04","body":{}})
+        } else {
+            let mut request = on_date("2027-03-04", true);
+            // The series began before what is refreshed.
+            request["body"]["visible"] = json!({"start":"2027-03-04","end":"2027-03-05"});
+            request
+        };
+        crate::jobs::execute(&s, "a", request).unwrap();
+        assert_eq!(sent(&log), ["DELETE real-2027-03-04"]);
+        assert_eq!(shown(&s), [1, 0, 1], "{named_there}");
+        for _ in 0..2 {
+            crate::jobs::execute(&s, "a", read("2027-03-04", "2027-03-05")).unwrap();
+            assert!(s.record_if_present("a", "calendar", "s").unwrap().is_some());
+            assert_eq!(shown(&s), [1, 0, 1], "{named_there}");
+        }
+        // Once the series is gone from here, so is what stood for the date.
+        for _ in 0..2 {
+            crate::jobs::execute(&s, "a", read("2027-02-20", "2027-03-20")).unwrap();
+        }
+        assert!(s.events("a").unwrap().is_empty());
+    }
+}
+
+#[test]
+fn a_series_is_split_only_at_a_date_microsoft_still_has() {
+    let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let split = |id: &str, day: &str| {
+        json!({"op":"series-split","body":{
+            "body":{"title":"Rest","start":format!("{day}T09:00:00Z"),"end":format!("{day}T10:00:00Z"),"calendar":"own"},
+            "split":{"seriesMasterId":"s","calendar":"own",
+                "occurrence":{"id":id,"seriesMasterId":"s","start":time(day, 9),"end":time(day, 10)}}}})
+    };
+    // Cancelled there since, under either name.
+    for id in ["s@2027-03-06", "real-2027-03-06"] {
+        let (_dir, s, log) = expanded();
+        let told = crate::jobs::execute(&s, "a", split(id, "2027-03-06")).unwrap_err();
+        assert!(told.to_string().contains("refresh the calendar"), "{told}");
+        assert!(sent(&log).is_empty(), "{:?}", sent(&log));
+        assert!(queue(&s).is_empty());
+        assert_eq!(s.events("a").unwrap().len(), 1);
+    }
+    let (_dir, s, log) = expanded();
+    let _ = crate::jobs::execute(&s, "a", split("s@2027-03-03", "2027-03-03"));
+    let written = sent(&log);
+    assert!(
+        written.first().is_some_and(|w| w.starts_with("POST")),
+        "{written:?}"
+    );
 }
