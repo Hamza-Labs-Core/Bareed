@@ -311,7 +311,7 @@ fn the_last_answer_of_each_voter_counts() {
 #[test]
 fn votes_are_read_from_the_whole_conversation() {
     let message = |draft: Value, from: &str, at: &str| {
-        let mut m = json!({"conversationId":"it's one","isDraft":false,"receivedDateTime":at,
+        let mut m = json!({"id":from,"conversationId":"it's one","isDraft":false,"receivedDateTime":at,
             "from":{"emailAddress":{"address":format!("{from}@example.test"),"name":from}},
             "toRecipients":[{},{}],"ccRecipients":[{}]});
         votes::apply(&draft, &mut m).unwrap();
@@ -397,4 +397,142 @@ fn recall_only_opens_the_own_sent_message_in_outlook() {
     assert_eq!(requests.len(), before);
     // Nothing is changed on the server, and nothing claims a recall.
     assert!(requests.iter().all(|r| r.method == "GET"));
+}
+
+#[test]
+fn votes_count_only_for_the_poll_they_answer() {
+    use super::tally::{tally, Answer, Poll, Vote};
+    let poll = |id: &str, options: [&str; 2], day: u32| Poll {
+        id: id.into(),
+        options: options.map(str::to_owned).to_vec(),
+        at: format!("2026-05-{day:02}T08:00:00Z"),
+        asked: 4,
+    };
+    let answer = |who: &str, choice: &str, day: u32, parents: &[&str]| Answer {
+        vote: Vote {
+            address: format!("{who}@example.test"),
+            name: who.into(),
+            choice: choice.into(),
+            at: format!("2026-05-{day:02}T09:00:00Z"),
+        },
+        id: format!("<{who}{day}@example.test>"),
+        parents: parents.iter().map(|p| (*p).to_owned()).collect(),
+    };
+    // Two polls with the same choices, one after the other.
+    let polls = [
+        poll("<one@example.test>", ["Yes", "No"], 1),
+        poll("<two@example.test>", ["Yes", "No"], 5),
+    ];
+    let answers = vec![
+        answer("ann", "Yes", 2, &["<one@example.test>"]),
+        answer("bo", "No", 6, &["<one@example.test>"]),
+        answer(
+            "ann",
+            "No",
+            7,
+            &["<two@example.test>", "<one@example.test>"],
+        ),
+        // Answers a reply to the second poll.
+        answer(
+            "cy",
+            "Yes",
+            8,
+            &["<reply@example.test>", "<two@example.test>"],
+        ),
+        // Says nothing: the last poll sent before it.
+        answer("dee", "Yes", 3, &[]),
+        answer("eve", "Yes", 9, &[]),
+        // Answers a poll that is not in this mailbox.
+        answer("fay", "Yes", 9, &["<gone@example.test>"]),
+    ];
+    let counts = |open: &str| -> Vec<u64> {
+        tally(&polls, answers.clone(), open)["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["count"].as_u64().unwrap())
+            .collect()
+    };
+    assert_eq!(counts("<one@example.test>"), [2, 1]);
+    assert_eq!(counts("<two@example.test>"), [2, 1]);
+    // An open answer shows the poll it is for.
+    assert_eq!(counts("<bo6@example.test>"), [2, 1]);
+    assert_eq!(counts("<fay9@example.test>"), [1]);
+    // An answer can't come before its poll.
+    let early = vec![answer("ann", "Yes", 1, &["<two@example.test>"])];
+    assert_eq!(
+        tally(&polls, early, "<two@example.test>")["voters"],
+        json!([])
+    );
+    // Nor is a choice counted for a poll that never offered it.
+    let other = [
+        poll("<one@example.test>", ["Yes", "No"], 1),
+        poll("<two@example.test>", ["Red", "Blue"], 5),
+    ];
+    let late = vec![answer("ann", "Yes", 6, &[])];
+    assert_eq!(
+        tally(&other, late, "<one@example.test>")["options"][0]["count"],
+        1
+    );
+}
+
+#[test]
+fn the_tally_reads_what_each_vote_answers() {
+    let made = |id: &str, draft: Value, parent: &str, at: &str| {
+        let mut m = json!({"id":id,"internetMessageId":format!("<{id}@example.test>"),
+            "conversationId":"c","isDraft":false,"receivedDateTime":at,
+            "from":{"emailAddress":{"address":format!("{id}@example.test"),"name":id}},
+            "toRecipients":[{},{}],"ccRecipients":[]});
+        votes::apply(&draft, &mut m).unwrap();
+        if !parent.is_empty() {
+            let mut kept = m["singleValueExtendedProperties"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            kept.push(json!({"id":"String 0x1042","value":format!("<{parent}@example.test>")}));
+            m["singleValueExtendedProperties"] = json!(kept);
+        }
+        m
+    };
+    let first = made(
+        "first",
+        json!({"voting":"Yes;No"}),
+        "",
+        "2026-05-01T08:00:00Z",
+    );
+    let all = json!([
+        first,
+        made(
+            "second",
+            json!({"voting":"Yes;No"}),
+            "",
+            "2026-05-02T08:00:00Z"
+        ),
+        made(
+            "ann",
+            json!({"voteResponse":"Yes"}),
+            "first",
+            "2026-05-03T08:00:00Z"
+        ),
+        made(
+            "bo",
+            json!({"voteResponse":"No"}),
+            "second",
+            "2026-05-03T09:00:00Z"
+        ),
+    ]);
+    let (base, _) = http(move |r| {
+        if r.path.starts_with("/me/messages/") {
+            return (200, first.to_string());
+        }
+        (200, json!({"value":all}).to_string())
+    });
+    let reply = client(base)
+        .exchange(&work(), &json!({"action":"votes","remote":"first"}))
+        .unwrap();
+    assert_eq!(
+        reply["tally"]["options"],
+        json!([{"name":"Yes","count":1},{"name":"No","count":0}])
+    );
+    assert_eq!(reply["tally"]["voters"].as_array().unwrap().len(), 1);
 }

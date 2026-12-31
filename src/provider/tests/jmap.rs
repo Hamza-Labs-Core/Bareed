@@ -11,6 +11,8 @@ struct Held {
     state: u32,
     vacation: Value,
     calls: Vec<(String, Value)>,
+    /// Someone else changes the scripts right after the list was read.
+    raced: bool,
 }
 fn server(api: &'static str) -> (String, Arc<Mutex<Vec<Request>>>, Arc<Mutex<Held>>) {
     let held = Arc::new(Mutex::new(Held {
@@ -19,6 +21,7 @@ fn server(api: &'static str) -> (String, Arc<Mutex<Vec<Request>>>, Arc<Mutex<Hel
         state: 1,
         vacation: json!({"id":"singleton","isEnabled":true,"textBody":"Away until Monday"}),
         calls: vec![],
+        raced: false,
     }));
     let inside = held.clone();
     let (url, log) = http(move |r| {
@@ -52,8 +55,12 @@ fn server(api: &'static str) -> (String, Arc<Mutex<Vec<Request>>>, Arc<Mutex<Hel
         let (method, args) = (call[0].as_str().unwrap().to_owned(), call[1].clone());
         held.calls.push((method.clone(), args.clone()));
         let answer = match method.as_str() {
-            "SieveScript/get" => json!({"state":held.state.to_string(),
-                "list":[{"id":"s1","name":"main","blobId":"b1","isActive":true}]}),
+            "SieveScript/get" => {
+                let state = held.state;
+                held.state += u32::from(held.raced);
+                json!({"state":state.to_string(),
+                    "list":[{"id":"s1","name":"main","blobId":"b1","isActive":true}]})
+            }
             "SieveScript/validate" if held.uploaded.contains("nonsense") => {
                 json!({"error":{"type":"invalidSieve","description":"line 1: unknown command"}})
             }
@@ -67,7 +74,7 @@ fn server(api: &'static str) -> (String, Arc<Mutex<Vec<Request>>>, Arc<Mutex<Hel
             "SieveScript/set" => {
                 held.script = held.uploaded.clone();
                 held.state += 1;
-                json!({"updated":{"s1":null}})
+                json!({"updated":{"s1":null},"newState":held.state.to_string()})
             }
             "VacationResponse/get" => json!({"list":[held.vacation]}),
             _ => {
@@ -192,4 +199,74 @@ fn automatic_replies_are_read_and_saved_over_jmap() {
     let off = ask("set-auto-replies", json!({"status":"disabled"}));
     assert_eq!(off["status"], "disabled");
     assert_eq!(held.lock().unwrap().vacation["isEnabled"], false);
+}
+
+#[test]
+fn a_sign_in_is_never_sent_to_another_port_of_the_host() {
+    let (other, seen) = http(|_| (200, "{}".into()));
+    let elsewhere: &'static str = Box::leak(format!("{other}/api").into_boxed_str());
+    let (url, _, _) = server(elsewhere);
+    assert!(rules(&account(&url), json!({"kind":"list"})).is_err());
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_change_is_made_only_to_the_script_that_was_compared() {
+    let (url, _, held) = server("/api");
+    let config = account(&url);
+    let main = rules(&config, json!({"kind":"list"})).unwrap()["rules"][0].clone();
+    {
+        let mut held = held.lock().unwrap();
+        held.calls.clear();
+        held.raced = true;
+    }
+    for change in [
+        json!({"kind":"update","before":main,"patch":{"script":"keep;"}}),
+        json!({"kind":"delete","before":main}),
+    ] {
+        let _ = rules(&config, change);
+        let mut held = held.lock().unwrap();
+        assert_eq!(held.script, SCRIPT, "the other change is not written over");
+        let sets: Vec<usize> = (0..held.calls.len())
+            .filter(|i| held.calls[*i].0 == "SieveScript/set")
+            .collect();
+        for at in sets {
+            // The state is the one of the read that was compared, not of a
+            // second read that already has the other change.
+            let gets = held.calls[..at]
+                .iter()
+                .filter(|c| c.0 == "SieveScript/get")
+                .count();
+            assert_eq!(gets, 1);
+        }
+        held.calls.clear();
+    }
+}
+
+#[test]
+fn replies_with_one_time_keep_the_other_open() {
+    let (url, _, held) = server("/api");
+    let config = account(&url);
+    let ask = |op: &str, setting: Value| {
+        let (events, result) = run_with(json!({"op":op,"config":config,"setting":setting}), &[]);
+        result.unwrap();
+        events.last().unwrap()["autoReplies"].clone()
+    };
+    held.lock().unwrap().vacation["toDate"] = json!("2100-01-08T17:00:00Z");
+    let now = ask("auto-replies", Value::Null);
+    assert_eq!(now["status"], "scheduled");
+    assert!(now["scheduledStartDateTime"].is_null(), "{now}");
+    assert_eq!(
+        now["scheduledEndDateTime"]["dateTime"],
+        "2100-01-08T17:00:00"
+    );
+    ask(
+        "set-auto-replies",
+        json!({"status":"scheduled","internalReplyMessage":"Away",
+            "scheduledStartDateTime":{"dateTime":"2100-02-01T08:00:00","timeZone":"UTC"},
+            "scheduledEndDateTime":null}),
+    );
+    let held = held.lock().unwrap();
+    assert_eq!(held.vacation["fromDate"], "2100-02-01T08:00:00Z");
+    assert!(held.vacation["toDate"].is_null(), "no end is made up");
 }

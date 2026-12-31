@@ -197,11 +197,34 @@ fn a_rule_sieve_can_not_say_is_told_and_left_out() {
     assert_eq!((names[0], names[2]), ("Off", "Sound"));
     let written = code(&script);
     // Without its condition the second rule would take all mail.
-    assert_eq!(written.matches("if ").count(), 1, "{written}");
+    // The third would do only half of what it says.
+    assert_eq!(written.matches("if ").count(), 0, "{written}");
     assert!(!written.contains("discard"), "{written}");
-    assert!(written.contains("addflag"));
+    assert!(!written.contains("addflag"), "{written}");
     // Bareed still gets all three back.
     assert_eq!(read_here(script.as_bytes()).unwrap().1.len(), 3);
+}
+
+#[test]
+fn a_rule_whose_exceptions_can_not_be_read_is_not_brought() {
+    let _lang = ScopedLang::new(Lang::En);
+    for broken in [json!({"field":"subject"}), json!("subject"), json!(true)] {
+        for part in ["exceptions", "conditions"] {
+            let mut rule = shipping();
+            rule[part] = broken.clone();
+            let file = json!({"format":"bareed-rules","version":1,"rules":[rule]});
+            let (_, rules) = read_here(file.to_string().as_bytes()).unwrap();
+            assert!(rules[0].rule.is_null(), "{part}");
+            assert_eq!(rules[0].gaps.len(), 1);
+            assert!(left(&rules[0])[0].contains("couldn't read its"));
+        }
+    }
+    // No exceptions at all are no damage.
+    let mut rule = shipping();
+    rule["exceptions"] = Value::Null;
+    let file = json!({"format":"bareed-rules","version":1,"rules":[rule]});
+    let (_, rules) = read_here(file.to_string().as_bytes()).unwrap();
+    assert!(rules[0].gaps.is_empty() && rules[0].rule.is_object());
 }
 
 /// Writes rules as Outlook does.

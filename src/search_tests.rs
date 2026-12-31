@@ -1554,7 +1554,7 @@ fn search_results_are_listed_as_conversations() {
     );
     assert_eq!(top.members, ["4", "1"]);
 
-    let open = grouped(&s, "plan", Reach::Mailbox, &top.conversation, vec![]);
+    let open = grouped(&s, "plan", Reach::Mailbox, top.group_key(), vec![]);
     let listed: Vec<(&str, bool)> = open.iter().map(|r| (r.id.as_str(), r.child)).collect();
     assert_eq!(listed[..3], [("4", false), ("4", true), ("1", true)]);
     assert!(
@@ -1585,6 +1585,66 @@ fn conversations_of_two_inboxes_stay_apart() {
         assert_eq!((row.count, row.unread_count), (2, 1));
     }
     assert_ne!(rows[0].mailbox, rows[1].mailbox);
+    // Both have the same conversation, and only the one chosen is opened.
+    assert_eq!(rows[0].conversation, rows[1].conversation);
+    assert_ne!(rows[0].group_key(), rows[1].group_key());
+    for (chosen, row) in rows.iter().enumerate() {
+        let open = grouped(&s, "", Reach::Inboxes, row.group_key(), vec![]);
+        assert_eq!(open.iter().filter(|r| r.child).count(), 2);
+        let tops: Vec<usize> = (0..open.len()).filter(|i| !open[*i].child).collect();
+        let next = open.get(tops[chosen] + 1).unwrap();
+        assert!(next.child && next.mailbox == row.mailbox);
+    }
+}
+
+#[test]
+fn a_conversation_opens_in_one_folder_of_the_results() {
+    use crate::search::Reach;
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.save_config(
+        "a",
+        &json!({"id":"a","email":"bo@x.test","provider":"imap","folders":[]}),
+    )
+    .unwrap();
+    s.index_conversations().unwrap();
+    for (n, (id, folder)) in [
+        ("1", "Inbox"),
+        ("2", "Inbox"),
+        ("3", "Archive"),
+        ("4", "Archive"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let at = format!("2026-03-0{}T12:00:00Z", n + 1);
+        let m = message(folder, "Plan", "Ann", "Bo", &at, true, false, false);
+        s.ingest("a", id, threaded(m, "one"), &[]).unwrap();
+    }
+    let rows = grouped(&s, "plan", Reach::Mailbox, "", vec![]);
+    assert_eq!(rows.len(), 2);
+    let open = grouped(&s, "plan", Reach::Mailbox, rows[1].group_key(), vec![]);
+    let listed: Vec<(&str, bool)> = open.iter().map(|r| (r.id.as_str(), r.child)).collect();
+    assert_eq!(
+        listed,
+        [("4", false), ("2", false), ("2", true), ("1", true)]
+    );
+}
+
+#[test]
+fn a_search_on_the_server_that_was_left_keeps_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.save_config(
+        "a",
+        &json!({"id":"a","email":"bo@x.test","provider":"imap","folders":[]}),
+    )
+    .unwrap();
+    let cancel = crate::message_view::Cancellation::default();
+    cancel.cancel();
+    let body = json!({"ask":{"words":["plan"]},"folders":null});
+    assert!(crate::jobs::search_online(&s, "a", &body, &cancel).is_err());
+    assert!(ids(&s, &Scope::All, "plan").is_empty());
 }
 
 #[test]
@@ -1657,6 +1717,18 @@ fn pin_and_snooze_say_what_other_devices_see() {
     let tmp = tempfile::tempdir().unwrap();
     let s = Store::open(tmp.path()).unwrap();
     let shown = |action: &str| due(Some(&s), "a", "imap", "Inbox", action).map(|n| n.0);
+    // Nothing is promised about a folder that was never read, or that says no.
+    assert_eq!(shown("Pin"), Some("pin-device"));
+    let known = |value: Value| s.set_cursor("a", "Inbox", &value).unwrap();
+    known(json!({"validity":1}));
+    assert_eq!(shown("Pin"), Some("pin-device"));
+    known(json!({"validity":1,"keywords":false}));
+    assert_eq!(shown("Pin"), Some("pin-device"));
+    assert_eq!(
+        due(None, "a", "imap", "Inbox", "Pin").map(|n| n.0),
+        Some("pin-device")
+    );
+    known(json!({"validity":1,"keywords":true}));
     assert_eq!(shown("Pin"), Some("pin-server"));
     s.close_notice("pin-server").unwrap();
     assert_eq!(shown("Pin"), None, "a closed notice stays closed");

@@ -330,3 +330,92 @@ fn a_table_that_does_not_fit_changes_nothing() {
         table::empty_cell(BlockKind::TableRow).cell.unwrap()
     );
 }
+
+/// What is sent, read back as the message of a reply or a draft.
+fn sent_and_read(blocks: &[Block]) -> Vec<Block> {
+    let html = RichDocument::from_blocks(blocks.to_vec())
+        .to_html()
+        .unwrap();
+    parse_sanitized_html(&crate::provider::mime::outgoing(&html))
+}
+fn cells(blocks: &[Block]) -> Vec<TableCell> {
+    blocks.iter().filter_map(|b| b.cell).collect()
+}
+
+#[test]
+fn a_table_keeps_the_side_it_starts_on_whatever_its_first_cell_says() {
+    for table in [
+        "<table dir=rtl>",
+        "<table style='direction:rtl;mso-table-dir:\"bidi\"'>",
+    ] {
+        let raw = format!(
+            "{table}<tr><td dir=ltr>SKU</td><td>الاسم</td></tr><tr><td>7</td><td>ورق</td></tr></table>"
+        );
+        let mut doc = RichDocument::new();
+        doc.try_paste_external_html(&raw).unwrap();
+        assert!(cells(doc.blocks()).iter().all(|c| c.dir == BlockDir::Rtl));
+        assert_eq!(doc.blocks()[0].dir, BlockDir::Ltr);
+        let html = doc.to_html().unwrap();
+        assert!(html.contains("<table dir=\"rtl\""), "{html}");
+        let frames = table::frames(doc.blocks(), 400.0, false);
+        let at = |i: usize| frames[i].clone().unwrap().x;
+        assert!(at(0) > at(1), "the first column is on the right");
+        let back = sent_and_read(doc.blocks());
+        assert_eq!(cells(&back), cells(doc.blocks()));
+        assert_eq!(back[0].dir, BlockDir::Ltr);
+
+        // Changing the table does not turn it round.
+        caret(&mut doc, 0, 0);
+        doc.insert_column(false).unwrap();
+        doc.insert_row(true).unwrap();
+        assert!(cells(doc.blocks()).iter().all(|c| c.dir == BlockDir::Rtl));
+        let mut draft = json!({});
+        doc.save_to_draft(&mut draft);
+        let reopened = RichDocument::try_open_from_draft("", &draft).unwrap();
+        assert!(blocks::same(reopened.blocks(), doc.blocks()));
+    }
+    let raw = "<table dir=ltr><tr><td>الاسم</td><td>B</td></tr></table>";
+    let found = html::try_parse_sanitized_external_html(raw).unwrap();
+    let frames = table::frames(&found, 400.0, true);
+    assert_eq!(frames[0].clone().unwrap().x, 0.0);
+}
+
+#[test]
+fn a_table_without_lines_stays_without_them() {
+    let bare = |raw: &str| -> Vec<bool> {
+        let found = html::try_parse_sanitized_external_html(raw).unwrap();
+        let back = sent_and_read(&found);
+        assert_eq!(cells(&back), cells(&found), "{raw}");
+        cells(&found).iter().map(|c| c.borderless).collect()
+    };
+    assert_eq!(
+        bare("<table border=0><tr><td>a</td><td colspan=2>b</td></tr></table>"),
+        [true; 3]
+    );
+    // Word says `none` on the table and draws the lines of its cells.
+    assert_eq!(
+        bare(
+            "<table class=MsoTableGrid border=1 style='border-collapse:collapse;border:none'><tr>\
+            <td style='border:solid windowtext 1.0pt;border-left:none'>a</td>\
+            <td style='border:none'>b</td><td>c</td></tr></table>"
+        ),
+        [false, true, false]
+    );
+    // Excel says 0 on the table, before the part that is copied.
+    assert_eq!(
+        bare("<html><head><style>.xl65 {border-top:.5pt solid windowtext;border-left:none;}</style></head>\
+            <body><table border=0 dir=LTR><!--StartFragment--><tr><td class=xl65>a</td><td>b</td></tr>\
+            <!--EndFragment--></table></body></html>"),
+        [false, true]
+    );
+    assert_eq!(bare("<table><tr><td>a</td></tr></table>"), [false]);
+
+    let mut doc = RichDocument::new();
+    doc.try_paste_external_html("<table border=0><tr><td>a</td></tr></table>")
+        .unwrap();
+    caret(&mut doc, 0, 0);
+    doc.insert_row(true).unwrap();
+    let html = doc.to_html().unwrap();
+    assert_eq!(html.matches("border:none").count(), 2, "{html}");
+    assert!(!html.contains("solid"), "{html}");
+}

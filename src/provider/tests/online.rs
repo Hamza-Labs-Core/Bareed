@@ -39,7 +39,7 @@ fn each_service_is_asked_in_its_own_words() {
             ("UNSEEN".to_owned(), None),
         ]
     );
-    let proton = online::proton(&ask);
+    let proton = online::proton(&ask).unwrap();
     assert_eq!(proton["Keyword"], "budget");
     assert_eq!(proton["From"], "ann");
     assert_eq!(proton["Begin"], 1_767_312_000);
@@ -172,4 +172,99 @@ fn imap_looks_in_every_folder_without_changing_a_message() {
     // A message that is here already is not read again.
     let events = search(&config, json!([]));
     assert!(events.iter().all(|e| e["message"].is_null()));
+}
+
+#[test]
+fn a_search_for_attachments_alone_is_never_a_bare_search_of_everything() {
+    let cert = cert();
+    let state = Arc::new(Mutex::new(ImapState::default()));
+    let mut config = proton(&cert, imap(cert.server.clone(), state.clone()), 1);
+    config["folders"] = json!([{"id":"INBOX","role":"inbox"}]);
+    let (events, result) = run_with(
+        json!({"op":"search-online","config":config,"ask":asked("has:attachment").unwrap()}),
+        &[],
+    );
+    result.unwrap();
+    let last = events.last().unwrap();
+    assert_eq!(last["unable"], "attachment");
+    assert_eq!(
+        online::Unable::named("attachment"),
+        Some(online::Unable::Attachment)
+    );
+    assert!(events.iter().all(|e| e["hits"].is_null()));
+    let log = &state.lock().unwrap().commands;
+    assert!(!log.iter().any(|c| c.contains("SEARCH")), "{log:?}");
+}
+
+#[test]
+fn proton_is_not_asked_about_message_text_it_can_not_read() {
+    let ask = asked("body:secret from:ann").unwrap();
+    let sent = online::proton(&ask).unwrap();
+    assert_eq!(sent, json!({"From":"ann"}));
+    // Without the text nothing would limit the search.
+    assert!(online::proton(&asked("body:secret").unwrap()).is_none());
+    assert!(online::proton(&asked("body:secret is:unread").unwrap()).is_none());
+    let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let note = |unable: Vec<online::Unable>, proton| {
+        online::Found {
+            asked: 1,
+            unable,
+            proton,
+            ..Default::default()
+        }
+        .note()
+    };
+    assert!(note(vec![], true).contains("not the encrypted message text"));
+    let refused = note(vec![online::Unable::Body], true);
+    assert!(refused.contains("encrypted messages"), "{refused}");
+    assert!(!refused.contains("no more mail"), "{refused}");
+}
+
+#[test]
+fn a_folder_that_is_not_found_never_becomes_the_whole_mailbox() {
+    use crate::search::Reach;
+    let config = json!({"folders":[{"id":"in","name":"Inbox","role":"inbox"},
+        {"id":"w","name":"Work","role":""},{"id":"@star","name":"Starred","role":"","virtual":true}]});
+    let places = |shown, named, reach| online::places(&config, shown, named, reach);
+    assert_eq!(places("w", None, Reach::Folder), Ok(json!(["w"])));
+    assert_eq!(places("w", None, Reach::Mailbox), Ok(Value::Null));
+    assert_eq!(places("in", Some("work"), Reach::Mailbox), Ok(json!(["w"])));
+    for (shown, named) in [("gone", None), ("@star", None), ("in", Some("nowhere"))] {
+        assert_eq!(
+            places(shown, named, Reach::Folder),
+            Err(online::Unable::Folder)
+        );
+    }
+    let scope = |only: Value| online::scope(&config["folders"], &only);
+    assert_eq!(scope(Value::Null), Ok(None));
+    assert_eq!(scope(json!(["w"])), Ok(Some(vec!["w".to_owned()])));
+    for lost in [json!([]), json!(["gone"]), json!(["w", "gone"])] {
+        assert_eq!(scope(lost), Err(online::Unable::Folder));
+    }
+}
+
+#[test]
+fn microsoft_is_asked_only_in_the_folder_that_was_chosen() {
+    let (url, log) = http(|_| (200, json!({"value":[]}).to_string()));
+    let mut config = outlook(&url, &url);
+    config["folders"] = json!([{"id":"in","role":"inbox"},{"id":"w","role":""}]);
+    let search = |folders: Value| {
+        let (events, result) = run_with(
+            json!({"op":"search-online","config":config,"folders":folders,"ask":{"words":["plan"]}}),
+            &[json!([])],
+        );
+        result.unwrap();
+        events.last().unwrap().clone()
+    };
+    search(json!(["w"]));
+    {
+        let log = log.lock().unwrap();
+        assert!(!log.is_empty());
+        assert!(log
+            .iter()
+            .all(|r| r.path.contains("/mailFolders/w/messages")));
+    }
+    log.lock().unwrap().clear();
+    assert_eq!(search(json!(["gone"]))["unable"], "folder");
+    assert!(log.lock().unwrap().is_empty(), "nothing wider is searched");
 }

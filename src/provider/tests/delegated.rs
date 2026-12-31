@@ -291,6 +291,9 @@ fn cross_mailbox_reply_preserves_in_reply_to_and_references_via_mime() {
         d["replyMethod"] = json!("reply");
         d["inReplyTo"] = json!("<parent@example.test>");
         d["references"] = json!("<root@example.test> <parent@example.test>");
+        // Options that were chosen and taken back ask for nothing.
+        d["rightsPolicy"] = json!("");
+        d["sensitivityLabel"] = json!("  ");
         send(&url, d).1.unwrap();
         let log = log.lock().unwrap();
         let sent = log.last().unwrap();

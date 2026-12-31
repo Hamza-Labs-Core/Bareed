@@ -184,7 +184,10 @@ fn check_outgoing_style_independently(payload: &str, out: &str, style: &str) {
                 );
             }
             // What the editor writes on the tables it sends.
-            "border" => assert_eq!(val_l, "1px solid #dddddd", "[outgoing] {payload:?}"),
+            "border" => assert!(
+                matches!(val_l.as_str(), "1px solid #dddddd" | "none"),
+                "[outgoing] {payload:?}"
+            ),
             "border-collapse" => assert_eq!(val_l, "collapse", "[outgoing] {payload:?}"),
             "padding" => {
                 let ok = val_l

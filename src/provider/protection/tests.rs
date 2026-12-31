@@ -554,3 +554,46 @@ fn a_work_account_asks_exchange_to_protect_a_message() {
         );
     }
 }
+
+#[test]
+fn an_option_taken_back_asks_for_no_protection() {
+    use crate::provider::rights;
+    for nothing in [json!(null), json!(""), json!(" \t"), json!(false)] {
+        assert!(rights::unset(&nothing), "{nothing}");
+        assert!(!rights::asks(
+            &json!({"rightsPolicy":nothing,"sensitivityLabel":nothing})
+        ));
+    }
+    for asked in [
+        json!({"rightsPolicy":"encrypt-only"}),
+        json!({"doNotForward":true}),
+        json!({"sensitivityLabel":"7f3a1c52-0b1d-4a55-9a55-2f6f4d0e1b11"}),
+    ] {
+        assert!(rights::asks(&asked), "{asked}");
+    }
+}
+
+#[test]
+fn each_change_of_saved_keys_starts_a_new_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(&dir.path().join("profile")).unwrap();
+    let email = "person@example.test";
+    let account = store
+        .connect_account(json!({"email":email,"provider":"imap","username":email}))
+        .unwrap();
+    let before = trust::generation();
+    store
+        .change_protection(&account, |ring| {
+            *ring = pgp_ring(email);
+            Ok(())
+        })
+        .unwrap();
+    let after = trust::generation();
+    assert!(after > before);
+    store
+        .change_protection(&account, |ring| {
+            trust::change(ring, email, "OpenPGP", "revoke", "")
+        })
+        .unwrap();
+    assert!(trust::generation() > after);
+}

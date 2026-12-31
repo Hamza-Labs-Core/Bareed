@@ -1,4 +1,4 @@
-use super::super::mail_merge::{csv, queue, sources, Person, MAX_PEOPLE};
+use super::super::mail_merge::{csv, queue, sources, Person, MAX_BATCH_BYTES, MAX_PEOPLE};
 use super::*;
 
 fn now() -> chrono::DateTime<chrono::Utc> {
@@ -96,9 +96,10 @@ fn each_person_gets_one_message_of_their_own() {
     ];
     let mut body = message();
     body["cc"] = json!("everyone@example.test");
-    assert_eq!(queue(&store, "a", &body, &people, now()).unwrap(), 2);
+    let batch = queue(&store, "a", &body, &people, now(), &|| true).unwrap();
     let sent = queued(&store);
     assert_eq!(sent.len(), 2);
+    assert!(sent.iter().all(|d| d["mergeBatchId"] == batch.as_str()));
     assert_eq!(sent[0]["to"], "nadia@example.test");
     assert_eq!(sent[0]["subject"], "Hello Nadia Hashimi");
     assert_eq!(sent[0]["body"], "Dear Nadia, news for Acme.");
@@ -139,12 +140,20 @@ fn nothing_is_queued_when_one_message_can_not_be() {
             ("Company", "C"),
         ]),
     ] {
-        assert!(queue(&store, "a", &message(), &[whole.clone(), bad], now()).is_err());
+        assert!(queue(
+            &store,
+            "a",
+            &message(),
+            &[whole.clone(), bad],
+            now(),
+            &|| true
+        )
+        .is_err());
         assert!(queued(&store).is_empty());
     }
-    assert!(queue(&store, "a", &message(), &[], now()).is_err());
+    assert!(queue(&store, "a", &message(), &[], now(), &|| true).is_err());
     let many = vec![whole; MAX_PEOPLE + 1];
-    assert!(queue(&store, "a", &message(), &many, now()).is_err());
+    assert!(queue(&store, "a", &message(), &many, now(), &|| true).is_err());
     assert_eq!(store.outbox_count("a"), 0);
 }
 
@@ -157,7 +166,7 @@ fn a_value_can_not_add_a_header() {
         ("Name", "Nadia\r\nBcc: other@example.test"),
         ("Company", "Acme"),
     ]);
-    queue(&store, "a", &message(), &[person], now()).unwrap();
+    queue(&store, "a", &message(), &[person], now(), &|| true).unwrap();
     let subject = queued(&store)[0]["subject"].as_str().unwrap().to_owned();
     assert!(!subject.contains(['\r', '\n']), "{subject:?}");
 }
@@ -188,4 +197,133 @@ fn contacts_and_their_lists_are_sources() {
     assert_eq!(members[0].fields["firstname"], "Nadia");
     assert_eq!(members[1].fields["name"], "New One");
     assert!(!members[1].fields.contains_key("company"));
+}
+
+fn people(count: usize) -> Vec<Person> {
+    (0..count)
+        .map(|i| {
+            let address = format!("p{i}@example.test");
+            Person::new([
+                ("Email", address.as_str()),
+                ("Name", "Pat"),
+                ("Company", "Acme"),
+            ])
+        })
+        .collect()
+}
+
+#[test]
+fn nothing_is_queued_when_the_account_changes_first() {
+    let _lock = lock_ui_test();
+    let (_tmp, store) = store();
+    // The message became another account's while it was prepared.
+    assert!(queue(&store, "a", &message(), &people(3), now(), &|| false).is_err());
+    assert_eq!(store.outbox_count("a"), 0);
+    // And right before the messages were written, after all were made.
+    let asked = std::cell::Cell::new(0);
+    let wanted = || {
+        asked.set(asked.get() + 1);
+        asked.get() <= 3
+    };
+    assert!(queue(&store, "a", &message(), &people(3), now(), &wanted).is_err());
+    assert_eq!(asked.get(), 4);
+    assert_eq!(store.outbox_count("a"), 0);
+    assert_eq!(store.open_merge("a").unwrap(), None);
+    // The address they would come from is another one now.
+    let changes = std::cell::Cell::new(false);
+    let changed = || {
+        if !changes.replace(true) {
+            store
+                .save_config(
+                    "a",
+                    &json!({"id":"a","email":"other@example.test","provider":"imap","folders":[]}),
+                )
+                .unwrap();
+        }
+        true
+    };
+    assert!(queue(&store, "a", &message(), &people(3), now(), &changed).is_err());
+    assert!(queued(&store).is_empty());
+}
+
+#[test]
+fn messages_that_are_too_large_together_are_refused() {
+    let _lock = lock_ui_test();
+    let (_tmp, store) = store();
+    let mut body = message();
+    let text = "word ".repeat(40_000);
+    let doc = RichDocument::from_plain_text(&text);
+    body["body"] = json!(text);
+    doc.save_to_draft(&mut body);
+    let one = body.to_string().len() as u64;
+    let count = (MAX_BATCH_BYTES / one) as usize + 1;
+    assert!(count <= MAX_PEOPLE);
+    assert!(queue(&store, "a", &body, &people(count), now(), &|| true).is_err());
+    assert_eq!(store.outbox_count("a"), 0);
+}
+
+#[test]
+fn a_merge_is_counted_and_what_was_not_sent_can_be_canceled() {
+    let _lock = lock_ui_test();
+    let (_tmp, store) = store();
+    // Another merge, and a message of its own, are left alone.
+    let other = queue(&store, "a", &message(), &people(2), now(), &|| true).unwrap();
+    let batch = queue(&store, "a", &message(), &people(5), now(), &|| true).unwrap();
+    assert_ne!(other, batch);
+    let state = || store.merge_batch("a", &batch).unwrap();
+    assert_eq!((state().total, state().waiting), (5, 5));
+
+    let mine: Vec<Value> = queued(&store)
+        .into_iter()
+        .filter(|d| d["mergeBatchId"] == batch.as_str())
+        .collect();
+    let claim = |at: usize| {
+        store
+            .store_item("a", "drafts", mine[at].clone(), true)
+            .unwrap();
+    };
+    let id = |at: usize| mine[at]["id"].as_str().unwrap();
+    claim(0);
+    store.finish_send("a", id(0), "ok", json!({})).unwrap();
+    claim(1);
+    store
+        .finish_send(
+            "a",
+            id(1),
+            "permanent",
+            json!({"error":"554 No","neverSent":true,"outbox":true}),
+        )
+        .unwrap();
+    claim(2);
+    let now = state();
+    assert_eq!(
+        (now.sent, now.failed, now.sending, now.waiting),
+        (1, 1, 1, 2)
+    );
+
+    assert_eq!(store.cancel_merge("a", &batch).unwrap(), 2);
+    let now = state();
+    assert_eq!(
+        (
+            now.sent,
+            now.failed,
+            now.sending,
+            now.waiting,
+            now.cancelled
+        ),
+        (1, 1, 1, 0, 2)
+    );
+    assert!(
+        store.record("a", "drafts", id(2)).is_ok(),
+        "one that is being sent stays"
+    );
+    assert!(store.record("a", "drafts", id(3)).is_err());
+    assert_eq!(store.merge_batch("a", &other).unwrap().waiting, 2);
+    store.finish_send("a", id(2), "ok", json!({})).unwrap();
+    assert_eq!(state().sent, 2);
+    // Canceling again finds nothing more.
+    assert_eq!(store.cancel_merge("a", &batch).unwrap(), 0);
+    assert_eq!(state().cancelled, 2);
+    let (open, _) = store.open_merge("a").unwrap().unwrap();
+    assert!(open == batch || open == other);
 }

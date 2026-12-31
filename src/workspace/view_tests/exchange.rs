@@ -187,3 +187,46 @@ fn delegated_mail_is_written_in_the_full_editor() {
     assert_eq!(sender["owner"], "team@example.test");
     assert_eq!(sender["mode"], "as");
 }
+
+#[test]
+fn a_check_with_old_keys_says_nothing_about_the_new_ones() {
+    use super::super::security::{evidence, stamp, Shown};
+    let key = ("a".to_owned(), "1".to_owned());
+    let mut shown = Shown::default();
+    shown.open(&key);
+    shown.trust_asked = Some((1, 4));
+    let untrusted = json!({"state":"untrusted"});
+    // The keys changed while the message was read with the old ones.
+    assert!(!shown.keep_trust(key.clone(), 1, 2, &untrusted));
+    assert_eq!(shown.trusted(&key, 2), None);
+    let valid = json!({"state":"valid"});
+    assert!(shown.keep_trust(key.clone(), 2, 2, &valid));
+    assert_eq!(shown.trusted(&key, 2), Some(valid));
+    assert_eq!(shown.trusted(&key, 3), None, "the next change checks again");
+    // A message that could not be read is asked about again.
+    assert!(shown.keep_trust(("a".into(), "2".into()), 3, 3, &Value::Null));
+    assert_eq!(shown.trusted(&("a".into(), "2".into()), 3), None);
+    shown.open(&key);
+    assert!(
+        shown.trust_asked.is_some(),
+        "the same message is still open"
+    );
+    shown.open(&("a".into(), "2".into()));
+    assert!(shown.trust_asked.is_none());
+
+    // Files that arrive for the open message start the check.
+    let bare = json!({"remote":"r"});
+    let signed = json!({"remote":"r","attachments":[{"name":"smime.p7s"}]});
+    assert_ne!(evidence(&bare), evidence(&signed));
+    assert_eq!(evidence(&signed), evidence(&signed.clone()));
+
+    // A new reply makes an earlier count of votes old.
+    let thread = |dates: &[&str]| {
+        let all: Vec<Value> = dates.iter().map(|d| json!({"date":d})).collect();
+        stamp(&json!({"thread":all}))
+    };
+    let first = thread(&["2026-05-01"]);
+    assert_eq!(first, thread(&["2026-05-01"]));
+    assert_ne!(first, thread(&["2026-05-02", "2026-05-01"]));
+    assert_ne!(first, thread(&["2026-05-02"]));
+}
