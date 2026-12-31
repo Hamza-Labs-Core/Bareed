@@ -11,7 +11,7 @@ To open the **Accounts** view, choose **Settings**, then **Manage accounts**.
 What happens next depends on the address:
 
 - **Outlook.com and Microsoft 365.** Sign in with Microsoft in your browser. A work or school account may need approval from its administrator.
-- **Proton.** Enter your Proton username and password. If Proton needs more, such as an authenticator code, Bareed asks for it.
+- **Proton.** Bareed first looks for Proton Mail Bridge on this computer. If it is there, the Bridge form opens with its server settings filled in. If not, enter your Proton username and password. If Proton needs more, such as an authenticator code, Bareed asks for it. **Use Proton Mail Bridge** and **Direct sign-in** switch between the two.
 - **Gmail.** Choose **Sign in with Google**, or **Use an app password instead**.
 - **Other addresses.** Bareed looks up the settings for the address, then asks for your password. It names the servers that will receive the password. Check them before you connect.
 
@@ -19,7 +19,7 @@ Some providers, such as iCloud and Yahoo, need an app password instead of your u
 
 ### Advanced setup
 
-Choose **Advanced setup** to pick the **Account type** yourself: Microsoft, Google, IMAP / SMTP, Proton Mail Bridge or Proton Mail. If your address has your own domain and the mail is with Google or Proton, use this.
+Choose **Advanced setup** to pick the **Account type** yourself: Microsoft, Google, IMAP / SMTP, Proton Mail Bridge or Proton Mail. If your address has your own domain and the mail is with Google, use this. Bareed recognizes a domain whose mail is with Proton by itself.
 
 For manual setup, check the incoming and outgoing servers first. Choose **Continue** to enter your password. Bareed checks the protocol before asking for a password.
 
@@ -33,7 +33,9 @@ For IMAP / SMTP, the form has:
 - **Server settings** adds **Username**, **Incoming (IMAP) server**, **IMAP port**, **IMAP security**, **Outgoing (SMTP) server**, **SMTP port**, **SMTP security** and **CardDAV address book URL (optional)**.
 - **Connect** adds the account. **Back** returns to the first step.
 
-For Proton Mail Bridge, Bridge must be running on the same computer. Use the password that Bridge shows, and the certificate file you export from it.
+For Proton Mail Bridge, Bridge must be running on the same computer. Use the password that Bridge shows; it isn't your Proton password. If you open Bridge after the form, choose **Detect Bridge**.
+
+The certificate file is optional. Bareed uses the certificate that Bridge has installed or saved on this computer. When it finds none, it shows the fingerprint of the certificate and asks before your password is sent. Choose **Trust & Connect** only if you set up Bridge on this computer yourself. To check against a file you exported from Bridge, use **Choose certificate…**. If Bridge is reset later, reconnect the account and Bareed asks again.
 
 Bareed never sends your password to a server without encryption.
 

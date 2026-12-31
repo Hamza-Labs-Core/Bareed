@@ -29,7 +29,7 @@ pub(super) mod send;
 mod srp;
 #[cfg(test)]
 mod tests;
-pub(super) const REFUSED: &str = "Proton has not yet approved Bareed as a mail app";
+pub(crate) const REFUSED: &str = "Proton has not yet approved Bareed as a mail app";
 fn required(v: &Value, p: &str) -> Result<String> {
     let s = val(v, p);
     if s.is_empty() {

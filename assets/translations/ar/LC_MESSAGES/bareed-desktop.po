@@ -1363,8 +1363,8 @@ msgstr "الإجراء"
 msgid "Bcc"
 msgstr "نسخة مخفية"
 
-msgid "Bridge certificate (.pem file exported from Bridge)"
-msgstr "شهادة Bridge (ملف ‎.pem مُصدَّر من Bridge)"
+msgid "Bridge certificate file (optional)"
+msgstr "ملف شهادة Bridge (اختياري)"
 
 msgid "Cc"
 msgstr "نسخة"
@@ -2505,8 +2505,8 @@ msgstr "حدد دعوة اجتماع أولًا."
 msgid "Select a message to print first."
 msgstr "حدد رسالة للطباعة أولًا."
 
-msgid "Select a public Bridge PEM certificate."
-msgstr "اختر شهادة Bridge العامة بصيغة PEM."
+msgid "Choose the certificate exported from Bridge (a .pem, .cer or .crt file)."
+msgstr "اختر الشهادة التي صدّرتها من Bridge (ملف ‎.pem أو ‎.cer أو ‎.crt)."
 
 msgid "Select an account first."
 msgstr "حدد حسابًا أولًا."
@@ -11742,3 +11742,67 @@ msgstr "اختر عنوانك في «من» قبل نقل هذه المسودة 
 
 msgid "Choose a From address"
 msgstr "اختر عنوان «من»"
+
+# Proton Mail Bridge: detection, its certificate and the way between the two sign-ins
+msgid "Choose certificate…"
+msgstr "اختيار الشهادة…"
+
+msgid "Detect Bridge"
+msgstr "البحث عن Bridge"
+
+msgid "Direct sign-in"
+msgstr "تسجيل دخول مباشر"
+
+msgid "Trust & Connect"
+msgstr "الوثوق والاتصال"
+
+msgid "Use Proton Mail Bridge"
+msgstr "استخدام Proton Mail Bridge"
+
+msgid "Trust Proton Mail Bridge"
+msgstr "الوثوق بـ Proton Mail Bridge"
+
+msgid "Choose the certificate exported from Bridge"
+msgstr "اختر الشهادة التي صدّرتها من Bridge"
+
+msgid "Certificates"
+msgstr "الشهادات"
+
+msgid "Bareed can't reach Bridge on this computer. Open Proton Mail Bridge, check the server settings it shows, then try again."
+msgstr "تعذّر على بريد الاتصال بـ Bridge على هذا الجهاز. افتح Proton Mail Bridge وراجع إعدادات الخادم التي يعرضها، ثم أعد المحاولة."
+
+msgid "Bridge is running on this computer. Copy the Bridge password from Proton Mail Bridge: it isn't your Proton password."
+msgstr "تطبيق Bridge مفتوح على هذا الجهاز. انسخ كلمة مرور Bridge من Proton Mail Bridge، فهي ليست كلمة مرورك في Proton."
+
+msgid "Proton Mail Bridge is installed but isn't running. Open it, then choose Detect Bridge."
+msgstr "تطبيق Proton Mail Bridge مثبّت لكنه مغلق. افتحه ثم اختر «البحث عن Bridge»."
+
+msgid "Bareed didn't find Proton Mail Bridge on this computer. Install and open it, then choose Detect Bridge."
+msgstr "لم يجد بريد تطبيق Proton Mail Bridge على هذا الجهاز. ثبّته وافتحه، ثم اختر «البحث عن Bridge»."
+
+msgid "Proton Mail Bridge now shows another certificate than before. That is normal after Bridge was reinstalled or reset. If neither happened, choose Cancel."
+msgstr "يعرض Proton Mail Bridge الآن شهادة غير التي عرضها من قبل. هذا متوقع بعد إعادة تثبيت Bridge أو إعادة ضبطه. إن لم يحدث أي منهما، فاختر «إلغاء»."
+
+msgid "This is the first time Bareed sees this Bridge certificate. Trust it only if you set up Proton Mail Bridge on this computer yourself."
+msgstr "هذه أول مرة يرى فيها بريد شهادة Bridge هذه. لا تثق بها إلا إذا كنت أنت من أعدّ Proton Mail Bridge على هذا الجهاز."
+
+msgid "Certificate fingerprint (SHA-256):"
+msgstr "بصمة الشهادة (SHA-256):"
+
+msgid "With a paid Proton plan you can connect today through Proton Mail Bridge, an app by Proton that runs on this computer."
+msgstr "إن كان اشتراكك في Proton مدفوعًا، فيمكنك الاتصال اليوم عبر Proton Mail Bridge، وهو تطبيق من Proton يعمل على هذا الجهاز."
+
+msgid "Proton doesn't accept a direct sign-in from Bareed yet. With a paid Proton plan you can connect today through Proton Mail Bridge."
+msgstr "لا يقبل Proton تسجيل الدخول المباشر من بريد بعد. إن كان اشتراكك في Proton مدفوعًا، فيمكنك الاتصال اليوم عبر Proton Mail Bridge."
+
+msgid "Proton doesn't accept a direct sign-in from Bareed yet. With a paid Proton plan you can connect through Proton Mail Bridge, which adds a separate mailbox and leaves this one as it is."
+msgstr "لا يقبل Proton تسجيل الدخول المباشر من بريد بعد. إن كان اشتراكك في Proton مدفوعًا، فيمكنك الاتصال عبر Proton Mail Bridge، وسيُضاف صندوق بريد مستقل ويبقى هذا الصندوق كما هو."
+
+msgid "Proton has not yet approved Bareed as a mail app"
+msgstr "لم يوافق Proton بعد على تطبيق بريد"
+
+msgid "Proton Mail Bridge presented a different certificate. Reconnect the account to check it."
+msgstr "قدّم Proton Mail Bridge شهادة مختلفة. أعد توصيل الحساب للتحقق منها."
+
+msgid "Proton Mail Bridge must be on this computer."
+msgstr "يجب أن يكون Proton Mail Bridge على هذا الجهاز."

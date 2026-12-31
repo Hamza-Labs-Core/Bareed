@@ -346,6 +346,7 @@ impl DnsResolver for DohDnsResolver {
     }
 }
 
+const DNS_TYPE_MX: u16 = 15;
 #[cfg(any(target_os = "macos", test))]
 const K_DNS_SERVICE_FLAGS_MORE_COMING: u32 = 0x1;
 #[cfg(any(target_os = "macos", test))]
@@ -367,10 +368,23 @@ const K_DNS_SERVICE_ERR_NO_SUCH_RECORD: i32 = -65554;
 #[cfg(any(target_os = "macos", test))]
 #[derive(Default)]
 struct DnsSdQueryState {
+    /// The query is for mail servers (MX) instead of text.
+    mx: bool,
     records: Vec<TxtRecord>,
     no_such_name: bool,
     transient_err: Option<i32>,
     done: bool,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl DnsSdQueryState {
+    fn rrtype(&self) -> u16 {
+        if self.mx {
+            DNS_TYPE_MX
+        } else {
+            K_DNS_SERVICE_TYPE_TXT
+        }
+    }
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -397,13 +411,19 @@ fn dns_sd_handle_reply(
         return;
     }
     // With `kDNSServiceFlagsReturnIntermediates`, mDNSResponder delivers
-    // intermediate records such as CNAME (`rrtype == 5`) before the final TXT
-    // answer or negative response. Ignore every non-TXT rrtype so CNAMEs never
-    // terminate the query prematurely.
-    if rrtype != K_DNS_SERVICE_TYPE_TXT {
+    // intermediate records such as CNAME (`rrtype == 5`) before the final
+    // answer or negative response. Ignore every rrtype that was not asked for
+    // so CNAMEs never terminate the query prematurely.
+    if rrtype != st.rrtype() {
         return;
     }
-    if (flags & K_DNS_SERVICE_FLAGS_ADD) != 0 && !rdata.is_empty() {
+    if st.mx {
+        if (flags & K_DNS_SERVICE_FLAGS_ADD) != 0 {
+            if let Some(value) = read_dns_mx(rdata, 0, rdata.len()) {
+                st.records.push(TxtRecord { value, ttl });
+            }
+        }
+    } else if (flags & K_DNS_SERVICE_FLAGS_ADD) != 0 && !rdata.is_empty() {
         let mut joined = String::new();
         let mut pos = 0usize;
         while pos < rdata.len() {
@@ -448,12 +468,12 @@ unsafe extern "C" fn dns_sd_reply_cb(
     }
     let st = unsafe { &mut *(context as *mut DnsSdQueryState) };
     // Handle nonzero error codes FIRST so `from_raw_parts` is NEVER called on
-    // error replies, non-TXT replies, or non-ADD replies.
+    // error replies, replies of another type, or non-ADD replies.
     if error_code != 0 {
         dns_sd_handle_reply(st, flags, error_code, rrtype, &[], ttl);
         return;
     }
-    if rrtype != K_DNS_SERVICE_TYPE_TXT {
+    if rrtype != st.rrtype() {
         return;
     }
     let raw = if (flags & K_DNS_SERVICE_FLAGS_ADD) != 0 && !rdata.is_null() && rdlen > 0 {
@@ -520,9 +540,23 @@ impl SystemDnsResolver {
         Ok(trimmed.to_owned())
     }
 
-    #[cfg(windows)]
-    fn os_lookup_txt(
+    /// The mail servers of `name`, each as `10 mail.example.org`.
+    pub fn lookup_mx(
         name: &str,
+        cancelled: &dyn Fn() -> bool,
+    ) -> std::result::Result<Vec<TxtRecord>, DnsError> {
+        let clean = Self::validate_dns_name(name)?;
+        if cancelled() {
+            return Err(DnsError::Cancelled);
+        }
+        Self::os_lookup(&clean, DNS_TYPE_MX, cancelled)
+    }
+
+    /// Text (16) or mail server (15) records, the latter in their text form.
+    #[cfg(windows)]
+    fn os_lookup(
+        name: &str,
+        qtype: u16,
         _cancelled: &dyn Fn() -> bool,
     ) -> std::result::Result<Vec<TxtRecord>, DnsError> {
         const DNS_TYPE_TEXT: u16 = 16;
@@ -538,6 +572,12 @@ impl SystemDnsResolver {
         struct DnsTxtDataW {
             string_count: u32,
             string_array: [*mut u16; 1],
+        }
+        #[repr(C)]
+        struct DnsMxDataW {
+            exchange: *mut u16,
+            preference: u16,
+            pad: u16,
         }
         #[repr(C)]
         struct DnsRecordW {
@@ -576,7 +616,7 @@ impl SystemDnsResolver {
         let status = unsafe {
             DnsQuery_W(
                 wide.as_ptr(),
-                DNS_TYPE_TEXT,
+                qtype,
                 DNS_QUERY_STANDARD,
                 std::ptr::null_mut(),
                 &mut head,
@@ -601,7 +641,24 @@ impl SystemDnsResolver {
             let ttl = unsafe { std::ptr::addr_of!((*cur).ttl).read() };
             let next = unsafe { std::ptr::addr_of!((*cur).next).read() };
             let section = flags & DNSREC_SECTION_MASK;
-            if record_type == DNS_TYPE_TEXT && (section == DNSREC_ANSWER || section == 0) {
+            let answers = record_type == qtype && (section == DNSREC_ANSWER || section == 0);
+            if answers && record_type == DNS_TYPE_MX {
+                // A record of this type carries `DnsMxDataW` where text records
+                // carry `DnsTxtDataW`.
+                let mx = unsafe { std::ptr::addr_of!((*cur).data) }.cast::<DnsMxDataW>();
+                let host = unsafe { std::ptr::addr_of!((*mx).exchange).read() };
+                let preference = unsafe { std::ptr::addr_of!((*mx).preference).read() };
+                if !host.is_null() {
+                    let mut len = 0usize;
+                    let host = unsafe {
+                        while len < 256 && *host.add(len) != 0 {
+                            len += 1;
+                        }
+                        String::from_utf16_lossy(std::slice::from_raw_parts(host, len))
+                    };
+                    records.push(TxtRecord { value: format!("{preference} {host}"), ttl });
+                }
+            } else if answers && record_type == DNS_TYPE_TEXT {
                 let count =
                     (unsafe { std::ptr::addr_of!((*cur).data.string_count).read() } as usize)
                         .min(256);
@@ -634,8 +691,9 @@ impl SystemDnsResolver {
     }
 
     #[cfg(target_os = "macos")]
-    fn os_lookup_txt(
+    fn os_lookup(
         name: &str,
+        qtype: u16,
         cancelled: &dyn Fn() -> bool,
     ) -> std::result::Result<Vec<TxtRecord>, DnsError> {
         use std::ffi::CString;
@@ -702,7 +760,10 @@ impl SystemDnsResolver {
 
         let c_name =
             CString::new(name).map_err(|_| DnsError::Transient("invalid DNS name".into()))?;
-        let state_ptr: *mut DnsSdQueryState = Box::into_raw(Box::new(DnsSdQueryState::default()));
+        let state_ptr: *mut DnsSdQueryState = Box::into_raw(Box::new(DnsSdQueryState {
+            mx: qtype == DNS_TYPE_MX,
+            ..Default::default()
+        }));
         // Declared before `sd_guard` so `sd_guard` ALWAYS runs `DNSServiceRefDeallocate`
         // before `StateBoxGuard` reclaims and frees `state_ptr`, even on early return.
         let mut state_guard = StateBoxGuard(state_ptr);
@@ -713,7 +774,7 @@ impl SystemDnsResolver {
                 MACOS_DNS_SD_QUERY_FLAGS,
                 0,
                 c_name.as_ptr(),
-                K_DNS_SERVICE_TYPE_TXT,
+                qtype,
                 K_DNS_SERVICE_CLASS_IN,
                 Some(dns_sd_reply_cb),
                 state_ptr.cast::<c_void>(),
@@ -772,8 +833,9 @@ impl SystemDnsResolver {
     }
 
     #[cfg(target_os = "linux")]
-    fn os_lookup_txt(
+    fn os_lookup(
         name: &str,
+        qtype: u16,
         _cancelled: &dyn Fn() -> bool,
     ) -> std::result::Result<Vec<TxtRecord>, DnsError> {
         use std::os::raw::{c_int, c_void};
@@ -866,7 +928,7 @@ impl SystemDnsResolver {
             }
         }
 
-        let query = encode_dns_query(name, 16).map_err(DnsError::Transient)?;
+        let query = encode_dns_query(name, qtype).map_err(DnsError::Transient)?;
         let mut state_buf = Box::new([0u64; 128]);
         if unsafe { (syms.ninit)(state_buf.as_mut_ptr().cast::<c_void>()) } != 0 {
             return Err(DnsError::Transient("res_ninit failed".into()));
@@ -890,18 +952,23 @@ impl SystemDnsResolver {
         }
         let len = n as usize;
         if len > buf.len() || (buf[2] & 0x02) != 0 {
-            return Err(DnsError::Transient("truncated DNS TXT response".into()));
+            return Err(DnsError::Transient("truncated DNS response".into()));
         }
-        decode_dns_txt_response(&buf[..len])
+        if qtype == DNS_TYPE_MX {
+            decode_dns_mx_response(&buf[..len])
+        } else {
+            decode_dns_txt_response(&buf[..len])
+        }
     }
 
     #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-    fn os_lookup_txt(
+    fn os_lookup(
         _name: &str,
+        _qtype: u16,
         _cancelled: &dyn Fn() -> bool,
     ) -> std::result::Result<Vec<TxtRecord>, DnsError> {
         Err(DnsError::Transient(
-            "system TXT DNS lookup is not supported on this OS".into(),
+            "system DNS lookup is not supported on this OS".into(),
         ))
     }
 }
@@ -919,7 +986,7 @@ impl DnsResolver for SystemDnsResolver {
         if cancelled() {
             return Err(DnsError::Cancelled);
         }
-        Self::os_lookup_txt(&clean, cancelled)
+        Self::os_lookup(&clean, 16, cancelled)
     }
 
     fn lookup_ips(
@@ -1072,7 +1139,57 @@ fn skip_dns_name(pkt: &[u8], mut offset: usize) -> Option<usize> {
     }
 }
 
+/// The mail server record in `start..end`. Its name may point elsewhere in the
+/// packet, but what is written here must fill the record exactly.
+fn read_dns_mx(pkt: &[u8], start: usize, end: usize) -> Option<String> {
+    let record = pkt.get(..end)?;
+    let rank = record.get(start..)?.get(..2)?;
+    let rank = u16::from_be_bytes([rank[0], rank[1]]);
+    let mut labels: Vec<String> = Vec::new();
+    let mut at = start.checked_add(2)?;
+    // Up to the first pointer the name is in the record, then in the packet.
+    let mut readable = record;
+    let mut jumped = false;
+    // A pointer that leads back to itself ends here.
+    for _ in 0..128 {
+        let length = *readable.get(at)? as usize;
+        let after = at.checked_add(1)?;
+        if length == 0 {
+            if !jumped && after != end {
+                return None;
+            }
+            return (!labels.is_empty()).then(|| format!("{rank} {}", labels.join(".")));
+        }
+        if length & 0xC0 == 0xC0 {
+            let low = *readable.get(after)? as usize;
+            if !jumped && after.checked_add(1)? != end {
+                return None;
+            }
+            at = (length & 0x3F) << 8 | low;
+            readable = pkt;
+            jumped = true;
+            continue;
+        }
+        if length & 0xC0 != 0 {
+            return None;
+        }
+        let next = after.checked_add(length)?;
+        let label = readable.get(after..next)?;
+        labels.push(std::str::from_utf8(label).ok()?.to_owned());
+        at = next;
+    }
+    None
+}
+
 pub fn decode_dns_txt_response(pkt: &[u8]) -> std::result::Result<Vec<TxtRecord>, DnsError> {
+    decode_dns_records(pkt, 16)
+}
+/// The mail servers in an answer, each as `10 mail.example.org`.
+#[cfg(any(target_os = "linux", test))]
+fn decode_dns_mx_response(pkt: &[u8]) -> std::result::Result<Vec<TxtRecord>, DnsError> {
+    decode_dns_records(pkt, DNS_TYPE_MX)
+}
+fn decode_dns_records(pkt: &[u8], wanted: u16) -> std::result::Result<Vec<TxtRecord>, DnsError> {
     if pkt.len() < 12 {
         return Err(DnsError::Transient("truncated DNS header".into()));
     }
@@ -1112,7 +1229,14 @@ pub fn decode_dns_txt_response(pkt: &[u8]) -> std::result::Result<Vec<TxtRecord>
         }
         let rdata = &pkt[off..off + rdlength];
         off += rdlength;
-        if rtype == 16 && rclass == 1 {
+        if rtype != wanted || rclass != 1 {
+            continue;
+        }
+        if rtype == DNS_TYPE_MX {
+            if let Some(value) = read_dns_mx(pkt, off - rdlength, off) {
+                records.push(TxtRecord { value, ttl });
+            }
+        } else {
             let mut pos = 0usize;
             let mut joined = Vec::with_capacity(rdlength);
             let mut ok = true;
@@ -11888,6 +12012,78 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         let _ = handle.join();
         assert_eq!(proxy_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn mail_server_answers_are_read_with_compressed_names() {
+        let answer = |rdata: &[u8]| {
+            let mut resp = encode_dns_query("example.org", 15).unwrap();
+            resp[2] = 0x81;
+            resp[3] = 0x80;
+            resp[7] = 1; // one answer
+            // Its name points back at the question.
+            resp.extend_from_slice(&[0xC0, 12, 0, 15, 0, 1, 0, 0, 0, 60]);
+            resp.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+            resp.extend_from_slice(rdata);
+            resp
+        };
+        let value = |pkt: &[u8]| decode_dns_mx_response(pkt).map(|r| r.into_iter().map(|r| r.value).collect::<Vec<_>>());
+        assert_eq!(value(&answer(b"\x00\x0a\x04mail\x0aprotonmail\x02ch\x00")), Ok(vec!["10 mail.protonmail.ch".into()]));
+        assert_eq!(value(&answer(b"\x00\x14\x02mx\xc0\x0c")), Ok(vec!["20 mx.example.org".into()]));
+        // A name that points at itself, or past the end, is no name.
+        let own = encode_dns_query("example.org", 15).unwrap().len() as u8 + 14;
+        for bad in [&[0, 10, 0xC0, own][..], &[0, 10, 0xC0, 250], &[0, 10, 9, b'x'], &[0]] {
+            assert_eq!(value(&answer(bad)), Err(DnsError::NoRecords), "{bad:?}");
+        }
+        // Several records: each stays within its own bytes, whatever follows.
+        let answers = |records: &[(&[u8], &[u8])]| {
+            let mut resp = encode_dns_query("example.org", 15).unwrap();
+            resp[2] = 0x81;
+            resp[3] = 0x80;
+            resp[7] = records.len() as u8;
+            for (name, rdata) in records {
+                resp.extend_from_slice(name);
+                resp.extend_from_slice(&[0, 15, 0, 1, 0, 0, 0, 60]);
+                resp.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+                resp.extend_from_slice(rdata);
+            }
+            resp
+        };
+        let question: &[u8] = &[0xC0, 12];
+        let next: &[u8] = b"\x00\x14\x02mx\xc0\x0c";
+        assert_eq!(
+            value(&answers(&[(question, b"\x00\x0a\x04mail\xc0\x0c"), (question, next)])),
+            Ok(vec!["10 mail.example.org".into(), "20 mx.example.org".into()])
+        );
+        // In each of these the bytes that follow would complete the name.
+        let bad: [(&str, &[u8], &[u8]); 6] = [
+            ("no name at all", b"\x00\x0a", question),
+            ("a label that ends in the next record", b"\x00\x0a\x04a", b"\x02xy\x00"),
+            ("a name that ends in the next record", b"\x00\x0a\x02mx", b"\x02xy\x00"),
+            ("a pointer cut in half", b"\x00\x0a\x02mx\xc0", b"\x0cabcdefghijkl\x00"),
+            ("bytes after the name", b"\x00\x0a\x02mx\x00\x00", question),
+            ("bytes after the pointer", b"\x00\x0a\x02mx\xc0\x0c\x00", question),
+        ];
+        for (what, rdata, name) in bad {
+            assert_eq!(value(&answers(&[(question, rdata), (name, next)])), Ok(vec!["20 mx.example.org".into()]), "{what}");
+        }
+        let mut missing = answer(b"");
+        missing[3] = 0x83;
+        assert_eq!(value(&missing), Err(DnsError::NxDomain));
+    }
+
+    #[test]
+    fn macos_mail_server_replies_are_kept_only_when_asked_for() {
+        let rdata = b"\x00\x0a\x04mail\x0aprotonmail\x02ch\x00";
+        let mut st = DnsSdQueryState { mx: true, ..Default::default() };
+        dns_sd_handle_reply(&mut st, K_DNS_SERVICE_FLAGS_ADD, 0, K_DNS_SERVICE_TYPE_TXT, b"\x01x", 60);
+        assert!(!st.done);
+        dns_sd_handle_reply(&mut st, K_DNS_SERVICE_FLAGS_ADD, 0, 15, rdata, 60);
+        assert!(st.done);
+        assert_eq!(dns_sd_finalize(st).unwrap()[0].value, "10 mail.protonmail.ch");
+        let mut st = DnsSdQueryState::default();
+        dns_sd_handle_reply(&mut st, K_DNS_SERVICE_FLAGS_ADD, 0, 15, rdata, 60);
+        assert!(!st.done && st.records.is_empty());
     }
 
     #[test]

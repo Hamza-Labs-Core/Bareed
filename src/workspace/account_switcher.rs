@@ -202,7 +202,7 @@ impl Workspace {
         self.setup_email.clear();
         match provider {
             "gmail" => self.google_setup(ui),
-            "proton" => self.proton_form(ui),
+            "proton" => self.proton_form(true, ui),
             "outlook" => {
                 self.address_form(ui);
                 return Ok(Some(

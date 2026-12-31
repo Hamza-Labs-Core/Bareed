@@ -80,7 +80,7 @@ fn the_account_form_is_all_arabic() {
     for label in [
         "Email", "Username", "Password", "Incoming (IMAP) server", "IMAP port", "IMAP security", "Outgoing (SMTP) server",
         "SMTP port", "SMTP security", "CardDAV address book URL (optional)", "Your name", "Email or username",
-        "Bridge password (shown in the Proton Mail Bridge app)", "Bridge certificate (.pem file exported from Bridge)",
+        "Bridge password (shown in the Proton Mail Bridge app)", "Bridge certificate file (optional)",
     ] {
         assert_ne!(crate::i18n::tr(label), label, "not translated");
     }

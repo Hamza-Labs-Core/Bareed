@@ -1,4 +1,5 @@
 //! Provider behaviour against loopback fixtures: real sockets, real TLS.
+mod bridge;
 mod delegated;
 mod folders;
 mod offline;

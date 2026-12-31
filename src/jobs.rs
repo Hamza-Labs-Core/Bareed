@@ -4,6 +4,7 @@ use std::os::windows::{
     process::CommandExt,
 };
 use crate::{
+    provider::bridge,
     store::{val, AckOutcome, Store},
     Result,
 };
@@ -4567,7 +4568,7 @@ pub fn execute(s: &Store, account: &str, req: Value) -> Result<Value> {
         return run_durable(s, account, req, &Utc::now);
     }
     let op = val(&req, "/op");
-    if matches!(op.as_str(), "theme" | "account" | "autoconfig" | "inspect-backup" | "restore-backup") || account == crate::calendar::LOCAL {
+    if matches!(op.as_str(), "theme" | "account" | "autoconfig" | "detect-bridge" | "inspect-backup" | "restore-backup") || account == crate::calendar::LOCAL {
         return run(s, account, req);
     }
     let lock = lifecycle(&format!("{}\0{account}", s.root.display()));
@@ -4752,20 +4753,20 @@ pub(crate) fn run_with_clock(
             if c["provider"] == "outlook" || c["google"] == true {
                 return browser_connect(s, c, &SignIn::default(), |_| {});
             }
-            if c["provider"] == "proton" {
-                let path = required(&c, "/certificateFile")?;
-                if std::fs::metadata(&path)?.len() > 65536 {
-                    return Err(crate::i18n::tr("Select a public Bridge PEM certificate.").into());
-                }
-                let cert = std::fs::read_to_string(path)?;
-                if cert.contains("PRIVATE KEY") {
-                    return Err(crate::i18n::tr("Select only the public Bridge certificate.").into());
-                }
-                c["certificate"] = json!(cert);
-            }
             // Reconnecting updates that mailbox in place: never a duplicate,
             // and never a different mailbox that happens to sign in.
             let expected_account = take_expected_account(&mut c);
+            if c["provider"] == "proton" {
+                let saved = match &expected_account {
+                    Some(id) => s.try_config(id)?.filter(|old| old["provider"] == "proton")
+                        .map(|old| val(&old, "/certificate")).filter(|pem| !pem.is_empty()),
+                    None => None,
+                };
+                let look = |server: &Value| call(s, server, json!({"op":"inspect-bridge"}));
+                if let Some(question) = bridge::settle(&mut c, saved.as_deref(), || bridge::Computer::this(true), look)? {
+                    return Ok(question);
+                }
+            }
             let connected = call(s, &c, json!({"op":"connect"}))?;
             let c = connected["account"].clone();
             required(&c, "/email")?;
@@ -4861,11 +4862,20 @@ pub(crate) fn run_with_clock(
         }
         "autoconfig" => {
             let email = required(b, "/email")?;
-            return call(
+            let mut found = call(
                 s,
                 &json!({"provider":"lookup"}),
                 json!({"op":"autoconfig","email":email}),
-            );
+            )?;
+            if found["proton"] == true {
+                found["bridge"] = bridge::detect(&bridge::Computer::this(false));
+            }
+            return Ok(found);
+        }
+        "detect-bridge" => {
+            let mut found = bridge::detect(&bridge::Computer::this(false));
+            found["then"] = b["then"].clone();
+            return Ok(found);
         }
         "organizer-tools" => return organizer::action(s, account, b, now.timestamp()),
         "organizer-periodic" => return organizer::periodic(s, account, now.timestamp()),

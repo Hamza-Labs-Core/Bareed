@@ -520,6 +520,33 @@ fn lookup_with(
            "smtpHost":format!("smtp.{domain}"),"smtpPort":"465","smtpTls":"TLS","username":email})
 }
 
+/// One mail server of a domain, from the text form of its record.
+fn mail_server(record: &str) -> Option<(u16, String)> {
+    let (rank, host) = record.trim().split_once(' ')?;
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    (!host.is_empty()).then_some((rank.parse().ok()?, host))
+}
+/// The mail servers a domain names, asked of the system's own resolver. A
+/// resolver that takes its time must not hold up the rest of the lookup.
+fn mail_servers(domain: &str) -> Option<Vec<(u16, String)>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let domain = domain.to_owned();
+    std::thread::spawn(move || {
+        let _ = tx.send(crate::bimi::SystemDnsResolver::lookup_mx(&domain, &|| false));
+    });
+    let records = rx.recv_timeout(Duration::from_secs(4)).ok()?.ok()?;
+    Some(records.iter().filter_map(|r| mail_server(&r.value)).collect())
+}
+/// Whether mail for `domain` is delivered to Proton. Such a domain may still
+/// publish the settings of its web host, which are not those of its mail.
+fn proton_mail(domain: &str, servers: impl FnOnce(&str) -> Option<Vec<(u16, String)>>) -> bool {
+    let first = servers(domain).and_then(|list| list.into_iter().min_by_key(|s| s.0));
+    first.is_some_and(|(_, host)| {
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        matches!(host.as_str(), "mail.protonmail.ch" | "mailsec.protonmail.ch")
+    })
+}
+
 pub fn lookup(email: &str) -> Result<Value> {
     let email = email.trim();
     let (local, domain) = email.rsplit_once('@').ok_or("Enter a valid email address.")?;
@@ -527,6 +554,10 @@ pub fn lookup(email: &str) -> Result<Value> {
     let domain = domain.trim_matches('.');
     if local.is_empty() || !valid_domain(domain) {
         return Err("Enter a valid email address.".into());
+    }
+    if proton_mail(domain, mail_servers) {
+        tracing::info!(event = "setup.domain", mail = "proton", "The domain's mail is at Proton");
+        return Ok(json!({"found":false,"proton":true}));
     }
     let deadline = Instant::now() + Duration::from_secs(15);
     let agent = net::public_http(10);
@@ -623,6 +654,46 @@ mod tests {
             .build()
             .into();
         (port, agent, seen)
+    }
+
+    #[test]
+    fn a_domain_whose_mail_goes_to_proton_is_recognized() {
+        let mx = |list: &[(u16, &str)]| {
+            let list: Vec<(u16, String)> = list.iter().map(|(p, h)| (*p, (*h).to_owned())).collect();
+            move |_: &str| Some(list)
+        };
+        for list in [
+            &[(10, "mail.protonmail.ch"), (20, "mailsec.protonmail.ch")][..],
+            &[(20, "mailsec.protonmail.ch")],
+            &[(10, "MAIL.ProtonMail.CH.")],
+            &[(20, "backup.example.org"), (10, "mail.protonmail.ch")],
+        ] {
+            assert!(proton_mail("example.org", mx(list)), "{list:?}");
+        }
+        for list in [
+            &[][..],
+            &[(10, "mx.example.org")],
+            // Mail goes to the first server; Proton only stands by here.
+            &[(10, "mx.example.org"), (20, "mail.protonmail.ch")],
+            &[(10, "mail.protonmail.ch.example.org")],
+            &[(10, "evilprotonmail.ch")],
+        ] {
+            assert!(!proton_mail("example.org", mx(list)), "{list:?}");
+        }
+        assert!(!proton_mail("example.org", |_: &str| None));
+        // The question names the domain, never the person.
+        proton_mail("example.org", |domain: &str| {
+            assert_eq!(domain, "example.org");
+            None
+        });
+    }
+
+    #[test]
+    fn mail_server_records_read_from_their_text_form() {
+        assert_eq!(mail_server("10 mail.protonmail.ch."), Some((10, "mail.protonmail.ch".into())));
+        for bad in ["", "10", "x mail.example.org", "70000 mail.example.org", "0 ."] {
+            assert_eq!(mail_server(bad), None, "{bad}");
+        }
     }
 
     #[test]

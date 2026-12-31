@@ -1102,7 +1102,7 @@ impl Imap {
 
 // ---- Account operations -------------------------------------------------------
 
-fn port(config: &Value, key: &str) -> Result<u16> {
+pub(super) fn port(config: &Value, key: &str) -> Result<u16> {
     let v = &config[key];
     let n = v
         .as_u64()
@@ -1111,14 +1111,19 @@ fn port(config: &Value, key: &str) -> Result<u16> {
         .ok_or("Check the incoming and outgoing TLS settings and ports.")?;
     Ok(n as u16)
 }
+/// Proton Mail Bridge is only ever reached on this computer.
+pub(super) fn on_this_computer(config: &Value) -> Result<()> {
+    for k in ["imapHost", "smtpHost"] {
+        if !matches!(val(config, &format!("/{k}")).as_str(), "localhost" | "127.0.0.1" | "::1") {
+            return Err(crate::i18n::tr("Proton Mail Bridge must be on this computer.").into());
+        }
+    }
+    Ok(())
+}
 /// TLS for this account: the pinned Bridge certificate for Proton, public roots otherwise.
 pub fn tls(config: &Value) -> Result<std::sync::Arc<rustls::ClientConfig>> {
     if config["provider"] == "proton" || (cfg!(test) && config["testPinnedTls"] == true) {
-        for k in ["imapHost", "smtpHost"] {
-            if !matches!(val(config, &format!("/{k}")).as_str(), "localhost" | "127.0.0.1" | "::1") {
-                return Err("Proton Mail Bridge must be on this computer.".into());
-            }
-        }
+        on_this_computer(config)?;
         return net::pinned_tls(&val(config, "/certificate"));
     }
     net::public_tls()
