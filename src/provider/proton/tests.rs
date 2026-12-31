@@ -2390,3 +2390,56 @@ fn nothing_cuts_off_a_renewed_proton_sign_in() {
         assert_eq!(saved["oauth"]["accessToken"], "new");
     }
 }
+
+/// Another message is chosen while the sign-in is renewed for this one. The new sign-in is
+/// saved before the download stops.
+#[test]
+fn choosing_another_message_keeps_a_renewed_proton_sign_in() {
+    use std::{
+        sync::{
+            atomic::{AtomicBool, AtomicU64, Ordering::SeqCst},
+            mpsc, Arc, Mutex,
+        },
+        time::{Duration, Instant},
+    };
+    let hangs = Arc::new(AtomicBool::new(true));
+    let hanging = hangs.clone();
+    let (asks, asked) = mpsc::channel();
+    let asks = Mutex::new(asks);
+    let (base, _) = fixtures::http(move |r| {
+        if r.path != "/auth/v4/refresh" {
+            return (401, "{}".into());
+        }
+        let _ = asks.lock().unwrap().send(());
+        let until = Instant::now() + Duration::from_secs(60);
+        while hanging.load(SeqCst) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let fresh = json!({"Code":1000,"UID":"uid","AccessToken":"new","RefreshToken":"second"});
+        (200, fresh.to_string())
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(tmp.path()).unwrap());
+    store.save_config("a", &config(&base)).unwrap();
+    let shown = Arc::new(AtomicU64::new(1));
+    let (tx, ended) = mpsc::channel();
+    std::thread::spawn({
+        let (store, shown) = (store.clone(), shown.clone());
+        move || {
+            let mut record = json!({"protonBody":true,"remote":"m"});
+            let end = jobs::proton_body(&store, "a", &mut record, Some((&shown, 1)));
+            let _ = tx.send(end.map_err(|e| e.to_string()));
+        }
+    });
+    asked
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the sign-in is renewed");
+    shown.store(2, SeqCst);
+    assert!(ended.recv_timeout(Duration::from_millis(500)).is_err());
+    hangs.store(false, SeqCst);
+    let end = ended.recv_timeout(Duration::from_secs(20)).unwrap();
+    assert_eq!(end.unwrap_err(), "Selection changed.");
+    let saved = store.config("a").unwrap();
+    assert_eq!(saved["oauth"]["refreshToken"], "second");
+    assert_eq!(saved["oauth"]["accessToken"], "new");
+}
