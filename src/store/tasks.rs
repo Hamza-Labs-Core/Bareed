@@ -70,13 +70,13 @@ fn only_one(all: &[Value], step: &Value, known: &[&Value]) -> Option<usize> {
         .map(|(at, _)| at)
 }
 /// The place in `theirs` of the step that must be `step`, one of `ours`
-/// without an ID: neither side has another like it. `ours` knows the others.
-fn counterpart(theirs: &[Value], step: &Value, ours: &Value) -> Option<usize> {
+/// without an ID: neither side has another like it. `known` has the others.
+fn counterpart(theirs: &[Value], step: &Value, ours: &Value, known: &[&Value]) -> Option<usize> {
     let mut same = steps(ours)
         .iter()
         .filter(|s| !named(&s["id"]) && alike(s, step));
     same.next().filter(|_| same.next().is_none())?;
-    only_one(theirs, step, &[ours])
+    only_one(theirs, step, known)
 }
 /// `shown`, with the IDs its steps were given since by `now`.
 pub fn recognized(shown: &Value, now: &Value) -> Value {
@@ -89,7 +89,7 @@ pub fn recognized(shown: &Value, now: &Value) -> Value {
             // Known already, or still on its way.
             continue;
         }
-        if let Some(at) = counterpart(&left, step, shown) {
+        if let Some(at) = counterpart(&left, step, shown, &[shown]) {
             step["id"] = left.remove(at)["id"].take();
         }
     }
@@ -107,7 +107,7 @@ pub fn rebased(ours: &Value, base: &Value, theirs: &Value) -> Value {
     for step in steps(ours) {
         if !named(&step["id"]) {
             // One of ours that arrived there before its answer was lost.
-            let same = only_one(&left, step, &[base, ours]);
+            let same = counterpart(&left, step, ours, &[base, ours]);
             out.push(same.map_or_else(|| step.clone(), |at| left.remove(at)));
             continue;
         }
@@ -160,7 +160,7 @@ fn merged(theirs: &Value, ours: &Value) -> Value {
         let at = if named(&step["id"]) {
             left.iter().position(|s| s["id"] == step["id"])
         } else {
-            counterpart(&left, step, ours)
+            counterpart(&left, step, ours, &[ours])
         };
         match at {
             Some(at) => out.push(left.remove(at)),

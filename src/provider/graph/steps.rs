@@ -6,6 +6,7 @@
 //! ticked on another device meanwhile stays. A mailbox that can't tell the
 //! steps leaves `steps` out, which means unknown, not none.
 use super::*;
+use crate::store::tasks::alike;
 use std::collections::HashSet;
 
 const STEPS: &str = "checklistItems";
@@ -285,13 +286,16 @@ impl Graph {
                 }
                 if id.is_empty() {
                     // One that went through before its answer was lost, unless
-                    // it could as well be someone else's.
-                    let mut like = there.iter().filter(|s| {
-                        s["title"] == step["title"]
-                            && done(s) == done(step)
-                            && !taken.contains(&val(s, "/id"))
-                    });
-                    *found = like.next().filter(|_| like.next().is_none());
+                    // it could as well be another's, here or there.
+                    let mut own = wanted
+                        .iter()
+                        .filter(|w| val(w, "/id").is_empty() && alike(w, step));
+                    if own.next().is_some() && own.next().is_none() {
+                        let mut like = there
+                            .iter()
+                            .filter(|s| alike(s, step) && !taken.contains(&val(s, "/id")));
+                        *found = like.next().filter(|_| like.next().is_none());
+                    }
                 }
                 if let Some(now) = *found {
                     taken.insert(val(now, "/id"));
