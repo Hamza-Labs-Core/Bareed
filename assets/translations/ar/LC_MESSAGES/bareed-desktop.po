@@ -9958,12 +9958,6 @@ msgstr "أدخل حرفين على الأقل في حقل البحث."
 msgid "Directory (read-only) · {}"
 msgstr "الدليل (للقراءة فقط) · {}"
 
-msgid "Read-only directory matches: {}"
-msgstr "نتائج الدليل المطابقة (للقراءة فقط): {}"
-
-msgid "Organization directory (read-only)"
-msgstr "دليل المؤسسة (للقراءة فقط)"
-
 msgid "Check the contact file. Each contact needs a name and an email address, phone number, or address."
 msgstr "تحقق من ملف جهات الاتصال. تحتاج كل جهة اتصال إلى اسم وإلى بريد إلكتروني أو رقم هاتف أو عنوان."
 
@@ -10089,9 +10083,6 @@ msgstr "تعذّر طلب CalDAV. تحقّق من رابط مجلد التقوي
 
 msgid "This event changed remotely. Refresh and reopen it before editing."
 msgstr "تغيّر هذا الحدث على الخادم. حدّث التقويم وأعد فتح الحدث قبل تعديله."
-
-msgid "Use the CalDAV provider to edit invitations or recurring events."
-msgstr "استخدم خدمة CalDAV لتعديل الدعوات أو الأحداث المتكررة."
 
 msgid "Mail synced. CalDAV refresh failed. Check the calendar connection."
 msgstr "تمت مزامنة البريد وتعذّر تحديث CalDAV. تحقّق من اتصال التقويم."
@@ -10510,9 +10501,6 @@ msgstr "اختر تقويم Microsoft لحجز قاعة."
 msgid "Choose a Microsoft work or school account."
 msgstr "اختر حساب Microsoft للعمل أو المؤسسة التعليمية."
 
-msgid "Choose a single meeting to book a suggested time."
-msgstr "اختر اجتماعًا غير متكرر لحجز وقت مقترح."
-
 msgid "Choose a timed meeting of up to 24 hours."
 msgstr "اختر اجتماعًا بوقت محدد لا تتجاوز مدته ٢٤ ساعة."
 
@@ -10524,9 +10512,6 @@ msgstr "تأكيد الإرسال بالتفويض."
 
 msgid "Could not open Outlook in your browser."
 msgstr "تعذّر فتح Outlook في متصفحك."
-
-msgid "Create an event on the shared calendar of {}"
-msgstr "إنشاء حدث في التقويم المشترك الخاص بـ {}"
 
 msgid "Custom choices"
 msgstr "خيارات مخصصة"
@@ -10600,14 +10585,8 @@ msgstr "الحد الأدنى للسعة"
 msgid "My Microsoft 365 groups"
 msgstr "مجموعاتي في Microsoft 365"
 
-msgid "Next 30 days"
-msgstr "الأيام الثلاثون القادمة"
-
 msgid "No available Microsoft resources were found."
 msgstr "لم يُعثر على موارد Microsoft متاحة."
-
-msgid "No events in the next 30 days for {}"
-msgstr "لا توجد أحداث خلال الثلاثين يومًا القادمة لدى {}"
 
 msgid "No rooms matched the building and capacity."
 msgstr "لا توجد قاعات تطابق المبنى والسعة المحددين."
@@ -10620,9 +10599,6 @@ msgstr "بلا تصويت"
 
 msgid "Only the owner can share this calendar."
 msgstr "يمكن للمالك وحده مشاركة هذا التقويم."
-
-msgid "Open a shared calendar"
-msgstr "فتح تقويم مشترك"
 
 msgid "Open a shared mailbox"
 msgstr "فتح صندوق بريد مشترك"
@@ -10686,15 +10662,6 @@ msgstr "مشاركة تقويمي"
 
 msgid "Share or open a Microsoft calendar"
 msgstr "مشاركة تقويم Microsoft أو فتحه"
-
-msgid "Shared calendar event created."
-msgstr "أُنشئ الحدث في التقويم المشترك."
-
-msgid "Shared calendar · Can edit"
-msgstr "تقويم مشترك · قابل للتعديل"
-
-msgid "Shared calendar · Read only"
-msgstr "تقويم مشترك · للقراءة فقط"
 
 msgid "Shared inbox"
 msgstr "البريد الوارد المشترك"
@@ -11824,3 +11791,246 @@ msgstr "استخدم **نصًا عريضًا** في الردود. يبقى ال�
 
 msgid "Task saved, but Microsoft To Do didn't accept its steps. They stay on this computer."
 msgstr "حُفظت المهمة، لكن Microsoft To Do لم يقبل خطواتها. ستبقى الخطوات على هذا الجهاز."
+
+msgid "Online meeting: {}"
+msgstr "اجتماع عبر الإنترنت: {}"
+
+msgid "Choose the list when you create a task. It can't be moved later."
+msgstr "اختر القائمة عند إنشاء المهمة، فلا يمكن نقلها بعد ذلك."
+
+msgid "This task changed remotely. Refresh the tasks and try again."
+msgstr "تغيرت هذه المهمة من مكان آخر. حدّث المهام ثم حاول مجددًا."
+
+msgid "Google did not grant permission to sync Google Tasks. Try again and allow it."
+msgstr "لم تمنح Google الإذن بمزامنة مهام Google. حاول مجددًا ووافق على الإذن."
+
+msgid "Sync Google Tasks"
+msgstr "مزامنة مهام Google"
+
+msgid "Sign in with this Google account in your browser and allow Bareed to see and change your tasks."
+msgstr "سجّل الدخول بحساب Google هذا في المتصفح واسمح لبريد برؤية مهامك وتغييرها."
+
+msgid "Close to the entered time"
+msgstr "قرب الوقت المدخل"
+
+msgid "The same day"
+msgstr "اليوم نفسه"
+
+msgid "Busy on {} of {} dates"
+msgstr "مشغول في {} من أصل {} من المواعيد"
+
+msgid "The first {} options are shown. Search fewer days to see others."
+msgstr "تظهر الخيارات الأولى وعددها {}. ابحث في أيام أقل لترى غيرها."
+
+msgid "Days to search"
+msgstr "أيام البحث"
+
+msgid "Hours to search"
+msgstr "ساعات البحث"
+
+msgid "Working hours, Monday to Friday"
+msgstr "ساعات العمل، من الاثنين إلى الجمعة"
+
+msgid "Working hours, Sunday to Thursday"
+msgstr "ساعات العمل، من الأحد إلى الخميس"
+
+msgid "Working hours, every day"
+msgstr "ساعات العمل، كل يوم"
+
+msgid "Any hour"
+msgstr "أي ساعة"
+
+msgid "Remove {} from the list"
+msgstr "إزالة {} من القائمة"
+
+msgid "Remove {} from this computer? Nothing changes for its owner."
+msgstr "هل تريد إزالة {} من هذا الجهاز؟ لن يتغير شيء عند صاحبه."
+
+msgid "Name of the default time zone"
+msgstr "اسم المنطقة الزمنية الافتراضية"
+
+msgid "Name of the second time zone"
+msgstr "اسم المنطقة الزمنية الثانية"
+
+msgid "Third time zone"
+msgstr "المنطقة الزمنية الثالثة"
+
+msgid "Name of the third time zone"
+msgstr "اسم المنطقة الزمنية الثالثة"
+
+msgid "Fourth time zone"
+msgstr "المنطقة الزمنية الرابعة"
+
+msgid "Name of the fourth time zone"
+msgstr "اسم المنطقة الزمنية الرابعة"
+
+msgid "Shared calendar added. You can change its events."
+msgstr "أُضيف التقويم المشترك، ويمكنك تغيير أحداثه."
+
+msgid "Shared calendar added. You can see its events but not change them."
+msgstr "أُضيف التقويم المشترك. يمكنك رؤية أحداثه دون تغييرها."
+
+msgid "Add a shared calendar"
+msgstr "إضافة تقويم مشترك"
+
+msgid "No time fits those days and hours."
+msgstr "لا يوجد وقت يناسب هذه الأيام والساعات."
+
+msgid "Enter a meeting link that starts with https://."
+msgstr "أدخل رابط اجتماع يبدأ بـ https://."
+
+msgid "On the same date"
+msgstr "في التاريخ نفسه"
+
+msgid "On the first picked weekday"
+msgstr "في أول يوم من الأيام المختارة"
+
+msgid "On the second picked weekday"
+msgstr "في ثاني يوم من الأيام المختارة"
+
+msgid "On the third picked weekday"
+msgstr "في ثالث يوم من الأيام المختارة"
+
+msgid "On the fourth picked weekday"
+msgstr "في رابع يوم من الأيام المختارة"
+
+msgid "On the last picked weekday"
+msgstr "في آخر يوم من الأيام المختارة"
+
+msgid "This task repeats. Complete it in the app that made it."
+msgstr "هذه المهمة متكررة. أكملها في التطبيق الذي أنشأها."
+
+msgid "There is no task list with that name that you can change. Use one of the lists of this account."
+msgstr "لا توجد قائمة مهام بهذا الاسم يمكنك تغييرها. استخدم إحدى قوائم هذا الحساب."
+
+msgid "The new series was saved, but the old one still continues. Refresh the calendar, then delete the old events from that date on."
+msgstr "حُفظت السلسلة الجديدة، لكن القديمة ما زالت مستمرة. حدّث التقويم ثم احذف الأحداث القديمة ابتداءً من ذلك التاريخ."
+
+msgid "Occurrence deleted."
+msgstr "حُذف هذا التكرار."
+
+msgid "This and the following occurrences were deleted."
+msgstr "حُذف هذا التكرار وما يليه."
+
+msgid "Recurring series deleted."
+msgstr "حُذفت السلسلة المتكررة."
+
+msgid "Bareed needs your permission to sync Google Tasks. In Tasks, choose Sync Google Tasks and allow it in your browser. Your changes are kept on this computer."
+msgstr "يحتاج بريد إلى إذنك لمزامنة مهام Google. في المهام، اختر «مزامنة مهام Google» ووافق على الإذن في المتصفح. تبقى تغييراتك محفوظة على هذا الجهاز."
+
+msgid "This task or list is no longer in Google Tasks. Refresh the tasks."
+msgstr "لم تعد هذه المهمة أو القائمة في مهام Google. حدّث المهام."
+
+msgid "Google Tasks didn't take the request. Try again later."
+msgstr "لم تقبل مهام Google الطلب. حاول مجددًا لاحقًا."
+
+msgid "You don't have permission for this shared calendar. Ask its owner for access, then refresh."
+msgstr "ليس لديك إذن لهذا التقويم المشترك. اطلب الوصول من صاحبه ثم حدّث."
+
+msgid "This event or shared calendar is no longer there. Refresh the calendar."
+msgstr "لم يعد هذا الحدث أو التقويم المشترك موجودًا. حدّث التقويم."
+
+msgid "Free and busy times"
+msgstr "أوقات التفرغ والانشغال"
+
+msgid "Show in the directory"
+msgstr "العرض في الدليل"
+
+msgid "Groups"
+msgstr "المجموعات"
+
+msgid "Members"
+msgstr "الأعضاء"
+
+msgid "Show the members of {}"
+msgstr "عرض أعضاء {}"
+
+msgid "Add {} to your contacts"
+msgstr "إضافة {} إلى جهات اتصالك"
+
+msgid "Online meeting"
+msgstr "اجتماع عبر الإنترنت"
+
+msgid "Microsoft Teams"
+msgstr "Microsoft Teams"
+
+msgid "{}, {}: {}"
+msgstr "{}، {}: {}"
+
+msgid "{}, {}: free. Enter adds an event."
+msgstr "{}، {}: وقت فارغ. اضغط Enter لإضافة حدث."
+
+msgid "Elsewhere: {}"
+msgstr "في مناطق أخرى: {}"
+
+msgid "Repeat on"
+msgstr "التكرار في"
+
+msgid "Day in the month"
+msgstr "اليوم من الشهر"
+
+msgid "Meeting link"
+msgstr "رابط الاجتماع"
+
+msgid "Delete recurring event"
+msgstr "حذف حدث متكرر"
+
+msgid "This and following"
+msgstr "هذا التكرار وما يليه"
+
+msgid "Microsoft 365 group"
+msgstr "مجموعة Microsoft 365"
+
+msgid "Security group"
+msgstr "مجموعة أمان"
+
+msgid "Distribution list"
+msgstr "قائمة توزيع"
+
+msgid "This group shows no members."
+msgstr "لا تعرض هذه المجموعة أعضاءها."
+
+msgid "The first {} members are shown."
+msgstr "يظهر الأعضاء الأوائل وعددهم {}."
+
+msgid "To find groups, open Microsoft resources in Calendar, choose Enable Microsoft permissions, then Read group memberships."
+msgstr "للعثور على المجموعات، افتح «موارد Microsoft» في التقويم، واختر «تفعيل أذونات Microsoft»، ثم «عرض عضويات المجموعات»."
+
+msgid "No group matches this search."
+msgstr "لا توجد مجموعة تطابق هذا البحث."
+
+msgid "Nobody matches this search."
+msgstr "لا يوجد شخص يطابق هذا البحث."
+
+msgid "Directory"
+msgstr "دليل المؤسسة"
+
+msgid "Calendar hours: move by half an hour or a day, open or add an event, delete it, or leave"
+msgstr "ساعات التقويم: تنقّل بمقدار نصف ساعة أو يوم، أو افتح حدثًا أو أضفه أو احذفه، أو اخرج"
+
+msgid "{} match"
+msgid_plural "{} matches"
+msgstr[0] "لا نتائج مطابقة"
+msgstr[1] "نتيجة مطابقة واحدة"
+msgstr[2] "نتيجتان مطابقتان"
+msgstr[3] "{} نتائج مطابقة"
+msgstr[4] "{} نتيجة مطابقة"
+msgstr[5] "{} نتيجة مطابقة"
+
+msgid "{} day"
+msgid_plural "{} days"
+msgstr[0] "{} يوم"
+msgstr[1] "يوم واحد"
+msgstr[2] "يومان"
+msgstr[3] "{} أيام"
+msgstr[4] "{} يومًا"
+msgstr[5] "{} يوم"
+
+msgid "{} seat"
+msgid_plural "{} seats"
+msgstr[0] "لا مقاعد"
+msgstr[1] "مقعد واحد"
+msgstr[2] "مقعدان"
+msgstr[3] "{} مقاعد"
+msgstr[4] "{} مقعدًا"
+msgstr[5] "{} مقعد"

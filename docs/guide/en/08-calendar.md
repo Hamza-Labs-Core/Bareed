@@ -8,7 +8,7 @@ Bareed syncs the calendar of Microsoft accounts, from about 4 months back to abo
 
 - Choose **Day**, **Work week**, **Week**, **Month** or **Agenda**, or press <kbd>1</kbd> to <kbd>5</kbd>.
 - **Today** (<kbd>T</kbd>) returns to today. **Previous period** and **Next period** step back and forward.
-- The left and right arrow keys move one day. The up and down arrow keys move one week.
+- In **Month** and **Agenda**, the left and right arrow keys move one day and the up and down arrow keys move one week. In **Day**, **Work week** and **Week** they move through the hours: see [Use the hours with the keyboard](#use-the-hours-with-the-keyboard).
 - Click a day in the small month calendar to go to it. Its year picker goes to any month of any year.
 
 **Agenda** lists what is coming up. Choose **Load 30 more days** to see more.
@@ -20,6 +20,25 @@ Under **Calendars**, click a calendar to show or hide its events. A hidden calen
 The bell beside a calendar turns its reminders on or off. A struck-through bell means they are off. Calendars you had hidden before version 0.6.67 start with their reminders off.
 
 **On this computer** holds the events you made without an account. They stay in view beside the account's events, and only on this computer. With a Microsoft account, you can add another one there: choose it as the **Calendar** of a new event.
+
+## Use the hours with the keyboard
+
+In **Day**, **Work week** and **Week**, press an arrow key to see where the keyboard is.
+
+- The up and down arrow keys move by half an hour. The left and right arrow keys move by a day.
+- <kbd>Enter</kbd> adds an event at that time, or opens the event that is there.
+- <kbd>Delete</kbd> deletes the event that is there. Bareed asks first.
+- <kbd>Esc</kbd> hides the marker.
+
+## Move an event with the mouse
+
+In **Day**, **Work week** and **Week**, drag an event to another time or day. It keeps its length, and a green outline shows where it lands, in steps of 15 minutes. Drag its bottom edge to change only when it ends.
+
+An event of your own is saved as you let go. To put it back, choose **Undo move** in **Event actions**. When others are invited, or the event repeats, the form opens with the new time so that you can check it first.
+
+## Show other time zones
+
+Open **Calendar settings** and choose a **Second time zone**, **Third time zone** and **Fourth time zone**. Each gets a column of hours in **Day**, **Work week** and **Week**. Give a column a name of your own, such as *Cairo office*, or leave the name empty to see the city.
 
 ## Add an event
 
@@ -37,7 +56,16 @@ To change an event, double-click it, or select it and choose **Edit**. Press <kb
 
 In the event form, choose **Daily**, **Weekly**, **Monthly** or **Yearly** in **Repeat**. You can also set how many days, weeks, months or years lie between two events, and a last date.
 
-When you edit a repeating event, choose **This occurrence** or **Entire series** first. In a CalDAV calendar, Bareed shows repeating events but cannot make or change them.
+- For **Weekly**, press each weekday in **Repeat on**, for example Monday, Wednesday and Friday.
+- For **Monthly** and **Yearly**, **Day in the month** offers the same date, or the first, second, third, fourth or last of the weekdays you pick. This is how you repeat an event on the second Tuesday or the last Friday.
+
+When you change or delete a repeating event, choose what it is for: **This occurrence**, **This and following** or **Entire series**. **This and following** ends the old series and makes a new one from that date, so only the organizer can choose it. This works the same way in Microsoft and CalDAV calendars, and for events on this computer.
+
+### Online meetings
+
+- To make an existing event a Teams meeting, edit it and choose **Microsoft Teams** in **Online meeting**. It appears when the Microsoft calendar offers Teams.
+- For Google Meet, Zoom or another service, paste the address of the meeting in **Meeting link**.
+- An event with a link shows the name of the service and **Join**. Changing the event keeps its link.
 
 ## Invitations
 
@@ -77,19 +105,27 @@ A reminder shows as a system notification and in a list in the window. Choose **
 - In English, the week starts on Monday. In Arabic, it starts on Sunday.
 - To show Hijri dates, open **Settings** > **Language** and turn on **Hijri dates (Umm al-Qura)**.
 
-## Share or open a Microsoft calendar
+## Share your calendar or add someone else's
 
 In **Microsoft resources**, choose **Share my calendar**, select a calendar you own and enter one email address. Choose **Can view** or **Can edit**, then **Share**. To publish a link, choose **Publish a calendar in Outlook**. Check your account and select a calendar and level of detail in Outlook's shared calendar settings. Publish only if your organization allows it. Anyone with a public link may see what you publish.
 
-For a work or school account, choose **Open a shared calendar** and enter the owner's address. Review the next 30 days in UTC. **New event** appears if you can edit. Check the owner's address before saving. If access changes, reopen the calendar to see your current rights.
+With a work or school account you can keep someone else's calendar beside yours. In **Microsoft resources**, choose **Add a shared calendar**, enter the owner's address, and a name if you like. Bareed may ask for a permission first: choose **Enable Microsoft permissions**, then **Read shared calendars** or **Edit shared calendars**.
+
+- The calendar appears under **Calendars** with its own color and switch.
+- If the owner lets you edit, add, change, delete and answer events there as in your own calendar. The change goes to the owner's calendar. What you change offline waits and is sent later.
+- If you may only look, the calendar says **(read-only)**.
+- If the owner takes the access back, Bareed tells you and changes nothing.
+- Its events do not remind you until you turn on the bell.
+- To rename, recolor or remove it, use **Manage calendars**. Nothing changes for its owner.
 
 ## Find a time and room
 
-1. Open a timed, nonrecurring meeting in a Microsoft work or school calendar. Set its start and end and enter required and optional attendees.
-2. To include rooms, choose **Yes** for **Find rooms**. Enter a building name or minimum capacity to narrow the search. Bareed checks the first 100 matching rooms.
-3. Choose **Find times**. **Availability by time** lists the organizer, invitees and rooms for the next four hours at half-hour intervals. Unknown availability never counts as free.
-4. In **Suggested time and room**, choose a time alone or a room and time. Times use the start time zone. If you change the participants or filters, run the search again.
-5. Choose **Save**. Bareed checks the selected room again before sending the invitation. If it is busy or availability is unknown, choose another slot. Check the room's reply for final acceptance.
+1. Open a timed meeting in a Microsoft work or school calendar. Set its start and end and enter required and optional attendees.
+2. To include rooms, choose **Yes** for **Find rooms**. Enter a building name or minimum capacity to narrow the search. Bareed checks every matching room.
+3. In **Days to search**, stay close to the time you entered, or look through the same day, 3, 7 or 14 days. In **Hours to search**, keep to working hours or allow any hour.
+4. Choose **Find times**. A board shows who is free and when, and **Availability by time** lists every answer. Unknown availability never counts as free. For a repeating meeting, Bareed compares its coming dates too, and says on how many of them someone is busy.
+5. Press a free time on the board, or in **Suggested time and room** choose a time alone or a room and time. Times use the start time zone. If you change the participants or filters, run the search again.
+6. Choose **Save**. Bareed checks the selected room again before sending the invitation. If it is busy or availability is unknown, choose another slot. Check the room's reply for final acceptance.
 
 Use <kbd>Tab</kbd> and <kbd>Shift+Tab</kbd> to move between controls. Use the arrow keys to explore choices, <kbd>Enter</kbd> to choose and <kbd>Esc</kbd> to close the list or cancel the form.
 

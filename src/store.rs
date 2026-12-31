@@ -1117,6 +1117,10 @@ pub struct Account {
     /// Whether its Google sign-in may change Gmail's settings: filters and
     /// automatic replies.
     pub gmail_settings: bool,
+    /// Google Tasks may be read and changed.
+    pub google_tasks: bool,
+    /// A service other than Outlook keeps the account's tasks.
+    pub syncs_tasks: bool,
     /// The account's non-secret server settings (IMAP, SMTP, username and
     /// CardDAV address), as text, so a reconnect form starts from them.
     pub connection: Value,
@@ -1494,8 +1498,10 @@ pub mod organizer_queue;
 #[cfg(test)]
 mod organizer_tests;
 mod search_more;
+mod shared_calendars;
 mod sizes;
 mod storage;
+pub mod task_steps;
 pub mod tasks;
 pub mod unsaved_copy;
 pub use search_more::Missing;
@@ -3762,6 +3768,10 @@ impl Store {
                 directory_consent_missing: v["directoryConsentMissing"] == true,
                 google: v["google"] == true,
                 gmail_settings: crate::provider::google::has_filters_scope(&v),
+                google_tasks: crate::provider::google::has_tasks_scope(&v),
+                syncs_tasks: v["provider"] != "outlook"
+                    && (crate::provider::google::has_tasks_scope(&v)
+                        || !self.task_lists(&id)?.is_empty()),
                 connection: connection_settings(&v),
                 quick_steps: self.quick_steps_in(&snapshot, &id)?,
                 templates: self.templates_in(&snapshot, &id)?,

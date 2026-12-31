@@ -1,0 +1,243 @@
+// The calendar workspace's own parts: the switch of a calendar, the time zone
+// columns, the preview of a drag, the slot the keyboard is on, the pills of
+// the event form, the free and busy board, and the directory.
+import { Colors, Dir, Label, Action, Words } from "widgets.slint";
+
+export struct CalGutter { label: string, zone: string, hours: [string], main: bool }
+export struct ScheduleSlot { key: string, label: string, day: string, open: bool, picked: bool }
+export struct ScheduleRow { name: string, detail: string, room: bool, cells: [string] }
+export struct DirectoryRow { id: string, name: string, detail: string, kind: string, initials: string, group: bool }
+
+// The soft colours of chips and tinted parts, each with an ink that reads on it.
+export global Tints {
+    out property <color> mint: Colors.high-contrast ? Colors.paper : Colors.dark ? #17372b : #e5f8ef;
+    out property <color> mint-ink: Colors.high-contrast ? Colors.ink : Colors.dark ? #8fdcb9 : #276e53;
+    out property <color> lavender: Colors.high-contrast ? Colors.paper : Colors.dark ? #2d2447 : #f0eafb;
+    out property <color> lavender-ink: Colors.high-contrast ? Colors.ink : Colors.dark ? #c4b2ff : #6847d6;
+    out property <color> rose: Colors.high-contrast ? Colors.paper : Colors.dark ? #40252a : #fff0f0;
+    out property <color> rose-ink: Colors.high-contrast ? Colors.ink : Colors.dark ? #f2a9a9 : #a04c4c;
+    out property <color> peach: Colors.high-contrast ? Colors.paper : Colors.dark ? #40301c : #fff0df;
+    out property <color> peach-ink: Colors.high-contrast ? Colors.ink : Colors.dark ? #f0c08a : #8f5a22;
+    out property <color> sky: Colors.high-contrast ? Colors.paper : Colors.dark ? #1b3440 : #e2f3fb;
+    out property <color> sky-ink: Colors.high-contrast ? Colors.ink : Colors.dark ? #9bd1ea : #35718e;
+    out property <color> hatch: Colors.high-contrast ? Colors.paper : Colors.dark ? #2a292f : #f7f7f7;
+    out property <color> hatch-line: Colors.high-contrast ? Colors.ink : Colors.dark ? #55535c : #cfcfcf;
+}
+
+// Shown or hidden, next to a calendar's name. The row around it is the control.
+export component CalendarSwitch inherits Rectangle {
+    in property <bool> on;
+    in property <color> tint: Colors.accent;
+    width: 26px; height: 15px; border-radius: 7.5px;
+    background: root.on ? root.tint : Colors.dark ? #4a4851 : #dcdcdc;
+    border-width: Colors.high-contrast ? 1px : 0px; border-color: Colors.edge;
+    Rectangle {
+        x: (root.on != Dir.rtl) ? parent.width - self.width - 2px : 2px;
+        y: 2px; width: 11px; height: 11px; border-radius: 5.5px; background: white;
+        animate x { duration: 120ms; easing: ease-out; }
+    }
+}
+
+// The names of the time zones, over their columns of hours.
+export component GutterHeads inherits Rectangle {
+    in property <[CalGutter]> gutters;
+    in property <length> column;
+    for g[i] in root.gutters: Text {
+        x: (Dir.rtl ? root.gutters.length - 1 - i : i) * root.column; width: root.column; height: parent.height;
+        text: root.gutters.length > 1 || g.label != "" ? g.label : "";
+        color: g.main ? Colors.ink : Colors.muted; font-size: 9px; font-weight: 700;
+        horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; overflow: elide;
+        accessible-role: text; accessible-label: g.label + " " + g.zone;
+    }
+}
+// One hour in every time zone.
+export component GutterHours inherits Rectangle {
+    in property <[CalGutter]> gutters;
+    in property <length> column;
+    in property <int> hour;
+    for g[i] in root.gutters: Text {
+        x: (Dir.rtl ? root.gutters.length - 1 - i : i) * root.column; width: root.column; height: 16px;
+        text: g.hours[root.hour];
+        font-size: root.gutters.length > 2 ? 9.5px : 10.5px;
+        color: g.main ? Colors.body : Colors.muted; horizontal-alignment: center; overflow: elide;
+    }
+}
+
+// Where an event lands when the pointer lets it go.
+export component DropGhost inherits Rectangle {
+    in property <string> label;
+    background: Tints.mint.transparentize(0.12);
+    border-width: 1.5px; border-color: Tints.mint-ink; border-radius: 6px;
+    Rectangle {
+        x: Dir.rtl ? parent.width - self.width - 4px : 4px; y: 3px;
+        width: min(parent.width - 8px, tag.preferred-width + 10px); height: 16px; border-radius: 4px;
+        background: Tints.mint-ink;
+        tag := Text { text: root.label; font-size: 9.5px; font-weight: 600; color: Colors.dark ? #10271e : white;
+            horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+    }
+}
+// The slot the arrow keys are on.
+export component SlotRing inherits Rectangle {
+    in property <string> label;
+    background: Tints.lavender.transparentize(Colors.high-contrast ? 100% : 45%);
+    accessible-role: text; accessible-label: root.label; accessible-live-region: polite;
+    Rectangle { x: 2px; y: 1px; width: parent.width - 4px; height: parent.height - 2px;
+        border-width: 2px; border-color: Tints.lavender-ink; border-radius: 6px; }
+}
+
+component Pill inherits Rectangle {
+    in property <string> text;
+    in property <bool> on;
+    in property <bool> enabled: true;
+    in property <brush> on-back: Colors.dark ? #e8e6ee : #222222;
+    in property <brush> on-ink: Colors.dark ? #1c1b20 : white;
+    callback picked();
+    border-radius: 5px;
+    background: root.on ? root.on-back : hit.has-hover ? Colors.hover : Colors.list;
+    border-width: keys.has-focus ? 2px : Colors.high-contrast ? 1px : 0px;
+    border-color: keys.has-focus ? Colors.accent : Colors.edge;
+    keys := FocusScope {
+        enabled: root.enabled;
+        key-pressed(e) => {
+            if (e.text == " " || e.text == Key.Return) { root.picked(); return accept; }
+            return reject;
+        }
+        hit := TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { keys.focus(); root.picked(); } }
+    }
+    Text { x: 4px; width: parent.width - 8px; height: parent.height; text: root.text; font-size: 11px; font-weight: 600;
+        color: root.on ? root.on-ink : Colors.body; horizontal-alignment: center; vertical-alignment: center; overflow: elide;
+        accessible-role: none; }
+}
+// One of several, and any of several: a role can't change while it is shown.
+component RadioPill inherits Pill {
+    accessible-role: radio-button; accessible-label: root.text;
+    accessible-checkable: true; accessible-checked: root.on; accessible-enabled: root.enabled;
+    accessible-action-default => { if (root.enabled) { root.picked(); } }
+}
+component CheckPill inherits Pill {
+    accessible-role: checkbox; accessible-label: root.text;
+    accessible-checkable: true; accessible-checked: root.on; accessible-enabled: root.enabled;
+    accessible-action-default => { if (root.enabled) { root.picked(); } }
+}
+// The choices of a field side by side: one of them, or with `many` any of
+// them, whose keys are then listed in `value-key` with commas.
+export component ChoicePills inherits Rectangle {
+    in property <[string]> choices;
+    in property <[string]> keys;
+    in property <string> value-key;
+    in property <string> label;
+    in property <bool> many;
+    // Which of the choices are on, as Rust reads them from the value.
+    in property <[string]> marks;
+    in property <bool> enabled: true;
+    callback picked(string);
+    height: 28px;
+    accessible-role: groupbox; accessible-label: root.label;
+    property <length> each: (root.width - 4px * max(0, root.choices.length - 1)) / max(1, root.choices.length);
+    for c[i] in root.choices: Rectangle {
+        x: (Dir.rtl ? root.choices.length - 1 - i : i) * (root.each + 4px); width: root.each; height: root.height;
+        if root.many: CheckPill { width: parent.width; height: parent.height; text: c; enabled: root.enabled;
+            on: root.marks[i] == "on"; picked => { root.picked(root.keys[i]); } }
+        if !root.many: RadioPill { width: parent.width; height: parent.height; text: c; enabled: root.enabled;
+            on: root.keys[i] == root.value-key; picked => { root.picked(root.keys[i]); } }
+    }
+}
+
+// Who is free and when: one row for each person or room, one column for each
+// suggested time. A column everyone is free in can be picked.
+export component ScheduleBoard inherits Rectangle {
+    in property <[ScheduleSlot]> slots;
+    in property <[ScheduleRow]> rows;
+    in property <bool> enabled: true;
+    callback picked(string);
+    property <length> name-width: min(150px, root.width * 0.32);
+    property <length> cell: (root.width - 24px - root.name-width) / max(1, root.slots.length);
+    height: 24px + 38px + root.rows.length * 30px;
+    background: Colors.paper; border-radius: 10px; border-width: 1px; border-color: Colors.edge; clip: true;
+    accessible-role: groupbox; accessible-label: @tr("Free and busy times");
+    for s[i] in root.slots: Rectangle {
+        x: Dir.rtl ? 12px + (root.slots.length - 1 - i) * root.cell : 12px + root.name-width + i * root.cell;
+        y: 12px; width: root.cell; height: 34px;
+        RadioPill { x: 1px; width: parent.width - 2px; height: 34px; enabled: root.enabled && s.open; on: s.picked;
+            text: ""; on-back: Tints.mint; accessible-label: s.day + " " + s.label;
+            picked => { root.picked(s.key); }
+            VerticalLayout { alignment: center;
+                Words { text: s.day; font-size: 9px; color: Colors.muted; horizontal-alignment: center; }
+                Words { text: s.label; font-size: 10px; font-weight: 600; color: s.open ? Tints.mint-ink : Colors.muted; horizontal-alignment: center; }
+            }
+        }
+    }
+    for r[n] in root.rows: Rectangle {
+        y: 12px + 38px + n * 30px; height: 28px;
+        accessible-role: text; accessible-label: r.name + ", " + r.detail;
+        VerticalLayout { x: Dir.rtl ? parent.width - self.width - 12px : 12px; width: root.name-width - 6px; alignment: center;
+            Words { text: r.name; font-size: 11px; font-weight: 600; }
+            if r.detail != "": Words { text: r.detail; font-size: 10px; color: Colors.muted; }
+        }
+        for c[i] in r.cells: Rectangle {
+            x: Dir.rtl ? 13px + (root.slots.length - 1 - i) * root.cell : 13px + root.name-width + i * root.cell;
+            y: 2px; width: root.cell - 2px; height: 24px; border-radius: 4px; clip: true;
+            background: c == "free" ? Tints.mint : c == "busy" ? Tints.hatch : Tints.peach;
+            // Hatched as well as grey: the colour is not all that tells them apart.
+            if c == "busy": Path { width: 100%; height: 100%; viewbox-width: 60; viewbox-height: 24; stroke: Tints.hatch-line; stroke-width: 1px;
+                commands: "M 0 24 L 24 0 M 12 24 L 36 0 M 24 24 L 48 0 M 36 24 L 60 0 M 48 24 L 72 0 M -12 24 L 12 0"; }
+            if c != "busy": Text { text: c == "free" ? @tr("Free") : "?"; font-size: 9px; font-weight: 600;
+                color: c == "free" ? Tints.mint-ink : Tints.peach-ink; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+        }
+    }
+}
+
+// The people and groups an organization's directory found, and the members of
+// a group before its address is used.
+export component DirectoryPanel inherits Rectangle {
+    in property <[DirectoryRow]> rows;
+    in property <[DirectoryRow]> members;
+    in property <string> group;
+    in property <string> note;
+    in property <bool> groups;
+    in property <bool> busy;
+    callback command(string, string);
+    height: 34px + (root.note != "" ? 34px : 0px) + 330px;
+    ChoicePills { width: 220px; x: Dir.rtl ? parent.width - self.width : 0px; height: 28px;
+        label: @tr("Show in the directory"); choices: [@tr("People"), @tr("Groups")]; keys: ["people", "groups"];
+        value-key: root.groups ? "groups" : "people"; picked(key) => { root.command(key, ""); } }
+    if root.note != "": Text { y: 36px; height: 30px; width: parent.width; text: root.note; color: Colors.muted; font-size: 11px;
+        wrap: word-wrap; overflow: elide; horizontal-alignment: Dir.start; accessible-role: text; accessible-live-region: polite; }
+    Flickable { y: root.note != "" ? 70px : 36px; width: parent.width; height: 326px; content-width: self.width; content-height: list.preferred-height;
+        list := VerticalLayout { alignment: start; spacing: 2px; width: parent.width;
+            if root.group != "": Rectangle { height: 30px;
+                Label { x: Dir.rtl ? 90px : 0px; width: parent.width - 90px; text: root.group; font-weight: 700; font-size: 12px; }
+                Action { x: Dir.rtl ? 0px : parent.width - self.width; modal: true; height: 26px; text: @tr("Back"); trigger => { root.command("back", ""); } }
+            }
+            for r in (root.group != "" ? root.members : root.rows): Rectangle { height: 44px; border-radius: 6px;
+                background: row-hit.has-hover ? Colors.hover : transparent;
+                row-hit := TouchArea { }
+                Rectangle { x: Dir.rtl ? parent.width - 32px : 8px; y: 10px; width: 24px; height: 24px; border-radius: r.group ? 6px : 12px;
+                    background: r.group ? Tints.sky : Tints.lavender;
+                    Text { text: r.initials; font-size: 9.5px; font-weight: 600; color: r.group ? Tints.sky-ink : Tints.lavender-ink; } }
+                VerticalLayout { x: Dir.rtl ? 150px : 42px; width: parent.width - 192px; alignment: center;
+                    Label { text: r.name; font-size: 12px; font-weight: 500; }
+                    Label { text: r.kind == "" ? r.detail : r.detail + " · " + r.kind; font-size: 10px; color: Colors.muted; }
+                }
+                HorizontalLayout { x: Dir.rtl ? 6px : parent.width - self.width - 6px; y: 9px; height: 26px; spacing: 4px; alignment: end; width: 140px;
+                    if r.group && root.group == "": Action { modal: true; enabled: !root.busy; height: 26px; text: @tr("Members"); hint: @tr("Show the members of {}", r.name);
+                        trigger => { root.command("members", r.id); } }
+                    if r.detail != "": Action { modal: true; enabled: !root.busy; height: 26px; text: @tr("Add"); hint: @tr("Add {} to your contacts", r.name);
+                        trigger => { root.command("add", r.id); } }
+                }
+            }
+        }
+    }
+}
+
+// The way into an online meeting, under the name of its service.
+export component JoinCard inherits Rectangle {
+    in property <string> service;
+    callback join();
+    height: 34px; border-radius: 6px;
+    background: root.service == "Google Meet" ? Tints.mint : root.service == "Zoom" ? Tints.sky : Tints.lavender;
+    Words { x: Dir.rtl ? 76px : 10px; width: parent.width - 86px; height: parent.height; font-size: 11px; font-weight: 600;
+        text: root.service == "" ? @tr("Online meeting") : root.service;
+        color: root.service == "Google Meet" ? Tints.mint-ink : root.service == "Zoom" ? Tints.sky-ink : Tints.lavender-ink; }
+    Action { x: Dir.rtl ? 4px : parent.width - self.width - 4px; y: 4px; height: 26px; primary: true; text: @tr("Join"); hint: @tr("Join meeting"); trigger => { root.join(); } }
+}

@@ -39,6 +39,9 @@ In a narrow window, commands that do not fit move into **More**.
 
 - **People** keeps a name, an email address, a company and a photo for each contact.
 - **Tasks** keeps a title, a due date, a reminder, notes and steps for each task. Choose **Complete** when a task is done. With a Microsoft account, tasks and their steps sync with Microsoft To Do, also after you edit them offline.
+  - For a Google account, choose **Sync Google Tasks** in **Tasks** once and allow it in your browser. Lists, tasks, notes, due dates and steps then stay the same here and in Google Tasks. If you don't allow it, your tasks stay on this computer.
+  - With CalDAV connected in **Manage calendars**, the task lists of that service sync as well.
+- In a Microsoft work or school account, type a name in Search and choose **Search directory** in **People** to find people and groups of your organization. **Members** shows who is in a group, and **Add** puts the address in your contacts.
 
 ## When you close Bareed
 

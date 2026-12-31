@@ -464,7 +464,7 @@ const JOBS: &[&str] = &[
     "ignore-conversation", "import-contacts", "import-server-rules", "inspect-backup", "item",
     "junk-senders", "keep", "local-rule-preview", "mail", "mailbox-preferences",
     "mark-folder-read", "message-details", "message-source", "move-draft", "open-attachment",
-    "organizer-periodic", "organizer-tools", "outbox-edit", "outbox-retry", "people-directory",
+    "organizer-periodic", "organizer-tools", "outbox-edit", "outbox-retry", "people-directory", "directory-members", "series-remove", "series-split",
     "placement", "print-calendar", "print-conversation", "print-message", "proton-purge",
     "read-receipt", "recover-deleted", "recover-list", "refresh-organizer", "remove-account",
     "remove-item", "remove-rule", "remove-step", "remove-template", "reorder-rule",

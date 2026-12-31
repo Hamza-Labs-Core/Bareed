@@ -70,7 +70,7 @@ In the **Accounts** view, choose an account. You then have:
 - Drafts, and messages waiting in the **Outbox**. Only drafts you saved in a Proton account are also on the server.
 - Scheduled messages of accounts that are not Microsoft accounts.
 - Changes that have not reached the server yet.
-- Events, contacts and tasks of accounts that are not Microsoft accounts.
+- Events, contacts and tasks that no service syncs. Microsoft accounts, CalDAV, CardDAV and Google Tasks keep theirs on the server.
 
 To fix a sign-in, use **Reconnect** instead. It deletes nothing.
 

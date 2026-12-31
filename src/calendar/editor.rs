@@ -34,6 +34,13 @@ pub struct Preferences {
     pub date: String,
     pub zone: String,
     pub second: String,
+    /// The names of the time zone columns; without one the city names it.
+    pub label: String,
+    pub second_label: String,
+    pub third: String,
+    pub third_label: String,
+    pub fourth: String,
+    pub fourth_label: String,
 }
 impl Default for Preferences {
     fn default() -> Self {
@@ -49,6 +56,12 @@ impl Default for Preferences {
             date: "YYYY-MM-DD".into(),
             zone: String::new(),
             second: String::new(),
+            label: String::new(),
+            second_label: String::new(),
+            third: String::new(),
+            third_label: String::new(),
+            fourth: String::new(),
+            fourth_label: String::new(),
         }
     }
 }
@@ -291,6 +304,10 @@ pub fn patch(b: &Value, old: &Value, outlook: bool) -> Result<Value> {
     }
     if let Some(text) = b["agenda"].as_str() {
         value["body"] = json!({"contentType":"html","content":agenda_html(text)});
+        super::meeting_link::keep(&mut value, old);
+    }
+    if let Some(link) = b["meetingLink"].as_str() {
+        super::meeting_link::attach(&mut value, old, link)?;
     }
     for (key, allowed) in [("showAs", AVAILABILITY), ("sensitivity", PRIVACY)] {
         if b[key]

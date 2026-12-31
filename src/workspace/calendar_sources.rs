@@ -19,14 +19,22 @@ impl Workspace {
         choices.push(("sources".into(),i18n::tr("Import, feeds, holidays, and weather").to_owned()));
         let mut targets = vec![];
         for (c, label) in sources.iter().zip(calendar::labels(sources)) {
-            if !c.can_edit || c.id == crate::store::local::CALENDAR {
+            let shared = calendar::shared::is_shared(&c.id);
+            if !shared && !c.can_edit || c.id == crate::store::local::CALENDAR {
                 continue;
             }
             let name = crate::bidi::safe_identity(&label);
             for (action, title) in [
                 ("rename", i18n::tr1("Rename {}", &name)),
                 ("color", i18n::tr1("Recolor {}", &name)),
-                ("remove", i18n::tr1("Remove {}", &name)),
+                (
+                    "remove",
+                    if shared {
+                        i18n::tr1("Remove {} from the list", &name)
+                    } else {
+                        i18n::tr1("Remove {}", &name)
+                    },
+                ),
             ] {
                 if action == "remove" && c.default {
                     continue;
@@ -92,10 +100,17 @@ impl Workspace {
                 if action == "remove" {
                     self.confirm_calendar_source(
                         ui,
-                        i18n::tr1(
-                            "Remove {} and all its events from the server?",
-                            &val(&target, "/label"),
-                        ),
+                        if calendar::shared::is_shared(&val(&target, "/id")) {
+                            i18n::tr1(
+                                "Remove {} from this computer? Nothing changes for its owner.",
+                                &val(&target, "/label"),
+                            )
+                        } else {
+                            i18n::tr1(
+                                "Remove {} and all its events from the server?",
+                                &val(&target, "/label"),
+                            )
+                        },
                     );
                 } else {
                     let mut fields = vec![];

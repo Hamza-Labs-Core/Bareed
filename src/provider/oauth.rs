@@ -405,6 +405,9 @@ pub struct Grant {
 
 pub fn browser_grant(config: &Value, env: &Env, cancelled: impl Fn() -> bool) -> Result<Grant> {
     let hint = val(config, "/loginHint");
+    if config["google"] == true && config["tasksConsent"] == true {
+        return super::google::authorize_tasks(env, &hint, cancelled);
+    }
     if config["google"] == true {
         return super::google::authorize_with(
             env,

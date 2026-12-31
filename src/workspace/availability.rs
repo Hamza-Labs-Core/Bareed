@@ -3,8 +3,8 @@
 use super::*;
 use crate::{
     bidi::{safe_address, safe_identity},
-    calendar::availability::Window,
-    i18n::{tr, tr1},
+    calendar::{availability::Window, horizon},
+    i18n::{tr, tr1, tr2},
     provider::mime,
 };
 
@@ -12,7 +12,15 @@ const BUILDING: &str = "Building";
 const CAPACITY: &str = "Minimum capacity";
 const ROOMS: &str = "Find rooms";
 const DETAILS: &str = "Availability by time";
-const PICKS: &str = "Suggested time and room";
+pub(super) const PICKS: &str = "Suggested time and room";
+const DAYS: &str = "Days to search";
+const HOURS: &str = "Hours to search";
+/// The most times to choose from, and lines of the list behind them.
+const MOST_PICKS: usize = 150;
+const MOST_LINES: usize = 300;
+/// The times and rooms the board has room for.
+const BOARD_TIMES: usize = 8;
+const BOARD_ROOMS: usize = 6;
 
 impl Workspace {
     pub(super) fn schedule_fields(&self, fields: &mut Vec<Field>) -> bool {
@@ -24,6 +32,28 @@ impl Workspace {
             field(BUILDING, String::new()),
             field(CAPACITY, String::new()),
         ]);
+        let days: Vec<_> = horizon::REACH
+            .iter()
+            .map(|(key, n)| {
+                let label = match n {
+                    0 => tr("Close to the entered time").to_owned(),
+                    1 => tr("The same day").to_owned(),
+                    n => crate::i18n::tr_n("{} day", "{} days", *n),
+                };
+                ((*key).to_owned(), label)
+            })
+            .collect();
+        fields.push(choose_mapped(DAYS, &days));
+        // The working week of the reader comes first.
+        let mut hours = vec![
+            "Working hours, Monday to Friday",
+            "Working hours, Sunday to Thursday",
+        ];
+        if crate::i18n::is_rtl() {
+            hours.reverse();
+        }
+        hours.extend(["Working hours, every day", "Any hour"]);
+        fields.push(choose(HOURS, &hours));
         true
     }
 
@@ -59,10 +89,29 @@ impl Workspace {
         };
         let building = self.schedule_field(BUILDING);
         let rooms = self.schedule_field(ROOMS) == "Yes" || !building.is_empty() || capacity > 0;
-        Ok(
-            json!({"action":"schedule","start":event["start"],"end":event["end"],"people":people,"rooms":rooms,
-            "building":building,"capacity":capacity,"calendar":event["calendar"],"startZone":event["startZone"],"endZone":event["endZone"]}),
-        )
+        let mut query = json!({"action":"schedule","start":event["start"],"end":event["end"],"people":people,"rooms":rooms,
+            "building":building,"capacity":capacity,"calendar":event["calendar"],"startZone":event["startZone"],"endZone":event["endZone"]});
+        let days = self.schedule_field(DAYS).parse::<i64>().unwrap_or(0);
+        if days > 0 {
+            query["days"] = json!(days);
+            query["zone"] = event["startZone"].clone();
+            let hours = self.schedule_field(HOURS);
+            if hours != "Any hour" {
+                let prefs = calendar::editor::preferences();
+                query["workStart"] = json!(prefs.work_start);
+                query["workEnd"] = json!(prefs.work_end);
+                query["restDays"] = match hours.as_str() {
+                    "Working hours, Sunday to Thursday" => json!(["FR", "SA"]),
+                    "Working hours, every day" => json!(["none"]),
+                    _ => json!(["SA", "SU"]),
+                };
+            }
+        }
+        let repeats = horizon::occurrences(event);
+        if !repeats.is_empty() {
+            query["occurrences"] = json!(repeats);
+        }
+        Ok(query)
     }
 
     pub(super) fn find_times(&mut self) -> Result<Value> {
@@ -101,6 +150,8 @@ impl Workspace {
         )];
         let mut details = Vec::new();
         let mut candidates = Vec::new();
+        let mut board = Vec::new();
+        let mut more = false;
         let zone = val(&query, "/startZone");
         for slot in reply["slots"].as_array().into_iter().flatten() {
             let Ok(w) = Window::parse(slot) else { continue };
@@ -111,23 +162,42 @@ impl Workspace {
             let (Some(from), Some(to)) = (wall(w.start), wall(w.end)) else {
                 continue;
             };
-            let when = crate::bidi::isolate_ltr(&format!("{from} – {to} {zone}"));
+            let mut when = crate::bidi::isolate_ltr(&format!("{from} – {to} {zone}"));
+            let other = calendar_grid::elsewhere(&prefs, w.start);
+            if !other.is_empty() {
+                when = format!("{when} · {other}");
+            }
             let state = |i: usize| match slot["states"][i].as_str() {
-                Some("free") => tr("Free"),
-                Some("busy") => tr("Busy"),
-                _ => tr("Unknown availability"),
+                Some("free") => tr("Free").to_owned(),
+                Some("busy") => match (slot["conflicts"][i].as_u64(), slot["of"].as_u64()) {
+                    (Some(busy), Some(all)) => tr2("Busy on {} of {} dates", &busy, &all),
+                    _ => tr("Busy").to_owned(),
+                },
+                _ => tr("Unknown availability").to_owned(),
             };
             let mut available = true;
             for (i, person) in people.iter().enumerate() {
                 available &= slot["states"][i] == "free";
-                details.push(format!(
-                    "{} · {} · {}",
-                    state(i),
-                    safe_address(person.as_str().unwrap_or_default()),
-                    when
-                ));
+                if details.len() < MOST_LINES {
+                    details.push(format!(
+                        "{} · {} · {}",
+                        state(i),
+                        safe_address(person.as_str().unwrap_or_default()),
+                        when
+                    ));
+                }
             }
+            let wall = crate::zones::wall_clock(w.start, &zone);
+            let day = wall.map(|t| t.date());
+            board.push(json!({"key":if available { json!(candidates.len().to_string()) } else { Value::Null },
+                "time":wall.map(|t| prefs.clock(t)),
+                "day":day.map(|d| format!("{} {}", crate::i18n::weekday_short(d.weekday()), d.day())),
+                "states":slot["states"]}));
             let mut add = |name: String, room: &Value| {
+                if candidates.len() >= MOST_PICKS {
+                    more = true;
+                    return;
+                }
                 choices.push((candidates.len().to_string(), name));
                 candidates.push(json!({"start":slot["start"],"end":slot["end"],"room":room}));
             };
@@ -147,12 +217,35 @@ impl Workspace {
                     ),
                     safe_address(&val(room, "/address"))
                 );
-                details.push(format!("{} · {} · {}", state(idx), name, when));
+                if details.len() < MOST_LINES {
+                    details.push(format!("{} · {} · {}", state(idx), name, when));
+                }
                 if available && slot["states"][idx] == "free" {
                     add(format!("{when} · {name}"), room)
                 }
             }
         }
+        let mut rows: Vec<_> = people
+            .iter()
+            .enumerate()
+            .map(|(i, p)| json!({"i":i,"name":safe_address(p.as_str().unwrap_or_default()),"detail":"","room":false}))
+            .collect();
+        for (i, room) in rooms.iter().take(BOARD_ROOMS).enumerate() {
+            let seats = room["capacity"]
+                .as_u64()
+                .map(|n| crate::i18n::tr_n("{} seat", "{} seats", n as i64));
+            rows.push(
+                json!({"i":people.len()+i,"name":safe_identity(&val(room, "/name")),
+                "detail":seats.unwrap_or_default(),"room":true}),
+            );
+        }
+        // Times everyone is free at first, still in the order of the day.
+        let mut shown: Vec<usize> = (0..board.len()).collect();
+        shown.sort_by_key(|i| (board[*i]["key"].is_null(), *i));
+        shown.truncate(BOARD_TIMES);
+        shown.sort_unstable();
+        let times: Vec<_> = shown.into_iter().map(|i| board[i].take()).collect();
+        self.draft_base["board"] = json!({"times":times,"rows":rows});
         self.draft_base["schedule"] = json!({"query":query,"candidates":candidates});
         self.fields.retain(|f| f.key != DETAILS && f.key != PICKS);
         let index = self.fields.len();
@@ -164,13 +257,68 @@ impl Workspace {
             tr("No rooms matched the building and capacity.").to_owned()
         } else if candidates.is_empty() {
             tr("No time is confirmed free for everyone.").to_owned()
+        } else if more {
+            tr1(
+                "The first {} options are shown. Search fewer days to see others.",
+                &candidates.len(),
+            )
         } else {
             tr1("Available options: {}", &candidates.len())
         };
+        self.show_schedule_board(ui);
         ui.set_form_message(note.as_str().into());
         ui.set_status(note.into());
         ui.set_form_focus_target(format!("field-{index}").into());
         ui.set_form_focus_tick(ui.get_form_focus_tick().wrapping_add(1));
+    }
+
+    /// The board of free and busy times under the form, while its times are
+    /// those of the form.
+    pub(super) fn show_schedule_board(&self, ui: &Desktop) {
+        let board = &self.draft_base["board"];
+        let times = board["times"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        if times.is_empty() && ui.get_schedule_slots().row_count() == 0 {
+            return;
+        }
+        let picked = self.schedule_field(PICKS);
+        let slots = times
+            .iter()
+            .map(|t| crate::ScheduleSlot {
+                key: val(t, "/key").into(),
+                label: val(t, "/time").into(),
+                day: val(t, "/day").into(),
+                open: t["key"].is_string(),
+                picked: t["key"] == picked.as_str(),
+            })
+            .collect();
+        let rows = board["rows"].as_array().into_iter().flatten();
+        let rows = rows
+            .map(|r| {
+                let i = r["i"].as_u64().unwrap_or(0) as usize;
+                crate::ScheduleRow {
+                    name: val(r, "/name").into(),
+                    detail: val(r, "/detail").into(),
+                    room: r["room"] == true,
+                    cells: model(
+                        times
+                            .iter()
+                            .map(|t| t["states"][i].as_str().unwrap_or("unknown").into())
+                            .collect(),
+                    ),
+                }
+            })
+            .collect();
+        ui.set_schedule_slots(model(slots));
+        ui.set_schedule_rows(model(rows));
+    }
+    /// A time of the board was picked.
+    pub fn pick_schedule(&mut self, key: &str, ui: &Desktop) {
+        if let Some(i) = self.fields.iter().position(|f| f.key == PICKS) {
+            self.edit_field(i, key.into(), ui);
+        }
     }
 
     pub(super) fn apply_slot(&self, event: &mut Value) -> Result<()> {
@@ -188,9 +336,6 @@ impl Workspace {
             .ok()
             .and_then(|n| result["candidates"].get(n))
             .ok_or(stale)?;
-        if event["recurrence"].is_object() {
-            return Err(tr("Choose a single meeting to book a suggested time.").into());
-        }
         event["start"] = slot["start"].clone();
         event["end"] = slot["end"].clone();
         event["keepTimes"] = json!(false);

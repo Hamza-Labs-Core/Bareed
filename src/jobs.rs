@@ -31,7 +31,10 @@ pub(crate) mod meetings;
 mod organizer;
 mod organizer_queue;
 mod rule_effects;
+mod series;
+mod shared_calendars;
 mod shared_mailboxes;
+pub(crate) mod task_sync;
 
 /// The mailboxes that are taken, each with what can stop the job that took it.
 static ACTIVE: LazyLock<Mutex<HashMap<String, Option<Watched>>>> = LazyLock::new(Default::default);
@@ -3664,6 +3667,12 @@ fn sync(s: &Store, account: &str, now: DateTime<Utc>) -> Result<Value> {
             .into());
         }
     }
+    // Tasks that could not be read are only as old as they were. Opening them
+    // and choosing Refresh tells why.
+    if synced.is_ok() && !sample && task_sync::syncs(s, account, &s.config(account)?)? {
+        let _ = refresh_organizer(s, account, "tasks");
+        checkpoint()?;
+    }
     synced
 }
 /// Sizes asked for after one sync, so the next one is not held up.
@@ -4676,6 +4685,9 @@ fn refresh_organizer_range(
         }
         return Ok(());
     }
+    if kind == "tasks" && config["provider"] != "outlook" {
+        return task_sync::refresh(s, account, &config);
+    }
     let dav = kind == "people" && crate::contacts::dav(&config);
     if kind == "people" && !dav && config["provider"] != "outlook" {
         return Err(crate::i18n::tr(
@@ -4730,6 +4742,7 @@ fn refresh_organizer_range(
         s,
         &config,
         json!({"op":"list-organizer","kind":kind,
+               "mounted":if kind == "calendar" { shared_calendars::mounted(s, account)? } else { Value::Null },
                "start":window.0.format("%Y-%m-%dT00:00:00Z").to_string(),
                "end":window.1.format("%Y-%m-%dT00:00:00Z").to_string()}),
     )?;
@@ -4850,6 +4863,10 @@ fn respond(s: &Store, account: &str, b: &Value) -> Result<Value> {
     }
     let event = val(b, "/event");
     if !event.is_empty() {
+        // Someone else's calendar is answered for in its owner's mailbox.
+        if let Some(stored) = s.record_if_present(account, "calendar", &event)? {
+            request["calendar"] = stored["calendarId"].clone();
+        }
         request["event"] = json!(event);
     } else {
         let message = s.record(account, "Mail", &required(b, "/message")?)?;
@@ -6102,6 +6119,12 @@ pub(crate) fn run_with_clock(
                 let _guard = AccountSync::claim(s, &format!("{account}/calendar"))?;
                 caldav::refresh(s, account, b)?;
                 s.save_dav_settings(account, b)?;
+                let _ = caldav::vtodo::refresh(s, account, b);
+            } else if crate::calendar::shared::is_shared(&id) {
+                if req["confirmed"] != true {
+                    return Err(crate::i18n::tr("Confirm the calendar change.").into());
+                }
+                return shared_calendars::change(s, account, &id, &action, &req["properties"]);
             } else {
                 let list = s.calendars(account)?;
                 let existing = list.iter().find(|c| c["id"] == id);
@@ -6145,11 +6168,21 @@ pub(crate) fn run_with_clock(
         }
         "calendar-range" => refresh_organizer_range(s, account, "calendar", Some(&req))?,
         "calendar-master" => return calendar_master(s, account, &id, &req["calendar"]),
+        "series-remove" => return series::remove(s, account, b),
+        "series-split" => return series::split(s, account, b),
         "import-contacts" | "export-csv" | "export-vcf" => {
             return crate::contacts::transfer(s, account, &op)
         }
         "people-directory" => {
             return crate::contacts::show_directory(s, account, &val(&req, "/query"))
+        }
+        "directory-members" => {
+            let config = s.config(account)?;
+            return call(
+                s,
+                &config,
+                json!({"op":"directory-members","group":required(b, "/group")?}),
+            );
         }
         "refresh-organizer" => refresh_organizer(s, account, &kind)?,
         "sync" => return sync(s, account, now),
@@ -6389,6 +6422,7 @@ pub(crate) fn run_with_clock(
             match val(b, "/action").as_str() {
                 "mount" => return shared_mailboxes::open(s, account, &config, b),
                 "unmount" => return shared_mailboxes::close(s, account, b),
+                "mountCalendar" => return shared_calendars::open(s, account, &config, b),
                 _ => {}
             }
             return call(s, &config, json!({"op":"exchange","body":body}));
@@ -8567,6 +8601,13 @@ pub(crate) fn run_with_clock(
             } else {
                 String::new()
             };
+            // Google or a CalDAV server may keep the task instead of Microsoft.
+            let keeper = if kind == "tasks" && source.is_none() {
+                let list = val(b, "/details/listName");
+                task_sync::keeper(s, account, provider.as_ref(), &task_id, &list)?
+            } else {
+                None
+            };
             if op == "item" {
                 v = match kind.as_str() {
                     "tasks" => {
@@ -8627,6 +8668,16 @@ pub(crate) fn run_with_clock(
                             {
                                 crate::store::tasks::advance(&mut value)?;
                             }
+                            if keeper.is_some()
+                                && b["details"].is_object()
+                                && !task_id.is_empty()
+                                && val(b, "/details/listName") != val(&previous_task, "/listName")
+                            {
+                                return Err(crate::i18n::tr(
+                                    "Choose the list when you create a task. It can't be moved later.",
+                                )
+                                .into());
+                            }
                         } else {
                             if b["details"].is_object() {
                                 if !task_id.is_empty()
@@ -8663,23 +8714,23 @@ pub(crate) fn run_with_clock(
                                     &previous_task
                                 },
                             );
-                            if b["details"]["steps"].is_array() {
-                                use crate::store::tasks::{
-                                    identified, rebased, recognized, REFUSED,
-                                };
-                                let now = &previous_task["steps"];
-                                // The form knows the steps by their text alone, and may have
-                                // been open for a while: what it did to the steps it showed is
-                                // done to those there are now.
-                                let shown = match &b["details"]["baseSteps"] {
-                                    Value::Null => now.clone(),
-                                    shown => recognized(shown, now),
-                                };
-                                value["steps"] =
-                                    rebased(&identified(&value["steps"], &shown), &shown, now);
-                                if previous_task[REFUSED].is_array() {
-                                    value[REFUSED] = previous_task[REFUSED].clone();
-                                }
+                        }
+                        if b["details"]["steps"].is_array()
+                            && (outlook && source.is_none() || keeper.is_some())
+                        {
+                            use crate::store::tasks::{identified, rebased, recognized, REFUSED};
+                            let now = &previous_task["steps"];
+                            // The form knows the steps by their text alone, and may have
+                            // been open for a while: what it did to the steps it showed is
+                            // done to those there are now.
+                            let shown = match &b["details"]["baseSteps"] {
+                                Value::Null => now.clone(),
+                                shown => recognized(shown, now),
+                            };
+                            value["steps"] =
+                                rebased(&identified(&value["steps"], &shown), &shown, now);
+                            if previous_task[REFUSED].is_array() {
+                                value[REFUSED] = previous_task[REFUSED].clone();
                             }
                         }
                         value
@@ -8707,7 +8758,6 @@ pub(crate) fn run_with_clock(
                             crate::calendar::editor::patch(b, &previous_event, outlook)?;
                         if b["teams"] == true {
                             if !outlook
-                                || !val(b, "/id").is_empty()
                                 || !s.calendars(account)?.iter().any(|c| {
                                     val(c, "/id") == calendar && crate::calendar::supports_teams(c)
                                 })
@@ -8814,12 +8864,24 @@ pub(crate) fn run_with_clock(
                     return Err(crate::i18n::tr("Contact changed. Review duplicates again.").into());
                 }
             }
+            // Reminders, repeats and My Day are kept here: nobody else is told.
+            let keeper = match keeper {
+                Some(keeper)
+                    if op == "item"
+                        && !task_id.is_empty()
+                        && !task_sync::sends(keeper, &v, &previous_task)
+                        && !s.organizer_pending(account, "tasks", &task_id)? =>
+                {
+                    None
+                }
+                keeper => keeper,
+            };
             // Kept to be sent later, instead of an answer from the server.
             let mut deferred = None;
             let mut steps_note = None;
             if let Some(c) = provider
                 .as_ref()
-                .filter(|_| outlook || carddav_contact || caldav_event)
+                .filter(|_| outlook || carddav_contact || caldav_event || keeper.is_some())
             {
                 let target = if op == "item" {
                     val(&v, "/id")
@@ -8836,6 +8898,13 @@ pub(crate) fn run_with_clock(
                 if caldav_event {
                     request["provider"] = json!("caldav");
                     request["body"] = caldav::edited(&v);
+                    if op == "item" && b["seriesMasterId"].is_string() {
+                        let master = s.record(account, "calendar", &val(b, "/seriesMasterId"))?;
+                        request["occurrence"] = series::part(&master, b, "this")?;
+                        if !crate::calendar::is_series_master(&previous_event) {
+                            request["occurrence"]["shown"] = caldav::edited(&previous_event);
+                        }
+                    }
                 } else if carddav_contact {
                     request["provider"] = json!("carddav");
                 }
@@ -8843,8 +8912,8 @@ pub(crate) fn run_with_clock(
                     request["calendar"] = json!(calendar);
                 }
                 if kind == "calendar" && b["room"].is_object() && op == "item" {
-                    request["roomCheck"] =
-                        json!({"address":b["room"]["address"],"start":b["start"],"end":b["end"]});
+                    request["roomCheck"] = json!({"address":b["room"]["address"],"start":b["start"],"end":b["end"],
+                            "occurrences":crate::calendar::horizon::occurrences(b)});
                 }
                 if kind == "calendar" && !previous_event.is_null() {
                     if !queued
@@ -8900,6 +8969,9 @@ pub(crate) fn run_with_clock(
                             body.remove(k);
                         }
                     }
+                    if let Some(keeper) = keeper {
+                        task_sync::request(&mut request, keeper, &v, &previous_task);
+                    }
                     if op == "item"
                         && b["details"]["steps"].is_array()
                         && crate::store::tasks::steps_to_send(
@@ -8928,7 +9000,9 @@ pub(crate) fn run_with_clock(
                     )
                     .into());
                 }
-                if (deferrable || caldav_event) && val(&request, "/id").is_empty() {
+                if (deferrable || caldav_event || keeper.is_some())
+                    && val(&request, "/id").is_empty()
+                {
                     request["operation"] = json!(uuid::Uuid::new_v4().to_string());
                 }
                 // A change to an item that waits joins it, in order.
@@ -8940,6 +9014,7 @@ pub(crate) fn run_with_clock(
                         Ok(answer) => Some(answer),
                         Err(e) if deferrable && organizer_queue::may_wait(e.as_ref()) => {
                             sent = sent && organizer_queue::unsettles(e.as_ref());
+                            steps_note = organizer_queue::waits_for(e.as_ref());
                             None
                         }
                         Err(e) => return Err(e),
@@ -9085,9 +9160,13 @@ pub(crate) fn run_with_clock(
                 }
                 if let Some(change) = deferred.take() {
                     s.queue_organizer(change, None)?;
-                    return Ok(
-                        json!({"ok":true,"queued":true,"note":crate::i18n::tr("Saved on this computer. It will sync when you're back online.")}),
-                    );
+                    let note = warning.unwrap_or_else(|| {
+                        crate::i18n::tr(
+                            "Saved on this computer. It will sync when you're back online.",
+                        )
+                        .to_owned()
+                    });
+                    return Ok(json!({"ok":true,"queued":true,"note":note}));
                 }
                 if !(own && meetings::leave_empty(s, account, &id)?) {
                     s.remove(account, &kind, &id)?;
@@ -9202,9 +9281,13 @@ pub(crate) fn run_with_clock(
                     tracing::info!(event = "contacts.merged", remote = owner.is_some(), dav);
                 } else if let Some(change) = deferred.take() {
                     s.queue_organizer(change, Some(v))?;
-                    return Ok(
-                        json!({"ok":true,"queued":true,"note":crate::i18n::tr("Saved on this computer. It will sync when you're back online.")}),
-                    );
+                    let note = warning.unwrap_or_else(|| {
+                        crate::i18n::tr(
+                            "Saved on this computer. It will sync when you're back online.",
+                        )
+                        .to_owned()
+                    });
+                    return Ok(json!({"ok":true,"queued":true,"note":note}));
                 } else {
                     s.save_item(account, &kind, v)?;
                 }

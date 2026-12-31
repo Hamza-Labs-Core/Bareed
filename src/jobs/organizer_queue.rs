@@ -6,6 +6,7 @@ use crate::store::organizer_queue::{
     revision as revision_of, MutationKind, MutationState, OrganizerKind, OrganizerMutation,
     Resolution,
 };
+use crate::store::task_steps::{GOOGLE_TASKS, VTODO};
 use crate::store::tasks;
 
 #[cfg(test)]
@@ -23,6 +24,8 @@ struct Retryable {
     text: String,
     /// Whether the change may have been made all the same.
     unsettled: bool,
+    /// Whether it waits for the user, who must be told what to do.
+    permission: bool,
 }
 impl std::fmt::Display for Retryable {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
@@ -32,16 +35,19 @@ impl std::fmt::Display for Retryable {
 impl std::error::Error for Retryable {}
 /// The answer to a change the user waits for. A refusal that may pass is
 /// told apart from one that is final.
-fn answered(answer: Value) -> Result<Value> {
+fn answered(answer: Value, tasks: bool) -> Result<Value> {
+    // A task waits for the permission or sign-in it needs, and is not lost.
+    let permission = tasks && matches!(answer["status"].as_u64(), Some(401 | 403));
     let status = answer["status"]
         .as_u64()
         .filter(|_| answer["unreachable"] != true)
-        .filter(|status| matches!(status, 408 | 429 | 500..=599));
+        .filter(|status| permission || matches!(status, 408 | 429 | 500..=599));
     checked(answer).map_err(|e| -> Box<dyn std::error::Error> {
         match status {
             Some(status) => Box::new(Retryable {
                 text: e.to_string(),
-                unsettled: status != 429,
+                unsettled: status != 429 && !permission,
+                permission,
             }),
             None => e,
         }
@@ -50,6 +56,12 @@ fn answered(answer: Value) -> Result<Value> {
 /// Whether the change may still go through later, so it is kept.
 pub(super) fn may_wait(e: &(dyn std::error::Error + 'static)) -> bool {
     e.is::<Offline>() || e.is::<WorkerLost>() || e.is::<Retryable>()
+}
+/// What the user must do before a change that was kept can be sent.
+pub(super) fn waits_for(e: &(dyn std::error::Error + 'static)) -> Option<String> {
+    e.downcast_ref::<Retryable>()
+        .filter(|r| r.permission)
+        .map(|r| r.text.clone())
 }
 /// Whether a change that failed so may have reached the server. One turned
 /// away by a rate limit has not.
@@ -88,8 +100,23 @@ pub(super) fn follow(
 }
 /// Asks a calendar or address book for what the user waits for.
 pub(super) fn ask_now(s: &Store, account: &str, config: &Value, request: Value) -> Result<Value> {
-    if request["provider"] != "caldav" {
-        return answered(call_value(s, config, request)?);
+    let service = val(&request, "/provider");
+    if service == GOOGLE_TASKS || service == VTODO {
+        let answer = if service == VTODO {
+            caldav::vtodo::dispatch(s, account, &request)?
+        } else {
+            call_value(s, config, request)?
+        };
+        if answer["conflict"].is_number() {
+            return Err(crate::i18n::tr(
+                "This task changed remotely. Refresh the tasks and try again.",
+            )
+            .into());
+        }
+        return answered(answer, true);
+    }
+    if service != "caldav" {
+        return answered(call_value(s, config, request)?, false);
     }
     let answer = caldav::dispatch(s, account, &request)?;
     if answer["conflict"].is_number() {
@@ -98,7 +125,7 @@ pub(super) fn ask_now(s: &Store, account: &str, config: &Value, request: Value) 
         )
         .into());
     }
-    answered(answer)
+    answered(answer, false)
 }
 /// The queue entry for a change that could not be sent. The request names its
 /// `provider`, `caldav` or `carddav`, unless it is Microsoft; `sent` when it
@@ -209,8 +236,11 @@ pub(super) fn steps_later(
     before: &Value,
     now: i64,
 ) -> Result<OrganizerMutation> {
-    let request = json!({"id":saved["id"],"listId":saved["listId"],"listName":saved["listName"],
+    let mut request = json!({"id":saved["id"],"listId":saved["listId"],"listName":saved["listName"],
         "body":{"steps":steps}});
+    if let Some(keeper) = crate::store::task_steps::keeper(&val(saved, "/id")) {
+        request["provider"] = json!(keeper);
+    }
     let mut base = saved.clone();
     base[tasks::REFUSED] = Value::Null;
     base["steps"] = before.clone();
@@ -231,6 +261,8 @@ pub(super) fn drain(s: &Store, account: &str, kinds: &[OrganizerKind]) -> Result
     drain_with(s, account, kinds, Utc::now().timestamp(), &mut |request| {
         if request["provider"] == "caldav" {
             caldav::dispatch(s, account, &request)
+        } else if request["provider"] == VTODO {
+            caldav::vtodo::dispatch(s, account, &request)
         } else {
             call_value(s, &s.config(account)?, request)
         }
@@ -565,6 +597,7 @@ fn send_one(
         for (field, value) in more.as_object().into_iter().flatten() {
             request[field.as_str()] = value.clone();
         }
+        task_sync::mark(&mut request, m);
         request
     };
     let mut id = m.remote_id.clone().unwrap_or_default();

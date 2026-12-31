@@ -170,6 +170,16 @@ const WINDOWS: &[(&str, &str)] = &[
     ("Line Islands Standard Time", "Pacific/Kiritimati"),
 ];
 
+/// The IANA name of a Windows or IANA zone, as other calendars know it.
+pub fn iana(name: &str) -> Option<&str> {
+    let name = name.trim();
+    if name.starts_with('<') || zone(name).is_none() {
+        return None;
+    }
+    let windows = WINDOWS.iter().find(|(w, _)| w.eq_ignore_ascii_case(name));
+    Some(windows.map_or(name, |(_, iana)| iana))
+}
+
 /// The time zone a Windows or IANA name stands for; None when Bareed
 /// doesn't know the name.
 pub fn zone(name: &str) -> Option<TimeZone> {

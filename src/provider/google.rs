@@ -22,6 +22,14 @@ pub const GMAIL_FILTERS_SCOPE: &str = "https://www.googleapis.com/auth/gmail.set
 /// filters or automatic replies. Paired with `include_granted_scopes=true` so mail access is kept.
 pub const GMAIL_FILTERS_SCOPES: &str =
     "https://mail.google.com/ https://www.googleapis.com/auth/gmail.settings.basic openid email";
+/// Read and change the tasks in Google Tasks.
+pub const TASKS_SCOPE: &str = "https://www.googleapis.com/auth/tasks";
+/// Requested only when the user chooses to sync Google Tasks, and paired with
+/// `include_granted_scopes=true` like the filters.
+pub const TASKS_SCOPES: &str =
+    "https://mail.google.com/ https://www.googleapis.com/auth/tasks openid email";
+const TASKS_NOT_GRANTED: &str =
+    "Google did not grant permission to sync Google Tasks. Try again and allow it.";
 const FILTERS_NOT_GRANTED: &str =
     "Google did not grant permission to manage Gmail filters and automatic replies. Reconnect and allow it.";
 
@@ -32,6 +40,16 @@ pub fn has_filters_scope(config: &Value) -> bool {
         .unwrap_or_default()
         .split_ascii_whitespace()
         .any(|s| s == GMAIL_FILTERS_SCOPE)
+}
+
+/// Whether the account allowed Bareed to sync Google Tasks.
+pub fn has_tasks_scope(config: &Value) -> bool {
+    config["google"] == true
+        && config["oauth"]["scope"]
+            .as_str()
+            .unwrap_or_default()
+            .split_ascii_whitespace()
+            .any(|s| s == TASKS_SCOPE)
 }
 
 /// Whether the Google OAuth token already carries a Contacts/People read scope.
@@ -346,14 +364,34 @@ pub(super) fn authorize_with(
     oauth::authorize(env, "Google", AUTH, &id, scopes, options, hint, cancelled)
 }
 
+/// Browser authorization that asks for Google Tasks on top of everything the
+/// account has allowed so far.
+pub(super) fn authorize_tasks(
+    env: &Env,
+    hint: &str,
+    cancelled: impl Fn() -> bool,
+) -> Result<oauth::Grant> {
+    let (id, _) = client(env)?;
+    oauth::authorize(
+        env,
+        "Google",
+        AUTH,
+        &id,
+        TASKS_SCOPES,
+        "include_granted_scopes=true&access_type=offline&prompt=consent",
+        hint,
+        cancelled,
+    )
+}
+
 #[cfg(test)]
 pub fn sign_in(env: &Env, grant: oauth::Grant) -> Result<Value> {
     sign_in_with(env, grant, &Value::Null)
 }
 
 /// Redeems the grant and returns a fresh account config. Temporary request
-/// fields (`loginHint`, `gmailFiltersConsent`, `expectedAccount`) are never
-/// copied into it. When filter access was requested, the granted scopes must
+/// fields (`loginHint`, `gmailFiltersConsent`, `tasksConsent`,
+/// `expectedAccount`) are never copied into it. When more access was requested, the granted scopes must
 /// include it, and a reconnect must sign in to the address it was started for.
 pub fn sign_in_with(env: &Env, grant: oauth::Grant, request: &Value) -> Result<Value> {
     let config = sign_in_grant(env, grant)?;
@@ -367,6 +405,9 @@ pub fn sign_in_with(env: &Env, grant: oauth::Grant, request: &Value) -> Result<V
     }
     if request["gmailFiltersConsent"] == true && !has_filters_scope(&config) {
         return Err(crate::i18n::tr(FILTERS_NOT_GRANTED).into());
+    }
+    if request["tasksConsent"] == true && !has_tasks_scope(&config) {
+        return Err(crate::i18n::tr(TASKS_NOT_GRANTED).into());
     }
     Ok(config)
 }
