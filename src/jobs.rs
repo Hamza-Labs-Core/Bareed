@@ -316,6 +316,50 @@ impl Drop for AccountSync {
         ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
     }
 }
+thread_local! {
+    /// The mailboxes whose timed mail this thread holds.
+    static TIMED_HELD: std::cell::RefCell<HashSet<String>> = Default::default();
+}
+/// Holds the timed mail of a mailbox: what is scheduled, waits in the Outbox or can be undone.
+/// A thread that holds it can enter again.
+struct TimedClaim {
+    /// Set for the one that entered first.
+    key: Option<String>,
+    _guard: Option<AccountSync>,
+}
+impl TimedClaim {
+    /// `None` while another worker holds it.
+    fn try_enter(s: &Store, account: &str) -> Option<Self> {
+        let name = format!("timed/{account}");
+        let key = format!("{}\0{name}", s.root.display());
+        if TIMED_HELD.with_borrow(|held| held.contains(&key)) {
+            return Some(Self { key: None, _guard: None });
+        }
+        let guard = AccountSync::claim(s, &name).ok()?;
+        TIMED_HELD.with_borrow_mut(|held| held.insert(key.clone()));
+        Some(Self { key: Some(key), _guard: Some(guard) })
+    }
+    /// Waits up to 3 seconds for another worker, then fails with `busy`, already translated.
+    fn wait(s: &Store, account: &str, busy: &'static str) -> Result<Self> {
+        let started = Instant::now();
+        loop {
+            if let Some(entered) = Self::try_enter(s, account) {
+                return Ok(entered);
+            }
+            if started.elapsed() >= Duration::from_secs(3) {
+                return Err(busy.into());
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+}
+impl Drop for TimedClaim {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            TIMED_HELD.with_borrow_mut(|held| held.remove(&key));
+        }
+    }
+}
 /// Default per-reply deadline for provider IPC reads so a stalled worker
 /// cannot hold a queue drain or sync forever.
 const IPC_READ_TIMEOUT: Duration = Duration::from_secs(180);
@@ -5011,6 +5055,7 @@ fn drain_pending_actions(
     let queued = s.list_queued_pending_actions(account)?;
     let mut ran = 0usize;
     let mut waits = false;
+    let mut timed_busy = false;
     for (id, mut req) in queued {
         let effect = req["op"] == "rule-effect";
         if effect && !rule_effects::ready(s, account, &req)? {
@@ -5028,6 +5073,21 @@ fn drain_pending_actions(
             waits = true;
             continue;
         }
+        // Entered before it is taken off the list: while another worker sends, it would give
+        // up and be lost. Those after it keep their order.
+        let _timed = if matches!(req["op"].as_str(), Some("schedule-change" | "outbox-retry")) {
+            if timed_busy {
+                continue;
+            }
+            let Some(entered) = TimedClaim::try_enter(s, account) else {
+                tracing::info!(event = "pending_action.waits_for_timed_mail", op = %val(&req, "/op"));
+                timed_busy = true;
+                continue;
+            };
+            Some(entered)
+        } else {
+            None
+        };
         if let Some(obj) = req.as_object_mut() {
             obj.insert("_durableId".into(), json!(id));
         }
@@ -5605,16 +5665,8 @@ pub(crate) fn run_with_clock(
             // Only the provider worker waits. Re-read the revision and time
             // after a concurrent timer pass has had a chance to finish.
             let started = std::time::Instant::now();
-            let key = format!("timed/{account}");
-            let _guard = loop {
-                if let Ok(guard) = AccountSync::claim(s, &key) {
-                    break guard;
-                }
-                if started.elapsed() >= std::time::Duration::from_secs(3) {
-                    return Err(crate::i18n::tr("Scheduled mail is still being processed. Try the change again shortly.").into());
-                }
-                std::thread::sleep(std::time::Duration::from_millis(25));
-            };
+            let busy = crate::i18n::tr("Scheduled mail is still being processed. Try the change again shortly.");
+            let _guard = TimedClaim::wait(s, account, busy)?;
             let mut draft = s.record(account, "drafts", &id)?;
             let now = now + started.elapsed();
             if !draft["sendAt"].is_number() || draft["revision"] != req["revision"] {
@@ -8386,18 +8438,8 @@ pub(crate) fn run_with_clock(
 
 /// Holds the lock the timer pass sends under, so a message is never sent by
 /// the timer and by the user's own action at once.
-fn claim_outbox(s: &Store, account: &str) -> Result<AccountSync> {
-    let started = std::time::Instant::now();
-    let key = format!("timed/{account}");
-    loop {
-        if let Ok(guard) = AccountSync::claim(s, &key) {
-            return Ok(guard);
-        }
-        if started.elapsed() >= std::time::Duration::from_secs(3) {
-            return Err(crate::i18n::tr("The Outbox is busy sending. Try again shortly.").into());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    }
+fn claim_outbox(s: &Store, account: &str) -> Result<TimedClaim> {
+    TimedClaim::wait(s, account, crate::i18n::tr("The Outbox is busy sending. Try again shortly."))
 }
 
 /// A message that may have been sent and still isn't in Sent a day later
