@@ -7,6 +7,7 @@ use crate::i18n::{test_support::ScopedLang, tr, Lang};
 const BRIDGE: &str = "Proton Mail Bridge";
 const NATIVE: &str = "Proton Mail";
 const TRUST: &str = "Trust Proton Mail Bridge";
+const FOUND: &str = "/bridge/cert.pem";
 const PEM: &str = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
 
 fn view() -> View {
@@ -31,6 +32,26 @@ fn fill(v: &mut View, key: &str, value: &str) {
 }
 fn shown(v: &View, key: &str) -> String {
     val(&v.w.setup_values(), &format!("/{key}"))
+}
+/// What the window itself holds for the field that edits `key`.
+fn on_screen(v: &View, key: &str) -> String {
+    let i = v.w.setup_keys.iter().position(|k| *k == key).unwrap();
+    v.ui.get_fields().row_data(i).unwrap().value.to_string()
+}
+fn connects_with(v: &mut View) -> Value {
+    v.w.submit("Connect", &v.ui).unwrap().unwrap()["body"].take()
+}
+/// The Bridge form, with the certificate Bridge left in its own folder.
+fn bridge_form_with_a_found_file(v: &mut View) {
+    v.w.setup_email = "me@proton.me".into();
+    v.w.bridge_detected(Ok(found_file("setup")), &v.ui);
+    assert_eq!(v.ui.get_form(), BRIDGE);
+    fill(v, "password", "p");
+}
+fn found_file(then: &str) -> Value {
+    let mut there = found(true, true, then);
+    there["certificateFile"] = json!(FOUND);
+    there
 }
 fn prompt(v: &View, changed: bool) -> Value {
     let mut config = v.w.setup_values();
@@ -310,6 +331,99 @@ fn a_picked_file_goes_into_the_form_it_was_picked_for() {
     v.w.bridge_certificate_picked(version, "/me/late.pem", &v.ui);
     assert_eq!(v.ui.get_form(), "Add account");
     assert!(v.w.fields.iter().all(|f| f.value.is_empty()));
+}
+
+#[test]
+fn what_bareed_fills_in_is_on_the_screen() {
+    let mut v = view();
+    bridge_form(&mut v);
+    let version = v.w.form_version;
+    v.w.bridge_certificate_picked(version, "/me/cert.pem", &v.ui);
+    assert_eq!(on_screen(&v, "certificateFile"), "/me/cert.pem");
+    // From the question about a certificate, with the password as it was.
+    let ask = prompt(&v, false);
+    v.w.bridge_certificate_prompt(&ask, &v.ui);
+    let version = v.w.form_version;
+    v.w.bridge_certificate_picked(version, "/me/other.cer", &v.ui);
+    assert_eq!(on_screen(&v, "certificateFile"), "/me/other.cer");
+    assert_eq!(on_screen(&v, "password"), " bridge pass ");
+
+    let mut v = view();
+    bridge_form(&mut v);
+    let ask = prompt(&v, false);
+    v.w.bridge_certificate_prompt(&ask, &v.ui);
+    v.w.submit("Trust & Connect", &v.ui).unwrap().unwrap();
+    assert_eq!(on_screen(&v, "password"), " bridge pass ");
+
+    let mut v = view();
+    bridge_form(&mut v);
+    let mut now = found_file("refresh");
+    now["imapPort"] = json!("3143");
+    now["smtpPort"] = json!("3025");
+    v.w.bridge_detected(Ok(now), &v.ui);
+    assert_eq!(on_screen(&v, "imapPort"), "3143");
+    assert_eq!(on_screen(&v, "smtpPort"), "3025");
+    assert_eq!(on_screen(&v, "certificateFile"), FOUND);
+
+    let mut v = view();
+    v.w.setup_email = "me@proton.me".into();
+    v.w.bridge_detected(Ok(found(false, false, "setup")), &v.ui);
+    v.w.submit("Back", &v.ui).unwrap();
+    assert_eq!(v.ui.get_form(), "Add account");
+    assert_eq!(v.ui.get_fields().row_data(0).unwrap().value, "me@proton.me");
+}
+
+#[test]
+fn choosing_the_file_bareed_found_makes_it_binding() {
+    let mut v = view();
+    bridge_form_with_a_found_file(&mut v);
+    // Only found: one of the places to look.
+    assert!(connects_with(&mut v)["certificateFile"].is_null());
+    let version = v.w.form_version;
+    v.w.bridge_certificate_picked(version, FOUND, &v.ui);
+    assert_eq!(connects_with(&mut v)["certificateFile"], FOUND);
+    // Looking for Bridge again does not undo the choice.
+    let mut elsewhere = found_file("refresh");
+    elsewhere["certificateFile"] = json!("/bridge-v3/cert.pem");
+    for again in [found_file("refresh"), elsewhere] {
+        v.w.bridge_detected(Ok(again), &v.ui);
+        assert_eq!(shown(&v, "certificateFile"), FOUND);
+        assert_eq!(connects_with(&mut v)["certificateFile"], FOUND);
+    }
+
+    // Chosen instead of trusting what Bridge shows, or after trusting it.
+    for trusted_first in [false, true] {
+        let mut v = view();
+        bridge_form_with_a_found_file(&mut v);
+        let ask = prompt(&v, false);
+        v.w.bridge_certificate_prompt(&ask, &v.ui);
+        if trusted_first {
+            let job = v.w.submit("Trust & Connect", &v.ui).unwrap().unwrap();
+            assert_eq!(job["body"]["certificate"], PEM);
+        }
+        let version = v.w.form_version;
+        v.w.bridge_certificate_picked(version, FOUND, &v.ui);
+        let body = connects_with(&mut v);
+        assert_eq!(body["certificateFile"], FOUND, "{trusted_first}");
+        assert!(body["certificate"].is_null(), "{trusted_first}");
+    }
+}
+
+#[test]
+fn a_typed_certificate_file_counts_as_chosen_until_it_is_cleared() {
+    let mut v = view();
+    bridge_form_with_a_found_file(&mut v);
+    fill(&mut v, "certificateFile", FOUND);
+    assert_eq!(connects_with(&mut v)["certificateFile"], FOUND);
+    for nothing in ["", "   "] {
+        fill(&mut v, "certificateFile", "/me/exported.pem");
+        fill(&mut v, "certificateFile", nothing);
+        assert!(connects_with(&mut v)["certificateFile"].is_null());
+        // With the choice gone, what is found next is filled in again.
+        v.w.bridge_detected(Ok(found_file("refresh")), &v.ui);
+        assert_eq!(shown(&v, "certificateFile"), FOUND);
+        assert!(connects_with(&mut v)["certificateFile"].is_null());
+    }
 }
 
 #[test]

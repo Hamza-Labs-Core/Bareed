@@ -1,6 +1,7 @@
 //! Finding Proton Mail Bridge on this computer, and trusting its certificate:
 //! made-up folders and loopback fixtures, never this machine's own Bridge.
 use super::*;
+use crate::i18n::{test_support::ScopedLang, Lang};
 use crate::provider::bridge::{self, Computer};
 use rustls::{
     pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
@@ -364,6 +365,18 @@ fn only_a_certificate_made_by_bridge_counts_among_the_systems_own() {
         !is(Made::new("Example Proxy", "127.0.0.1", "127.0.0.1", 2045)),
         "another maker"
     );
+    assert!(
+        !is(Made::new(
+            "Example Proxy",
+            "Proton Mail Bridge",
+            "127.0.0.1",
+            2045
+        )),
+        "another maker under Bridge's name"
+    );
+    let mut longer = Made::bridge();
+    longer.der.push(0);
+    assert!(!is(longer), "a certificate and more");
     assert!(!bridge::is_bridge_certificate(b"nonsense", now));
 }
 
@@ -379,8 +392,16 @@ fn looking_at_a_certificate_signs_nobody_in() {
     // Never another computer.
     let mut away = config;
     away["imapHost"] = json!("192.0.2.1");
-    let (_, result) = run_with(json!({"op":"inspect-bridge","config":away}), &[]);
-    assert!(result.unwrap_err().to_string().contains("this computer"));
+    let refused = |lang| {
+        let _lang = ScopedLang::new(lang);
+        let (_, result) = run_with(json!({"op":"inspect-bridge","config":away}), &[]);
+        result.unwrap_err().to_string()
+    };
+    let english = "Proton Mail Bridge must be on this computer.";
+    assert_eq!(refused(Lang::En), english);
+    let arabic = refused(Lang::Ar);
+    assert_ne!(arabic, english);
+    assert!(crate::bidi::has_rtl(&arabic), "{arabic}");
 }
 
 #[test]
@@ -452,6 +473,7 @@ fn a_certificate_this_computer_vouches_for_needs_no_question() {
 
 #[test]
 fn a_chosen_file_is_the_only_certificate_taken() {
+    let _lang = ScopedLang::new(Lang::En);
     let made = Made::bridge();
     let dir = folder(&[("exported.cer", &made.der), ("key.der", &made.key)]);
     let running = Running::new(made.shown_with(&made.key));
@@ -508,8 +530,52 @@ fn reconnecting_keeps_the_saved_certificate_until_bridge_changes_it() {
 }
 
 #[test]
+fn a_certificate_that_replaces_a_known_one_is_always_asked_about() {
+    let (old, new) = (Made::bridge(), Made::bridge());
+    let dir = folder(&[("cert.pem", new.pem().as_bytes())]);
+    // Everything on this computer vouches for the new certificate.
+    let _known = bridge::pretend(Computer {
+        folders: vec![dir.path().to_path_buf()],
+        installed: vec![new.der.clone()],
+        ..Default::default()
+    });
+    let changed = |answer: &Value| {
+        let ask = &answer["bridgeCertificatePrompt"];
+        assert_eq!(ask["pem"], new.pem(), "{answer}");
+        assert_eq!(ask["changed"], true);
+    };
+
+    // Agreed to a moment ago, for an account that is not there yet.
+    let running = Running::new(new.shown_with(&new.key));
+    let (_dir, store) = mailbox();
+    let mut form = running.form();
+    form["certificate"] = json!(old.pem());
+    changed(&connect(&store, &form).unwrap());
+    assert!(!running.signs_in());
+    assert!(store.accounts().unwrap().is_empty());
+
+    // Saved with the account.
+    let running = Running::new(old.shown_with(&old.key));
+    let mut form = running.form();
+    form["certificate"] = json!(old.pem());
+    let account = val(&connect(&store, &form).unwrap(), "/account");
+    *running.shown.0.lock().unwrap() = new.shown_with(&new.key);
+    running.state.lock().unwrap().commands.clear();
+    let mut again = running.form();
+    again["expectedAccount"] = json!(account);
+    let answer = connect(&store, &again).unwrap();
+    changed(&answer);
+    assert!(!running.signs_in());
+    assert_eq!(store.config(&account).unwrap()["certificate"], old.pem());
+
+    again["certificate"] = answer["bridgeCertificatePrompt"]["pem"].clone();
+    assert_eq!(connect(&store, &again).unwrap()["account"], account);
+    assert_eq!(store.config(&account).unwrap()["certificate"], new.pem());
+}
+
+#[test]
 fn a_closed_bridge_is_named_instead_of_a_socket_error() {
-    let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let _lang = ScopedLang::new(Lang::En);
     let (_dir, store) = mailbox();
     let form = json!({"provider":"proton","email":"local@example.test","username":"local","password":"fixture",
         "imapHost":"127.0.0.1","imapPort":closed().to_string(),"imapTls":"STARTTLS",

@@ -679,6 +679,37 @@ mod tests {
     }
 
     #[test]
+    fn another_bridge_certificate_is_a_certificate_error_in_every_language() {
+        use crate::i18n::{test_support::ScopedLang, Lang};
+        use rustls::client::danger::ServerCertVerifier;
+        let english = "Proton Mail Bridge presented a different certificate. Reconnect the account to check it.";
+        let pinned = super::Pinned { certs: vec![], provider: super::provider() };
+        for lang in [Lang::En, Lang::Ar] {
+            let error = {
+                let _lang = ScopedLang::new(lang);
+                pinned
+                    .verify_server_cert(
+                        &rustls::pki_types::CertificateDer::from(vec![1, 2, 3]),
+                        &[],
+                        &rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+                        &[],
+                        rustls::pki_types::UnixTime::now(),
+                    )
+                    .unwrap_err()
+            };
+            let rustls::Error::General(text) = &error else { panic!("{error}") };
+            assert_eq!(text == english, lang == Lang::En, "{text}");
+            // It may be judged after the language was changed.
+            for judge in [Lang::En, Lang::Ar] {
+                let _lang = ScopedLang::new(judge);
+                assert!(is_certificate_error(&error), "{lang:?} {judge:?}");
+                let wrapped = std::io::Error::new(std::io::ErrorKind::InvalidData, error.clone());
+                assert!(is_certificate_error(&wrapped), "{lang:?} {judge:?}");
+            }
+        }
+    }
+
+    #[test]
     fn classifies_tls_certificate_errors_distinct_from_transient_io() {
         let unknown_issuer = rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer);
         assert!(is_certificate_error(&unknown_issuer));

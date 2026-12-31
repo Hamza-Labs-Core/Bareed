@@ -12019,6 +12019,38 @@ mod tests {
         for bad in [&[0, 10, 0xC0, own][..], &[0, 10, 0xC0, 250], &[0, 10, 9, b'x'], &[0]] {
             assert_eq!(value(&answer(bad)), Err(DnsError::NoRecords), "{bad:?}");
         }
+        // Several records: each stays within its own bytes, whatever follows.
+        let answers = |records: &[(&[u8], &[u8])]| {
+            let mut resp = encode_dns_query("example.org", 15).unwrap();
+            resp[2] = 0x81;
+            resp[3] = 0x80;
+            resp[7] = records.len() as u8;
+            for (name, rdata) in records {
+                resp.extend_from_slice(name);
+                resp.extend_from_slice(&[0, 15, 0, 1, 0, 0, 0, 60]);
+                resp.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+                resp.extend_from_slice(rdata);
+            }
+            resp
+        };
+        let question: &[u8] = &[0xC0, 12];
+        let next: &[u8] = b"\x00\x14\x02mx\xc0\x0c";
+        assert_eq!(
+            value(&answers(&[(question, b"\x00\x0a\x04mail\xc0\x0c"), (question, next)])),
+            Ok(vec!["10 mail.example.org".into(), "20 mx.example.org".into()])
+        );
+        // In each of these the bytes that follow would complete the name.
+        let bad: [(&str, &[u8], &[u8]); 6] = [
+            ("no name at all", b"\x00\x0a", question),
+            ("a label that ends in the next record", b"\x00\x0a\x04a", b"\x02xy\x00"),
+            ("a name that ends in the next record", b"\x00\x0a\x02mx", b"\x02xy\x00"),
+            ("a pointer cut in half", b"\x00\x0a\x02mx\xc0", b"\x0cabcdefghijkl\x00"),
+            ("bytes after the name", b"\x00\x0a\x02mx\x00\x00", question),
+            ("bytes after the pointer", b"\x00\x0a\x02mx\xc0\x0c\x00", question),
+        ];
+        for (what, rdata, name) in bad {
+            assert_eq!(value(&answers(&[(question, rdata), (name, next)])), Ok(vec!["20 mx.example.org".into()]), "{what}");
+        }
         let mut missing = answer(b"");
         missing[3] = 0x83;
         assert_eq!(value(&missing), Err(DnsError::NxDomain));
