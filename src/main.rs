@@ -532,6 +532,16 @@ fn profile_root() -> Option<PathBuf> {
     DB.with(|db| db.try_borrow().ok()?.as_ref().map(|s| s.root.clone()))
 }
 
+/// Puts a change on the durable list, so that it survives a restart, and returns its ID there.
+/// `None` for what only the server can do while the user works offline already: that fails at
+/// once, and must not come back by surprise later.
+fn list_durable(s: &store::Store, account: &str, request: &Value) -> Result<Option<String>> {
+    if connectivity::POLICY.paused() && jobs::needs_connection(s, account, request)? {
+        return Ok(None);
+    }
+    s.enqueue_pending_action(account, request).map(Some)
+}
+
 /// Whether a job for a form changes nothing yet, so that closing the form can stop it.
 fn only_looks_up(request: &Value) -> bool {
     let body = &request["body"];
@@ -1327,16 +1337,18 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
                 || (work.request["op"] == "item" && work.request["kind"] == "calendar"))
                 && work.request.get("_durableId").is_none()
             {
-                let durable_id = DB.with(|cell| {
+                let listed = DB.with(|cell| {
                     cell.borrow()
                         .as_ref()
-                        .and_then(|s| s.enqueue_pending_action(&work.account, &work.request).ok())
+                        .and_then(|s| list_durable(s, &work.account, &work.request).ok())
                 });
-                if let Some(did) = durable_id {
-                    work.request["_durableId"] = serde_json::json!(did);
-                } else if work.request["kind"] == "calendar" {
-                    ui.set_status(i18n::tr("Could not queue the calendar change.").into());
-                    return;
+                match listed {
+                    Some(Some(did)) => work.request["_durableId"] = serde_json::json!(did),
+                    None if work.request["kind"] == "calendar" => {
+                        ui.set_status(i18n::tr("Could not queue the calendar change.").into());
+                        return;
+                    }
+                    _ => {}
                 }
             }
             let is_remove_account = matches!(

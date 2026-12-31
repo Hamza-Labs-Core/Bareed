@@ -183,20 +183,33 @@ pub(crate) fn refreshing_credentials() -> bool {
 /// Rule effects and automatic mail that run now. Each was taken off its list, so one that is
 /// cut off never runs again.
 static ACTIVE_CLAIMS: AtomicUsize = AtomicUsize::new(0);
+/// While it lives, Bareed does not end. What this thread does can still be stopped.
+struct ExitHold;
+impl ExitHold {
+    fn enter() -> Self {
+        ACTIVE_CLAIMS.fetch_add(1, SeqCst);
+        Self
+    }
+}
+impl Drop for ExitHold {
+    fn drop(&mut self) {
+        ACTIVE_CLAIMS.fetch_sub(1, SeqCst);
+    }
+}
 struct Claimed {
     _unstopped: Unstopped,
+    _hold: ExitHold,
 }
 impl Claimed {
     fn enter() -> Self {
-        ACTIVE_CLAIMS.fetch_add(1, SeqCst);
+        let _hold = ExitHold::enter();
         CLAIMED.set(CLAIMED.get() + 1);
-        Self { _unstopped: Unstopped::enter() }
+        Self { _unstopped: Unstopped::enter(), _hold }
     }
 }
 impl Drop for Claimed {
     fn drop(&mut self) {
         CLAIMED.set(CLAIMED.get() - 1);
-        ACTIVE_CLAIMS.fetch_sub(1, SeqCst);
     }
 }
 /// Whether this thread takes nothing more off a list, because Bareed closes. An update
@@ -3329,8 +3342,18 @@ struct NewInbox<'a> {
     store: &'a Store,
     account: &'a str,
     ids: Vec<String>,
+    /// Bareed does not end before this mail was sent or is on that list.
+    hold: Option<ExitHold>,
 }
 impl NewInbox<'_> {
+    /// Before a new message is stored.
+    fn expect(&mut self) {
+        self.hold.get_or_insert_with(ExitHold::enter);
+    }
+    /// Whoever takes it sends this mail or puts it off, and keeps the hold until then.
+    fn take(&mut self) -> (Vec<String>, Option<ExitHold>) {
+        (std::mem::take(&mut self.ids), self.hold.take())
+    }
     /// Where all of it arrived. A rule may have moved it since.
     fn folder(&self) -> Result<Option<String>> {
         Ok(self.store.config(self.account)?["folders"]
@@ -3404,7 +3427,7 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
         pending: Vec::with_capacity(128),
     };
     let mut fresh = vec![];
-    let mut new_inbox = NewInbox { store: s, account, ids: vec![] };
+    let mut new_inbox = NewInbox { store: s, account, ids: vec![], hold: None };
     let (mut cursors, mut scan_gens) = s.cursors_with_scan_gens(account)?;
     if refresh_rights && config["provider"] == "imap" {
         for cursor in cursors
@@ -3740,6 +3763,10 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
             let folder_id = val(msg, "/folder");
             let had_folder_cursor = (!folder_id.is_empty() && !known[&folder_id].is_null())
                 || (config["provider"] == "proton-native" && !known["proton"].is_null());
+            let for_rules = inbox && is_new && had_folder_cursor;
+            if for_rules {
+                new_inbox.expect();
+            }
             let id = if inbox {
                 s.merge_incoming_synced(
                     account,
@@ -3760,7 +3787,7 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
                     &meta,
                 )?
             };
-            if inbox && is_new && had_folder_cursor {
+            if for_rules {
                 new_inbox.ids.push(id.clone());
             }
             snapshot.mark(id)?;
@@ -3828,9 +3855,7 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
         // it still sends what it said it would.
         let inbox_folder = new_inbox.folder()?;
         // From here on `send_for_rules` puts off what it does not get to.
-        let new_inbox_ids = std::mem::take(&mut new_inbox.ids);
-        // Cancel does not take back what a rule sends for mail that is stored by now.
-        let _sends = JobScope::enter(None);
+        let (new_inbox_ids, _hold) = new_inbox.take();
         send_for_rules(s, account, &new_inbox_ids, SendFor::Folder(inbox_folder.as_deref()), now, false, false).unwrap_or_else(|e| {
             tracing::warn!(account, error = %e, "rule send execution failed after sync");
             RuleSendReport::default()
@@ -3838,6 +3863,7 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
     } else {
         RuleSendReport::default()
     };
+    checkpoint()?;
     crate::diagnostics::set_job_stage("sync_finish");
     if let Err(e) = queue_result {
         tracing::warn!(
@@ -4924,6 +4950,13 @@ fn run_durable(
     if let Some(did) = durable_id {
         // Off its list it never runs again: nothing cuts it off from here on.
         let _unstopped = Unstopped::enter();
+        // Work offline came first: it stays on the list until there is a connection.
+        if let Err(offline) = require_connection() {
+            if needs_connection(s, account, &req)? {
+                tracing::info!(event = "pending_action.waits_for_connection", op = %val(&req, "/op"));
+                return Err(offline);
+            }
+        }
         if s.claim_pending_action(account, &did)?.is_none() {
             tracing::info!(event = "pending_action.skipped_already_claimed", op = %val(&req, "/op"));
             return Ok(json!({"ok": true, "alreadyRan": true}));
@@ -4945,15 +4978,30 @@ pub(crate) fn recover_local_actions(s: &Store) -> Result<usize> {
     drain_pending_actions(s, crate::calendar::LOCAL, &Utc::now)
 }
 
-/// Whether a queued action has to wait while the user works offline. One that is taken off
-/// its list then fails, and never runs again.
-fn needs_connection(s: &Store, account: &str, req: &Value) -> Result<bool> {
-    if req["op"] == "rule-effect" && matches!(req["body"]["type"].as_str(), Some("show alert" | "play sound"))
-        || crate::store::local::route(account, req.clone()).0 == crate::calendar::LOCAL
-    {
+/// Whether only the server can do what this durable action asks for. While the user works
+/// offline it fails, so it must not be taken off its list then. All others keep what they
+/// change on this computer, and send it later.
+pub(crate) fn needs_connection(s: &Store, account: &str, req: &Value) -> Result<bool> {
+    if account == crate::calendar::LOCAL {
         return Ok(false);
     }
-    Ok(!matches!(s.config(account)?["provider"].as_str(), Some("local" | "sample")))
+    let provider = || s.config(account).map(|c| val(&c, "/provider"));
+    Ok(match req["op"].as_str() {
+        Some("folder" | "folder-rename" | "folder-move" | "folder-delete" | "copy-message") => {
+            !matches!(provider()?.as_str(), "local" | "sample")
+        }
+        Some("rule-effect") => {
+            matches!(req["body"]["type"].as_str(), Some("copy" | "purge" | "send"))
+                && !matches!(provider()?.as_str(), "local" | "sample")
+        }
+        // Other mailboxes answer by mail, which waits in the Outbox.
+        Some("rsvp") => provider()? == "outlook",
+        // Only what Microsoft holds until its time.
+        Some("schedule-change") => s
+            .record_if_present(account, "drafts", &val(req, "/id"))?
+            .is_some_and(|draft| draft["serverSchedule"].is_string()),
+        _ => false,
+    })
 }
 fn drain_pending_actions(
     s: &Store,
@@ -9040,7 +9088,7 @@ fn put_off_rule_sends(s: &Store, account: &str, ids: &[String], folder: Option<&
         return;
     }
     // Bareed does not end before they are saved.
-    let _claimed = Claimed::enter();
+    let _hold = ExitHold::enter();
     let sends: Vec<Value> = ids
         .iter()
         .map(|id| json!({"op":"rule-effect","id":id,"body":{"type":"send","folder":folder}}))
@@ -9081,8 +9129,12 @@ fn send_for_rules(
     let mut report = RuleSendReport::default();
     let mut rules_dirty = false;
     // While Bareed closes nothing more is claimed. What rules send by themselves also waits
-    // for a connection; what the user asked for goes to the Outbox without one.
-    let stops = || takes_no_more() || (!confirmed_manual_run && require_connection().is_err());
+    // when their sync is cancelled, and for a connection; what the user asked for goes to the
+    // Outbox without one.
+    let stops = || {
+        takes_no_more()
+            || (!confirmed_manual_run && (job_cancelled() || require_connection().is_err()))
+    };
     let put_off = |ids: &[String]| match send_for {
         SendFor::Folder(folder) if !confirmed_manual_run => put_off_rule_sends(s, account, ids, folder),
         _ => {}
