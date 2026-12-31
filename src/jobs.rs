@@ -9236,7 +9236,11 @@ pub(crate) fn run_with_clock(
                     // would resurrect cancellations and synthesize uneditable IDs.
                     // One that is here already must not go on as it was.
                     if outlook && !target.is_empty() {
-                        let same_dates = request["body"]["start"].is_null();
+                        // A new rule alone goes without the times, and
+                        // resets the single dates as new times do.
+                        let same_dates = ["start", "end", "recurrence"]
+                            .iter()
+                            .all(|field| request["body"][*field].is_null());
                         series::saved_here(s, account, &target, &v, same_dates)?;
                     }
                     drop(_ev_lock);
