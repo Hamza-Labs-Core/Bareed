@@ -1512,7 +1512,7 @@ pub(crate) fn search_online(
     );
     let end = outcome?;
     Ok(json!({"hits":hits,"added":added,"more":end["more"] == true,
-        "partial":end["partial"] == true,"unable":end["unable"]}))
+        "partial":end["partial"] == true,"unread":end["unread"],"unable":end["unable"]}))
 }
 
 /// What the reading pane says about a signed or encrypted message: its whole

@@ -311,6 +311,8 @@ pub(crate) struct Found {
     pub more: bool,
     /// A server passed over some of the folders.
     pub partial: bool,
+    /// Matches that a server did not send when asked for them.
+    pub unread: u64,
     pub asked: usize,
     pub failed: usize,
     pub unable: Vec<Unable>,
@@ -323,7 +325,11 @@ impl Found {
         self.hits += answer["hits"].as_u64().unwrap_or(0);
         self.added += answer["added"].as_u64().unwrap_or(0);
         self.more |= answer["more"] == true;
-        self.partial |= answer["partial"] == true;
+        // An answer is partial for matches left unread too: those have their
+        // own words.
+        let unread = answer["unread"].as_u64().unwrap_or(0);
+        self.partial |= answer["partial"] == true && unread == 0;
+        self.unread += unread;
         match answer["unable"].as_str().and_then(Unable::named) {
             Some(why) => self.unable.push(why),
             None => self.proton |= proton,
@@ -331,12 +337,16 @@ impl Found {
     }
     /// Whether every mailbox and folder asked for gave all it has.
     fn whole(&self) -> bool {
-        !self.more && !self.partial && self.failed == 0 && self.unable.is_empty()
+        !self.more
+            && !self.partial
+            && self.unread == 0
+            && self.failed == 0
+            && self.unable.is_empty()
     }
     pub(crate) fn note(&self) -> String {
         let answered = self.asked.saturating_sub(self.failed + self.unable.len());
         let mut parts: Vec<String> = vec![];
-        if answered > 0 && self.added == 0 {
+        if answered > 0 && self.added == 0 && self.unread == 0 {
             // Only a whole answer without news says that there is no more.
             parts.push(
                 tr(match (self.whole(), self.hits) {
@@ -346,9 +356,9 @@ impl Found {
                 })
                 .into(),
             );
-        } else if answered > 0 {
+        } else if answered > 0 && self.added > 0 {
             parts.push(tr1("Messages added from the server: {}.", &self.added));
-        } else if self.failed > 0 {
+        } else if answered == 0 && self.failed > 0 {
             parts.push(
                 tr("Could not search on the server. Check your connection, then try again.").into(),
             );
@@ -358,6 +368,9 @@ impl Found {
         }
         if self.partial {
             parts.push(tr("Some folders could not be searched.").into());
+        }
+        if self.unread > 0 {
+            parts.push(tr("Some matching messages could not be read from the server.").into());
         }
         for why in Unable::ALL {
             if self.unable.contains(&why) {

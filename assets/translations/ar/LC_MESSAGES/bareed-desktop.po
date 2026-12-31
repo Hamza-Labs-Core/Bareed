@@ -12170,6 +12170,9 @@ msgstr "الرسائل المطابقة التي عُثر عليها حتى ال
 msgid "Some folders could not be searched."
 msgstr "تعذّر البحث في بعض المجلدات."
 
+msgid "Some matching messages could not be read from the server."
+msgstr "تعذّرت قراءة بعض الرسائل المطابقة من الخادم."
+
 msgid "There may be more. Add words or dates to narrow the search."
 msgstr "قد يوجد المزيد. أضف كلمات أو تواريخ لتضييق البحث."
 

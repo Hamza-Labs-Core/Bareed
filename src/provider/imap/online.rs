@@ -6,8 +6,10 @@ use crate::provider::{online, Io};
 pub(in crate::provider) struct Ran {
     /// There may be more than it answered with.
     pub more: bool,
-    /// Some folders could not be searched.
+    /// Some folders could not be searched, or some matches not read.
     pub partial: bool,
+    /// Matches asked for that the server did not send.
+    pub unread: usize,
 }
 
 /// The newest matching messages of the folders asked for, all of them without
@@ -68,7 +70,7 @@ pub(in crate::provider) fn run(
     // Every folder gets its share, so a full Inbox does not hide the others.
     let share = (online::HITS / folders.len().max(1)).max(5);
     let mut left = online::HITS * 2;
-    let (mut searched, mut refused) = (0usize, vec![]);
+    let (mut searched, mut refused, mut unread) = (0usize, vec![], 0usize);
     for folder in folders {
         if left == 0 {
             more = true;
@@ -95,6 +97,7 @@ pub(in crate::provider) fn run(
         };
         searched += 1;
         uids.sort_unstable_by(|a, b| b.cmp(a));
+        uids.dedup();
         let take = share.min(left);
         more |= uids.len() > take;
         uids.truncate(take);
@@ -117,6 +120,8 @@ pub(in crate::provider) fn run(
             continue;
         }
         need.sort_unstable();
+        // Until each of them is read.
+        unread += need.len();
         let sizes = c.fetch(&need, "(RFC822.SIZE)")?;
         let (large, whole): (Vec<u32>, Vec<u32>) =
             need.into_iter().partition(|&uid| too_large(uid, &sizes));
@@ -125,7 +130,7 @@ pub(in crate::provider) fn run(
             let labels = if gmail { " X-GM-LABELS" } else { "" };
             let rows = c.fetch(batch, &format!("({body} FLAGS INTERNALDATE{labels})"))?;
             for (uid, row) in rows.into_iter().filter(|(uid, _)| batch.contains(uid)) {
-                let Some(raw) = row.body.as_deref() else {
+                let Some(raw) = row.body.as_deref().filter(|raw| !raw.is_empty()) else {
                     continue;
                 };
                 let size = sizes.get(&uid).and_then(|s| s.size);
@@ -149,6 +154,7 @@ pub(in crate::provider) fn run(
                 msg["folder"] = json!(fid);
                 msg["remote"] = json!(remote_key(&fid, validity, u64::from(uid)));
                 io.emit(&json!({"message": msg}))?;
+                unread -= 1;
             }
         }
     }
@@ -160,10 +166,21 @@ pub(in crate::provider) fn run(
             "Some folders could not be searched on the server"
         );
     }
-    let partial = !refused.is_empty();
+    if unread > 0 {
+        tracing::warn!(
+            event = "search.matches_unread",
+            unread,
+            "The server did not send some of the messages it found"
+        );
+    }
+    let partial = !refused.is_empty() || unread > 0;
     match refused.pop() {
         // Nothing was searched at all.
         Some(why) if searched == 0 => Err(why),
-        _ => Ok(Ok(Ran { more, partial })),
+        _ => Ok(Ok(Ran {
+            more,
+            partial,
+            unread,
+        })),
     }
 }
