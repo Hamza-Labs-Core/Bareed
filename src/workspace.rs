@@ -21556,6 +21556,7 @@ fn compose_height_accounts_for_schedule_fields_and_files() {
 #[cfg(test)]
 mod view_tests {
     mod account_switcher;
+    mod calendar_work;
     mod contacts;
     mod drop_down;
     mod exchange;
@@ -44683,7 +44684,7 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
                 "never carries master ID silently"
             );
             assert!(calendar::is_expanded_occurrence(&v.w.selected));
-            assert_eq!(v.tools(), vec!["New event", "Edit"]);
+            assert_eq!(v.tools(), vec!["New event", "Edit", "Delete"]);
             assert!(v.ui.get_cal_actions().iter().any(|a| a == "Edit"));
             assert!(!v.ui.get_cal_actions().iter().any(|a| a == "Reschedule"));
             assert!(
@@ -44694,7 +44695,7 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
                 !v.ui.get_cal_invite(),
                 "RSVP hidden for expanded occurrence"
             );
-            for action in ["Delete", "Categorize", "Accept", "Tentative", "Decline"] {
+            for action in ["Categorize", "Accept", "Tentative", "Decline"] {
                 let err = v.command(action).unwrap_err();
                 assert!(err.contains("recurring series"), "{action}: {err}");
             }
@@ -44705,6 +44706,10 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
             assert!(err.contains("recurring series"), "toggle_category: {err}");
             assert_eq!(v.ui.get_form(), "", "no modal opened for blocked actions");
             assert!(!v.ui.get_cat_menu_open());
+            // A deletion asks which part of the series it is for.
+            assert!(v.command("Delete").unwrap().is_none());
+            assert_eq!(v.ui.get_form(), "Delete recurring event");
+            v.w.close_form(&v.ui);
         }
         v.command("Edit").unwrap();
         assert_eq!(v.ui.get_form(), "Edit recurring event");

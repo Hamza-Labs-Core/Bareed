@@ -1156,6 +1156,7 @@ fn po_covers_all_slint_and_rust_keys_with_valid_placeholders() {
     // 1a. Verify every Slint @tr(...) call is present and translated.
     let slint_src = [
         "desktop.slint",
+        "calendar.slint",
         "widgets.slint",
         "compose.slint",
         "meeting_card.slint",
@@ -1637,6 +1638,7 @@ fn no_untranslated_user_visible_literals_in_slint() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let slint_src = [
         "desktop.slint",
+        "calendar.slint",
         "widgets.slint",
         "compose.slint",
         "account_switcher.slint",
@@ -6657,10 +6659,9 @@ fn the_not_supported_page_is_current_and_alike_in_both_languages() {
         assert!(!en.contains(old), "{old}");
         assert!(!ar.contains(arabic), "{arabic}");
     }
-    // CalDAV events that repeat or have attendees are shown, not made here.
+    // CalDAV events that repeat or have attendees are made and changed here.
     for (text, shown) in [(&en, "Bareed shows them"), (&ar, "يعرضها بريد")] {
-        let line = text.lines().find(|line| line.contains("CalDAV")).unwrap();
-        assert!(line.contains(shown), "{line}");
+        assert!(!text.contains(shown), "{shown}");
     }
     // Still true, with the reason Exchange gives.
     assert!(en.contains("Message Recall"));

@@ -14,6 +14,8 @@ pub const LOCAL: &str = "local";
 pub(crate) mod availability;
 pub mod editor;
 pub mod extras;
+#[cfg(test)]
+mod series_tests;
 
 #[derive(Clone, Debug)]
 pub struct Event {

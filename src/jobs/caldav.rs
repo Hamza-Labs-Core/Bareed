@@ -590,6 +590,9 @@ fn carry_out(s: &Store, account: &str, request: &Value) -> Result<Value> {
 }
 
 #[cfg(test)]
+mod sync_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]

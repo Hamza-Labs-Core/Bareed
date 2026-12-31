@@ -151,25 +151,21 @@ fn received_votes_create_a_reviewable_reply_and_disallowed_reactions_are_absent(
 }
 
 #[test]
-fn delegated_event_never_becomes_a_personal_calendar_job() {
+fn a_shared_calendar_is_added_to_the_calendar_list_by_its_owner() {
     let _lang = ScopedLang::new(Lang::En);
     let mut v = work_view();
     v.command("Microsoft resources").unwrap();
-    let mut calendar =
-        json!({"action":"calendar","owner":"other@example.test","edit":false,"items":[]});
-    v.w.finish_exchange(Ok(calendar.clone()), &v.ui);
-    assert_eq!(v.ui.get_form_actions().row_count(), 1);
-    calendar["edit"] = json!(true);
-    v.w.finish_exchange(Ok(calendar), &v.ui);
-    v.w.submit("New event", &v.ui).unwrap();
-    assert!(v.ui.get_form_message().contains("other@example.test"));
-    v.w.edit_field(0, "Planning".into(), &v.ui);
-    let job = v.w.submit("Save", &v.ui).unwrap().unwrap();
+    v.w.edit_field(0, "mountCalendar".into(), &v.ui);
+    assert!(v.w.submit("Continue", &v.ui).unwrap().is_none());
+    v.w.edit_field(0, "other@example.test".into(), &v.ui);
+    let job = v.w.submit("Continue", &v.ui).unwrap().unwrap();
     assert_eq!(job["op"], "exchange");
+    assert_eq!(job["body"]["action"], "mountCalendar");
     assert_eq!(job["body"]["owner"], "other@example.test");
-    assert_eq!(job["body"]["action"], "addEvent");
-    v.w.finish_exchange(Ok(json!({"action":"addEvent"})), &v.ui);
+    assert!(job["body"]["visible"]["start"].is_string());
+    v.w.finish_exchange(Ok(json!({"action":"mountCalendar","edit":false})), &v.ui);
     assert!(v.ui.get_form().is_empty());
+    assert!(v.ui.get_status().contains("not change"));
     assert_eq!(v.w.current().id, "a");
 }
 

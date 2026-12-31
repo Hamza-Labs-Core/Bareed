@@ -33,15 +33,12 @@ fn revoked_access_never_redirects_a_change_to_personal_mail() {
     let mut cfg = work();
     let mut action = json!({"action":"mailbox","owner":"shared@example.test"});
     g.exchange(&cfg, &action).unwrap();
-    action["action"] = json!("addEvent");
-    action["event"] = json!({});
-    assert!(g.exchange(&cfg, &action).is_err());
     action["action"] = json!("send");
     action["draft"] = json!({"to":"test@example.test","subject":"Meeting","body":"Hello"});
     action["confirmed"] = json!(true);
     cfg["oauth"]["scope"] = json!("Mail.Read.Shared");
     assert!(g.exchange(&cfg, &action).is_err());
-    assert_eq!(seen.lock().unwrap().len(), 2);
+    assert_eq!(seen.lock().unwrap().len(), 1);
     assert!(g.exchange(&work(), &action).is_err());
     assert_eq!(
         g.req("GET", "/me/calendar", &[("$select", "id")], None)
@@ -49,14 +46,14 @@ fn revoked_access_never_redirects_a_change_to_personal_mail() {
         "personal"
     );
     let requests = seen.lock().unwrap();
-    assert_eq!(requests.len(), 4);
+    assert_eq!(requests.len(), 3);
     assert!(
         requests[0]
             .path
             .starts_with("/users/shared%40example.test/mailFolders/inbox/messages")
     );
-    assert_eq!(requests[2].path, "/me/sendMail");
-    let sent: Value = serde_json::from_str(&requests[2].body).unwrap();
+    assert_eq!(requests[1].path, "/me/sendMail");
+    let sent: Value = serde_json::from_str(&requests[1].body).unwrap();
     assert_eq!(
         sent["message"]["from"]["emailAddress"]["address"],
         "shared@example.test"
@@ -214,7 +211,7 @@ fn read_only_or_revoked_mailbox_cannot_supply_group_memberships_or_send() {
     let g = client(base);
     let mut cfg = work();
     cfg["oauth"]["scope"] = json!("Mail.Read.Shared");
-    for action in ["send", "groups", "addEvent"] {
+    for action in ["send", "groups"] {
         assert!(
             g.exchange(
                 &cfg,

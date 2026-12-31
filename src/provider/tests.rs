@@ -3,6 +3,7 @@ mod bridge;
 mod delegated;
 mod folders;
 mod gmail_vacation;
+mod google_tasks;
 mod offline;
 mod server_rules;
 mod shared_mailboxes;

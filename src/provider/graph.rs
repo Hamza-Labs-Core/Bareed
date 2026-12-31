@@ -6,6 +6,8 @@ use serde_json::{json, Value};
 
 pub(crate) mod exchange;
 #[cfg(test)]
+mod delegated_tests;
+#[cfg(test)]
 mod exchange_tests;
 pub(crate) mod mailbox;
 mod offline;
