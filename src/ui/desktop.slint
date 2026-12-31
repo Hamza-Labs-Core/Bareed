@@ -2881,6 +2881,7 @@ export component Desktop inherits Window {
     in property <bool> launch-at-login;
     in property <bool> login-pending;
     in property <string> startup-folder;
+    callback toggle-background(bool);
     callback toggle-login();
     callback use-current-folder();
     in property <bool> work-offline;
@@ -2908,6 +2909,8 @@ export component Desktop inherits Window {
     in-out property <bool> form-check: false;
     in property <[KeyChangeRow]> form-key-changes;
     in property <bool> form-lock-dismiss: false;
+    // The form is busy with a job that Cancel stops.
+    in property <bool> form-cancelable: false;
     in property <string> rule-error;
     in property <string> rule-conflict;
     in property <bool> rule-conflict-active: false;
@@ -3790,12 +3793,12 @@ export component Desktop inherits Window {
                 }
             }
             if root.has-account: Action {
-                bar-ink: title-bar.bar-ink; preserve-focus: root.keys-in-draft && root.draft-field-active; text: root.work-offline || root.connection-lost ? @tr("Reconnect") : @tr("Sync"); show-tip: true; height: 28px;
-                hint: root.work-offline || root.connection-lost ? @tr("Reconnect") : root.syncing ? @tr("Syncing this mailbox") : ((root.sync-error != "" ? root.sync-error + " — " : "") + @tr("Sync this mailbox now") + (Toolbar.mac ? " (Cmd+K)" : " (F9)"));
+                bar-ink: title-bar.bar-ink; preserve-focus: root.keys-in-draft && root.draft-field-active; text: root.work-offline || root.connection-lost ? @tr("Reconnect") : root.syncing ? @tr("Cancel") : @tr("Sync"); show-tip: true; height: 28px;
+                hint: root.work-offline || root.connection-lost ? @tr("Reconnect") : root.syncing ? @tr("Cancel sync") : ((root.sync-error != "" ? root.sync-error + " — " : "") + @tr("Sync this mailbox now") + (Toolbar.mac ? " (Cmd+K)" : " (F9)"));
                 trigger => {
                     if (root.work-offline || root.connection-lost) {
                         root.connection-settings(false, root.reduced-data, root.history-months, true);
-                    } else if (!root.syncing) { root.cmd("Refresh"); }
+                    } else { root.cmd(root.syncing ? "Cancel sync" : "Refresh"); }
                 } }
             Rectangle {
                 width: root.mode == "Mail" && root.width < 1100px ? 60px : root.syncing ? 205px : 110px;
@@ -6904,7 +6907,7 @@ export component Desktop inherits Window {
                             }
                         }
                         Rectangle{height:1px;background:Colors.edge;}
-                        Section { title: @tr("Startup and background"); note: @tr("Closing keeps Bareed in the tray. Exit pauses reminders and local sends until restart. Review missed sends in Scheduled.");
+                        Section { title: @tr("Startup and background"); note: @tr("Closing the window closes Bareed, unless you keep it in the tray. While Bareed is closed, reminders and local sends wait. Review missed sends in Scheduled.");
                             Text { text: @tr("Startup folder: {}", root.startup-folder == "" ? @tr("Inbox") : root.startup-folder);
                                 color: Colors.body; horizontal-alignment: Dir.start; wrap: word-wrap;
                                 accessible-role: text; accessible-label: self.text; accessible-live-region: polite; }
@@ -6912,6 +6915,8 @@ export component Desktop inherits Window {
                                 Action { text: @tr("Use current mail folder"); trigger => { root.use-current-folder(); } }
                                 Action { text: @tr("Launch at sign-in"); checkable: true; checked: root.launch-at-login;
                                     primary: root.launch-at-login; enabled: !root.login-pending; trigger => { root.toggle-login(); } }
+                                Action { text: @tr("Keep in tray when closed"); checkable: true; checked: root.background-enabled;
+                                    primary: root.background-enabled; trigger => { root.toggle-background(!root.background-enabled); } }
                                 Action { text: @tr("Exit"); trigger => { root.ask-to-quit(); } }
                             }
                         }

@@ -74,6 +74,7 @@ impl App {
             sign_in: queue.clone(),
             local: queue.clone(),
             provider: queue.clone(),
+            background: queue.clone(),
             inspect: queue.clone(),
             toggles: queue,
         };
@@ -1537,4 +1538,269 @@ fn the_end_of_the_session_can_ask_in_the_middle_of_a_command() {
     let app = App::new();
     crate::with_state(|_| assert!(unsaved(&app).changes));
     assert_eq!(unsaved(&app), Unsaved::NOTHING);
+}
+
+/// A message in a window of its own, as "Open in a new window" shows it.
+fn reading_window() -> crate::MessageWindow {
+    let window = crate::MessageWindow::new().unwrap();
+    window.show().unwrap();
+    crate::message_window::shown_for_test("sample", &window);
+    window
+}
+
+/// Unless the user chose to keep Bareed in the tray, its close button ends it, with every
+/// window that belongs to it.
+#[test]
+fn the_close_button_ends_bareed_unless_the_tray_was_chosen() {
+    let app = App::new();
+    assert!(!app.ui.get_background_enabled());
+    assert!(!crate::stopping());
+    let reader = reading_window();
+    assert!(reader.window().is_visible());
+    assert_eq!(app.close(), HideWindow);
+    assert!(!app.ui.get_in_tray());
+    assert!(
+        !reader.window().is_visible(),
+        "it would keep Bareed running"
+    );
+    assert!(leaving::still_leaving(&app.ui));
+    assert!(crate::stopping(), "background work gives up");
+    leaving::starts_for_test();
+    assert!(!crate::stopping());
+}
+
+#[test]
+fn leaving_after_an_answer_closes_the_reading_windows_too() {
+    let app = App::new();
+    let reader = reading_window();
+    leaving::go(&app.ui, Leave::Close);
+    assert_eq!(gone(), [Leave::Close]);
+    assert!(!reader.window().is_visible());
+    assert!(crate::stopping());
+}
+
+/// A close that was refused stops nothing.
+#[test]
+fn a_question_about_changes_stops_no_background_work() {
+    let app = App::new();
+    let reader = reading_window();
+    app.typed_folder();
+    assert_eq!(app.close(), KeepWindowShown);
+    assert!(app.ui.get_leave_open());
+    assert!(!crate::stopping());
+    assert!(reader.window().is_visible());
+    let _ = reader.hide();
+}
+
+/// Closing Bareed stops the syncs that run or wait.
+#[test]
+fn closing_bareed_stops_the_syncs() {
+    let app = App::new();
+    crate::DB.with(|d| *d.borrow_mut() = Some(app.store.clone()));
+    crate::with_state(|w| crate::dispatch(&app.queues, w, &app.ui, Ok(Some(json!({"op":"sync"})))));
+    let token = app.work.try_recv().unwrap().cancel.unwrap();
+    assert!(!token.is_cancelled());
+    assert_eq!(app.close(), HideWindow);
+    assert!(token.is_cancelled());
+}
+
+/// Cancel in the title bar: no error, and the mailbox can sync again.
+#[test]
+fn a_cancelled_sync_is_no_failure() {
+    let app = App::new();
+    crate::DB.with(|d| *d.borrow_mut() = Some(app.store.clone()));
+    crate::with_state(|w| crate::dispatch(&app.queues, w, &app.ui, Ok(Some(json!({"op":"sync"})))));
+    let token = app.work.try_recv().unwrap().cancel.unwrap();
+    assert!(app.ui.get_syncing());
+    app.command("Cancel sync");
+    assert!(token.is_cancelled());
+    crate::with_state(|w| {
+        w.sync_cancelled("sample", &app.ui);
+        assert!(!w.is_syncing("sample"));
+    });
+    assert!(!app.ui.get_syncing());
+    assert_eq!(app.ui.get_sync_error(), "");
+    assert_eq!(app.ui.get_sync_state(), "Sync canceled.");
+    assert_eq!(app.ui.get_status(), "Sync canceled.");
+}
+
+/// Cancel stops what a form only looks up. What it asked the server to change goes on.
+#[test]
+fn cancel_in_a_form_stops_what_it_looks_up() {
+    let app = App::new();
+    let submit = |request: &Value| {
+        app.typed_folder();
+        crate::with_state(|w| crate::dispatch(&app.queues, w, &app.ui, Ok(Some(request.clone()))));
+        app.work.try_recv().unwrap().cancel
+    };
+    for request in [
+        json!({"op":"autoconfig","body":{"email":"bob@example.test"}}),
+        json!({"op":"detect-bridge","body":{}}),
+        json!({"op":"account","body":{"provider":"imap","email":"bob@example.test"}}),
+        json!({"op":"auto-replies-read"}),
+        json!({"op":"rule-preview","body":{}}),
+        json!({"op":"inspect-backup","body":{}}),
+        json!({"op":"recover-list"}),
+        json!({"op":"exchange","body":{"action":"calendars"}}),
+    ] {
+        let token = submit(&request).unwrap_or_else(|| panic!("{request}"));
+        assert!(app.ui.get_busy());
+        assert!(!token.is_cancelled());
+        app.ui.invoke_submit("Cancel".into());
+        assert!(app.ui.get_form().is_empty(), "{request}");
+        assert!(!app.ui.get_busy());
+        assert!(token.is_cancelled(), "{request}");
+    }
+    for request in [
+        json!({"op":"folder","name":"Projects"}),
+        json!({"op":"exchange","body":{"action":"share"}}),
+        json!({"op":"exchange","body":{"action":"send"}}),
+    ] {
+        assert!(submit(&request).is_none(), "{request}");
+        app.ui.set_form_lock_dismiss(false);
+        app.ui.invoke_submit("Cancel".into());
+    }
+}
+
+/// Opening and closing a shared mailbox changes the account: it goes on, and its form stays
+/// until it is done.
+#[test]
+fn a_shared_mailbox_that_opens_is_not_cut_off() {
+    for action in ["mount", "unmount"] {
+        let app = App::new();
+        app.typed_folder();
+        let request = json!({"op":"exchange","body":{"action":action}});
+        crate::with_state(|w| crate::dispatch(&app.queues, w, &app.ui, Ok(Some(request))));
+        assert!(app.work.try_recv().unwrap().cancel.is_none(), "{action}");
+        assert!(
+            app.ui.get_busy() && app.ui.get_form_lock_dismiss(),
+            "{action}"
+        );
+        assert!(!app.ui.get_form_cancelable(), "{action}");
+        app.ui.set_form_lock_dismiss(false);
+        app.ui.invoke_submit("Cancel".into());
+    }
+}
+
+/// Escape does what Cancel does while a form looks something up. A form that saves stays
+/// open, with what was typed.
+#[test]
+fn escape_stops_what_a_form_looks_up() {
+    let app = App::new();
+    app.ui.on_shortcut({
+        let (weak, queues) = (app.ui.as_weak(), app.queues.clone());
+        move |text, ctrl, shift, alt, typing| {
+            let ui = weak.unwrap();
+            let submit = |command: &str| {
+                crate::with_state(|w| {
+                    let result = w.submit(command, &ui);
+                    crate::dispatch(&queues, w, &ui, result);
+                });
+            };
+            crate::handle_shortcut(&ui, &text, ctrl, shift, alt, typing, submit, |_| {})
+        }
+    });
+    let look_up = |request: Value| {
+        crate::with_state(|w| crate::dispatch(&app.queues, w, &app.ui, Ok(Some(request))));
+        app.settle();
+        assert!(app.ui.get_busy());
+        app.work.try_recv().unwrap().cancel
+    };
+    for request in [
+        json!({"op":"autoconfig","body":{"email":"bob@example.test"}}),
+        json!({"op":"detect-bridge","body":{}}),
+        json!({"op":"account","body":{"provider":"imap","email":"bob@example.test"}}),
+    ] {
+        app.command("Add account");
+        assert_eq!(app.ui.get_form(), "Add account");
+        let token = look_up(request.clone()).unwrap();
+        assert!(app.ui.get_form_cancelable());
+        app.press(Key::Escape);
+        assert!(token.is_cancelled(), "{request}");
+        assert!(app.ui.get_form().is_empty(), "{request}");
+        assert!(!app.ui.get_busy() && !app.ui.get_form_cancelable());
+    }
+    app.typed_folder();
+    assert!(look_up(json!({"op":"folder","name":"Projects"})).is_none());
+    assert!(!app.ui.get_form_cancelable());
+    app.press(Key::Escape);
+    assert_eq!(app.ui.get_form(), "New folder");
+    assert_eq!(app.typed(), "Projects");
+}
+
+/// Both workers can be busy with other mailboxes for minutes. Cancel shows at once all the
+/// same, a new sync can start, and the old one says nothing when it ends at last.
+#[test]
+fn a_cancelled_sync_that_still_waits_is_forgotten() {
+    let app = App::new();
+    crate::DB.with(|d| *d.borrow_mut() = Some(app.store.clone()));
+    let sync = || {
+        crate::with_state(|w| {
+            crate::dispatch(&app.queues, w, &app.ui, Ok(Some(json!({"op":"sync"}))))
+        });
+        assert!(app.ui.get_syncing());
+        app.work.try_recv().unwrap()
+    };
+    let old = sync();
+    app.command("Cancel sync");
+    assert!(old.cancel.as_ref().unwrap().is_cancelled());
+    assert!(!app.ui.get_syncing());
+    assert_eq!(app.ui.get_sync_state(), "Sync canceled.");
+    assert_eq!(app.ui.get_status(), "Sync canceled.");
+    crate::with_state(|w| assert!(!w.is_syncing("sample")));
+
+    let new = sync();
+    assert!(!new.cancel.as_ref().unwrap().is_cancelled());
+    let shown = app.ui.get_sync_state();
+    app.ui.set_status("Something else".into());
+    let ends = |work: &crate::Work, ending, result| {
+        let mut goes_on = false;
+        crate::with_state(|w| {
+            goes_on = crate::sync_ended(w, &app.ui, "sample", work.sync_gen, ending, &result);
+        });
+        goes_on
+    };
+    for (ending, result) in [
+        (
+            crate::SyncEnding::Cancelled,
+            Err("Sync canceled.".to_owned()),
+        ),
+        (
+            crate::SyncEnding::Offline,
+            Err("Working offline".to_owned()),
+        ),
+        (
+            crate::SyncEnding::Done,
+            Err("The server is away.".to_owned()),
+        ),
+        (crate::SyncEnding::Done, Ok(json!({}))),
+    ] {
+        assert!(!ends(&old, ending, result));
+        assert!(app.ui.get_syncing());
+        assert_eq!(app.ui.get_sync_state(), shown);
+        assert_eq!(app.ui.get_sync_error(), "");
+        assert_eq!(app.ui.get_status(), "Something else");
+    }
+    assert!(ends(&new, crate::SyncEnding::Done, Ok(json!({}))));
+    assert!(!app.ui.get_syncing());
+    assert!(
+        app.ui.get_sync_state().starts_with("Synced"),
+        "{}",
+        app.ui.get_sync_state()
+    );
+}
+
+/// Reconnect right after Work offline syncs again, whatever still waits for its turn.
+#[test]
+fn working_offline_frees_the_mailbox_at_once() {
+    let app = App::new();
+    crate::DB.with(|d| *d.borrow_mut() = Some(app.store.clone()));
+    crate::with_state(|w| crate::dispatch(&app.queues, w, &app.ui, Ok(Some(json!({"op":"sync"})))));
+    let token = app.work.try_recv().unwrap().cancel.unwrap();
+    app.ui.set_work_offline(true);
+    crate::pause_syncs(&app.ui);
+    assert!(token.is_cancelled());
+    assert_eq!(app.ui.get_sync_state(), "Working offline");
+    crate::with_state(|w| assert!(!w.is_syncing("sample")));
+    app.ui.set_work_offline(false);
 }

@@ -346,3 +346,43 @@ fn a_failed_batch_or_copy_reloads_a_stale_list() {
     v.w.finish_rule_batch("a", Err("Server unavailable".into()), &v.ui);
     assert!(queued(&mut v).is_empty());
 }
+
+/// The check of a rule that is being typed ends with its editor.
+#[test]
+fn closing_the_rule_editor_stops_its_check() {
+    let _lang = english();
+    let mut v = View::new(false, &[]);
+    v.command("Rules").unwrap();
+    v.run(Lane::List);
+    let script = r#"if header :is "Subject" "old" { keep; }"#;
+    v.w.server_result(
+        "a",
+        Ok(json!({
+            "capabilities": {"sieve": "fileinto", "singleActive": true, "checkScript": true},
+            "rules": [{"id": "main", "enabled": true, "script": script, "structured": true}]
+        })),
+        &v.ui,
+    );
+    v.run(Lane::List);
+    let row =
+        v.ui.get_rows()
+            .iter()
+            .position(|r| r.title == "main")
+            .unwrap();
+    v.w.pick(row, &v.ui).unwrap();
+    v.command("Edit").unwrap();
+    let field = v.w.fields.iter().position(|f| f.value == "old").unwrap();
+    v.w.edit_field(field, "new".into(), &v.ui);
+    let revision = v.w.rule_edited(field as i32, &v.ui).unwrap();
+    let request =
+        v.w.rule_check(revision, &v.ui)
+            .expect("the rule is checked");
+    assert_eq!(request["op"], "rule-check");
+
+    let work = crate::rule_check_work(&v.w, request, v.w.form_version);
+    assert_eq!((work.account.as_str(), work.form), ("a", v.w.form_version));
+    let token = work.cancel.expect("something stops it");
+    assert!(!token.is_cancelled());
+    v.w.close_form(&v.ui);
+    assert!(token.is_cancelled());
+}

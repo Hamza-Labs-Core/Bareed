@@ -93,7 +93,7 @@ impl Workspace {
                 match self.sync_note.get(&a.id) {
                     Some(SyncNote::Offline) => OFFLINE,
                     Some(SyncNote::Failed(_)) => FAILED,
-                    Some(SyncNote::Synced(_)) | None => IDLE,
+                    Some(SyncNote::Synced(_) | SyncNote::Canceled) | None => IDLE,
                 }
             },
         }

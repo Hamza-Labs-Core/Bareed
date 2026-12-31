@@ -11819,17 +11819,37 @@ fn r9_04_enrichment_saturation_retries_current_generation_when_slot_frees() {
         crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts.clone()).unwrap();
     w.set_avatars(loader.clone(), true, &ui);
     let entries = store.mail(acct, "inbox", "", 0, false, false, &|| false).unwrap();
-    w.present(entries.clone(), accounts, vec![], (0, 0), &ui).unwrap();
+    w.present(entries.clone(), accounts.clone(), vec![], (0, 0), &ui).unwrap();
 
     // 1. Saturate all 4 global slots with slow messages 1..=4, waiting for each worker to
-    //    enter the HTTP mock before advancing `detail_generation` so earlier generations don't
-    //    exit on epoch mismatch before acquiring their HTTP wait.
+    //    enter the HTTP mock. Each message is open in a window of its own: opening the next one
+    //    in the same window would cancel the worker of the one before, and free its slot.
+    let mut holders = Vec::with_capacity(4);
     for i in 1..=4 {
         let mid = format!("m-r9-sat-{i}");
         let idx = entries.iter().position(|e| e.id == mid).unwrap();
         let rec = store.record(acct, "Mail", &mid).unwrap();
-        w.pick(idx, &ui).unwrap();
-        w.detail_arrived(u64::MAX, idx, rec, &ui).unwrap();
+        let holder_ui = crate::Desktop::new().unwrap();
+        let mut holder =
+            crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts.clone())
+                .unwrap();
+        // The headers are only fetched for contact photos. The loader of `w` keeps to its list.
+        let photos = AvatarLoader::new_stamped(store.clone(), true, |_, _, _, _, _, _, _, _| {});
+        holder.set_avatars(Arc::new(photos), true, &holder_ui);
+        holder
+            .present(
+                entries.clone(),
+                accounts.clone(),
+                vec![],
+                (0, 0),
+                &holder_ui,
+            )
+            .unwrap();
+        holder.pick(idx, &holder_ui).unwrap();
+        holder
+            .detail_arrived(u64::MAX, idx, rec, &holder_ui)
+            .unwrap();
+        holders.push((holder, holder_ui));
         let (lk, cv) = &*slow_arrived;
         let guard = lk.lock().unwrap();
         let (guard, _) = cv
@@ -11854,6 +11874,8 @@ fn r9_04_enrichment_saturation_retries_current_generation_when_slot_frees() {
     );
 
     // 3. Release the 4 slow slots: queued message 5 MUST launch automatically, settle, and show photo!
+    //    The 4 windows close first, so that their workers settle nothing when they go on.
+    drop(holders);
     {
         let (lk, cv) = &*gate;
         *lk.lock().unwrap() = true;
@@ -14791,6 +14813,7 @@ fn r14_01_inflight_alias_save_and_disabled_chip_contrast() {
             sign_in: tx.clone(),
             local: tx.clone(),
             provider: tx.clone(),
+            background: tx.clone(),
             toggles: tx,
         };
 

@@ -283,6 +283,12 @@ pub fn close_requested(ui: Option<&Desktop>) -> CloseRequestResponse {
             && !waits()
             && !question_open(ui)
     }) {
+        tracing::info!(
+            event = "app.close_requested",
+            outcome = "tray",
+            by_user,
+            "Bareed was closed"
+        );
         crate::close_to_tray(ui);
         return CloseRequestResponse::KeepWindowShown;
     }
@@ -296,11 +302,31 @@ pub fn close_requested(ui: Option<&Desktop>) -> CloseRequestResponse {
     if ui.is_some_and(|ui| by_person(by_user, || asks(ui))) {
         return CloseRequestResponse::KeepWindowShown;
     }
-    // File and compose windows belong to this one: they do not outlive it.
-    viewer_pane::close_all();
+    // File, message and compose windows belong to this one: they do not outlive it.
+    ends(by_user);
     compose_pane::close_all();
     LEFT.set(true);
+    // A window that hides ends the event loop only when it was the last one.
+    #[cfg(not(test))]
+    let _ = slint::quit_event_loop();
     CloseRequestResponse::HideWindow
+}
+
+/// Nothing holds Bareed open any more. The windows without unsaved work go, and what runs
+/// in the background gives up.
+fn ends(by_user: bool) {
+    tracing::info!(
+        event = "app.close_requested",
+        outcome = "exit",
+        by_user,
+        "Bareed was closed"
+    );
+    crate::set_closing(true);
+    if let Some(root) = crate::profile_root() {
+        crate::jobs::cancel_all_syncs(&root);
+    }
+    viewer_pane::close_all();
+    crate::message_window::close(None);
 }
 
 /// Before the update restarts Bareed. False: it goes on by itself after the answer.
@@ -524,6 +550,7 @@ pub fn starts_for_test() {
     LEFT.set(false);
     TOLD.set(false);
     DROPPED.set(None);
+    crate::set_closing(false);
 }
 
 /// Whether no copy is left of changes that were given up. The first time one cannot be
@@ -602,7 +629,7 @@ pub fn go(ui: &Desktop, way: Leave) {
     match way {
         Leave::Close | Leave::Setup => {
             EXIT_CONFIRMED.with(|c| c.set(true));
-            viewer_pane::close_all();
+            ends(true);
             compose_pane::close_all();
             let _ = ui.hide();
             let _ = slint::quit_event_loop();

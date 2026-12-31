@@ -132,8 +132,11 @@ msgstr "إغلاق"
 msgid "Sync"
 msgstr "مزامنة"
 
-msgid "Syncing this mailbox"
-msgstr "جارٍ مزامنة صندوق البريد هذا"
+msgid "Cancel sync"
+msgstr "إلغاء المزامنة"
+
+msgid "Sync canceled."
+msgstr "أُلغيت المزامنة."
 
 msgid "Sync this mailbox now (F9)"
 msgstr "مزامنة صندوق البريد الآن (F9)"
@@ -9124,8 +9127,11 @@ msgstr "راجع الرسائل التي فات موعدها في «المجدو
 msgid "Startup and background"
 msgstr "بدء التشغيل والعمل في الخلفية"
 
-msgid "Closing keeps Bareed in the tray. Exit pauses reminders and local sends until restart. Review missed sends in Scheduled."
-msgstr "عند إغلاق النافذة يبقى بريد في منطقة الإعلام. يتوقف التذكير والإرسال المحلي عند الخروج حتى إعادة التشغيل. راجع الرسائل التي فات موعدها في «المجدولة»."
+msgid "Closing the window closes Bareed, unless you keep it in the tray. While Bareed is closed, reminders and local sends wait. Review missed sends in Scheduled."
+msgstr "إغلاق النافذة يُغلق بريد، ما لم تختر إبقاءه في منطقة الإعلام. وما دام بريد مغلقاً يتوقف التذكير والإرسال المحلي. راجع الرسائل التي فات موعدها في «المجدولة»."
+
+msgid "Keep in tray when closed"
+msgstr "الإبقاء في منطقة الإعلام عند الإغلاق"
 
 msgid "Use current mail folder"
 msgstr "استخدام مجلد البريد الحالي"

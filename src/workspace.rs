@@ -534,6 +534,8 @@ struct CapturedCompose {
 #[derive(Clone, Debug)]
 enum SyncNote {
     Offline,
+    /// The user stopped it.
+    Canceled,
     Synced(String),
     Failed(String),
 }
@@ -665,6 +667,8 @@ pub struct Workspace {
     pub reader: crate::reader::Reader,
     pub view_version: u64,
     pub form_version: u64,
+    /// Stops what the open form waits for.
+    form_jobs: crate::message_view::Cancellation,
     pub sign_in: Option<crate::jobs::SignIn>,
     pub accounts: Vec<Account>,
     pub account: usize,
@@ -755,6 +759,9 @@ pub struct Workspace {
     /// Mail syncs running per mailbox, and how each mailbox's last one ended.
     syncing: std::collections::HashMap<String, usize>,
     sync_note: std::collections::HashMap<String, SyncNote>,
+    /// Counts for each mailbox how often its syncs were stopped. One that started before
+    /// that says nothing more when it ends.
+    sync_gen: std::collections::HashMap<String, u64>,
     pub category_ops: Vec<String>,
     /// Drafts written by a save or send, with the revision stored. A copy of
     /// one shown from before that write is stale: Edit waits for a fresh one.
@@ -1029,6 +1036,7 @@ impl Workspace {
             reader,
             view_version: 0,
             form_version: 0,
+            form_jobs: Default::default(),
             sign_in: None,
             accounts,
             account: 0,
@@ -1105,6 +1113,7 @@ impl Workspace {
             writes_pending: 0,
             syncing: Default::default(),
             sync_note: Default::default(),
+            sync_gen: Default::default(),
             category_ops: Vec::new(),
             written_drafts: Default::default(),
             invitation_checks: Default::default(),
@@ -3015,6 +3024,44 @@ impl Workspace {
             ui.set_status(crate::i18n::tr("Offline. Choose Reconnect to retry sync.").into());
         }
     }
+    /// What a sync of `account` that starts now belongs to.
+    pub fn sync_generation(&self, account: &str) -> u64 {
+        self.sync_gen.get(account).copied().unwrap_or(0)
+    }
+    /// The syncs of `account` were told to stop. The title bar shows that at once: one that
+    /// still waits for its turn can take minutes to end, and another may start before.
+    pub fn stop_sync(&mut self, account: &str, ui: &Desktop) {
+        if self.syncing.remove(account).is_none_or(|syncs| syncs == 0) {
+            return;
+        }
+        *self.sync_gen.entry(account.to_owned()).or_default() += 1;
+        self.sync_note.insert(account.to_owned(), SyncNote::Canceled);
+        self.show_sync_state(ui);
+        self.tell_sync_cancelled(account, ui);
+    }
+    /// The syncs of every mailbox were told to stop.
+    pub fn stop_all_syncs(&mut self, ui: &Desktop) {
+        let accounts: Vec<String> = self.syncing.keys().cloned().collect();
+        for account in accounts {
+            self.stop_sync(&account, ui);
+        }
+    }
+    /// A mail sync for `account` was stopped, by the user or because it is not wanted any
+    /// more. That is no failure.
+    pub fn sync_cancelled(&mut self, account: &str, ui: &Desktop) {
+        self.sync_note.insert(account.to_owned(), SyncNote::Canceled);
+        self.sync_finished(account, None, ui);
+        self.tell_sync_cancelled(account, ui);
+    }
+    pub fn tell_sync_cancelled(&self, account: &str, ui: &Desktop) {
+        if !ui.get_work_offline()
+            && self.connected()
+            && self.current().id == account
+            && ui.get_form().is_empty()
+        {
+            ui.set_status(crate::i18n::tr("Sync canceled.").into());
+        }
+    }
 
     /// The title bar says whether the shown mailbox is syncing and how its
     /// last sync went.
@@ -3051,6 +3098,10 @@ impl Workspace {
                 Some(SyncNote::Synced(at)) => {
                     ui.set_sync_error("".into());
                     ui.set_sync_state(crate::i18n::tr1("Synced {}", at).into());
+                }
+                Some(SyncNote::Canceled) => {
+                    ui.set_sync_error("".into());
+                    ui.set_sync_state(crate::i18n::tr("Sync canceled.").into());
                 }
                 Some(SyncNote::Offline) => {
                     ui.set_sync_error("".into());
@@ -7588,10 +7639,24 @@ impl Workspace {
         true
     }
 
+    /// What a job for the open form is stopped with.
+    pub(crate) fn form_job(&self) -> crate::message_view::Cancellation {
+        self.form_jobs.clone()
+    }
+    /// The form goes, and nobody waits for its answers any more.
+    fn cancel_form_jobs(&mut self) {
+        let jobs = std::mem::take(&mut self.form_jobs);
+        if jobs.in_use() {
+            jobs.cancel();
+            tracing::info!(event = "form.job_cancelled", "Stopped what a closed form waited for");
+        }
+    }
+
     pub fn begin_sign_in(&mut self, ui: &Desktop) -> bool {
         if !self.cancel_sign_in(ui) {
             return false;
         }
+        self.cancel_form_jobs();
         self.form_version += 1;
         self.sign_in = Some(Default::default());
         ui.set_status("".into());
@@ -7700,6 +7765,7 @@ impl Workspace {
             return;
         }
         ui.set_cat_menu_open(false);
+        self.cancel_form_jobs();
         self.form_version += 1;
         self.server.seed=None;
         self.server.editor=None;
@@ -7711,6 +7777,7 @@ impl Workspace {
         ui.set_form_key_changes(model(vec![]));
         self.proton_key_change_compose = None;
         ui.set_form_lock_dismiss(false);
+        ui.set_form_cancelable(false);
         ui.set_rule_conflict("".into());
         ui.set_rule_conflict_active(false);
         ui.set_rule_conflict_mine("".into());
@@ -7811,6 +7878,7 @@ impl Workspace {
             return;
         }
         self.editor = Default::default();
+        self.cancel_form_jobs();
         self.form_version += 1;
         self.form_base = None;
         ui.set_preview_blocks(model(vec![]));
@@ -7844,6 +7912,7 @@ impl Workspace {
         ui.set_form_key_changes(model(vec![]));
         self.proton_key_change_compose = None;
         ui.set_form_lock_dismiss(false);
+        ui.set_form_cancelable(false);
         ui.set_rule_conflict("".into());
         ui.set_rule_conflict_active(false);
         ui.set_rule_conflict_mine("".into());
@@ -8631,6 +8700,15 @@ impl Workspace {
     }
 
     pub fn command(&mut self, action: &str, ui: &Desktop) -> Result<Option<Value>> {
+        if action == "Cancel sync" {
+            let root = crate::DB.with(|db| db.borrow().as_ref().map(|s| s.root.clone()));
+            if let Some(root) = root.filter(|_| self.connected()) {
+                let account = self.current().id.clone();
+                crate::jobs::cancel_sync(&root, &account);
+                self.stop_sync(&account, ui);
+            }
+            return Ok(None);
+        }
         if action == exchange::FORM && self.current().provider == "outlook" {
             self.microsoft_resources(ui);
             return Ok(None);
@@ -35295,7 +35373,7 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
         use std::{net::TcpStream, time::Duration};
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let (busy, _other) = std::sync::mpsc::sync_channel(0);
-        let queues = crate::WorkQueues { inspect: tx.clone(), sign_in: tx, local: busy.clone(), provider: busy.clone(), toggles: busy };
+        let queues = crate::WorkQueues { inspect: tx.clone(), sign_in: tx, local: busy.clone(), provider: busy.clone(), background: busy.clone(), toggles: busy };
         let start = |v: &mut View| {
             let job = v.w.submit("Sign in with Google", &v.ui);
             crate::dispatch(&queues, &mut v.w, &v.ui, job);

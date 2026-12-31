@@ -51,6 +51,14 @@ const ALIAS_HOPS: usize = 64;
 const WRITE_ATTEMPTS: u32 = 6;
 /// Messages of one conversation the migration indexes in one transaction.
 const INDEX_BATCH: usize = 256;
+/// Ends the indexing of old mail when Bareed closes. Only an update shows why.
+fn closing_error() -> Box<dyn std::error::Error> {
+    if crate::updating() {
+        crate::i18n::tr("Closing Bareed to finish the update...").into()
+    } else {
+        "Bareed closes.".into()
+    }
+}
 /// Upper bounds on the unmigrated-remainder scan during search-v2 backfill.
 const UNMIGRATED_SCAN_MAX_ITEMS: usize = 2_000;
 const UNMIGRATED_SCAN_MAX_TIME: Duration = Duration::from_millis(200);
@@ -4480,6 +4488,18 @@ impl Store {
         Ok(id)
     }
 
+    /// All of them or none, in this order.
+    pub(crate) fn enqueue_pending_actions(&self, account: &str, requests: &[Value]) -> Result<()> {
+        let entries: Vec<_> = requests.iter().map(|r| Self::pending_entry(account, r)).collect();
+        self.retrying(|| {
+            let tx = self.synced_tx();
+            for (id, entry) in &entries {
+                tx.put(key(&["pending-action", account, id]), self.pack(entry))?;
+            }
+            self.commit(tx)
+        })
+    }
+
     fn pending_entry(account: &str, request: &Value) -> (String, Value) {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let op = val(request, "/op");
@@ -6219,7 +6239,7 @@ impl Store {
     }
     /// `index_conversations` in batches of `size`, stopping after `batches`.
     pub fn index_conversations_in(&self, size: usize, batches: usize) -> Result<bool> {
-        self.index_mail_in("conversation-index", size, batches, &crate::updating)
+        self.index_mail_in("conversation-index", size, batches, &crate::stopping)
     }
     /// Returns true once the v2 search index migration has finished with no
     /// deferred `reindex` messages remaining.
@@ -7049,7 +7069,7 @@ impl Store {
             let mut last: Option<Box<[u8]>> = None;
             let mut rows = self.db.iterator_opt(mode, bounds);
             loop {
-                if crate::updating() { return Err(crate::i18n::tr("Closing Bareed to finish the update...").into()); }
+                if crate::stopping() { return Err(closing_error()); }
                 let row = rows.next().transpose()?;
                 let end = row.is_none();
                 if let Some((k, _)) = row {
@@ -7162,7 +7182,7 @@ impl Store {
                     }
                 }
                 for chunk in ids.chunks(size.max(1)) {
-                    if crate::updating() { return Err(crate::i18n::tr("Closing Bareed to finish the update...").into()); }
+                    if crate::stopping() { return Err(closing_error()); }
                     if chunks_done >= max_chunks {
                         return Ok(false);
                     }
@@ -7245,7 +7265,7 @@ impl Store {
         let mut indexed = false;
         let mut first_error = None;
         for k in keys {
-            if crate::updating() { return Err(crate::i18n::tr("Closing Bareed to finish the update...").into()); }
+            if crate::stopping() { return Err(closing_error()); }
             let parts = split_key(&k);
             if parts.len() != 3 {
                 self.db.delete(&k)?;
@@ -14337,6 +14357,18 @@ impl Store {
         tracing::debug!(on, "Saving automatic read preference");
         self.db.put(
             key(&["settings", "auto-read"]),
+            if on { b"1" } else { b"0" },
+        )?;
+        Ok(())
+    }
+    /// Whether the close button of the title bar keeps Bareed in the tray. Off unless
+    /// the user chose it.
+    pub fn background_enabled(&self) -> Result<bool> {
+        Ok(self.db.get(key(&["settings", "background"]))?.as_deref() == Some(b"1"))
+    }
+    pub fn set_background_enabled(&self, on: bool) -> Result<()> {
+        self.db.put(
+            key(&["settings", "background"]),
             if on { b"1" } else { b"0" },
         )?;
         Ok(())

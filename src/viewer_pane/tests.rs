@@ -745,7 +745,7 @@ fn a_preview_in_its_own_window_follows_theme_and_direction_at_once() {
     let _ = slint::platform::set_platform(Box::new(Headless));
     let ui = Desktop::new().unwrap();
     let (tx, _rx) = std::sync::mpsc::sync_channel(1);
-    let queues = WorkQueues { inspect: tx.clone(), sign_in: tx.clone(), local: tx.clone(), provider: tx.clone(), toggles: tx };
+    let queues = WorkQueues { inspect: tx.clone(), sign_in: tx.clone(), local: tx.clone(), provider: tx.clone(), background: tx.clone(), toggles: tx };
     install(&ui, queues);
     let window = FileWindow::new().unwrap();
     let shown = Surface::new(7, Some(window.clone_strong()), source("a", "m", "one.pdf"), 1);

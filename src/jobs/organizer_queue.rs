@@ -181,6 +181,7 @@ fn drain_with(
                 break;
             }
             for m in due {
+                checkpoint()?;
                 let _item = s.lock_event(account, &m.local_id);
                 // Not to be sent now after all: a later round may find it due.
                 let Some(m) = s.begin_organizer(account, m.sequence, now)? else {
@@ -262,6 +263,8 @@ fn settle_failure(
         },
         // Paused before anything was sent, or the mail process was lost.
         None if e.is::<Offline>() => (m.state, None, false),
+        // Cut off by the user: the next round asks the server what became of it.
+        None if e.is::<SyncCancelled>() => (MutationState::AwaitingReconciliation, None, false),
         None => (
             MutationState::AwaitingReconciliation,
             Some(pause),

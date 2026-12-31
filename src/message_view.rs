@@ -292,11 +292,43 @@ impl Cancellation {
     pub(crate) fn cancel(&self) {
         self.0.store(true, std::sync::atomic::Ordering::Release);
     }
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+    /// Whether anybody else holds this token: a job that waits or runs.
+    pub(crate) fn in_use(&self) -> bool {
+        Arc::strong_count(&self.0) > 1
+    }
+    /// Reaches the job without keeping its token alive.
+    pub(crate) fn watch(&self) -> Watched {
+        Watched(Arc::downgrade(&self.0))
+    }
     pub fn check(&self) -> Result<()> {
-        if self.0.load(std::sync::atomic::Ordering::Acquire) {
+        if self.is_cancelled() {
             return Err(crate::i18n::tr("Save canceled.").into());
         }
         Ok(())
+    }
+}
+
+/// The token of a job that may have ended in the meantime.
+pub(crate) struct Watched(std::sync::Weak<std::sync::atomic::AtomicBool>);
+
+impl Watched {
+    pub(crate) fn runs(&self) -> bool {
+        self.0.strong_count() > 0
+    }
+    /// Cancelled, and not over yet.
+    pub(crate) fn ends(&self) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|token| token.load(std::sync::atomic::Ordering::Acquire))
+    }
+    /// False when the job is over, or was cancelled before.
+    pub(crate) fn cancel(&self) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|token| !token.swap(true, std::sync::atomic::Ordering::AcqRel))
     }
 }
 

@@ -1,6 +1,6 @@
 //! A CalDAV calendar home belongs to one mailbox. Keep credentials in the
 //! encrypted profile and never follow a server-provided URL off that home.
-use super::{val, Result, Store};
+use super::{checkpoint, val, Result, Store};
 use crate::{i18n, provider::net};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use roxmltree::{Document, Node};
@@ -276,12 +276,14 @@ fn event(c: &Value, url: &Url, raw: &str, tag: &str) -> Result<Value> {
     Ok(v)
 }
 pub(super) fn refresh(s: &Store, account: &str, settings: &Value) -> Result<()> {
+    checkpoint()?;
     let home = Home::new(settings)?;
     let version = s.organizer_version(account, "calendar")?;
     let list = home.list()?;
     let mut seen = std::collections::HashSet::new();
     let _batch = s.calendar_batch();
     for c in &list {
+        checkpoint()?;
         for v in home.events(c)? {
             let id = val(&v, "/id");
             s.cache_organizer(account, "calendar", &version, &id, Some(&v))?;
