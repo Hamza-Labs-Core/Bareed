@@ -2704,3 +2704,279 @@ fn a_series_is_split_only_at_a_date_microsoft_still_has() {
         "{written:?}"
     );
 }
+
+#[test]
+fn a_waiting_edit_stays_out_of_view_after_its_lost_calendar_is_removed() {
+    use crate::reminders::Backend;
+    use std::sync::{
+        atomic::{AtomicU16, Ordering},
+        Arc,
+    };
+    let calendar = crate::calendar::shared::id("lead@example.test", "c1");
+    let status = Arc::new(AtomicU16::new(200));
+    let now = status.clone();
+    let tomorrow = Utc::now().date_naive() + chrono::Duration::days(1);
+    let day = tomorrow.to_string();
+    let (_dir, s, _) = online(move |_, path, _| {
+        if path.starts_with("/v1.0/me/calendars?") {
+            return (200, json!({"value":[]}));
+        }
+        // The edit itself is not taken for now.
+        if path.contains("/events") {
+            return (500, json!({"error":{"code":"Busy"}}));
+        }
+        let status = now.load(Ordering::SeqCst);
+        if status != 200 {
+            return (status, json!({"error":{"code":"Refused"}}));
+        }
+        if path.contains("/calendarView") {
+            let event = json!({"id":"theirs","subject":"Merger","@odata.etag":"W/\"1\"",
+                "start":time(&day, 9),"end":time(&day, 10),
+                "isReminderOn":true,"reminderMinutesBeforeStart":15});
+            return (200, json!({"value":[event]}));
+        }
+        (200, json!({"id":"c1","name":"Lead","canEdit":true}))
+    });
+    // In the calendar, in the plain list, and among the reminders.
+    let shown = || {
+        let days = drawn(&s, tomorrow, tomorrow + chrono::Duration::days(1));
+        let list = s.items("a", "calendar", "", 0, &|| false).unwrap();
+        (days[0].len(), list.len(), s.reminders("a").unwrap().len())
+    };
+    s.mount_calendar("a", &calendar).unwrap();
+    refresh_organizer(&s, "a", "calendar").unwrap();
+    assert_eq!(shown(), (1, 1, 1));
+
+    let before = s.record("a", "calendar", "theirs").unwrap();
+    let mut edited = before.clone();
+    edited["subject"] = json!("Merger, moved");
+    let request = json!({"op":"organizer","kind":"calendar","id":"theirs","calendar":calendar,
+        "remove":false,"body":{"subject":"Merger, moved"}});
+    s.queue_organizer(
+        waiting("a", "calendar", &request, &before, false).unwrap(),
+        Some(edited),
+    )
+    .unwrap();
+    let waits = || {
+        assert_eq!(queue(&s).len(), 1);
+        assert_eq!(
+            title_of(&s, "calendar", "theirs").as_deref(),
+            Some("Merger, moved")
+        );
+    };
+    assert_eq!(shown(), (1, 1, 1), "the user's own edit is in view");
+
+    status.store(403, Ordering::SeqCst);
+    assert!(refresh_organizer(&s, "a", "calendar").is_err());
+    waits();
+    assert_eq!(shown(), (0, 0, 0));
+
+    crate::jobs::execute(
+        &s,
+        "a",
+        json!({"op":"calendar-source","id":calendar,"action":"remove","confirmed":true}),
+    )
+    .unwrap();
+    for _ in 0..2 {
+        assert!(s.mounted_calendars("a").unwrap().is_empty());
+        assert!(!s
+            .calendars("a")
+            .unwrap()
+            .iter()
+            .any(|c| c["id"] == calendar.as_str()));
+        waits();
+        assert_eq!(shown(), (0, 0, 0));
+        refresh_organizer(&s, "a", "calendar").unwrap();
+    }
+    // A refresh under way at that moment lists it once more.
+    s.set_calendars("a", &json!([{"id":calendar,"name":"Lead","canEdit":true}]))
+        .unwrap();
+    assert_eq!(shown(), (0, 0, 0));
+}
+
+/// A server that has the series of `series()` and changes it as asked. Only
+/// March 4 and 5 are read again, with a day on either side, or nothing at all
+/// when it is `away`; the series itself began before that.
+fn changing(away: bool) -> (tempfile::TempDir, Store, Log) {
+    /// What the series is now, and whether another goes on from March 4.
+    struct There {
+        master: Option<Value>,
+        rest: bool,
+    }
+    let there = std::sync::Mutex::new(There {
+        master: Some(series()),
+        rest: false,
+    });
+    let one = |of: &str, subject: &Value, day: u32| {
+        let on = format!("2027-03-{day:02}");
+        json!({"id":format!("{of}-{on}"),"type":"occurrence","seriesMasterId":of,"subject":subject,
+            "@odata.etag":"W/\"9\"","isOrganizer":true,"start":time(&on, 9),"end":time(&on, 10)})
+    };
+    let (dir, s, log) = online(move |method, path, body| {
+        let mut there = there.lock().unwrap();
+        let (path, _) = path.split_once('?').unwrap_or((path, ""));
+        let gone = (404, json!({"error":{"code":"ErrorItemNotFound"}}));
+        match (method, path) {
+            ("GET", "/v1.0/me/calendars") => (
+                200,
+                json!({"value":[{"id":"own","name":"Calendar","canEdit":true}]}),
+            ),
+            ("GET", "/v1.0/me/calendars/own/events/s/instances") => {
+                let days = (1..=10).map(|d| one("s", &json!("Sync"), d));
+                (200, json!({"value":days.collect::<Vec<_>>()}))
+            }
+            ("GET", "/v1.0/me/calendars/own/events/s") => {
+                there.master.clone().map_or(gone, |m| (200, m))
+            }
+            ("PATCH", "/v1.0/me/calendars/own/events/s") => {
+                let Some(master) = there.master.as_mut() else {
+                    return gone;
+                };
+                for (field, value) in body.as_object().unwrap() {
+                    master[field] = value.clone();
+                }
+                master["@odata.etag"] = json!("W/\"2\"");
+                (200, master.clone())
+            }
+            ("DELETE", "/v1.0/me/calendars/own/events/s") => {
+                there.master = None;
+                (200, json!({}))
+            }
+            ("POST", "/v1.0/me/calendars/own/events") => {
+                there.rest = true;
+                let mut rest = body.clone();
+                rest["id"] = json!("rest");
+                rest["@odata.etag"] = json!("W/\"1\"");
+                (201, rest)
+            }
+            ("GET", "/v1.0/me/calendars/own/calendarView") if away => {
+                (500, json!({"error":{"code":"Busy"}}))
+            }
+            ("GET", "/v1.0/me/calendars/own/calendarView") => {
+                let mut value = vec![];
+                if let Some(master) = &there.master {
+                    let until = val(master, "/recurrence/range/endDate");
+                    let goes_on = |d: &u32| until.is_empty() || format!("2027-03-{d:02}") <= until;
+                    let days = (3..=6).filter(goes_on);
+                    value.extend(days.map(|d| one("s", &master["subject"], d)));
+                }
+                if there.rest {
+                    value.extend((4..=6).map(|d| one("rest", &json!("Rest"), d)));
+                }
+                (200, json!({"value":value}))
+            }
+            _ => (200, json!({"value":[]})),
+        }
+    });
+    s.set_calendars("a", &json!([{"id":"own","name":"Calendar","canEdit":true}]))
+        .unwrap();
+    s.save_item("a", "calendar", series()).unwrap();
+    // One date read earlier, outside what is read again.
+    let mut read = one("s", &json!("Sync"), 8);
+    read["calendarId"] = json!("own");
+    s.save_item("a", "calendar", read).unwrap();
+    (dir, s, log)
+}
+/// What each of the first ten days of March shows.
+fn first_days(s: &Store) -> Vec<String> {
+    let day = |d: u32| NaiveDate::from_ymd_opt(2027, 3, d).unwrap();
+    let days = drawn(s, day(1), day(11));
+    days.into_iter().map(|d| d.join("+")).collect()
+}
+fn in_view() -> Value {
+    json!({"start":"2027-03-04","end":"2027-03-06"})
+}
+/// The user's word on the series, as seen from March 4.
+fn from_the_fourth(scope: &str) -> Value {
+    json!({"scope":scope,"seriesMasterId":"s","calendar":"own","visible":in_view(),
+        "occurrence":{"id":"s@2027-03-04","seriesMasterId":"s","bareedExpanded":true,"calendarId":"own",
+            "start":time("2027-03-04", 9),"end":time("2027-03-04", 10)}})
+}
+
+#[test]
+fn a_split_series_kept_here_ends_where_the_new_one_begins() {
+    for away in [false, true] {
+        let (_dir, s, log) = changing(away);
+        assert_eq!(first_days(&s), ["Sync"; 10]);
+        let split = json!({"op":"series-split","body":{
+            "body":{"title":"Rest","start":"2027-03-04T09:00:00Z","end":"2027-03-04T10:00:00Z","calendar":"own",
+                "visible":in_view(),
+                "recurrence":{"pattern":{"type":"daily","interval":1},
+                    "range":{"type":"numbered","startDate":"2027-03-04","numberOfOccurrences":7,"recurrenceTimeZone":"UTC"}}},
+            "split":from_the_fourth("following")}});
+        let answer = crate::jobs::execute(&s, "a", split).unwrap();
+        assert!(answer["note"].is_string(), "{answer}");
+        assert_eq!(sent(&log), ["POST events", "PATCH s"]);
+        let kept = s.record("a", "calendar", "s").unwrap();
+        assert_eq!(kept["recurrence"]["range"]["endDate"], "2027-03-03");
+        assert_eq!(kept["@odata.etag"], "W/\"2\"");
+        let new = if away { "" } else { "Rest" };
+        let expected = ["Sync", "Sync", "Sync", new, new, new, "", "", "", ""];
+        assert_eq!(first_days(&s), expected, "away: {away}");
+        // Nor do the old dates come back with a later refresh.
+        let _ = refresh_organizer_range(&s, "a", "calendar", Some(&in_view()));
+        assert_eq!(first_days(&s), expected, "away: {away}");
+    }
+}
+
+#[test]
+fn a_series_kept_here_goes_as_far_as_it_was_deleted() {
+    for away in [false, true] {
+        for (scope, asked, left) in [("following", "PATCH s", 3), ("series", "DELETE s", 0)] {
+            let (_dir, s, log) = changing(away);
+            assert_eq!(first_days(&s), ["Sync"; 10]);
+            let request = json!({"op":"series-remove","body":from_the_fourth(scope)});
+            let answer = crate::jobs::execute(&s, "a", request).unwrap();
+            assert_eq!(answer["ok"], true);
+            assert_eq!(sent(&log), [asked]);
+            for _ in 0..2 {
+                let days = first_days(&s);
+                assert!(
+                    days[..left].iter().all(|d| d == "Sync"),
+                    "{scope}: {days:?}"
+                );
+                assert!(
+                    days[left..].iter().all(String::is_empty),
+                    "{scope}: {days:?}"
+                );
+                let _ = refresh_organizer_range(&s, "a", "calendar", Some(&in_view()));
+            }
+            let kept = s.record_if_present("a", "calendar", "s").unwrap();
+            assert_eq!(kept.is_some(), scope == "following");
+        }
+    }
+}
+
+#[test]
+fn a_series_kept_here_follows_a_change_to_all_of_it() {
+    for away in [false, true] {
+        for moved in [false, true] {
+            let (_dir, s, log) = changing(away);
+            // One date was deleted before.
+            let gap = json!({"id":"s@2027-03-09","type":"exception","seriesMasterId":"s","calendarId":"own",
+                "subject":"Sync","isCancelled":true,"takenOut":true,"originalStart":time("2027-03-09", 9),
+                "start":time("2027-03-09", 9),"end":time("2027-03-09", 10)});
+            s.save_item("a", "calendar", gap).unwrap();
+            assert_eq!(first_days(&s)[7..], ["Sync", "", "Sync"]);
+            let mut rule = series()["recurrence"].clone();
+            if moved {
+                rule["range"]["numberOfOccurrences"] = json!(9);
+            }
+            let edit = json!({"op":"item","kind":"calendar","body":{"id":"s","title":"Planning","calendar":"own",
+                "etag":"W/\"1\"","start":"2027-03-01T09:00:00Z","end":"2027-03-01T10:00:00Z",
+                "previousStart":time("2027-03-01", 9),"previousEnd":time("2027-03-01", 10),
+                "keepSchedule":!moved,"recurrence":rule,"visible":in_view()}});
+            crate::jobs::execute(&s, "a", edit).unwrap();
+            assert_eq!(sent(&log), ["PATCH s"]);
+            let days = first_days(&s);
+            // A new rule brings a deleted date back, as Microsoft does.
+            let last = if moved {
+                ["Planning", "Planning", ""]
+            } else {
+                ["Planning", "", "Planning"]
+            };
+            assert_eq!(days[7..], last, "away: {away}");
+            assert!(days[..7].iter().all(|d| d == "Planning"), "{days:?}");
+        }
+    }
+}
