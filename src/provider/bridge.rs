@@ -382,14 +382,13 @@ pub fn settle(
         .and_then(|mut all| all.pop())
         .ok_or("The Bridge certificate is not a valid PEM file.")?;
     let same = |pem: &str| ders(pem.as_bytes()).is_some_and(|all| all.contains(&der));
-    let source = if same(&agreed) {
-        Some("confirmed")
-    } else if saved.is_some_and(same) {
-        Some("saved")
-    } else if saved.is_some() || !agreed.is_empty() {
-        // It takes the place of a certificate somebody relied on. Only they
-        // can say whether that is right, whatever else vouches for it.
-        None
+    // Only the latest certificate somebody relied on counts. If another takes
+    // its place, only they can say whether that is right, whatever else
+    // vouches for it.
+    let source = if !agreed.is_empty() {
+        same(&agreed).then_some("confirmed")
+    } else if let Some(saved) = saved {
+        same(saved).then_some("saved")
     } else {
         let computer = computer();
         if certificate_files(&computer).any(|(_, pem)| same(&pem)) {
