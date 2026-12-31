@@ -5019,7 +5019,7 @@ fn run_durable(
     run_with_clock(s, account, req, clock)
 }
 pub(crate) fn recover_local_actions(s: &Store) -> Result<usize> {
-    drain_pending_actions(s, crate::calendar::LOCAL, &Utc::now)
+    Ok(drain_pending_actions(s, crate::calendar::LOCAL, &Utc::now, false)?.0)
 }
 
 /// Whether only the server can do what this durable action asks for. While the user works
@@ -5047,22 +5047,30 @@ pub(crate) fn needs_connection(s: &Store, account: &str, req: &Value) -> Result<
         _ => false,
     })
 }
+/// Runs what is listed, or `only_timed` the changes of timed mail. Returns how many ran, and
+/// whether a change of timed mail may be left that could run now.
 fn drain_pending_actions(
     s: &Store,
     account: &str,
     clock: &(impl Fn() -> DateTime<Utc> + ?Sized),
-) -> Result<usize> {
+    only_timed: bool,
+) -> Result<(usize, bool)> {
     let queued = s.list_queued_pending_actions(account)?;
     let mut ran = 0usize;
     let mut waits = false;
     let mut timed_busy = false;
     for (id, mut req) in queued {
+        let timed = matches!(req["op"].as_str(), Some("schedule-change" | "outbox-retry"));
+        if only_timed && !timed {
+            continue;
+        }
         let effect = req["op"] == "rule-effect";
         if effect && !rule_effects::ready(s, account, &req)? {
             continue;
         }
         // The rest stays on the list for the next start.
         if takes_no_more() {
+            timed_busy = true;
             break;
         }
         let _claimed = effect.then(Claimed::enter);
@@ -5075,7 +5083,7 @@ fn drain_pending_actions(
         }
         // Entered before it is taken off the list: while another worker sends, it would give
         // up and be lost. Those after it keep their order.
-        let _timed = if matches!(req["op"].as_str(), Some("schedule-change" | "outbox-retry")) {
+        let _timed = if timed {
             if timed_busy {
                 continue;
             }
@@ -5094,7 +5102,7 @@ fn drain_pending_actions(
         let _ = run_durable(s, account, req, clock);
         ran += 1;
     }
-    Ok(ran)
+    Ok((ran, timed_busy))
 }
 fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
     run_with_clock(s, account, req, &Utc::now)
@@ -5621,13 +5629,22 @@ pub(crate) fn run_with_clock(
             return Ok(json!({"message": saved}));
         }
         "due" => {
-            // Not under the claim below: a listed schedule change or Outbox retry takes it too.
-            if let Ok(_draining) = AccountSync::claim(s, &format!("pending/{account}")) {
-                let _ = drain_pending_actions(s, account, clock);
-            }
-            let Ok(_guard) = AccountSync::claim(s, &format!("timed/{account}")) else {
+            // Another pass that runs what is listed sends what is due after it.
+            let Ok(_draining) = AccountSync::claim(s, &format!("pending/{account}")) else {
                 return Ok(json!({}));
             };
+            // Not under the claim below, which a slow folder change must not hold.
+            let timed_busy = drain_pending_actions(s, account, clock, false)
+                .map(|(_, busy)| busy)
+                .unwrap_or(true);
+            let Some(_guard) = TimedClaim::try_enter(s, account) else {
+                return Ok(json!({}));
+            };
+            // A worker that held it is done by now. A cancellation it kept waiting comes
+            // before the message it cancels, which can be due.
+            if timed_busy && matches!(drain_pending_actions(s, account, clock, true), Ok((_, true))) {
+                return Ok(json!({}));
+            }
             return crate::reminders::Clock::mail_due_with_clock(s, account, clock);
         }
         "snooze" | "wake" => {
