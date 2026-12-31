@@ -601,6 +601,11 @@ where
 /// Translates well-known built-in folder display names (by role or reserved
 /// synthetic folder id) while leaving custom user-created folders verbatim.
 pub fn format_folder_name(id: &str, name: &str, role: &str) -> String {
+    if crate::store::mailboxes::owner(id).is_some() {
+        use crate::store::mailboxes::{name_in_mailbox, title_of};
+        let folder = format_folder_name("", name_in_mailbox(name), role);
+        return tr_fmt("{} · {}", &[&crate::bidi::safe_identity(title_of(name)), &folder]);
+    }
     if current_lang() == Lang::En {
         return name.to_owned();
     }

@@ -7,6 +7,7 @@ use crate::provider::{delivery, graph, net};
 
 pub(super) const FORM: &str = "Microsoft resources";
 const CONSENT: &[(&str, &str)] = &[
+    ("mount", "Sync shared mailboxes"),
     ("mailbox", "Read shared mail"),
     ("send", "Send delegated mail"),
     ("calendar", "Read shared calendars"),
@@ -83,12 +84,19 @@ impl Workspace {
         if work {
             entries.extend(options(&[
                 ("calendar", "Open a shared calendar"),
+                ("mount", "Add a shared mailbox to the folder pane"),
                 ("mailbox", "Open a shared mailbox"),
                 ("send", "Send as or on behalf of a mailbox"),
                 ("groups", "My Microsoft 365 groups"),
                 ("policy", "Assign a folder policy in Outlook"),
                 ("consent", "Enable Microsoft permissions"),
             ]));
+            if !self.current().shared.is_empty() {
+                entries.extend(options(&[(
+                    "unmount",
+                    "Remove a shared mailbox from the folder pane",
+                )]));
+            }
         }
         if self.section == "Mail"
             && !ui.get_combined_inbox()
@@ -149,14 +157,39 @@ impl Workspace {
                         tr("Complete the change in Outlook with the selected account.").into(),
                     );
                 }
-                "calendar" | "mailbox" | "send" => {
+                "calendar" | "mailbox" | "send" | "mount" => {
                     self.draft_base["operation"] = json!(choice);
+                    let mut fields = vec![field("Mailbox address", String::new())];
+                    if choice == "mount" {
+                        fields.push(field("Name", String::new()));
+                    }
+                    self.resource_page(ui, "owner", "Delegated access", fields, "Continue");
+                }
+                "unmount" => {
+                    let mailboxes: Vec<_> = self
+                        .current()
+                        .shared
+                        .iter()
+                        .map(|m| {
+                            (
+                                m.id.clone(),
+                                format!(
+                                    "{} · {}",
+                                    safe_identity(&m.title()),
+                                    safe_address(&m.address)
+                                ),
+                            )
+                        })
+                        .collect();
                     self.resource_page(
                         ui,
-                        "owner",
-                        "Delegated access",
-                        vec![field("Mailbox address", String::new())],
-                        "Continue",
+                        "unmount",
+                        "Remove a shared mailbox from the folder pane",
+                        vec![choose_mapped("Mailbox", &mailboxes)],
+                        "Remove",
+                    );
+                    ui.set_form_message(
+                        tr("Its mail is removed from this computer. Nothing changes on the server.").into(),
                     );
                 }
                 "groups" | "calendars" => request = json!({"action":choice}),
@@ -184,34 +217,31 @@ impl Workspace {
                 }
                 self.draft_base["owner"] = json!(mailbox);
                 if self.draft_base["operation"] == "send" {
-                    self.resource_page(
+                    let shared = self
+                        .current()
+                        .shared
+                        .iter()
+                        .find(|m| m.address.eq_ignore_ascii_case(&mailbox));
+                    let sender = shared.map_or_else(
+                        || crate::compose_pane::delegated::from_address(&mailbox),
+                        crate::compose_pane::delegated::from_mailbox,
+                    );
+                    self.close_form(ui);
+                    return self.open_compose_action(
+                        "Compose",
+                        String::new(),
+                        json!({"delegatedSender":sender}),
                         ui,
-                        "draft",
-                        "Send delegated mail",
-                        vec![
-                            field("To", String::new()),
-                            field("Subject", String::new()),
-                            multiline_field("Message", String::new()),
-                        ],
-                        "Continue",
                     );
                 } else {
                     request = json!({"action":self.draft_base["operation"],"owner":mailbox});
+                    if self.draft_base["operation"] == "mount" {
+                        request["name"] = json!(self.form_value(1));
+                    }
                 }
             }
-            "draft" => {
-                if crate::provider::mime::recipients(&choice)?.is_empty()
-                    || self.form_value(1).is_empty()
-                {
-                    return Err(tr("Check the recipients and subject.").into());
-                }
-                self.draft_base["draft"] = json!({"to":choice,"subject":self.form_value(1),"body":self.fields[2].value.as_str()});
-                self.resource_page(ui, "send", "Confirm delegated sending.", vec![], "Send");
-                ui.set_form_message(tr2("Send from {} to {}? Exchange uses your Send As or Send on Behalf permission.",
-                    &safe_address(&owner),&crate::bidi::safe_recipient_list(&choice)).into());
-            }
-            "send" => {
-                request = json!({"action":"send","owner":owner,"draft":self.draft_base["draft"],"confirmed":true})
+            "unmount" if self.current().shared.iter().any(|m| m.id == choice) => {
+                request = json!({"action":"unmount","mailbox":choice})
             }
             "share" => {
                 request = json!({"action":"share","calendar":choice,"recipient":self.form_value(1),"role":self.form_value(2)})
@@ -279,33 +309,10 @@ impl Workspace {
     pub fn finish_exchange(&mut self, result: std::result::Result<Value, String>, ui: &Desktop) {
         let Ok(reply) = result else {
             // Never display raw Graph errors (which may echo addresses or IDs).
-            let text = if self.draft_base["page"] == "send" {
-                // A transport failure can also mean the server accepted the
-                // message. Require a fresh review before any manual retry.
-                let draft = self.draft_base["draft"].take();
-                self.resource_page(
-                    ui,
-                    "draft",
-                    "Send delegated mail",
-                    vec![
-                        field("To", val(&draft, "/to")),
-                        field("Subject", val(&draft, "/subject")),
-                        multiline_field("Message", val(&draft, "/body")),
-                    ],
-                    "Continue",
-                );
-                tr(
-                    "Sending was not confirmed. Check Sent Items and your delegated rights before retrying.",
-                )
-            } else {
-                tr("Microsoft could not complete this request. Check permissions, then try again.")
-            };
+            let text =
+                tr("Microsoft could not complete this request. Check permissions, then try again.");
             tracing::warn!("Microsoft resource request declined or unavailable");
-            if self.draft_base["page"] == "draft" {
-                ui.set_form_message(format!("{}\n{text}", ui.get_form_message()).into());
-            } else {
-                ui.set_form_message(text.into());
-            }
+            ui.set_form_message(text.into());
             ui.set_status(text.into());
             return;
         };
@@ -507,12 +514,15 @@ impl Workspace {
                     )
                 }
             }
-            "send" | "share" | "addEvent" => {
+            "share" | "addEvent" | "mount" | "unmount" => {
                 self.close_form(ui);
                 ui.set_status(
                     match action.as_str() {
-                        "send" => tr("Exchange accepted the delegated message."),
                         "share" => tr("Calendar shared."),
+                        "mount" => {
+                            tr("Shared mailbox added. Its mail appears after the next sync.")
+                        }
+                        "unmount" => tr("Shared mailbox removed."),
                         _ => tr("Shared calendar event created."),
                     }
                     .into(),

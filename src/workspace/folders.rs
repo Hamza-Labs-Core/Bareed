@@ -31,6 +31,9 @@ pub(crate) const NEW_FOLDER: &str = "Create new folder";
 pub(crate) const SORT_ALL: &str = "Sort folders A to Z";
 pub(crate) const ACCOUNT_SETTINGS: &str = "Account settings";
 
+/// Why the folders of a shared mailbox stay as they are.
+pub(crate) const SHARED_FOLDER: &str = "Change the folders of a shared mailbox in Outlook.";
+
 /// How many recoverable items the Recover dialog lists, newest first.
 pub(crate) const RECOVER_SHOWN: usize = 50;
 
@@ -445,6 +448,8 @@ impl Workspace {
         let native = provider == "proton-native";
         let view_reason = || Some(crate::i18n::tr("This is a view, not a folder of its own.").to_owned());
 
+        let shared = crate::store::mailboxes::owner(id).map(|_| crate::i18n::tr(SHARED_FOLDER).to_owned());
+
         let create = if view {
             view_reason()
         } else if label {
@@ -497,14 +502,14 @@ impl Workspace {
         let sort_reason = if has_children { None } else { Some(crate::i18n::tr("This folder has no subfolders.").to_owned()) };
 
         let mut items = vec![
-            item(NEW_SUBFOLDER, create),
-            item(RENAME, rename),
-            item(DELETE, delete),
-            item(EMPTY, empty),
+            item(NEW_SUBFOLDER, shared.clone().or(create)),
+            item(RENAME, shared.clone().or(rename)),
+            item(DELETE, shared.clone().or(delete)),
+            item(EMPTY, shared.clone().or(empty)),
             item(MARK_READ, mark),
-            item(CLEANUP, cleanup),
-            item(MOVE, movable),
-            item(COPY, copy),
+            item(CLEANUP, shared.clone().or(cleanup)),
+            item(MOVE, shared.clone().or(movable)),
+            item(COPY, shared.clone().or(copy)),
         ];
         items[3].divider = true;
         items[6].divider = true;
@@ -529,7 +534,7 @@ impl Workspace {
         if f.role == "trash" {
             let mut recover = item(
                 RECOVER,
-                (provider != "outlook").then(|| crate::i18n::tr("Recovering deleted items needs a Microsoft account.").to_owned()),
+                shared.or_else(|| (provider != "outlook").then(|| crate::i18n::tr("Recovering deleted items needs a Microsoft account.").to_owned())),
             );
             recover.divider = true;
             items.push(recover);
@@ -900,7 +905,7 @@ impl Workspace {
         }
         renamed(&mut self.folder);
         if !v["folders"].as_array().into_iter().flatten().any(|f| f["id"] == self.folder.as_str()) {
-            self.folder = self.role("inbox").unwrap_or_default();
+            self.folder = self.home_inbox().unwrap_or_default();
         }
     }
 

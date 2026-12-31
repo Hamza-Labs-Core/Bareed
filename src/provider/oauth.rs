@@ -666,6 +666,7 @@ pub fn sign_in(config: &Value, env: &Env, grant: Grant) -> Result<Value> {
     o.remove("loginHint");
     o.remove("directoryConsent");
     o.remove("exchangeConsent");
+    o.remove("priorScope");
     if o.remove("notesConsent") == Some(json!(true)) { o.insert("notesEnabled".into(), json!(true)); }
     o.remove("expectedHomeId");
     o.insert("email".into(), json!(email));
@@ -718,41 +719,16 @@ pub(super) fn notes_access(config:&Value,env:&Env)->Result<Value>{
     access_for(config,env,NOTES_SCOPES)
 }
 fn access_for(config:&Value,env:&Env,scopes:&str)->Result<Value>{
-    let oauth = &config["oauth"];
-    let refresh = oauth["refreshToken"].as_str().ok_or(EXPIRED)?;
-    let prev_scope = oauth["scope"].as_str();
-    let client = client_id(config)?;
-    let token = token_request(
-        env,
-        &[
-            ("client_id", &client),
-            ("grant_type", "refresh_token"),
-            ("refresh_token", refresh),
-            ("scope", scopes),
-        ],
-    )?;
-    credentials_with_scope(&token, Some(refresh), prev_scope)
+    exchange::refresh_with(config,env,scopes)
 }
 
 /// Incrementally requests `User.ReadBasic.All` when fetching an organisation
 /// directory photo. Mailboxes signed in without directory consent receive
 /// `DIRECTORY_NEEDS_CONSENT` without affecting normal mail sync.
 pub fn directory_access(config: &Value, env: &Env) -> Result<Value> {
-    let oauth = &config["oauth"];
-    let refresh = oauth["refreshToken"].as_str().ok_or(EXPIRED)?;
-    let prev_scope = oauth["scope"].as_str();
-    let client = client_id(config)?;
-    let token = token_request(
-        env,
-        &[
-            ("client_id", &client),
-            ("grant_type", "refresh_token"),
-            ("refresh_token", refresh),
-            ("scope", DIRECTORY_SCOPES),
-        ],
-    )
-    .map_err(|e| if e.to_string() == EXPIRED { DIRECTORY_NEEDS_CONSENT.into() } else { e })?;
-    credentials_with_scope(&token, Some(refresh), prev_scope)
+    config["oauth"]["refreshToken"].as_str().ok_or(EXPIRED)?;
+    exchange::refresh_with(config, env, DIRECTORY_SCOPES)
+        .map_err(|e| if e.to_string() == EXPIRED { DIRECTORY_NEEDS_CONSENT.into() } else { e })
 }
 
 /// Typed error indicating that an OAuth permission/consent prompt (reconnect) is required.
@@ -774,27 +750,14 @@ pub fn is_consent_required(e: &(dyn std::error::Error + 'static)) -> bool {
 /// before Bareed asked for that permission is told to reconnect with
 /// `needs_consent`; its other work is unaffected.
 pub fn settings_access(config: &Value, env: &Env, needs_consent: &str) -> Result<Value> {
-    let oauth = &config["oauth"];
-    let refresh = oauth["refreshToken"].as_str().ok_or(EXPIRED)?;
-    let prev_scope = oauth["scope"].as_str();
-    let client = client_id(config)?;
-    let token = token_request(
-        env,
-        &[
-            ("client_id", &client),
-            ("grant_type", "refresh_token"),
-            ("refresh_token", refresh),
-            ("scope", SETTINGS_SCOPES),
-        ],
-    )
-    .map_err(|e| {
+    config["oauth"]["refreshToken"].as_str().ok_or(EXPIRED)?;
+    exchange::refresh_with(config, env, SETTINGS_SCOPES).map_err(|e| {
         if e.to_string() == EXPIRED {
             ConsentRequired(needs_consent.to_owned()).into()
         } else {
             e
         }
-    })?;
-    credentials_with_scope(&token, Some(refresh), prev_scope)
+    })
 }
 
 #[cfg(test)]

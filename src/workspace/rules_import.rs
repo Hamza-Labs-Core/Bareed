@@ -548,7 +548,7 @@ impl Workspace {
             // Bareed rules are listed for the mailbox shown.
             if let Some(i) = self.accounts.iter().position(|a| a.id == account) {
                 self.account = i;
-                self.folder = self.role("inbox").unwrap_or_default();
+                self.folder = self.home_inbox().unwrap_or_default();
             }
             self.navigate("Rules", ui)?;
         } else {

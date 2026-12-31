@@ -282,7 +282,7 @@ impl Workspace {
                 return Ok(());
             };
             self.account = i;
-            self.folder = self.role("inbox").unwrap_or_default();
+            self.folder = self.home_inbox().unwrap_or_default();
             self.navigate("Rules", ui)?;
         }
         self.show_rule_row(&id, "@rules/", ui)

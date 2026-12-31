@@ -102,3 +102,19 @@ Open **Manage calendars**, choose **Import, feeds, holidays, and weather**, then
 ## Show the forecast
 
 **Calendar forecast** starts off. Enter latitude and longitude separated by a comma, for example 30.04, 31.24 for Cairo. Bareed sends those coordinates to Open-Meteo and displays today's predicted high in Celsius in the calendar header. Clear both coordinates and save to stop requests.
+
+## Work offline
+
+With a Microsoft account you can add, change and delete events, contacts and tasks while you are offline. With a connected CalDAV calendar or CardDAV address book you can do the same with its events or contacts. You can also combine contacts: the extra contact is deleted only after the combined one is confirmed on the server. The change is saved on this computer at once, and goes to the server when the connection returns. The title bar shows how many changes are waiting.
+
+If the same item also changed on the server, nothing is overwritten. The title bar shows a **sync conflict**, and the calendar, contacts or tasks button gets a dot. Choose the conflict to open **Offline sync**, compare the two versions, then choose one:
+
+- **Keep my version** replaces the server's version with yours.
+- **Keep server version** gives up your change.
+- **Save my version as a copy** keeps the server's version and adds yours as a new item, without its attendees.
+
+If you deleted the item, there is no copy to save, so only the first two choices appear.
+
+Choose **Resolve** to finish. Microsoft checks the version of an event as it saves your change. It has no such check for contacts and tasks, so Bareed compares them with the server just before saving. A change made elsewhere in that moment can be missed.
+
+Repeating events, room bookings, online meetings, cancellations with a note, and CalDAV events with attendees still need a connection.

@@ -1,0 +1,231 @@
+// Who a message is from, when the account may send for shared mailboxes: the choice of
+// the mailbox, how its owner is named, and what recipients will see.
+import { Colors, Dir, Action, Words } from "widgets.slint";
+import { ScrollView } from "scroller.slint";
+import { Icons } from "@maktab_kit/kit.slint";
+
+/// One address a message can be from. `id` is empty for the user's own.
+export struct ComposeIdentity { id: string, name: string, address: string }
+
+component ModeTab inherits Rectangle {
+    in property <string> text;
+    in property <bool> chosen;
+    in property <bool> enabled;
+    callback choose();
+    property <bool> lit: Colors.high-contrast && (root.chosen || hit.has-hover || hit.pressed);
+    width: words.preferred-width + 20px; height: 26px; border-radius: 5px;
+    background: root.lit ? Colors.highlight : Colors.high-contrast ? transparent
+        : root.chosen ? Colors.chip : hit.has-hover ? Colors.hover : transparent;
+    border-width: keys.has-focus ? 2px : 0px;
+    border-color: root.lit ? Colors.highlighted-text : Colors.accent;
+    accessible-role: tab; accessible-label: root.text; accessible-enabled: root.enabled;
+    accessible-item-selectable: true; accessible-item-selected: root.chosen;
+    accessible-action-default => { if (root.enabled) { root.choose(); } }
+    forward-focus: keys;
+    keys := FocusScope {
+        enabled: root.enabled;
+        key-pressed(e) => {
+            if (e.text == " " || e.text == Key.Return) { if (!e.repeat) { root.choose(); } return accept; }
+            return reject;
+        }
+    }
+    words := Words {
+        x: 10px; height: 100%; text: root.text; font-size: 12px; font-weight: root.chosen ? 600 : 400; accessible-role: none;
+        color: root.lit ? Colors.highlighted-text : root.chosen ? Colors.chip-ink : Colors.body;
+    }
+    hit := TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { root.choose(); } }
+}
+
+export component ComposeIdentityBar inherits VerticalLayout {
+    in property <[ComposeIdentity]> identities;
+    in property <int> index;
+    in property <bool> on-behalf;
+    /// "Name <address>", or who writes on behalf of whom.
+    in property <string> preview;
+    in property <bool> enabled: true;
+    callback pick(string);
+    callback mode(string);
+
+    property <ComposeIdentity> shown: root.identities[max(0, root.index)];
+    property <bool> delegated: root.index >= 0 && root.index < root.identities.length && root.shown.id != "";
+    pure function named(one: ComposeIdentity) -> string {
+        return one.name == "" || one.name == one.address ? one.address : one.name + " <" + one.address + ">";
+    }
+    property <string> chosen-name: root.index < 0 ? @tr("Choose a From address") : root.named(root.shown);
+    pure function role(one: ComposeIdentity) -> string { return one.id == "" ? @tr("You") : @tr("Shared"); }
+    spacing: 6px;
+
+    HorizontalLayout {
+        height: 32px; spacing: 6px;
+        Words { layout-order: Dir.rtl ? 3 : 0; width: 66px; text: @tr("From"); font-weight: 500; color: Colors.muted; }
+        from-chip := Rectangle {
+            layout-order: Dir.rtl ? 2 : 1; horizontal-stretch: 1; min-width: 120px; border-radius: 6px;
+            property <bool> lit: Colors.high-contrast && (hit.has-hover || hit.pressed || list.is-open);
+            property <color> ink: self.lit ? Colors.highlighted-text : Colors.high-contrast ? Colors.ink : root.delegated ? Colors.chip-ink : Colors.ink;
+            background: self.lit ? Colors.highlight : Colors.high-contrast ? transparent
+                : hit.has-hover ? Colors.hover : root.delegated ? Colors.chip : Colors.paper;
+            border-width: chip-keys.has-focus ? 2px : 1px;
+            border-color: self.lit ? Colors.highlighted-text : root.delegated || chip-keys.has-focus ? Colors.accent : Colors.edge;
+            opacity: root.enabled ? 1 : 0.55;
+            accessible-role: combobox; accessible-label: @tr("From");
+            accessible-value: root.chosen-name;
+            accessible-description: root.index < 0 ? "" : root.delegated ? (root.on-behalf ? @tr("Send on Behalf") : @tr("Send As")) : root.role(root.shown);
+            accessible-enabled: root.enabled; accessible-expandable: true; accessible-expanded: list.is-open;
+            accessible-action-default => { root.open(); }
+            accessible-action-expand => { root.open(); }
+            forward-focus: chip-keys;
+            chip-keys := FocusScope {
+                enabled: root.enabled;
+                key-pressed(e) => {
+                    if (e.text == " " || e.text == Key.Return || e.text == Key.F4 || (e.modifiers.alt && e.text == Key.DownArrow)) {
+                        if (!e.repeat) { root.open(); }
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
+            from-name := Words {
+                x: Dir.rtl ? 32px + mode-pill.width : 10px;
+                width: max(0px, parent.width - 42px - mode-pill.width); height: 100%;
+                text: root.chosen-name; font-size: 13px; color: from-chip.ink; accessible-role: none;
+            }
+            mode-pill := Rectangle {
+                visible: root.delegated;
+                x: Dir.rtl ? 28px : parent.width - self.width - 28px;
+                width: root.delegated ? pill-words.preferred-width + 12px : 0px; height: 18px; border-radius: 4px;
+                background: Colors.high-contrast ? transparent : Colors.accent;
+                border-width: Colors.high-contrast ? 1px : 0px; border-color: from-chip.ink;
+                pill-words := Words {
+                    x: 6px; height: 100%; font-size: 10.5px; font-weight: 600; accessible-role: none;
+                    text: root.on-behalf ? @tr("Send on Behalf") : @tr("Send As");
+                    color: Colors.high-contrast ? from-chip.ink : Colors.paper;
+                }
+            }
+            Image {
+                x: Dir.rtl ? 8px : parent.width - self.width - 8px; width: 14px; height: 14px;
+                source: Icons.drop; colorize: from-chip.ink; accessible-role: none;
+            }
+            hit := TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { root.open(); } }
+            list := PopupWindow {
+                x: 0px; y: from-chip.height + 4px;
+                width: max(280px, from-chip.width);
+                height: root.list-height + 38px;
+                close-policy: close-on-click-outside;
+                forward-focus: list-keys;
+                list-keys := FocusScope {
+                    accessible-role: list-item;
+                    accessible-label: root.named(root.identities[root.mark]) + ", " + root.role(root.identities[root.mark]);
+                    accessible-item-selectable: true; accessible-item-selected: root.mark == root.index;
+                    accessible-item-index: root.mark; accessible-item-count: root.identities.length;
+                    key-pressed(e) => {
+                        if (e.text == Key.Escape) { root.shut(); return accept; }
+                        if (e.text == Key.Tab || e.text == Key.Backtab) { root.shut(); return accept; }
+                        if (e.text == Key.UpArrow) { root.go(root.mark - 1); return accept; }
+                        if (e.text == Key.DownArrow) { root.go(root.mark + 1); return accept; }
+                        if (e.text == Key.Home) { root.go(0); return accept; }
+                        if (e.text == Key.End) { root.go(root.identities.length - 1); return accept; }
+                        if (e.text == Key.Return || e.text == " ") { if (!e.repeat) { root.take(root.mark); } return accept; }
+                        return accept;
+                    }
+                }
+                Rectangle {
+                    border-radius: 8px; border-width: 1px; border-color: Colors.edge;
+                    background: Colors.high-contrast ? Colors.window : Colors.paper;
+                    Words {
+                        x: 12px; y: 6px; width: parent.width - 24px; height: 22px;
+                        text: @tr("Send from"); font-size: 11px; font-weight: 600; color: Colors.muted;
+                    }
+                    ScrollView {
+                        x: 4px; y: 30px; width: parent.width - 8px; height: root.list-height; content-width: self.width;
+                        content-y <=> root.list-y;
+                        VerticalLayout {
+                            alignment: start;
+                            for one[i] in root.identities: identity-row := Rectangle {
+                                height: 52px; border-radius: 6px;
+                                property <bool> here: i == root.mark;
+                                property <bool> lit: Colors.high-contrast && (self.here || row-hit.has-hover);
+                                background: self.lit ? Colors.highlight : Colors.high-contrast ? transparent
+                                    : self.here ? Colors.chip : row-hit.has-hover ? Colors.hover : transparent;
+                                border-width: i == root.index ? 1px : 0px; border-color: self.lit ? Colors.highlighted-text : Colors.accent;
+                                accessible-role: list-item;
+                                accessible-label: root.named(one) + ", " + root.role(one);
+                                accessible-item-selectable: true; accessible-item-selected: i == root.index;
+                                accessible-item-index: i; accessible-item-count: root.identities.length;
+                                accessible-action-default => { root.take(i); }
+                                Words {
+                                    x: Dir.rtl ? tag.width + 20px : 10px; y: 7px; width: parent.width - tag.width - 30px; height: 19px;
+                                    text: one.name == "" ? one.address : one.name; font-size: 13px; font-weight: 500; accessible-role: none;
+                                    color: identity-row.lit ? Colors.highlighted-text : Colors.high-contrast ? Colors.ink : identity-row.here ? Colors.chip-ink : Colors.ink;
+                                }
+                                Words {
+                                    x: Dir.rtl ? tag.width + 20px : 10px; y: 27px; width: parent.width - tag.width - 30px; height: 17px;
+                                    text: one.address; font-size: 11.5px; accessible-role: none;
+                                    color: identity-row.lit ? Colors.highlighted-text : Colors.high-contrast ? Colors.ink : identity-row.here ? Colors.chip-ink : Colors.muted;
+                                }
+                                tag := Rectangle {
+                                    x: Dir.rtl ? 10px : parent.width - self.width - 10px; width: tag-words.preferred-width + 12px; height: 18px;
+                                    border-radius: 4px; border-width: 1px; border-color: tag-words.color;
+                                    tag-words := Words {
+                                        x: 6px; height: 100%; text: root.role(one); font-size: 10.5px; accessible-role: none;
+                                        color: identity-row.lit ? Colors.highlighted-text : Colors.high-contrast ? Colors.ink : identity-row.here ? Colors.chip-ink : Colors.muted;
+                                    }
+                                }
+                                row-hit := TouchArea { mouse-cursor: pointer; clicked => { root.take(i); } }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if root.delegated: mode-tabs := Rectangle {
+            layout-order: Dir.rtl ? 0 : 2; border-radius: 6px; border-width: 1px; border-color: Colors.edge;
+            accessible-role: tab-list; accessible-label: @tr("How the shared mailbox sends");
+            HorizontalLayout {
+                padding: 3px; spacing: 2px;
+                as-tab := ModeTab {
+                    layout-order: Dir.rtl ? 1 : 0; text: @tr("Send As"); chosen: !root.on-behalf; enabled: root.enabled;
+                    choose => { root.mode("as"); }
+                }
+                behalf-tab := ModeTab {
+                    layout-order: Dir.rtl ? 0 : 1; text: @tr("Send on Behalf"); chosen: root.on-behalf; enabled: root.enabled;
+                    choose => { root.mode("onBehalf"); }
+                }
+            }
+        }
+    }
+    if root.delegated: header-preview := Rectangle {
+        border-radius: 6px; border-width: 1px; border-color: Colors.edge; background: Colors.high-contrast ? Colors.window : Colors.list;
+        accessible-role: text; accessible-label: told.text + ". " + note.text;
+        VerticalLayout {
+            padding: 8px; spacing: 2px;
+            told := Words {
+                text: @tr("Recipients see: {}", root.preview); font-size: 12px; font-weight: 500; wrap: word-wrap; overflow: clip; accessible-role: none;
+            }
+            note := Words {
+                text: @tr("Microsoft checks your permission when you send. If you have both, it uses Send As."); font-size: 11px;
+                color: Colors.muted; wrap: word-wrap; overflow: clip; accessible-role: none;
+            }
+        }
+    }
+
+    // The row of the list the keys are on.
+    property <int> mark;
+    // Six rows show at once; the rest scroll.
+    property <length> list-height: min(6, root.identities.length) * 52px;
+    property <length> list-y;
+    /// Moves the keys to a row and scrolls it into view.
+    function go(to: int) {
+        root.mark = clamp(to, 0, max(0, root.identities.length - 1));
+        root.list-y = clamp(root.list-y, -root.mark * 52px, max(0px, root.list-height - 52px) - root.mark * 52px);
+    }
+    function open() {
+        if (!root.enabled) { return; }
+        root.go(root.index);
+        list.show();
+    }
+    function shut() { list.close(); chip-keys.focus(); }
+    function take(at: int) {
+        root.shut();
+        if (at >= 0 && at < root.identities.length && at != root.index) { root.pick(root.identities[at].id); }
+    }
+}

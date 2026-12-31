@@ -76,6 +76,7 @@ fn sample_init(account: &str, provider: &str) -> DraftInit {
         provider: provider.into(),
         accounts: vec![
             ComposeAccountChoice {
+                shared: vec![],
                 senders: vec![],
                 id: account.into(),
                 email: format!("{account}@example.test"),
@@ -87,6 +88,7 @@ fn sample_init(account: &str, provider: &str) -> DraftInit {
                 },
             },
             ComposeAccountChoice {
+                shared: vec![],
                 senders: vec![],
                 id: "acct2".into(),
                 email: "second@example.test".into(),
@@ -3147,6 +3149,7 @@ fn q1_account_removal_freezes_sessions_refuses_from_switch_and_unfreezes_on_fail
     let mut other = sample_init("other-acct", "sample");
     other.accounts = vec![
         ComposeAccountChoice {
+            shared: vec![],
             senders: vec![],
             id: "other-acct".into(),
             email: "other@example.test".into(),
@@ -3155,6 +3158,7 @@ fn q1_account_removal_freezes_sessions_refuses_from_switch_and_unfreezes_on_fail
             signature: crate::signature::Signature::default(),
         },
         ComposeAccountChoice {
+            shared: vec![],
             senders: vec![],
             id: acct.clone(),
             email: "removing@example.test".into(),
@@ -3956,6 +3960,7 @@ fn r5_removing_account_b_removes_it_from_surviving_session_a_from_choices() {
     init_a.account_label = "a@example.test".into();
     init_a.accounts = vec![
         ComposeAccountChoice {
+            shared: vec![],
             senders: vec![],
             id: "acct-a".into(),
             email: "a@example.test".into(),
@@ -3964,6 +3969,7 @@ fn r5_removing_account_b_removes_it_from_surviving_session_a_from_choices() {
             signature: crate::signature::Signature::default(),
         },
         ComposeAccountChoice {
+            shared: vec![],
             senders: vec![],
             id: "acct-b".into(),
             email: "b@example.test".into(),

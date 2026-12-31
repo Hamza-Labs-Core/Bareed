@@ -154,7 +154,7 @@ impl Workspace {
         let started = Instant::now();
         let (previous, was_combined) = (self.account, ui.get_combined_inbox());
         self.account = i;
-        self.folder = self.role("inbox").unwrap_or_default();
+        self.folder = self.home_inbox().unwrap_or_default();
         let done = self.navigate_mail_view("Mail", combined, ui);
         tracing::info!(
             event = "mailbox.switch",

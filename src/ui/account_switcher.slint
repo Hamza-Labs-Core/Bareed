@@ -1,7 +1,7 @@
 // The account switcher: a list over the window, under the account at the top of the
 // folder pane. It names every mailbox with its unread mail, adds one, and leads to
 // Accounts. It has the keyboard while it is open; the window decides when that is.
-import { Colors, Dir, Toolbar, Tips, Action, IconAction } from "widgets.slint";
+import { Colors, Dir, Toolbar, Tips, Action, IconAction, Words } from "widgets.slint";
 import { ScrollView } from "scroller.slint";
 import { Keys } from "keys.slint";
 import { Icons, StatusIcon } from "@maktab_kit/kit.slint";
@@ -11,14 +11,6 @@ import { Icons, StatusIcon } from "@maktab_kit/kit.slint";
 export struct AccountItem {
     display-name: string, email: string, initials: string, provider-tag: string,
     unread: int, accent: color, sync-kind: int,
-}
-
-/// Words that a row or a button around them already says to a screen reader. A `Label`
-/// has its role inside, where the `accessible-role: none` of its user doesn't reach: it
-/// takes one here and one where it is used.
-export component Words inherits Text {
-    color: Colors.ink; vertical-alignment: center; horizontal-alignment: Dir.start; overflow: elide;
-    accessible-role: none;
 }
 
 /// The round badge of a mailbox: its initials on its colour, or the inbox for all of them.

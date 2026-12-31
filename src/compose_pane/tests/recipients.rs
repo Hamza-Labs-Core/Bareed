@@ -9,6 +9,7 @@ use slint::platform::{Clipboard, Platform, PointerEventButton, WindowAdapter, Wi
 thread_local! { static CLIP: RefCell<String> = const { RefCell::new(String::new()) }; }
 
 mod changes;
+mod delegated;
 
 struct Headless;
 impl Platform for Headless {

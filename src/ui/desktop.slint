@@ -1,8 +1,9 @@
 import { PickerAnchor, SearchableCombo, HeaderPicker, PickerOverlay } from "pickers.slint";
 import { LineEdit, TextEdit, ListView, Palette, AboutSlint } from "std-widgets.slint";
 import { MeetingInfo, MeetingCard } from "meeting_card.slint";
-import { Colors, Modal, Dir, Label, Toolbar, Tips, Action, IconAction, ToolbarToggle, InfoLink, InfoBar, StatusChip, KeyChangeRow, RecipientChip, AutocompleteItem, Avatar, ChipRemoveButton, RecipientChipBar } from "widgets.slint";
-import { AccountItem, AccountBadge, AccountSwitcher, Words } from "account_switcher.slint";
+import { Colors, Modal, Dir, Label, Toolbar, Tips, Action, IconAction, ToolbarToggle, InfoLink, InfoBar, StatusChip, KeyChangeRow, RecipientChip, AutocompleteItem, Avatar, ChipRemoveButton, RecipientChipBar, Words } from "widgets.slint";
+import { AccountItem, AccountBadge, AccountSwitcher } from "account_switcher.slint";
+import { SyncConflict, OfflineSyncPanel } from "offline_sync.slint";
 import { FilterChip, SearchHint, FilterChipButton, FilterField, SearchHints, SavedSearchRow, MarkedLine } from "search_parts.slint";
 import { ScrollBar, ScrollMetrics, ScrollView } from "scroller.slint";
 import { PickBox } from "list_parts.slint";
@@ -17,6 +18,8 @@ import { BareedCashmere } from "@maktab_kit/cashmere/bareed.slint";
 import { BareedTheme, BarGraphic, Icons, PlainTitleBar, MenuRow, DropMenu as RibbonMenu, StatusIcon, StatusButton, TipBubble } from "@maktab_kit/kit.slint";
 export { Colors, Dir, Tool, Toolbar, Tips, KeyChangeRow, RecipientChip, AutocompleteItem } from "widgets.slint";
 export { AccountItem } from "account_switcher.slint";
+export { SyncConflict } from "offline_sync.slint";
+export { ComposeIdentity } from "compose_identity.slint";
 export { FilterChip, SearchHint } from "search_parts.slint";
 export { Keys } from "keys.slint";
 export { DropDownLook, DropDownKeys } from "dropdown.slint";
@@ -59,6 +62,9 @@ export struct ThreadItem {
     avatar-bg: color, avatar-fg: color,
 }
 export struct Nav { id: string, name: string, icon-index: int, unread: int }
+// The heading above the first folder of a shared mailbox: its name, and what keeps it
+// from syncing. Empty above every other folder.
+export struct FolderGroup { title: string, note: string }
 // One command of the folder pane's menu: dimmed (not enabled) with the
 // reason as its tip, never hidden.
 export struct FolderAction { id: string, text: string, enabled: bool, tip: string, divider: bool, checkable: bool, checked: bool }
@@ -1362,6 +1368,19 @@ export component Desktop inherits Window {
     in property <int> combined-unread;
     in property <int> active-account;
     in property <int> default-sender: -1;
+    // One for each of `folders`.
+    in property <[FolderGroup]> folder-groups;
+    // Changes made offline: those that met a newer version on the server, and how many
+    // still wait. `conflict-pages` counts the conflicts by page, as `pages` lists them.
+    in property <[SyncConflict]> sync-conflicts;
+    in property <int> sync-waiting;
+    in property <[int]> conflict-pages;
+    in-out property <string> sync-resolving;
+    in-out property <bool> sync-open;
+    property <bool> sync-floating: root.sync-open && root.width < 960px;
+    callback resolve-conflict(string, string, string);
+    pure function page-conflicts(page: int) -> int { return page < root.conflict-pages.length ? root.conflict-pages[page] : 0; }
+    function close-sync() { root.sync-open = false; root.keys-back(); }
     // The account switcher, under the account at the top of the folder pane.
     in property <[AccountItem]> accounts-meta;
     in-out property <bool> switcher-open;
@@ -3148,7 +3167,7 @@ export component Desktop inherits Window {
     property <bool> kb-nav;
     property <bool> other-modal: root.reader-open || root.help-open || root.notices-open || root.cal-held-open || root.save-all-open || root.cat-manage-open || root.cat-menu-open || root.leave-open || root.restarting;
     changed other-modal => { if (root.other-modal) { root.close-picker(); root.switcher-open = false; } }
-    property <bool> modal-open: root.other-modal || root.form != "" || root.flyout.length > 0 || root.mail-menu-open || root.file-menu-open || root.folder-menu-open || root.switcher-open;
+    property <bool> modal-open: root.other-modal || root.form != "" || root.flyout.length > 0 || root.mail-menu-open || root.file-menu-open || root.folder-menu-open || root.switcher-open || root.sync-floating;
     // Single source of truth for list row heights (used by both row layout and Rust reveal()).
     out property <length> row-height-mail: (Dir.rtl ? 96px : 76px) + root.row-extra;
     out property <length> row-height-child: max(36px, (Dir.rtl ? 70px : 58px) + root.row-extra);
@@ -3836,6 +3855,20 @@ export component Desktop inherits Window {
                 }
             }
             Rectangle { horizontal-stretch: 1; }
+            if root.profile-loaded && (root.sync-conflicts.length > 0 || root.sync-waiting > 0): sync-pill := Action {
+                property <bool> urgent: root.sync-conflicts.length > 0;
+                height: 28px; ribbon: false; show-tip: true; preserve-focus: root.keys-in-draft && root.draft-field-active;
+                text: self.urgent ? @tr("{n} sync conflict" | "{n} sync conflicts" % root.sync-conflicts.length)
+                    : @tr("{n} change waiting" | "{n} changes waiting" % root.sync-waiting);
+                hint: self.urgent ? @tr("Choose which version to keep") : @tr("Changes that will sync when you're back online");
+                accessible-label: self.text; description: self.hint;
+                checkable: true; checked: root.sync-open;
+                bar-ink: Colors.high-contrast ? (self.urgent || self.hovered || self.down ? Colors.highlighted-text : Colors.ink) : self.urgent ? Colors.chip-ink : title-bar.bar-ink;
+                background: Colors.high-contrast ? (self.urgent || self.hovered || self.down ? Colors.highlight : transparent)
+                    : self.urgent ? (self.down ? Colors.chip.darker(0.1) : self.hovered ? Colors.chip.darker(0.05) : Colors.chip)
+                    : self.down ? Dir.hover.darker(0.1) : self.hovered ? Dir.hover : transparent;
+                trigger => { if (root.sync-open) { root.close-sync(); } else { root.sync-open = true; } }
+            }
             search-input := LineEdit { enabled: root.profile-loaded && root.form == "" && !root.cat-manage-open; preferred-width: 320px; max-width: 365px; height: 28px; text <=> root.search;
                 horizontal-alignment: Dir.start;
                 placeholder-text: @tr("Search {}", root.heading.to-lowercase()); accessible-label: @tr("Search current view");
@@ -4055,7 +4088,12 @@ export component Desktop inherits Window {
             Rectangle { width: 52px; layout-order: Dir.rtl ? 6 : 0; background: Colors.rail;
                 VerticalLayout { padding: 8px; padding-top: 12px; spacing: root.app-gap;
                     Action { preserve-focus: root.keys-in-draft && root.draft-field-active; icon: Icons.compose; round: true; primary: true; height: 36px; hint: root.mode == "Mail" || root.mode == "Drafts" ? Toolbar.lookup("Compose").hint : @tr("Compose"); trigger => {root.cmd("Compose");} }
-                    for name[i] in root.pages: Action { preserve-focus: root.keys-in-draft && root.draft-field-active; icon: root.icons[i]; hint: root.tr-action(name) + (i < 4 ? (Toolbar.mac ? " (Cmd+" : " (Ctrl+") + (i + 1) + ")" : ""); round: true; selected:root.mode==name; height:34px; trigger=>{root.cmd(name);} }
+                    for name[i] in root.pages: Action { preserve-focus: root.keys-in-draft && root.draft-field-active; icon: root.icons[i]; hint: root.tr-action(name) + (i < 4 ? (Toolbar.mac ? " (Cmd+" : " (Ctrl+") + (i + 1) + ")" : "")
+                            + (root.page-conflicts(i) > 0 ? " \u{00b7} " + @tr("{n} sync conflict" | "{n} sync conflicts" % root.page-conflicts(i)) : ""); round: true; selected:root.mode==name; height:34px; trigger=>{root.cmd(name);}
+                        if root.page-conflicts(i) > 0: conflict-dot := Rectangle {
+                            x: Dir.rtl ? 2px : parent.width - self.width - 2px; y: 3px; width: 8px; height: 8px; border-radius: 4px;
+                            background: Colors.accent; border-width: Colors.high-contrast ? 1px : 0px; border-color: Colors.window;
+                        } }
                     Rectangle { }
                     Action { preserve-focus: root.keys-in-draft && root.draft-field-active; icon:Icons.settings; round:true; hint:@tr("Settings");selected: root.mode=="Settings"; height:34px; trigger=>{root.cmd("Settings");} }
                 }
@@ -4250,7 +4288,33 @@ export component Desktop inherits Window {
                                 }
                             }
                             Label { text:@tr("Folders");height:30px;font-weight:600;color:Colors.muted; }
-                            for f[i] in root.folders: frow := Rectangle { height:32px; border-radius:6px;
+                            for f[i] in root.folders: VerticalLayout {
+                                if i < root.folder-groups.length && root.folder-groups[i].title != "": shared-heading := Rectangle { height: 34px;
+                                    accessible-role: text;
+                                    accessible-label: root.folder-groups[i].title + ", " + @tr("Shared mailbox") + (root.folder-groups[i].note != "" ? ", " + root.folder-groups[i].note : "");
+                                    Words {
+                                        x: Dir.rtl ? shared-tag.width + (trouble.visible ? 28px : 8px) : 0px; width: parent.width - shared-tag.width - (trouble.visible ? 28px : 8px);
+                                        text: root.folder-groups[i].title; font-size: 12px; font-weight: 600; color: Colors.muted; accessible-role: none;
+                                    }
+                                    trouble := Rectangle {
+                                        visible: root.folder-groups[i].note != ""; width: 16px; height: 16px;
+                                        x: Dir.rtl ? shared-tag.width + 6px : parent.width - shared-tag.width - self.width - 6px;
+                                        Path { width: 16px; height: 16px; viewbox-width: 24; viewbox-height: 24; stroke: Colors.warning; stroke-width: 1.75px; commands: "M12 3L2 20h20ZM12 9v5M12 17v.5"; }
+                                        TouchArea { changed has-hover => {
+                                            Tips.dismiss();
+                                            if (self.has-hover) {
+                                                Tips.center = self.absolute-position.x + self.width / 2; Tips.top = self.absolute-position.y; Tips.bottom = Tips.top + self.height;
+                                                Tips.message = root.folder-groups[i].note;
+                                            }
+                                        } }
+                                    }
+                                    shared-tag := Rectangle {
+                                        x: Dir.rtl ? 0px : parent.width - self.width; width: tag-words.preferred-width + 12px; height: 18px;
+                                        border-radius: 4px; border-width: 1px; border-color: Colors.edge; background: Colors.chip;
+                                        tag-words := Words { x: 6px; height: 100%; text: @tr("Shared"); font-size: 10px; font-weight: 600; color: Colors.chip-ink; accessible-role: none; }
+                                    }
+                                }
+                                frow := Rectangle { height:32px; border-radius:6px;
                                 property <bool> is-fav: i < root.folder-favorites.length ? root.folder-favorites[i] : false;
                                 property <bool> is-selected: !root.combined-inbox && root.current-folder == f.id && (root.mode == "Mail" || (root.mode == "Drafts" && (f.id == "@draft" || f.id == "@scheduled" || f.id == "@outbox")));
                                 property <int> at: 1 + (root.favorites-open ? root.favorites.length : 0) + i;
@@ -4301,6 +4365,7 @@ export component Desktop inherits Window {
                                         else { root.kb-nav = false; root.folder-at = frow.at; shortcuts.focus(); root.select-folder(i); }
                                     }
                                 }
+                            }
                             }
                             if root.saved-searches.length > 0: Label { text:@tr("Saved searches");height:30px;font-weight:600;color:Colors.muted; }
                             for name[i] in root.saved-searches: SavedSearchRow {
@@ -4361,6 +4426,12 @@ export component Desktop inherits Window {
                 }
             }
             Rectangle { width:root.app-gap + 2px; layout-order: Dir.rtl ? 4 : 2; background:Colors.paper; }
+            if root.sync-open && !root.sync-floating: docked-sync := OfflineSyncPanel {
+                layout-order: Dir.rtl ? 2 : 7; width: root.width >= 1180px ? 336px : 296px;
+                conflicts: root.sync-conflicts; waiting: root.sync-waiting; resolving: root.sync-resolving;
+                resolve(account, id, choice) => { root.resolve-conflict(account, id, choice); }
+                close => { root.close-sync(); }
+            }
             panes := Rectangle {
                 layout-order: 3; horizontal-stretch: 1; min-width: 0px; min-height: 0px;
                 property <length> side: !root.list-view || root.stacked || root.reader-hidden ? 0px
@@ -7635,6 +7706,16 @@ export component Desktop inherits Window {
             icon: item == "Preview" ? Icons.details : item == "Open" ? Icons.attach : item == "Quick print" || item == "Print" ? Icons.print
                 : item == "Copy" ? Icons.copy : Icons.move-down;
             trigger => { root.file-menu-take(at); }
+        }
+    }
+    // The offline changes over the panes, where the window has no room beside them.
+    if root.sync-floating: Rectangle { y: 38px; height: parent.height - 38px; background: #0006;
+        TouchArea { clicked => { root.close-sync(); } scroll-event(e) => { accept } }
+        floating-sync := OfflineSyncPanel {
+            x: Dir.rtl ? 0px : parent.width - self.width; width: min(336px, parent.width); height: 100%; floating: true;
+            conflicts: root.sync-conflicts; waiting: root.sync-waiting; resolving: root.sync-resolving;
+            resolve(account, id, choice) => { root.resolve-conflict(account, id, choice); }
+            close => { root.close-sync(); }
         }
     }
     // The account switcher. A pick goes out before it closes, so that the log can tell

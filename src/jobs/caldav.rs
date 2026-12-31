@@ -13,6 +13,26 @@ fn failed() -> &'static str {
 fn conflict() -> &'static str {
     i18n::tr("This event changed remotely. Refresh and reopen it before editing.")
 }
+/// A request that got no usable answer. `status` is none when it may not have
+/// arrived, or its answer was lost.
+#[derive(Debug)]
+struct Refused {
+    status: Option<u16>,
+    text: &'static str,
+}
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(self.text)
+    }
+}
+impl std::error::Error for Refused {}
+fn refused(status: Option<u16>, text: &'static str) -> Box<dyn std::error::Error> {
+    Box::new(Refused { status, text })
+}
+/// The status the server refused a request with, if it did.
+fn status_of(e: &(dyn std::error::Error + 'static)) -> Option<u16> {
+    e.downcast_ref::<Refused>().and_then(|r| r.status)
+}
 fn xml(raw: &str) -> Result<Document<'_>> {
     let doc = Document::parse(raw).map_err(|_| failed())?;
     if !doc.root_element().has_tag_name(("DAV:", "multistatus")) {
@@ -122,14 +142,14 @@ impl Home {
         let mut res = self
             .agent
             .run(req.body(body.as_bytes()).map_err(|_| failed())?)
-            .map_err(|_| failed())?;
+            .map_err(|_| refused(None, failed()))?;
         let status = res.status().as_u16();
         tracing::debug!(method, status, "CalDAV response");
         if matches!(status, 409 | 412 | 404) && tag.is_some() {
-            return Err(conflict().into());
+            return Err(refused(Some(status), conflict()));
         }
         if !res.status().is_success() {
-            return Err(failed().into());
+            return Err(refused(Some(status), failed()));
         }
         let etag = res
             .headers()
@@ -142,7 +162,7 @@ impl Home {
             .with_config()
             .limit(32 << 20)
             .read_to_string()
-            .map_err(|_| failed())?;
+            .map_err(|_| refused(None, failed()))?;
         if status == 207
             && matches!(method, "PROPPATCH" | "MKCALENDAR" | "DELETE")
             && xml(&data)?
@@ -321,7 +341,7 @@ pub(super) fn change(settings: &Value, id: &str, action: &str, props: &Value) ->
 
 // Replace only fields controlled by the editor. Keep server extensions,
 // notes, VTIMEZONE and alarms intact, including folded content lines.
-fn render(old: &Value, v: &mut Value) -> Result<String> {
+fn render(old: &Value, v: &mut Value, operation: &str) -> Result<String> {
     if v["recurrence"].is_object() || v["attendees"].as_array().is_some_and(|a| !a.is_empty()) {
         return Err(
             i18n::tr("Use the CalDAV provider to edit invitations or recurring events.").into(),
@@ -330,7 +350,7 @@ fn render(old: &Value, v: &mut Value) -> Result<String> {
     v["iCalUId"] = old
         .get("iCalUId")
         .cloned()
-        .unwrap_or_else(|| json!(uuid::Uuid::new_v4().to_string()));
+        .unwrap_or_else(|| json!(operation));
     v["sequence"] = json!(old["sequence"].as_i64().unwrap_or(-1).saturating_add(1));
     let fresh = crate::invitation::calendar_file(v).ok_or_else(failed)?;
     let Some(raw) = old["davRaw"].as_str() else {
@@ -400,13 +420,23 @@ pub(crate) fn write(
     v: &mut Value,
     remove: bool,
 ) -> Result<()> {
+    let operation = uuid::Uuid::new_v4().to_string();
+    write_as(settings, c, old, v, remove, &operation)
+}
+/// A new event is named after `operation`, in its address and in the event,
+/// so it can be found again if the answer to its create is lost.
+fn write_as(
+    settings: &Value,
+    c: &Value,
+    old: &Value,
+    v: &mut Value,
+    remove: bool,
+    operation: &str,
+) -> Result<()> {
     let home = Home::new(settings)?;
     let parent = home.collection(&val(c, "/id"))?;
     let (url, tag) = if old.is_null() && !remove {
-        (
-            home.child(&parent, &format!("{}.ics", uuid::Uuid::new_v4()))?,
-            "*",
-        )
+        (home.child(&parent, &format!("{operation}.ics"))?, "*")
     } else {
         let href = old["id"]
             .as_str()
@@ -417,20 +447,144 @@ pub(crate) fn write(
             old["@odata.etag"]
                 .as_str()
                 .filter(|t| t.starts_with('"'))
-                .ok_or_else(conflict)?,
+                .ok_or_else(|| refused(Some(412), conflict()))?,
         )
     };
     if remove {
         home.request("DELETE", &url, "", Some(tag))?;
     } else {
-        let data = render(old, v)?;
-        home.request("PUT", &url, &data, Some(tag))?;
-        let (raw, tag) = home
-            .request("GET", &url, "", None)
-            .map_err(|_| i18n::tr("Event saved. Refresh to reload the server copy."))?;
-        *v = event(c, &url, &raw, &tag)?;
+        let data = render(old, v, operation)?;
+        let (_, saved) = home.request("PUT", &url, &data, Some(tag))?;
+        *v = match home.request("GET", &url, "", None) {
+            Ok((raw, tag)) => event(c, &url, &raw, &tag)?,
+            // A named version means the server has what it was given.
+            Err(_) if saved.starts_with('"') => event(c, &url, &data, &saved)?,
+            Err(_) => {
+                return Err(refused(
+                    None,
+                    i18n::tr("Event saved. Refresh to reload the server copy."),
+                ))
+            }
+        };
     }
     Ok(())
+}
+
+/// What the editor sets. The rest of an event stays as the server has it.
+const EDITED: [&str; 15] = [
+    "subject",
+    "body",
+    "start",
+    "end",
+    "isAllDay",
+    "location",
+    "attendees",
+    "recurrence",
+    "reminderMinutesBeforeStart",
+    "isReminderOn",
+    "categories",
+    "showAs",
+    "sensitivity",
+    "originalStartTimeZone",
+    "originalEndTimeZone",
+];
+pub(super) fn edited(v: &Value) -> Value {
+    let mut out = json!({});
+    for field in EDITED {
+        if let Some(value) = v.get(field) {
+            out[field] = value.clone();
+        }
+    }
+    out
+}
+
+/// Carries out one request of the queue, and answers as the mail process does
+/// for the other servers: the item, `{"conflict": status}` when the server has
+/// another version, or `{"error": …}`.
+pub(super) fn dispatch(s: &Store, account: &str, request: &Value) -> Result<Value> {
+    match carry_out(s, account, request) {
+        Err(e) if !e.is::<super::Offline>() => {
+            let mut answer = json!({"error":e.to_string()});
+            match e.downcast_ref::<Refused>() {
+                Some(Refused { status: None, .. }) => answer["unreachable"] = json!(true),
+                Some(r) => answer["status"] = json!(r.status),
+                // The change itself can't be made; the server was not asked to.
+                None => answer["status"] = json!(422),
+            }
+            Ok(answer)
+        }
+        answer => answer,
+    }
+}
+fn carry_out(s: &Store, account: &str, request: &Value) -> Result<Value> {
+    super::require_connection()?;
+    let settings = s
+        .dav_settings(account)?
+        .ok_or(i18n::tr("Connect CalDAV first."))?;
+    let calendar = val(request, "/calendar");
+    let list = s.calendars(account)?;
+    let source = list
+        .iter()
+        .find(|c| c["id"] == calendar && c["canEdit"] == true)
+        .ok_or(i18n::tr("This calendar cannot be changed."))?;
+    let home = Home::new(&settings)?;
+    let parent = home.collection(&calendar)?;
+    let read = |url: &Url| -> Result<Option<Value>> {
+        match home.request("GET", url, "", None) {
+            Ok((raw, tag)) => event(source, url, &raw, &tag).map(Some),
+            Err(e) if matches!(status_of(e.as_ref()), Some(404 | 410)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    };
+    let id = val(request, "/id");
+    let conflicted = |e: Box<dyn std::error::Error>| match status_of(e.as_ref()) {
+        Some(status @ (404 | 409 | 412)) => Ok(json!({"conflict":status})),
+        _ => Err(e),
+    };
+    if id.is_empty() {
+        let operation = val(request, "/operation");
+        uuid::Uuid::parse_str(&operation).map_err(|_| failed())?;
+        let url = home.child(&parent, &format!("{operation}.ics"))?;
+        if request["probe"] == true {
+            return Ok(json!({"item":read(&url)?}));
+        }
+        let mut v = edited(&request["body"]);
+        return match write_as(&settings, source, &Value::Null, &mut v, false, &operation) {
+            Ok(()) => Ok(v),
+            // It is there already: an earlier try went through.
+            Err(e) if status_of(e.as_ref()) == Some(412) => read(&url)?.ok_or(e),
+            Err(e) => Err(e),
+        };
+    }
+    let url = home.child(&parent, id.strip_prefix("dav:").ok_or_else(failed)?)?;
+    if request["current"] == true {
+        return Ok(match read(&url)? {
+            Some(item) => json!({"item":item}),
+            None => json!({"missing":true}),
+        });
+    }
+    if request["remove"] == true {
+        let old = json!({"id":id,"@odata.etag":request["etag"]});
+        return match write_as(&settings, source, &old, &mut Value::Null, true, "") {
+            Ok(()) => Ok(json!({"ok":true})),
+            Err(e) => conflicted(e),
+        };
+    }
+    // Only what the user edited is written over the event as it is there.
+    let Some(old) = read(&url)? else {
+        return Ok(json!({"conflict":404}));
+    };
+    if old["@odata.etag"] != request["etag"] {
+        return Ok(json!({"conflict":412}));
+    }
+    let mut v = old.clone();
+    if let (Some(v), Some(changes)) = (v.as_object_mut(), edited(&request["body"]).as_object()) {
+        v.extend(changes.clone());
+    }
+    match write_as(&settings, source, &old, &mut v, false, "") {
+        Ok(()) => Ok(v),
+        Err(e) => conflicted(e),
+    }
 }
 
 #[cfg(test)]
@@ -537,7 +691,7 @@ mod tests {
             let c = json!({"id":format!("dav:https://dav.example/{cal}/"),"name":cal});
             let url = Url::parse(&format!("https://dav.example/{cal}/sample.ics")).unwrap();
             let mut draft = json!({"subject":"عمل 42","start":{"dateTime":"2026-12-01T08:00:00","timeZone":"UTC"},"end":{"dateTime":"2026-12-01T09:00:00","timeZone":"UTC"}});
-            let raw = render(&Value::Null, &mut draft)
+            let raw = render(&Value::Null, &mut draft, "one")
                 .unwrap()
                 .replace("END:VEVENT", "DESCRIPTION:Keep me\r\nEND:VEVENT");
             let before = event(&c, &url, &raw, "\"1\"").unwrap();
@@ -545,12 +699,12 @@ mod tests {
             assert_eq!(before["body"]["content"], "Keep me");
             draft = before.clone();
             draft["subject"] = json!("Changed");
-            let updated = render(&before, &mut draft).unwrap();
+            let updated = render(&before, &mut draft, "").unwrap();
             assert_eq!(updated.matches("DESCRIPTION:Keep me").count(), 1);
             draft["body"]["content"] = json!("Updated agenda");
             draft["sensitivity"] = json!("private");
             draft["showAs"] = json!("free");
-            let updated = render(&before, &mut draft).unwrap();
+            let updated = render(&before, &mut draft, "").unwrap();
             assert_eq!(updated.matches("DESCRIPTION:").count(), 1);
             let after = event(&c, &url, &updated, "\"2\"").unwrap();
             assert_eq!(after["iCalUId"], before["iCalUId"]);

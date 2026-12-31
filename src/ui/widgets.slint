@@ -23,10 +23,20 @@ export global Colors {
     out property <color> ink: high-contrast ? foreground : Dir.ink;
     out property <color> edge: high-contrast ? foreground : Dir.edge;
     out property <color> danger: high-contrast ? foreground : Dir.danger;
+    out property <color> warning: high-contrast ? foreground : Dir.warning;
+    out property <color> success: high-contrast ? foreground : Dir.success;
     out property <color> chip-disabled: high-contrast ? foreground : Dir.chip-disabled;
     out property <color> chip: high-contrast ? highlight : Dir.chip;
     out property <color> accent: high-contrast ? highlight : Dir.accent;
     out property <color> chip-ink: high-contrast ? highlighted-text : Dir.chip-ink;
+}
+
+/// Words that a row or a button around them already says to a screen reader. A `Label`
+/// has its role inside, where the `accessible-role: none` of its user doesn't reach: it
+/// takes one here and one where it is used.
+export component Words inherits Text {
+    color: Colors.ink; vertical-alignment: center; horizontal-alignment: Dir.start; overflow: elide;
+    accessible-role: none;
 }
 
 export struct Tool { icon: image, hint: string }
