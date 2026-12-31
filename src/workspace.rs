@@ -10641,7 +10641,9 @@ impl Workspace {
                 let folder = self.destinations("Move").into_iter().find(|f| f.0 == id && f.0 != self.folder)
                     .ok_or(crate::i18n::tr("Folder is no longer available."))?;
                 let row = self.list_target().ok_or(crate::i18n::tr("Select an item first."))?;
-                return Ok(Some(row.job(&self.folder, json!({"type":"move","value":folder.0}))));
+                // A conversation found by a search is moved out of its own folder.
+                let source = self.target_source(&row);
+                return Ok(Some(row.job(&source, json!({"type":"move","value":folder.0}))));
             }
             "Copy to" | "Move" | "Run on folder" => {
                 if let Some(copied) = (action == "Copy to").then(|| self.copied_messages(ui)).flatten() {
@@ -11323,9 +11325,8 @@ impl Workspace {
                     let row = self
                         .list_target()
                         .ok_or(crate::i18n::tr("Select an item first."))?;
-                    return Ok(Some(
-                        row.job(&self.folder, move_action(self.current(), &target)),
-                    ));
+                    let source = self.target_source(&row);
+                    return Ok(Some(row.job(&source, move_action(self.current(), &target))));
                 }
                 return Ok(Some(
                     json!({"op":"run","body":{"folder":target,"apply":true}}),
@@ -17832,14 +17833,6 @@ impl Workspace {
             if !spans_folders {
                 target.message_folders.clear();
             }
-        } else if !target.conversation.is_empty()
-            && distinct_folders.iter().any(|f| *f != self.folder.as_str())
-        {
-            // A conversation found in another folder than the one shown: its
-            // messages are changed where they are.
-            target.selection = true;
-            target.cross_folder = true;
-            target.conversation.clear();
         } else {
             target.message_folders.clear();
         }
