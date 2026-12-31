@@ -258,6 +258,94 @@ pub(super) fn split(s: &Store, account: &str, b: &Value) -> Result<Value> {
     Ok(json!({"ok":true,"note":crate::i18n::tr("Recurring series saved.")}))
 }
 
+/// Takes out of a series kept here what Microsoft ended or deleted: this
+/// computer works out the dates of such a series itself, and a refresh reads
+/// only the days in view. What is left of it ends before a day by a new rule;
+/// without one all of it goes. `left` is the series as it was, that day and
+/// that rule; `answer` is what Microsoft said of the change.
+fn ended_here(
+    s: &Store,
+    account: &str,
+    id: &str,
+    left: Option<&(Value, NaiveDate, Value)>,
+    answer: &Value,
+) -> Result<()> {
+    let kept = s.record_if_present(account, "calendar", id)?;
+    let was_here = kept.is_some();
+    let Some((master, day, rule)) = left else {
+        meetings::drop_occurrences(s, account, id)?;
+        if was_here {
+            s.remove(account, "calendar", id)?;
+        }
+        log_kept("removed", was_here);
+        return Ok(());
+    };
+    if let Some(mut kept) = kept.filter(crate::calendar::is_series_master) {
+        kept["recurrence"] = rule.clone();
+        if val(answer, "/id") == id {
+            for version in ["@odata.etag", "changeKey"] {
+                if !answer[version].is_null() {
+                    kept[version] = answer[version].clone();
+                }
+            }
+        }
+        s.save_item(account, "calendar", kept)?;
+    }
+    for e in s.events(account)? {
+        let later = recurrence::occurrence_day(master, &e).is_some_and(|d| d >= *day);
+        if val(&e, "/seriesMasterId") == id && later {
+            s.remove(account, "calendar", &val(&e, "/id"))?;
+        }
+    }
+    log_kept("ended", was_here);
+    Ok(())
+}
+
+/// Brings a series kept here in line with the whole series as it was just
+/// saved: left as it was, it would go on showing its old dates. `same_dates`
+/// when neither its rule nor its time changed: Microsoft then keeps the dates
+/// that were changed or deleted one by one, and so does this computer.
+pub(super) fn saved_here(
+    s: &Store,
+    account: &str,
+    id: &str,
+    answer: &Value,
+    same_dates: bool,
+) -> Result<()> {
+    let kept = s.record_if_present(account, "calendar", id)?;
+    let Some(mut kept) = kept.filter(crate::calendar::is_series_master) else {
+        return Ok(());
+    };
+    for e in s.events(account)? {
+        let own = same_dates && e["type"] == "exception";
+        if val(&e, "/seriesMasterId") == id && !own {
+            s.remove(account, "calendar", &val(&e, "/id"))?;
+        }
+    }
+    let whole = val(answer, "/id") == id && crate::calendar::is_series_master(answer);
+    match (kept.as_object_mut(), answer.as_object()) {
+        (Some(kept), Some(answer)) if whole => kept.extend(answer.clone()),
+        // Not told what it is now: a refresh lists its dates.
+        _ => {
+            s.remove(account, "calendar", id)?;
+            log_kept("removed", true);
+            return Ok(());
+        }
+    }
+    shared_calendars::discreet(s, account, &mut kept)?;
+    s.save_item(account, "calendar", kept)?;
+    log_kept("updated", true);
+    Ok(())
+}
+fn log_kept(change: &str, was_here: bool) {
+    tracing::debug!(
+        event = "calendar.series.kept_copy",
+        provider = "graph",
+        change,
+        was_here
+    );
+}
+
 fn done(scope: &str) -> Value {
     json!({"ok":true,"note":match scope {
         "this" => crate::i18n::tr("Occurrence deleted."),
@@ -291,6 +379,8 @@ fn on_graph(s: &Store, account: &str, b: &Value, id: &str, scope: &str) -> Resul
     if b["cancelNote"].is_string() {
         request["body"] = json!({"cancelNote":b["cancelNote"]});
     }
+    // Where a series that goes on until then ends, and its new rule.
+    let mut left = None;
     if scope == "this" {
         request["id"] = json!(required(&occurrence, "/id")?);
         request["etag"] = revision(&occurrence);
@@ -307,26 +397,24 @@ fn on_graph(s: &Store, account: &str, b: &Value, id: &str, scope: &str) -> Resul
             if let Some(rule) = recurrence::ended_before(&master["recurrence"], day) {
                 request["remove"] = json!(false);
                 request["body"] = json!({"recurrence":rule});
+                left = Some((master, day, rule));
             }
         }
     }
-    organizer_queue::ask_now(s, account, &config, request)?;
-    if scope == "this" {
-        // Before the refresh: it finds nothing on that date, and a series
-        // that is here too would show it again.
-        if let Some(gap) = gap(s, account, &occurrence)? {
-            s.save_item(account, "calendar", gap)?;
-        }
+    let answer = organizer_queue::ask_now(s, account, &config, request)?;
+    // Before the refresh, which may fail and reads only the days in view: a
+    // series that is here too would show again what is gone.
+    if scope != "this" {
+        ended_here(s, account, id, left.as_ref(), &answer)?;
+    } else if let Some(gap) = gap(s, account, &occurrence)? {
+        s.save_item(account, "calendar", gap)?;
     }
-    if refresh_organizer_range(s, account, "calendar", b.get("visible")).is_err() {
+    let refreshed = refresh_organizer_range(s, account, "calendar", b.get("visible"));
+    if refreshed.is_err() && scope == "this" {
         // Gone on the server: what this computer shows of it goes as well.
-        if scope == "this" {
-            let one = val(&occurrence, "/id");
-            if s.record_if_present(account, "calendar", &one)?.is_some() {
-                s.remove(account, "calendar", &one)?;
-            }
-        } else if scope == "series" {
-            meetings::drop_occurrences(s, account, id)?;
+        let one = val(&occurrence, "/id");
+        if s.record_if_present(account, "calendar", &one)?.is_some() {
+            s.remove(account, "calendar", &one)?;
         }
     }
     Ok(done(scope))

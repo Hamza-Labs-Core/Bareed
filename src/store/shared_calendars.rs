@@ -1,5 +1,23 @@
 //! The calendars of other people an account shows beside its own.
 use super::*;
+use std::collections::HashSet;
+
+/// Which calendars of an account may not be seen now.
+pub struct OutOfView {
+    /// The calendars of other people that are in the list and may be seen.
+    open: HashSet<String>,
+    lost: HashSet<String>,
+}
+impl OutOfView {
+    /// Whether an event is in such a calendar: one whose owner took the access
+    /// back, or someone else's that is not, or no longer, in the list. Its
+    /// events may still be here while a change to one waits to be sent.
+    pub fn hides(&self, event: &Value) -> bool {
+        let calendar = val(event, "/calendarId");
+        self.lost.contains(&calendar)
+            || crate::calendar::shared::is_shared(&calendar) && !self.open.contains(&calendar)
+    }
+}
 
 impl Store {
     /// Each as `{id, name, color}`; the name and the colour are the user's
@@ -71,9 +89,24 @@ impl Store {
             .collect();
         self.set_calendars(account, &json!(left))
     }
-    /// The calendars whose owner took the access back. Nothing of them is
-    /// shown or reminded of, whatever of it is still here.
-    pub fn lost_calendars(&self, account: &str) -> Result<std::collections::HashSet<String>> {
+    /// What tells the events that are neither shown nor reminded of, whatever
+    /// of them is still here.
+    pub fn out_of_view(&self, account: &str) -> Result<OutOfView> {
+        let lost = self.lost_calendars(account)?;
+        let listed = self.calendars(account)?;
+        let listed: HashSet<String> = listed.iter().map(|c| val(c, "/id")).collect();
+        // Added by the user, and still listed: a refresh that was under way
+        // while one was removed can put it in the list once more.
+        let added = self.mounted_calendars(account)?;
+        let open = added
+            .iter()
+            .map(|c| val(c, "/id"))
+            .filter(|id| listed.contains(id) && !lost.contains(id))
+            .collect();
+        Ok(OutOfView { open, lost })
+    }
+    /// The calendars whose owner took the access back.
+    pub fn lost_calendars(&self, account: &str) -> Result<HashSet<String>> {
         let list = self.calendars(account)?;
         let lost = list.iter().filter(|c| c["accessLost"] == true);
         Ok(lost.map(|c| val(c, "/id")).collect())

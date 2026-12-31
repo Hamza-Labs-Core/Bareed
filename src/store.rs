@@ -11823,7 +11823,7 @@ impl Store {
     ) -> Result<crate::calendar::Month> {
         // Events in calendars switched off in the calendar list stay out of the grid.
         let hidden = self.hidden_calendars(account)?;
-        let lost = self.lost_calendars(account)?;
+        let out_of_view = self.out_of_view(account)?;
         let calendars = self.calendars(account)?;
         let mut held_invites = Vec::new();
         let mut visible = Vec::new();
@@ -11832,8 +11832,7 @@ impl Store {
             .take_while(|_| !cancelled())
         {
             let v = self.unpack(&row?.1)?;
-            let calendar = val(&v, "/calendarId");
-            if hidden.contains(&calendar) || lost.contains(&calendar) {
+            if hidden.contains(&val(&v, "/calendarId")) || out_of_view.hides(&v) {
                 continue;
             }
             if self.is_held_unknown_invite(account, &v, &calendars) {
@@ -11870,7 +11869,7 @@ impl Store {
         cancelled: &dyn Fn() -> bool,
     ) -> Result<crate::calendar::CalendarRange> {
         let hidden = self.hidden_calendars(account)?;
-        let lost = self.lost_calendars(account)?;
+        let out_of_view = self.out_of_view(account)?;
         let calendars = self.calendars(account)?;
         let mut held_invites = Vec::new();
         let mut visible = Vec::new();
@@ -11879,8 +11878,7 @@ impl Store {
             .take_while(|_| !cancelled())
         {
             let v = self.unpack(&row?.1)?;
-            let calendar = val(&v, "/calendarId");
-            if hidden.contains(&calendar) || lost.contains(&calendar) {
+            if hidden.contains(&val(&v, "/calendarId")) || out_of_view.hides(&v) {
                 continue;
             }
             if self.is_held_unknown_invite(account, &v, &calendars) {
@@ -14204,16 +14202,16 @@ impl Store {
             self.rows(key(&["record", a, kind]))
                 .map(move |hit| (*a, hit))
         });
-        let mut lost = std::collections::HashSet::new();
+        let mut out_of_view = std::collections::HashMap::new();
         for account in accounts.iter().filter(|_| kind == "calendar") {
-            lost.extend(self.lost_calendars(account)?);
+            out_of_view.insert(*account, self.out_of_view(account)?);
         }
         for (owner, hit) in rows {
             if cancelled() {
                 break;
             }
             let v = self.unpack(&hit?.1)?;
-            if kind == "calendar" && lost.contains(&val(&v, "/calendarId")) {
+            if out_of_view.get(owner).is_some_and(|out| out.hides(&v)) {
                 continue;
             }
             if kind == "drafts" {

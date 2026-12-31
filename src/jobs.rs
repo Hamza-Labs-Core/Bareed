@@ -9234,6 +9234,11 @@ pub(crate) fn run_with_clock(
                 if kind == "calendar" && op == "item" && b["recurrence"].is_object() {
                     // Graph owns the expansion. Caching its master alongside calendarView
                     // would resurrect cancellations and synthesize uneditable IDs.
+                    // One that is here already must not go on as it was.
+                    if outlook && !target.is_empty() {
+                        let same_dates = request["body"]["start"].is_null();
+                        series::saved_here(s, account, &target, &v, same_dates)?;
+                    }
                     drop(_ev_lock);
                     if refresh_organizer_range(s, account, "calendar", b.get("visible")).is_err() {
                         return Ok(
@@ -9307,16 +9312,18 @@ pub(crate) fn run_with_clock(
             }
             if op == "remove-item" {
                 // An occurrence Microsoft named may have its series here too.
-                let gap = if outlook && kind == "calendar" {
+                let on_graph = if outlook && kind == "calendar" {
                     s.record_if_present(account, "calendar", &id)?
-                        .map(|one| series::gap(s, account, &one))
-                        .transpose()?
-                        .flatten()
                 } else {
                     None
                 };
+                let gap = on_graph
+                    .as_ref()
+                    .map(|one| series::gap(s, account, one))
+                    .transpose()?
+                    .flatten();
                 let own = kind == "calendar" && !outlook && !caldav_event;
-                if own {
+                if own || on_graph.is_some_and(|one| crate::calendar::is_series_master(&one)) {
                     meetings::drop_occurrences(s, account, &id)?;
                 }
                 if let Some(change) = deferred.take() {
