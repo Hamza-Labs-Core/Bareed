@@ -1344,11 +1344,19 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
                 });
                 match listed {
                     Some(Some(did)) => work.request["_durableId"] = serde_json::json!(did),
+                    // Not listed, it could still run once the connection is back, and be lost.
+                    Some(None) => {
+                        if let Some(toggle) = &category_toggle {
+                            w.revert_category_toggle(toggle, true, ui);
+                        }
+                        ui.set_status(i18n::tr("Working offline").into());
+                        return;
+                    }
                     None if work.request["kind"] == "calendar" => {
                         ui.set_status(i18n::tr("Could not queue the calendar change.").into());
                         return;
                     }
-                    _ => {}
+                    None => {}
                 }
             }
             let is_remove_account = matches!(

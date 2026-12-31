@@ -5561,10 +5561,13 @@ pub(crate) fn run_with_clock(
             return Ok(json!({"message": saved}));
         }
         "due" => {
+            // Not under the claim below: a listed schedule change or Outbox retry takes it too.
+            if let Ok(_draining) = AccountSync::claim(s, &format!("pending/{account}")) {
+                let _ = drain_pending_actions(s, account, clock);
+            }
             let Ok(_guard) = AccountSync::claim(s, &format!("timed/{account}")) else {
                 return Ok(json!({}));
             };
-            let _ = drain_pending_actions(s, account, clock);
             return crate::reminders::Clock::mail_due_with_clock(s, account, clock);
         }
         "snooze" | "wake" => {
