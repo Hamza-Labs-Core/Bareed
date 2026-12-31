@@ -328,14 +328,21 @@ struct TimedClaim {
     _guard: Option<AccountSync>,
 }
 impl TimedClaim {
+    fn key(s: &Store, account: &str) -> String {
+        format!("{}\0timed/{account}", s.root.display())
+    }
+    /// Whether this thread holds it.
+    fn is_held(s: &Store, account: &str) -> bool {
+        let key = Self::key(s, account);
+        TIMED_HELD.with_borrow(|held| held.contains(&key))
+    }
     /// `None` while another worker holds it.
     fn try_enter(s: &Store, account: &str) -> Option<Self> {
-        let name = format!("timed/{account}");
-        let key = format!("{}\0{name}", s.root.display());
-        if TIMED_HELD.with_borrow(|held| held.contains(&key)) {
+        if Self::is_held(s, account) {
             return Some(Self { key: None, _guard: None });
         }
-        let guard = AccountSync::claim(s, &name).ok()?;
+        let guard = AccountSync::claim(s, &format!("timed/{account}")).ok()?;
+        let key = Self::key(s, account);
         TIMED_HELD.with_borrow_mut(|held| held.insert(key.clone()));
         Some(Self { key: Some(key), _guard: Some(guard) })
     }
@@ -358,6 +365,31 @@ impl Drop for TimedClaim {
         if let Some(key) = self.key.take() {
             TIMED_HELD.with_borrow_mut(|held| held.remove(&key));
         }
+    }
+}
+/// The listed changes of timed mail whose own worker waits for the [`TimedClaim`]. The window
+/// waits for that worker's answer, so a timer pass leaves them to it. Nothing else is locked
+/// while this is.
+static TIMED_WAITERS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+/// While it lives, this thread waits with the listed change `did`.
+pub(crate) struct TimedWaiter(String);
+impl TimedWaiter {
+    fn key(s: &Store, account: &str, did: &str) -> String {
+        format!("{}\0{account}\0{did}", s.root.display())
+    }
+    fn enter(s: &Store, account: &str, did: &str) -> Self {
+        let key = Self::key(s, account, did);
+        TIMED_WAITERS.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone());
+        Self(key)
+    }
+    pub(crate) fn is_waiting(s: &Store, account: &str, did: &str) -> bool {
+        let key = Self::key(s, account, did);
+        TIMED_WAITERS.lock().unwrap_or_else(|e| e.into_inner()).contains(&key)
+    }
+}
+impl Drop for TimedWaiter {
+    fn drop(&mut self) {
+        TIMED_WAITERS.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
     }
 }
 /// Default per-reply deadline for provider IPC reads so a stalled worker
@@ -4992,20 +5024,57 @@ fn run_durable(
         .and_then(|obj| obj.remove("_durableId"))
         .and_then(|v| v.as_str().map(str::to_owned));
     if let Some(did) = durable_id {
+        let op = val(&req, "/op");
+        // Work offline came first: it stays on the list until there is a connection.
+        let connected = || -> Result<()> {
+            if let Err(offline) = require_connection() {
+                if needs_connection(s, account, &req)? {
+                    tracing::info!(event = "pending_action.waits_for_connection", op = %op);
+                    return Err(offline);
+                }
+            }
+            Ok(())
+        };
+        let already_ran = || {
+            tracing::info!(event = "pending_action.skipped_already_claimed", op = %op);
+            json!({"ok": true, "alreadyRan": true})
+        };
+        connected()?;
+        let busy = match op.as_str() {
+            "schedule-change" => Some(crate::i18n::tr("Scheduled mail is still being processed. Try the change again shortly.")),
+            "outbox-retry" => Some(crate::i18n::tr("The Outbox is busy sending. Try again shortly.")),
+            _ => None,
+        };
+        // Taken off the list only with the timed mail in hand. A timer pass that has it would
+        // no longer see a cancellation, and send the message.
+        let _timed = match busy {
+            Some(busy) if !TimedClaim::is_held(s, account) => {
+                let waiting = TimedWaiter::enter(s, account, &did);
+                match TimedClaim::wait(s, account, busy) {
+                    Ok(entered) => {
+                        drop(waiting);
+                        Some(entered)
+                    }
+                    Err(gave_up) => {
+                        // The user hears that it failed, so it must not run later.
+                        if s.claim_pending_action(account, &did)?.is_none() {
+                            return Ok(already_ran());
+                        }
+                        let _ = s.finish_pending_action(account, &did);
+                        tracing::info!(event = "pending_action.gave_up", op = %op);
+                        return Err(gave_up);
+                    }
+                }
+            }
+            _ => None,
+        };
         // Off its list it never runs again: nothing cuts it off from here on.
         let _unstopped = Unstopped::enter();
-        // Work offline came first: it stays on the list until there is a connection.
-        if let Err(offline) = require_connection() {
-            if needs_connection(s, account, &req)? {
-                tracing::info!(event = "pending_action.waits_for_connection", op = %val(&req, "/op"));
-                return Err(offline);
-            }
-        }
+        // The user may work offline since it began to wait.
+        connected()?;
         if s.claim_pending_action(account, &did)?.is_none() {
-            tracing::info!(event = "pending_action.skipped_already_claimed", op = %val(&req, "/op"));
-            return Ok(json!({"ok": true, "alreadyRan": true}));
+            return Ok(already_ran());
         }
-        let op = val(&req, "/op");
         let (owner, req) = crate::store::local::route(account, req);
         let res = run_with_clock(s, owner, req, clock);
         let _ = s.finish_pending_action(account, &did);
@@ -5084,7 +5153,9 @@ fn drain_pending_actions(
         // Entered before it is taken off the list: while another worker sends, it would give
         // up and be lost. Those after it keep their order.
         let _timed = if timed {
-            if timed_busy {
+            // Its own worker waits for the timed mail, and answers the window.
+            if timed_busy || TimedWaiter::is_waiting(s, account, &id) {
+                timed_busy = true;
                 continue;
             }
             let Some(entered) = TimedClaim::try_enter(s, account) else {
@@ -5103,7 +5174,7 @@ fn drain_pending_actions(
         ran += 1;
         // It failed before it was taken off the list, so it is still to run.
         if timed && failed {
-            timed_busy = s.list_queued_pending_actions(account)?.iter().any(|(left, _)| *left == id);
+            timed_busy |= s.list_queued_pending_actions(account)?.iter().any(|(left, _)| *left == id);
         }
     }
     Ok((ran, timed_busy))

@@ -6241,6 +6241,8 @@ pub(crate) fn format_submit_status(op: &str, provider: &str, v: &Value) -> Strin
         "schedule-change" if v["sent"] == true => {
             i18n::tr("Message already sent. Check Sent.").to_owned()
         }
+        // A timer pass did it first, and only that one knows how it went.
+        "schedule-change" | "outbox-retry" if v["alreadyRan"] == true => String::new(),
         "send" | "schedule-change" | "outbox-edit" | "outbox-retry" => submission_status(v),
         "draft" => i18n::tr("Draft saved.").to_owned(),
         _ => i18n::tr("Saved.").to_owned(),
