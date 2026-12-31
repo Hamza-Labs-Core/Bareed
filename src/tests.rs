@@ -4019,12 +4019,12 @@ fn conversation_snooze_covers_the_list_row_and_waking_keeps_member_order() {
 fn due_work_is_coalesced_until_completion_and_retried_after_full_queue() {
     let (local, _rx) = mpsc::sync_channel(1);
     let (provider, rx) = mpsc::sync_channel(2);
-    let queues = WorkQueues { inspect: local.clone(), sign_in: local.clone(), toggles: local.clone(), local, provider };
+    let queues = WorkQueues { inspect: local.clone(), sign_in: local.clone(), toggles: local.clone(), local, background: provider.clone(), provider };
     let submit = |account: &str, op: &str| queues.submit(Work { pending: None,
         saving: None,
         sign_in: None,
         account: account.into(), view: u64::MAX, form: u64::MAX,
-        request: json!({"op":op}), category_toggle: None, _files: vec![],
+        request: json!({"op":op}), category_toggle: None, cancel: None, _files: vec![],
     }, "outlook");
     for _ in 0..32 {
         assert!(submit("a", "due"));
@@ -9586,7 +9586,7 @@ fn imap_first_sync_reads_sent_before_inbox_so_correspondents_land_in_focused() {
 fn classification_override_routes_to_local_queue_for_imap_and_proton_and_provider_for_outlook() {
     let (local_tx, local_rx) = std::sync::mpsc::sync_channel(4);
     let (prov_tx, prov_rx) = std::sync::mpsc::sync_channel(4);
-    let q = crate::WorkQueues { inspect: local_tx.clone(), sign_in: local_tx.clone(), toggles: local_tx.clone(), local: local_tx, provider: prov_tx };
+    let q = crate::WorkQueues { inspect: local_tx.clone(), sign_in: local_tx.clone(), toggles: local_tx.clone(), local: local_tx, background: prov_tx.clone(), provider: prov_tx };
     let mk = || crate::Work { pending: None,
         saving: None,
         sign_in: None,
@@ -9595,6 +9595,7 @@ fn classification_override_routes_to_local_queue_for_imap_and_proton_and_provide
         form: 1,
         category_toggle: None,
         request: json!({"op":"classification-override","body":{"address":"x@y.test","classifyAs":"other"}}),
+        cancel: None,
         _files: vec![],
     };
     assert!(q.submit(mk(), "outlook"));
@@ -17710,10 +17711,10 @@ fn ribbon_delayed_reply_preserves_newer_undo_and_queue_order() {
     let (local, _local_rx) = mpsc::sync_channel(8);
     let (provider, _provider_rx) = mpsc::sync_channel(8);
     let (toggles, rx) = mpsc::sync_channel(8);
-    let queues = WorkQueues { inspect: local.clone(), sign_in: local.clone(), local, provider, toggles };
+    let queues = WorkQueues { inspect: local.clone(), sign_in: local.clone(), local, background: provider.clone(), provider, toggles };
     for op in ["sweep","ignore-conversation","run-step","undo-mail"] {
         assert!(queues.submit(Work { pending: None, saving: None, sign_in: None, account:"sample".into(), view:0, form:0,
-            request:json!({"op":op}), category_toggle:None, _files:vec![] }, "sample"));
+            request:json!({"op":op}), category_toggle:None, cancel:None, _files:vec![] }, "sample"));
         assert_eq!(rx.try_recv().unwrap().request["op"], op);
     }
     let tmp = tempfile::tempdir().unwrap();
@@ -19239,9 +19240,9 @@ fn tdd_direct_mail_write_note_meeting_clears_legacy_not_junk_override_in_junk() 
 fn inspection_source_does_not_block_send() {
     let (local,_l) = std::sync::mpsc::sync_channel(4);
     let (provider,_p) = std::sync::mpsc::sync_channel(1);
-    let q = WorkQueues { inspect:local.clone(), sign_in:local.clone(),toggles:local.clone(),local,provider };
+    let q = WorkQueues { inspect:local.clone(), sign_in:local.clone(),toggles:local.clone(),local,background:provider.clone(),provider };
     for op in ["message-source","send"] {
-        assert!(q.submit(Work {pending:None,saving:None,sign_in:None,account:"a".into(),view:0,form:0,request:json!({"op":op}),category_toggle:None,_files:vec![]},"outlook"),"blocked {op}");
+        assert!(q.submit(Work {pending:None,saving:None,sign_in:None,account:"a".into(),view:0,form:0,request:json!({"op":op}),category_toggle:None,cancel:None,_files:vec![]},"outlook"),"blocked {op}");
     }
 }
 
@@ -22532,4 +22533,334 @@ fn permanent_rule_stages_only_the_matched_message_and_waits_for_trash() {
     assert_eq!(queued.len(),1);
     assert_eq!(queued[0].1,json!({"op":"rule-effect","id":"gone","body":{"type":"purge","folder":"Trash"}}));
     assert!(s.queued_actions("a","gone").unwrap().iter().any(|a|a["type"]=="move"));
+}
+
+/// A Microsoft mailbox whose server takes every request and answers none for now.
+struct StuckServer {
+    url: String,
+    asked: mpsc::Receiver<String>,
+    mail_hangs: Arc<std::sync::atomic::AtomicBool>,
+    sign_in_hangs: Arc<std::sync::atomic::AtomicBool>,
+}
+type SyncEnd = std::result::Result<Value, (bool, String)>;
+impl StuckServer {
+    fn new() -> Self {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (asks, asked) = mpsc::channel();
+        let asks = Mutex::new(asks);
+        let mail_hangs = Arc::new(AtomicBool::new(true));
+        let sign_in_hangs = Arc::new(AtomicBool::new(true));
+        let (mail, sign_in) = (mail_hangs.clone(), sign_in_hangs.clone());
+        let (url, _) = crate::provider::fixtures::http(move |r| {
+            let token = r.path.starts_with("/token");
+            let _ = asks.lock().unwrap().send(r.path.clone());
+            let hangs = if token { &sign_in } else { &mail };
+            let until = Instant::now() + Duration::from_secs(60);
+            while hangs.load(Ordering::SeqCst) && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if token {
+                let fresh = json!({"access_token":"live-2","refresh_token":"r2","expires_in":3600});
+                (200, fresh.to_string())
+            } else {
+                (503, "{}".into())
+            }
+        });
+        Self { url, asked, mail_hangs, sign_in_hangs }
+    }
+    fn mailbox(&self, s: &Store, token_ends_in: i64) -> String {
+        s.connect_account(json!({
+            "provider":"outlook","email":"busy@outlook.com","homeId":"u.t",
+            "oauth":{"accessToken":"live","refreshToken":"r",
+                "expiresAt":chrono::Utc::now().timestamp() + token_ends_in},
+            "folders":[{"id":"inbox-id","name":"Inbox","role":"inbox"}],
+            "testEnv":{"graph":format!("{}/v1.0", self.url),"authority":self.url,"ipcTimeoutMs":120_000}
+        }))
+        .unwrap()
+    }
+    /// Starts a sync in the background and waits until the server was asked for something.
+    fn sync(&self, s: &Arc<Store>, account: &str, log: Option<diagnostics::RedactedFileSubscriber>) -> mpsc::Receiver<SyncEnd> {
+        let (tx, ended) = mpsc::channel();
+        let (s, account) = (s.clone(), account.to_owned());
+        std::thread::spawn(move || {
+            let sync = || {
+                jobs::execute(&s, &account, json!({"op":"sync"}))
+                    .map_err(|e| (e.is::<jobs::SyncCancelled>(), e.to_string()))
+            };
+            let end = match log {
+                Some(log) => tracing::subscriber::with_default(log, sync),
+                None => sync(),
+            };
+            let _ = tx.send(end);
+        });
+        self.asked.recv_timeout(Duration::from_secs(20)).expect("the sync starts");
+        ended
+    }
+}
+impl Drop for StuckServer {
+    fn drop(&mut self) {
+        for hangs in [&self.mail_hangs, &self.sign_in_hangs] {
+            hangs.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+fn job(account: &str, op: &str, view: u64) -> Work {
+    Work {
+        pending: None,
+        saving: None,
+        sign_in: None,
+        account: account.into(),
+        view,
+        form: view,
+        request: json!({"op":op}),
+        category_toggle: None,
+        cancel: None,
+        _files: vec![],
+    }
+}
+
+/// The server may never answer. The sync ends all the same, and only that of this mailbox.
+#[test]
+fn a_sync_that_hangs_ends_when_it_is_cancelled() {
+    let server = StuckServer::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Arc::new(Store::open(tmp.path()).unwrap());
+    let account = server.mailbox(&s, 3600);
+    let log = diagnostics::RedactedFileSubscriber::for_profile(tmp.path()).unwrap();
+    let ended = server.sync(&s, &account, Some(log.clone()));
+    assert_eq!(jobs::cancel_sync(&s.root, "another"), 0);
+    assert_eq!(jobs::cancel_sync(std::path::Path::new("another profile"), &account), 0);
+
+    let asked = Instant::now();
+    tracing::subscriber::with_default(log, || {
+        assert_eq!(jobs::cancel_sync(&s.root, &account), 1);
+    });
+    let (cancelled, text) = ended.recv_timeout(Duration::from_secs(20)).unwrap().unwrap_err();
+    assert!(cancelled, "{text}");
+    assert!(asked.elapsed() < Duration::from_secs(5), "{:?}", asked.elapsed());
+    // The mailbox is free again, and nothing is left to cancel.
+    assert!(jobs::AccountSync::claim(&s, &account).is_ok());
+    assert_eq!(jobs::cancel_sync(&s.root, &account), 0);
+
+    let log = std::fs::read_to_string(tmp.path().join("logs/bareed.log")).unwrap();
+    assert!(log.contains("event=sync.cancel_requested"), "{log}");
+    assert!(log.contains("event=sync.cancelled"), "{log}");
+    assert!(log.contains("provider=\"outlook\""), "{log}");
+    for private in ["busy@outlook.com", account.as_str(), "inbox-id", "127.0.0.1"] {
+        assert!(!log.contains(private), "{private}: {log}");
+    }
+}
+
+/// A sign-in token that is being renewed is saved first: the old one works no more.
+#[test]
+fn cancelling_waits_for_a_renewed_sign_in() {
+    let server = StuckServer::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Arc::new(Store::open(tmp.path()).unwrap());
+    let account = server.mailbox(&s, -60);
+    let ended = server.sync(&s, &account, None);
+    assert_eq!(jobs::cancel_sync(&s.root, &account), 1);
+    assert!(ended.recv_timeout(Duration::from_millis(500)).is_err());
+    server.sign_in_hangs.store(false, std::sync::atomic::Ordering::SeqCst);
+    let (cancelled, text) = ended.recv_timeout(Duration::from_secs(20)).unwrap().unwrap_err();
+    assert!(cancelled, "{text}");
+    assert_eq!(s.config(&account).unwrap()["oauth"]["refreshToken"], "r2");
+}
+
+#[test]
+fn removing_a_mailbox_stops_its_sync() {
+    let server = StuckServer::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Arc::new(Store::open(tmp.path()).unwrap());
+    let account = server.mailbox(&s, 3600);
+    let ended = server.sync(&s, &account, None);
+    jobs::execute(&s, &account, json!({"op":"remove-account"})).unwrap();
+    assert!(s.try_config(&account).unwrap().is_none());
+    assert!(ended.recv_timeout(Duration::from_secs(20)).unwrap().unwrap_err().0);
+}
+
+/// A sync that still waits for its turn never starts.
+#[test]
+fn a_sync_that_waits_can_be_cancelled_too() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Arc::new(Store::open(tmp.path()).unwrap());
+    s.seed().unwrap();
+    DB.with(|d| *d.borrow_mut() = Some(s.clone()));
+    let (tx, rx) = mpsc::sync_channel(4);
+    let queues = WorkQueues {
+        inspect: tx.clone(),
+        sign_in: tx.clone(),
+        toggles: tx.clone(),
+        local: tx.clone(),
+        provider: tx.clone(),
+        background: tx,
+    };
+    for account in ["sample", "other"] {
+        assert!(queues.submit(job(account, "sync", 0), "outlook"));
+    }
+    let tokens: Vec<_> = rx.try_iter().map(|w| w.cancel.unwrap()).collect();
+    assert_eq!(jobs::cancel_sync(&s.root, "sample"), 1);
+    assert!(tokens[0].is_cancelled() && !tokens[1].is_cancelled());
+    // Asked twice: there is nothing more to do.
+    assert_eq!(jobs::cancel_sync(&s.root, "sample"), 0);
+    assert_eq!(jobs::cancel_all_syncs(&s.root), 1);
+    assert!(tokens[1].is_cancelled());
+
+    let scope = jobs::JobScope::enter(Some(tokens[0].clone()));
+    let end = jobs::execute(&s, "sample", json!({"op":"sync"})).unwrap_err();
+    assert!(end.is::<jobs::SyncCancelled>(), "{end}");
+    drop(scope);
+    jobs::execute(&s, "sample", json!({"op":"sync"})).unwrap();
+    DB.with(|d| d.borrow_mut().take());
+}
+
+/// Two mailboxes that sync for minutes must not hold up a message, a new account or a
+/// change of a folder.
+#[test]
+fn syncs_have_a_queue_of_their_own() {
+    let (other, _other_rx) = mpsc::sync_channel(4);
+    let (provider, provider_rx) = mpsc::sync_channel(1);
+    let (background, background_rx) = mpsc::sync_channel(1);
+    let queues = WorkQueues {
+        inspect: other.clone(),
+        sign_in: other.clone(),
+        toggles: other.clone(),
+        local: other,
+        provider,
+        background,
+    };
+    for op in ["sync", "due", "organizer-periodic", "flush-moves", "check-invitation", "refresh-organizer"] {
+        for view in [0, u64::MAX] {
+            assert!(queues.submit(job("a", op, view), "outlook"));
+            assert_eq!(background_rx.try_recv().unwrap().request["op"], op);
+            assert!(provider_rx.try_recv().is_err(), "{op}");
+            due_finished("a");
+        }
+    }
+    // Asked for by a timer, not by the user.
+    assert!(queues.submit(job("a", "auto-replies-read", u64::MAX), "outlook"));
+    assert!(background_rx.try_recv().is_ok());
+
+    assert!(queues.submit(job("a", "sync", 0), "outlook"));
+    assert!(!queues.submit(job("b", "sync", 0), "outlook"), "that queue is full");
+    for op in [
+        "send", "undo-send-commit", "account", "autoconfig", "detect-bridge", "item", "rsvp",
+        "folder", "folder-rename", "folder-delete", "server-rules", "auto-replies-read",
+        "remove-account",
+    ] {
+        assert!(queues.submit(job("a", op, 0), "outlook"), "{op}");
+        assert_eq!(provider_rx.try_recv().unwrap().request["op"], op);
+    }
+    // Sent once its Undo has passed, by a timer, and never behind a sync.
+    assert!(queues.submit(job("a", "undo-send-commit", u64::MAX), "outlook"));
+    assert!(provider_rx.try_recv().is_ok());
+}
+
+/// While Bareed closes, running background work gives up and no new one starts. What the
+/// user changed still goes out.
+#[test]
+fn closing_bareed_ends_background_work() {
+    let server = StuckServer::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let account = server.mailbox(&s, 3600);
+    let (tx, _rx) = mpsc::sync_channel(4);
+    let queues = WorkQueues {
+        inspect: tx.clone(),
+        sign_in: tx.clone(),
+        toggles: tx.clone(),
+        local: tx.clone(),
+        provider: tx.clone(),
+        background: tx,
+    };
+    assert!(!stopping());
+    set_closing(true);
+    assert!(stopping() && !updating());
+    assert!(!queues.submit(job("a", "sync", 0), "outlook"));
+    assert!(queues.submit(job("a", "send", 0), "outlook"));
+
+    jobs::set_refresh_worker(true);
+    let asked = Instant::now();
+    let end = jobs::execute(&s, &account, json!({"op":"sync"})).unwrap_err();
+    assert!(end.is::<jobs::SyncCancelled>(), "{end}");
+    assert!(asked.elapsed() < Duration::from_secs(5), "{:?}", asked.elapsed());
+    jobs::set_refresh_worker(false);
+    set_closing(false);
+    assert!(!stopping());
+}
+
+#[test]
+fn staying_in_the_tray_is_off_until_it_is_chosen() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    assert!(!s.background_enabled().unwrap());
+    s.set_background_enabled(true).unwrap();
+    drop(s);
+    let s = Store::open(tmp.path()).unwrap();
+    assert!(s.background_enabled().unwrap());
+    s.set_background_enabled(false).unwrap();
+    assert!(!s.background_enabled().unwrap());
+}
+
+#[test]
+fn settings_offer_to_keep_bareed_in_the_tray() {
+    use i_slint_backend_testing::ElementHandle;
+    let _lang = i18n::test_support::ScopedLang::new(i18n::Lang::En);
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = Desktop::new().unwrap();
+    i18n::apply_ui_lang(&ui);
+    ui.set_profile_loaded(true);
+    ui.set_mode("Settings".into());
+    ui.window().set_size(slint::LogicalSize::new(1180., 900.));
+    ui.show().unwrap();
+    let chosen = Rc::new(RefCell::new(vec![]));
+    ui.on_toggle_background({
+        let chosen = chosen.clone();
+        move |on| chosen.borrow_mut().push(on)
+    });
+    let choice = || {
+        ElementHandle::find_by_accessible_label(&ui, "Keep in tray when closed")
+            .next()
+            .expect("the choice is in Settings")
+    };
+    assert_eq!(choice().accessible_checked(), Some(false));
+    choice().invoke_accessible_default_action();
+    ui.set_background_enabled(true);
+    assert_eq!(choice().accessible_checked(), Some(true));
+    choice().invoke_accessible_default_action();
+    assert_eq!(*chosen.borrow(), [true, false]);
+}
+
+#[test]
+fn the_title_bar_cancels_a_running_sync() {
+    use i_slint_backend_testing::ElementHandle;
+    let _lang = i18n::test_support::ScopedLang::new(i18n::Lang::En);
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = Desktop::new().unwrap();
+    i18n::apply_ui_lang(&ui);
+    ui.set_profile_loaded(true);
+    ui.set_has_account(true);
+    ui.window().set_size(slint::LogicalSize::new(1280., 820.));
+    ui.show().unwrap();
+    let asked = Rc::new(RefCell::new(Vec::<String>::new()));
+    ui.on_cmd({
+        let asked = asked.clone();
+        move |s| asked.borrow_mut().push(s.into())
+    });
+    let press = |label: &str| {
+        let found = ElementHandle::find_by_accessible_label(&ui, label).next();
+        if let Some(button) = &found {
+            button.invoke_accessible_default_action();
+        }
+        found.is_some()
+    };
+    assert!(!press("Cancel sync"));
+    ui.set_syncing(true);
+    assert!(press("Cancel sync"));
+    assert_eq!(*asked.borrow(), ["Cancel sync"]);
+    ui.set_connection_lost(true);
+    assert!(!press("Cancel sync"), "Reconnect takes its place");
+    ui.set_connection_lost(false);
+    ui.set_syncing(false);
+    assert!(!press("Cancel sync"));
 }

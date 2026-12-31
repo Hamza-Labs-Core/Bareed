@@ -751,6 +751,7 @@ fn start_background(
             sign_in: queue.clone(),
             local: queue.clone(),
             provider: queue.clone(),
+            background: queue.clone(),
             inspect: queue.clone(),
             toggles: queue.clone(),
         })
@@ -957,6 +958,7 @@ fn update_stops_background_parts_and_reaches_setup() {
             form: u64::MAX,
             request: json!({"op":"sync"}),
             category_toggle: None,
+            cancel: None,
             _files: vec![],
         })
         .unwrap();

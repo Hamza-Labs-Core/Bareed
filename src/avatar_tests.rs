@@ -14791,6 +14791,7 @@ fn r14_01_inflight_alias_save_and_disabled_chip_contrast() {
             sign_in: tx.clone(),
             local: tx.clone(),
             provider: tx.clone(),
+            background: tx.clone(),
             toggles: tx,
         };
 
