@@ -14,7 +14,10 @@ fn step(uid: &str, title: &str) -> String {
         .replace("SUMMARY:Pack", &format!("SUMMARY:{title}"))
 }
 
-/// A server with a calendar and a task list whose versions count up.
+/// A server with a calendar and a task list whose versions count up. Files
+/// outside its home change how it answers: `/undeclared` leaves out what a
+/// calendar holds, `/bare` names no calendar, `/down` fails, and `/blank`
+/// gives nothing back of a file that was written.
 fn server() -> (tempfile::TempDir, Store, Files, String) {
     let files: Files = Arc::default();
     let own = files.clone();
@@ -27,9 +30,18 @@ fn server() -> (tempfile::TempDir, Store, Files, String) {
             .as_ref()
             .is_some_and(|(n, _)| headers.contains(&format!("if-match: {}", tag(*n))));
         let fresh = now.is_none() && headers.contains("if-none-match: *");
+        let is = |name: &str| files.contains_key(name);
         match r.method.as_str() {
+            "PROPFIND" if is("/down") => (500, vec![], String::new()),
+            "PROPFIND" if is("/bare") => (
+                207,
+                vec![],
+                r#"<multistatus xmlns="DAV:"><response><href>/home/</href><propstat><prop><resourcetype><collection/></resourcetype></prop><status>HTTP/1.1 200 OK</status></propstat></response></multistatus>"#.into(),
+            ),
             "PROPFIND" => {
-                let rows = [("cal", "VEVENT"), ("todo", "VTODO")].map(|(id, holds)| format!(r#"<response><href>/home/{id}/</href><propstat><prop><resourcetype><c:calendar/></resourcetype><displayname>{id}</displayname><c:supported-calendar-component-set><c:comp name="{holds}"/></c:supported-calendar-component-set><current-user-privilege-set><privilege><write/></privilege></current-user-privilege-set></prop><status>HTTP/1.1 200 OK</status></propstat></response>"#)).concat();
+                let holds_nothing_said = is("/undeclared");
+                let rows = [("cal", "VEVENT"), ("todo", "VTODO")].map(|(id, holds)| format!(r#"<response><href>/home/{id}/</href><propstat><prop><resourcetype><c:calendar/></resourcetype><displayname>{id}</displayname>{}<current-user-privilege-set><privilege><write/></privilege></current-user-privilege-set></prop><status>HTTP/1.1 200 OK</status></propstat></response>"#,
+                    if holds_nothing_said { String::new() } else { format!(r#"<c:supported-calendar-component-set><c:comp name="{holds}"/></c:supported-calendar-component-set>"#) })).concat();
                 (
                     207,
                     vec![],
@@ -53,6 +65,9 @@ fn server() -> (tempfile::TempDir, Store, Files, String) {
                 )
             }
             "GET" => match now {
+                Some((n, _)) if n > 1 && is("/blank") => {
+                    (200, vec![("ETag".into(), tag(n))], String::new())
+                }
                 Some((n, data)) => (200, vec![("ETag".into(), tag(n))], data),
                 None => (404, vec![], String::new()),
             },
@@ -218,4 +233,102 @@ fn a_new_task_is_made_once_and_deleted_with_its_steps() {
     let gone = json!({"id":saved["id"],"listId":saved["listId"],"remove":true});
     assert_eq!(vtodo::dispatch(&s, "a", &gone).unwrap()["ok"], true);
     assert!(files.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_blank_answer_after_a_write_keeps_what_was_written() {
+    let (_tmp, s, files, url) = server();
+    put(&files, "/home/cal/s.ics", SERIES);
+    crate::jobs::execute(&s, "a", json!({"op":"refresh-organizer","kind":"calendar"})).unwrap();
+    put(&files, "/blank", "");
+    let mut change = about(&url, "\"v1\"", "this");
+    change["body"] = json!({"subject":"Moved sync"});
+    let saved = dispatch(&s, "a", &change).unwrap();
+    assert_eq!(saved["subject"], "Moved sync", "{saved}");
+    assert!(text(&files, "/home/cal/s.ics").contains("SUMMARY:Moved sync"));
+}
+
+#[test]
+fn a_calendar_that_does_not_say_what_it_holds_may_hold_tasks() {
+    let (_tmp, s, files, url) = server();
+    put(&files, "/undeclared", "");
+    put(&files, "/home/todo/t.ics", TODO);
+    let settings = s.dav_settings("a").unwrap().unwrap();
+    vtodo::refresh(&s, "a", &settings).unwrap();
+    let id = format!("dav:{url}/home/todo/t.ics");
+    let there = || s.record_if_present("a", "tasks", &id).unwrap().is_some();
+    assert!(there());
+    assert_eq!(s.task_lists("a").unwrap().len(), 2);
+
+    // Lists that can't be found say nothing of the tasks in them.
+    put(&files, "/bare", "");
+    let _ = vtodo::refresh(&s, "a", &settings);
+    assert!(there(), "no calendar was named");
+    put(&files, "/down", "");
+    assert!(vtodo::refresh(&s, "a", &settings).is_err());
+    assert!(there());
+    // Named again and gone from its list, it goes.
+    files.lock().unwrap().clear();
+    vtodo::refresh(&s, "a", &settings).unwrap();
+    assert!(!there());
+}
+
+#[test]
+fn a_step_that_cannot_be_read_stays_and_is_never_made_twice() {
+    let (_tmp, s, files, url) = server();
+    put(&files, "/home/todo/t.ics", TODO);
+    put(&files, "/home/todo/one.ics", &step("t2", "Shoes"));
+    put(&files, "/home/todo/two.ics", &step("t3", "Socks"));
+    let settings = s.dav_settings("a").unwrap().unwrap();
+    vtodo::refresh(&s, "a", &settings).unwrap();
+    let id = format!("dav:{url}/home/todo/t.ics");
+    let task = || s.record_if_present("a", "tasks", &id).unwrap().unwrap();
+    let names = |task: &Value| -> Vec<String> {
+        let steps = task["steps"].as_array().unwrap();
+        let mut names: Vec<_> = steps.iter().map(|s| val(s, "/title")).collect();
+        names.sort();
+        names
+    };
+    assert_eq!(names(&task()), ["Shoes", "Socks"]);
+    let before = task();
+
+    put(&files, "/home/todo/one.ics", "");
+    vtodo::refresh(&s, "a", &settings).unwrap();
+    assert_eq!(names(&task()), ["Shoes", "Socks"], "one is only unread");
+    // The task itself unread, its steps do not become tasks.
+    put(&files, "/home/todo/t.ics", "");
+    vtodo::refresh(&s, "a", &settings).unwrap();
+    assert_eq!(names(&task()), ["Shoes", "Socks"]);
+    let two = format!("dav:{url}/home/todo/two.ics");
+    assert!(s.record_if_present("a", "tasks", &two).unwrap().is_none());
+    put(&files, "/home/todo/t.ics", TODO);
+
+    // With one unread, no step is written: it waits.
+    let mut steps = before["steps"].clone();
+    steps
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"title":"Hat","done":false}));
+    let saved = vtodo::dispatch(
+        &s,
+        "a",
+        &json!({"id":id,"listId":task()["listId"],"base":{"steps":[]},"body":{"title":"Pack now","steps":steps}}),
+    )
+    .unwrap();
+    assert_eq!(saved["stepsLeft"], "wait", "{saved}");
+    assert_eq!(files.lock().unwrap().len(), 3);
+    assert!(text(&files, "/home/todo/t.ics").contains("SUMMARY:Pack now"));
+
+    // Nor when a create finds that an earlier try went through.
+    let operation = uuid::Uuid::new_v4().to_string();
+    put(
+        &files,
+        &format!("/home/todo/{operation}.ics"),
+        &TODO.replace("UID:t1", &format!("UID:{operation}")),
+    );
+    let new = json!({"operation":operation,"listId":task()["listId"],"listName":"todo",
+        "body":{"title":"Pack","steps":[{"title":"Shoes","done":false}]}});
+    let saved = vtodo::dispatch(&s, "a", &new).unwrap();
+    assert_eq!(saved["stepsLeft"], "wait", "{saved}");
+    assert_eq!(files.lock().unwrap().len(), 4);
 }

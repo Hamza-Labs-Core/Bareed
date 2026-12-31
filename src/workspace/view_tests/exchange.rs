@@ -183,3 +183,128 @@ fn delegated_mail_is_written_in_the_full_editor() {
     assert_eq!(sender["owner"], "team@example.test");
     assert_eq!(sender["mode"], "as");
 }
+
+/// The form of a new meeting that looks for a time and a room.
+fn looking(v: &mut View) -> Value {
+    v.command("Calendar").unwrap();
+    v.run(Lane::List);
+    v.command("New event").unwrap();
+    let field = |v: &View, key: &str| v.w.fields.iter().position(|f| f.key == key).unwrap();
+    v.w.edit_field(0, "Meeting".into(), &v.ui);
+    v.w.edit_field(field(v, INVITE), "guest@example.test".into(), &v.ui);
+    v.w.edit_field(field(v, "Building"), "North".into(), &v.ui);
+    v.w.submit("Find times", &v.ui).unwrap().unwrap()["body"].clone()
+}
+
+#[test]
+fn every_time_on_the_board_can_be_picked_however_many_rooms_there_are() {
+    let _lang = ScopedLang::new(Lang::En);
+    let mut v = work_view();
+    let asked = looking(&mut v);
+    // Which day a time is on depends on whose clock it is.
+    assert!(asked["zone"].is_string(), "{asked}");
+    let rooms: Vec<_> = (0..40)
+        .map(|n| json!({"name":format!("Oak {n}"),"address":format!("oak{n}@example.test"),"capacity":8,"building":"North"}))
+        .collect();
+    let slots: Vec<_> = (0..10)
+        .map(|n| {
+            json!({"start":format!("2026-12-28T{:02}:00:00Z", n + 8),"end":format!("2026-12-28T{:02}:30:00Z", n + 8),
+                "states":vec!["free"; 42]})
+        })
+        .collect();
+    v.w.finish_exchange(
+        Ok(
+            json!({"action":"schedule","people":["guest@example.test","me@x.test"],
+                "rooms":rooms,"moreRooms":true,"slots":slots}),
+        ),
+        &v.ui,
+    );
+    assert!(v.ui.get_form_message().contains("Only the first 40 rooms"));
+    let picks =
+        v.w.fields
+            .iter()
+            .position(|f| f.key == "Suggested time and room")
+            .unwrap();
+    let keys: Vec<_> = v.w.fields[picks].choice_keys.iter().collect();
+    let board = v.ui.get_schedule_slots();
+    assert_eq!(board.row_count(), 8);
+    for (n, slot) in board.iter().enumerate() {
+        assert!(slot.open && keys.contains(&slot.key), "{}", slot.key);
+        v.w.pick_schedule(&slot.key, &v.ui);
+        let mut event = v.w.event_data().unwrap();
+        v.w.apply_slot(&mut event).unwrap();
+        assert_eq!(event["start"], format!("2026-12-28T{:02}:00:00Z", n + 8));
+        assert!(event["room"].is_null());
+    }
+}
+
+/// The board is below the fields of the event, and only what shows is found:
+/// the wheel over the bar of the form brings its end into view.
+fn to_the_end_of_the_form(v: &View) {
+    let form = ElementHandle::find_by_element_id(&v.ui, "Desktop::form-scroll")
+        .next()
+        .expect("the form");
+    let (at, size) = (form.absolute_position(), form.size());
+    let bar = ElementHandle::find_by_element_type_name(&v.ui, "ScrollBar")
+        .find(|b| {
+            let x = b.absolute_position().x;
+            b.size().height > 100.
+                && (b.absolute_position().y - at.y).abs() < 1.
+                && x + b.size().width > at.x - 20.
+                && x < at.x + size.width + 20.
+        })
+        .expect("the bar of the form");
+    let position = slint::LogicalPosition::new(
+        bar.absolute_position().x + bar.size().width / 2.,
+        at.y + 60.,
+    );
+    let window = v.ui.window();
+    window.dispatch_event(WindowEvent::PointerMoved { position });
+    window.dispatch_event(WindowEvent::PointerScrolled {
+        position,
+        delta_x: 0.,
+        delta_y: -10_000.,
+    });
+    settled(v);
+}
+
+#[test]
+fn each_time_on_the_board_says_who_when_and_how() {
+    for lang in [Lang::En, Lang::Ar] {
+        let _lang = ScopedLang::new(lang);
+        let mut v = work_view();
+        v.ui.show().unwrap();
+        v.ui.window()
+            .set_size(slint::PhysicalSize::new(1180, 1400));
+        looking(&mut v);
+        v.w.finish_exchange(
+            Ok(json!({"action":"schedule","people":["guest@example.test"],"rooms":[],"slots":[
+                {"start":"2026-12-28T10:00:00Z","end":"2026-12-28T10:30:00Z","states":["busy"],"kinds":["tentative"]},
+                {"start":"2026-12-28T10:30:00Z","end":"2026-12-28T11:00:00Z","states":["busy"],"kinds":["oof"]},
+                {"start":"2026-12-28T11:00:00Z","end":"2026-12-28T11:30:00Z","states":["unknown"],"kinds":["unknown"]}]})),
+            &v.ui,
+        );
+        dressed(&v, false, matches!(lang, Lang::Ar));
+        to_the_end_of_the_form(&v);
+        let board = v.w.draft_base["board"].clone();
+        // An address and a pair of times read left to right in Arabic too.
+        let name = val(&board, "/rows/0/name");
+        assert_eq!(name, crate::bidi::isolate_ltr("guest@example.test"));
+        for (n, said) in ["Tentative", "Out of office", "Unknown availability"]
+            .into_iter()
+            .enumerate()
+        {
+            let when = val(&board, &format!("/times/{n}/when"));
+            assert!(when.contains(" – "), "{when}");
+            assert_eq!(when, crate::bidi::isolate_ltr(&when));
+            let label = format!("{name}, {when}, {}", crate::i18n::tr(said));
+            let cell = ElementHandle::find_by_accessible_label(&v.ui, &label).next();
+            assert_eq!(
+                cell.unwrap_or_else(|| panic!("no cell {label}"))
+                    .accessible_role(),
+                Some(AccessibleRole::Text)
+            );
+        }
+        v.ui.hide().unwrap();
+    }
+}

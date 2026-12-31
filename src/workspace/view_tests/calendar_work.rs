@@ -173,6 +173,53 @@ fn an_edit_of_this_and_the_following_makes_a_series_of_its_own() {
 }
 
 #[test]
+fn a_moved_date_splits_its_series_without_losing_or_doubling_one() {
+    let _lang = ScopedLang::new(Lang::En);
+    // The 9th was moved earlier, later, or to another day.
+    for start in [
+        "2026-12-09T08:00:00",
+        "2026-12-09T12:00:00",
+        "2026-12-12T10:00:00",
+    ] {
+        let mut v = View::new(false, &[]);
+        series(&mut v);
+        let end = start.replace(":00:00", ":30:00");
+        save(
+            &mut v,
+            json!({"id":"s@2026-12-09","type":"exception","seriesMasterId":"s","subject":"Sync",
+                "originalStart":{"dateTime":"2026-12-09T10:00:00","timeZone":"UTC"},
+                "start":{"dateTime":start,"timeZone":"UTC"},"end":{"dateTime":end,"timeZone":"UTC"}}),
+        );
+        week(&mut v, "2026-12-09");
+        v.w.pick_calendar_event("s@2026-12-09", &start[..10], &v.ui)
+            .unwrap();
+        v.command("Edit").unwrap();
+        v.w.edit_field(0, "This and following".into(), &v.ui);
+        v.w.submit("Continue", &v.ui).unwrap().unwrap();
+        let master = v.store.record_if_present("a", "calendar", "s").unwrap();
+        v.w.edit_calendar_master(master.unwrap(), &v.ui);
+        let job = v.w.submit("Save", &v.ui).unwrap().unwrap();
+        v.w.close_form(&v.ui);
+        crate::jobs::execute(&v.store, "a", job).unwrap();
+        v.w.refresh(&v.ui).unwrap();
+        v.run(Lane::List);
+        let mut days = shown(&v);
+        days.sort();
+        assert_eq!(
+            days,
+            [
+                "2026-12-07",
+                "2026-12-08",
+                "2026-12-09",
+                "2026-12-10",
+                "2026-12-11"
+            ],
+            "{start}"
+        );
+    }
+}
+
+#[test]
 fn a_dragged_event_moves_whole_and_its_edge_changes_only_the_end() {
     let _lang = ScopedLang::new(Lang::En);
     let mut v = View::new(false, &[]);

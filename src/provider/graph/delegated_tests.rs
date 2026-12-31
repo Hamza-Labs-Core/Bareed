@@ -315,3 +315,198 @@ fn more_than_a_hundred_rooms_are_compared_on_every_date_of_a_series() {
     let asked = seen.lock().unwrap();
     assert!(asked.iter().filter(|r| r.method == "POST").count() >= 10);
 }
+
+/// The address the test server goes by, for links to a next page.
+fn host(headers: &str) -> String {
+    headers
+        .lines()
+        .find_map(|l| {
+            l.to_ascii_lowercase()
+                .strip_prefix("host:")
+                .map(|h| h.trim().to_owned())
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn a_private_event_of_someone_else_tells_only_when_it_is() {
+    for open in [false, true] {
+        let (base, seen) = http(move |r| {
+            if r.path.starts_with("/me/calendars?") {
+                return (200, json!({"value":[{"id":"own"}]}).to_string());
+            }
+            if r.path.contains("/calendarView") {
+                return (200, json!({"value":[
+                    {"id":"p","subject":"Salary review","sensitivity":"private","body":{"content":"Numbers"},
+                        "location":{"displayName":"Clinic"},"attendees":[{"emailAddress":{"address":"hr@example.test"}}],
+                        "onlineMeeting":{"joinUrl":"https://teams.microsoft.com/l/meetup-join/1"},"categories":["Health"],
+                        "start":{"dateTime":"2026-12-08T09:00:00","timeZone":"UTC"},"end":{"dateTime":"2026-12-08T10:00:00","timeZone":"UTC"}},
+                    {"id":"n","subject":"Stand-up","sensitivity":"normal"}]}).to_string());
+            }
+            let mut calendar = json!({"id":"c1","name":"Lead","canEdit":true});
+            if open {
+                calendar["canViewPrivateItems"] = json!(true);
+            }
+            (200, calendar.to_string())
+        });
+        let lines = listed(&client(base), json!([{"id":shared(),"name":"Lead"}]));
+        let of = |calendar: &str, id: &str| {
+            let one = lines
+                .iter()
+                .find(|l| l["item"]["calendarId"] == calendar && l["item"]["id"] == id);
+            one.unwrap()["item"].clone()
+        };
+        let theirs = of(&shared(), "p");
+        let text = theirs.to_string();
+        let words = [
+            "Salary",
+            "Numbers",
+            "Clinic",
+            "hr@example.test",
+            "meetup-join",
+            "Health",
+        ];
+        for word in words {
+            assert_eq!(text.contains(word), open, "{word}: {text}");
+        }
+        assert_eq!(theirs["start"]["dateTime"], "2026-12-08T09:00:00");
+        assert_eq!(of(&shared(), "n")["subject"], "Stand-up");
+        // The user's own are the user's.
+        assert_eq!(of("own", "p")["subject"], "Salary review");
+        assert!(seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.path.contains("canViewPrivateItems")));
+    }
+}
+
+#[test]
+fn access_taken_back_is_told_apart_from_a_server_in_trouble() {
+    for (status, revoked) in [(403, true), (404, true), (500, false)] {
+        // Refused at once, or only once its events are asked for.
+        for at_once in [true, false] {
+            let (base, _) = http(move |r| {
+                if r.path.starts_with("/me/calendars?") {
+                    return (200, json!({"value":[{"id":"own"}]}).to_string());
+                }
+                if r.path.starts_with("/users/") && (at_once || r.path.contains("/calendarView")) {
+                    return (status, "{}".into());
+                }
+                (200, json!({"id":"c1","value":[]}).to_string())
+            });
+            let lines = listed(&client(base), json!([{"id":shared(),"canEdit":true}]));
+            let failed = lines.iter().find(|l| l["calendarFailed"].is_string());
+            assert_eq!(failed.unwrap()["revoked"], revoked, "{status} {at_once}");
+        }
+    }
+}
+
+#[test]
+fn a_directory_that_never_ends_is_left_after_some_pages() {
+    for circle in [true, false] {
+        let answers = std::sync::atomic::AtomicU32::new(0);
+        let (base, seen) = http(move |r| {
+            let page = r
+                .path
+                .split_once("skip=")
+                .map_or(0, |(_, n)| n.parse::<u32>().unwrap());
+            // Nobody on it has an address. It does end, so a test can fail.
+            let mut answer = json!({"value":[{"displayName":"No mail"}]});
+            if answers.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 90 {
+                let next = if circle && page == 2 { 1 } else { page + 1 };
+                answer["@odata.nextLink"] =
+                    json!(format!("http://{}/users?skip={next}", host(&r.headers)));
+            }
+            (200, answer.to_string())
+        });
+        let found = client(base).search_directory("ann", true, false).unwrap();
+        assert!(found["matches"].as_array().unwrap().is_empty());
+        let asked = seen.lock().unwrap().len();
+        assert!(asked <= if circle { 4 } else { 40 }, "{asked}");
+    }
+}
+
+#[test]
+fn a_time_is_looked_for_with_the_owner_of_the_calendar_and_no_more_rooms_than_fit() {
+    let (base, seen) = http(|r| {
+        if r.method == "GET" {
+            let page = r
+                .path
+                .split_once("skip=")
+                .map_or(0, |(_, n)| n.parse::<usize>().unwrap());
+            let rooms: Vec<_> = (0..100)
+                .map(|n| json!({"displayName":"Room","emailAddress":format!("room{page}x{n}@example.test"),"capacity":4}))
+                .collect();
+            let mut answer = json!({"value":rooms});
+            if page < 4 {
+                answer["@odata.nextLink"] = json!(format!(
+                    "http://{}/places/microsoft.graph.room?skip={}",
+                    host(&r.headers),
+                    page + 1
+                ));
+            }
+            return (200, answer.to_string());
+        }
+        (200, json!({"value":[]}).to_string())
+    });
+    let g = client(base);
+    let ask = json!({"action":"schedule","people":["guest@example.test"],"rooms":true,"calendar":shared(),
+        "start":"2026-12-07T10:00:00Z","end":"2026-12-07T11:00:00Z"});
+    let found = g.exchange(&work(), &ask).unwrap();
+    assert_eq!(
+        found["people"],
+        json!(["guest@example.test", "lead@example.test"])
+    );
+    assert_eq!(found["rooms"].as_array().unwrap().len(), 200);
+    assert_eq!(found["moreRooms"], true);
+    assert!(!seen
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|r| r.body.contains("me@example.test")));
+    // In the user's own calendar it is the user.
+    let mut own = ask;
+    own["calendar"] = json!("cal");
+    own["rooms"] = json!(false);
+    let found = g.exchange(&work(), &own).unwrap();
+    assert_eq!(
+        found["people"],
+        json!(["guest@example.test", "me@example.test"])
+    );
+}
+
+#[test]
+fn the_calendar_says_what_kind_of_busy_someone_is() {
+    let (base, _) = http(|_| {
+        let one = |who: &str, code: &str| json!({"scheduleId":format!("{who}@example.test"),"availabilityView":code.repeat(100)});
+        (
+            200,
+            json!({"value":[one("a", "1"), one("b", "2"), one("c", "3"), one("d", "4"), one("me", "0")]})
+                .to_string(),
+        )
+    });
+    let found = client(base)
+        .exchange(
+            &work(),
+            &json!({"action":"schedule","people":["a@example.test","b@example.test","c@example.test","d@example.test","e@example.test"],
+                "start":"2026-12-07T10:00:00Z","end":"2026-12-07T11:00:00Z"}),
+        )
+        .unwrap();
+    let slot = &found["slots"][0];
+    assert_eq!(
+        slot["kinds"],
+        json!([
+            "tentative",
+            "busy",
+            "oof",
+            "workingElsewhere",
+            "unknown",
+            "free"
+        ])
+    );
+    assert_eq!(
+        slot["states"],
+        json!(["busy", "busy", "busy", "unknown", "unknown", "free"])
+    );
+}

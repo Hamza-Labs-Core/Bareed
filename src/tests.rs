@@ -2866,7 +2866,7 @@ fn outlook_calendars_sync_from_every_calendar_and_edits_go_to_the_events_own_cal
         };
         match (method, path) {
             ("GET", "/v1.0/me/calendars") => {
-                assert_eq!(query, "$select=id,name,color,hexColor,isDefaultCalendar,canEdit,allowedOnlineMeetingProviders");
+                assert_eq!(query, "$select=id,name,color,hexColor,isDefaultCalendar,canEdit,canViewPrivateItems,allowedOnlineMeetingProviders");
                 (
                     200,
                     json!({"value":[{"id":"work/1","name":"Work","color":"lightRed","hexColor":"","isDefaultCalendar":true,"canEdit":true}],

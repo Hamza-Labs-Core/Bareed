@@ -169,3 +169,53 @@ fn a_create_without_an_answer_is_looked_for_before_it_is_sent_again() {
     );
     assert_eq!(found["item"]["id"], "gtask:t9", "{found}");
 }
+
+#[test]
+fn steps_are_never_written_under_a_task_that_was_deleted() {
+    // Google answers for a deleted task as for any other.
+    let (url, seen) = http(|r| {
+        if r.path.contains("/tasks/t1") {
+            return (
+                200,
+                json!({"id":"t1","etag":"\"e1\"","title":"Pack","status":"needsAction","deleted":true})
+                    .to_string(),
+            );
+        }
+        (200, json!({"id":"s1","items":[]}).to_string())
+    });
+    let answer = one(
+        &account(&url),
+        json!({"kind":"tasks","id":"gtask:t1","listId":"l1","base":{"steps":[]},
+            "body":{"steps":[{"title":"Shoes","done":false}]}}),
+    );
+    assert_eq!(answer["conflict"], 404, "{answer}");
+    assert!(seen.lock().unwrap().iter().all(|r| r.method == "GET"));
+}
+
+#[test]
+fn a_list_that_never_ends_is_an_error_and_not_a_short_list() {
+    // The pages go round in a circle, or simply go on.
+    for circle in [true, false] {
+        let (url, _) = http(move |r| {
+            if r.path.starts_with("/tasks/v1/users/@me/lists") {
+                return (
+                    200,
+                    json!({"items":[{"id":"l1","title":"Home"}]}).to_string(),
+                );
+            }
+            let page = r
+                .path
+                .split_once("pageToken=p")
+                .map_or(0, |(_, n)| n.split('&').next().unwrap().parse().unwrap());
+            let next: u32 = if circle { (page + 1) % 3 } else { page + 1 };
+            (
+                200,
+                json!({"nextPageToken":format!("p{next}"),"items":[{"id":format!("t{page}"),"title":"Pack","status":"needsAction"}]})
+                    .to_string(),
+            )
+        });
+        let refused = run(&account(&url), "list-organizer", json!({"kind":"tasks"})).unwrap_err();
+        assert!(refused.to_string().contains("only part"), "{refused}");
+        assert_eq!(failure(refused.as_ref())["status"], 502);
+    }
+}

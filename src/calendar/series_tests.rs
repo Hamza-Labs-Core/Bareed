@@ -303,3 +303,183 @@ fn a_shared_calendar_names_its_owner() {
     assert_eq!(shared::parts(&id), Some(("lead@example.test", "AAMk/1=")));
     assert!(shared::parts("AAMk/1=").is_none() && !shared::is_shared("AAMk/1="));
 }
+
+#[test]
+fn a_moved_occurrence_is_counted_by_its_place_in_the_series() {
+    let rule = json!({"pattern":{"type":"daily","interval":1},
+        "range":{"type":"numbered","startDate":"2026-12-07","numberOfOccurrences":10}});
+    let whole = series(rule, "2026-12-07");
+    let own = json!({"dateTime":"2026-12-10T09:00:00","timeZone":"UTC"});
+    // Earlier, later, and to days on either side; the original start as an
+    // object, and as the one string Microsoft writes.
+    for start in [
+        "2026-12-10T08:00:00",
+        "2026-12-10T10:00:00",
+        "2026-12-08T09:00:00",
+        "2026-12-14T09:00:00",
+    ] {
+        for original in [own.clone(), json!("2026-12-10T09:00:00Z")] {
+            let one = json!({"id":"o","type":"exception","originalStart":original,
+                "start":{"dateTime":start,"timeZone":"UTC"},"end":{"dateTime":start,"timeZone":"UTC"}});
+            assert_eq!(recurrence::before(&whole, &one), 3, "{start}");
+            assert_eq!(
+                recurrence::occurrence_day(&whole, &one),
+                Some(day("2026-12-10"))
+            );
+        }
+    }
+}
+
+#[test]
+fn a_changed_occurrence_named_in_utc_ends_with_the_right_half() {
+    // Half past eight in the evening in New York is the next day in UTC.
+    let one = |id: &str, title: &str| {
+        format!("BEGIN:VEVENT\r\nUID:u1\r\nDTSTAMP:20261201T000000Z\r\nRECURRENCE-ID:{id}\r\nDTSTART:{id}\r\nSUMMARY:{title}\r\nEND:VEVENT\r\n")
+    };
+    let raw = format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:u1\r\nDTSTAMP:20261201T000000Z\r\nDTSTART;TZID=America/New_York:20261207T203000\r\nDTEND;TZID=America/New_York:20261207T213000\r\nRRULE:FREQ=DAILY;COUNT=5\r\nSUMMARY:Sync\r\nEND:VEVENT\r\n{}{}END:VCALENDAR\r\n",
+        one("20261209T013000Z", "Eighth"), one("20261210T013000Z", "Ninth"));
+    let mut file = File::read(&raw);
+    let ninth = ics::Slot {
+        day: day("2026-12-09"),
+        at: Some("2026-12-10T01:30:00Z".parse().unwrap()),
+    };
+    assert_eq!(file.end_before(ninth), Some(true));
+    let text = file.write();
+    assert!(text.contains("SUMMARY:Eighth"), "it comes before: {text}");
+    assert!(!text.contains("SUMMARY:Ninth"), "{text}");
+}
+
+#[test]
+fn every_date_of_a_series_is_compared_for_a_year() {
+    let event = |range: Value| {
+        json!({"start":"2026-12-07T10:00:00Z","end":"2026-12-07T11:00:00Z","startZone":"UTC",
+            "recurrence":{"pattern":{"type":"weekly","interval":1,"daysOfWeek":["monday"]},"range":range}})
+    };
+    let numbered = event(
+        json!({"type":"numbered","startDate":"2026-12-07","numberOfOccurrences":12,"recurrenceTimeZone":"UTC"}),
+    );
+    let dates = horizon::occurrences(&numbered);
+    assert_eq!(dates.len(), 11);
+    // Busy in the tenth week only.
+    let mut ask = numbered.clone();
+    ask["occurrences"] = json!(dates);
+    let search = Search::exact(&ask).unwrap();
+    let busy: chrono::DateTime<Utc> = "2027-02-08T10:00:00Z".parse().unwrap();
+    let spans = search.spans();
+    assert!(spans.len() > 1, "more than Microsoft answers at once");
+    let answers: Vec<Answer> = spans
+        .into_iter()
+        .map(|span| {
+            let steps = ((span.end - span.start).num_minutes() / 5) as usize;
+            let mut view = vec!['0'; steps];
+            let at = (busy - span.start).num_minutes() / 5;
+            if let Some(step) = usize::try_from(at).ok().and_then(|at| view.get_mut(at)) {
+                *step = '2';
+            }
+            let view: String = view.into_iter().collect();
+            Answer {
+                span,
+                results: vec![json!({"scheduleId":"room@example.test","availabilityView":view})],
+            }
+        })
+        .collect();
+    assert_eq!(
+        horizon::state(&search.candidates[0], &answers, "room@example.test"),
+        ("busy", 1)
+    );
+    // Without an end it stops somewhere, but not before a year.
+    let endless =
+        event(json!({"type":"noEnd","startDate":"2026-12-07","recurrenceTimeZone":"UTC"}));
+    let dates = horizon::occurrences(&endless);
+    assert!((51..=53).contains(&dates.len()), "{}", dates.len());
+}
+
+#[test]
+fn a_link_of_any_service_comes_back_as_it_was_entered() {
+    let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+    let jitsi = "https://meet.jit.si/Team?a=1&b=2";
+    let other = "https://call.example.test/room/7";
+    let found = |v: &Value| meeting_link::find(v).map(|l| (l.service, l.url));
+    let merged = |old: &Value, change: &Value| {
+        let mut now = old.clone();
+        for (field, value) in change.as_object().unwrap() {
+            now[field] = value.clone();
+        }
+        now
+    };
+    for old in [
+        json!({}),
+        json!({"location":{"displayName":"HQ"},"body":{"contentType":"html","content":"<p>See https://docs.example.test/plan</p>"}}),
+        json!({"location":{"displayName":"HQ"},"body":{"contentType":"text","content":"Agenda"}}),
+    ] {
+        let mut change = json!({});
+        meeting_link::attach(&mut change, &old, jitsi).unwrap();
+        let saved = merged(&old, &change);
+        assert_eq!(
+            found(&saved),
+            Some((Service::Other, jitsi.into())),
+            "{saved}"
+        );
+        // Entered once more it changes nothing.
+        let mut again = json!({});
+        meeting_link::attach(&mut again, &saved, jitsi).unwrap();
+        assert_eq!(found(&merged(&saved, &again)), found(&saved));
+
+        let mut change = json!({});
+        meeting_link::attach(&mut change, &saved, other).unwrap();
+        let moved = merged(&saved, &change);
+        assert_eq!(found(&moved), Some((Service::Other, other.into())));
+        assert!(!moved.to_string().contains("jit.si"), "{moved}");
+
+        let mut change = json!({});
+        meeting_link::attach(&mut change, &moved, "").unwrap();
+        let gone = merged(&moved, &change);
+        assert_eq!(found(&gone), None, "{gone}");
+        assert!(!gone.to_string().contains("Meeting link"), "{gone}");
+    }
+    // Written in Arabic and read in English, and as the text of a calendar file.
+    for text in [
+        "رابط الاجتماع: https://meet.jit.si/Team",
+        "Agenda\nMeeting link: [https://meet.jit.si/Team](https://meet.jit.si/Team)",
+        "<p>Meeting link:&nbsp;<a href=\"https://meet.jit.si/Team\" target=\"_blank\">https://meet.jit.si/Team</a></p>",
+    ] {
+        let v = json!({"body":{"content":text}});
+        assert_eq!(
+            found(&v),
+            Some((Service::Other, "https://meet.jit.si/Team".into())),
+            "{text}"
+        );
+    }
+    let plain =
+        json!({"body":{"content":"Meeting link: none yet. Notes: https://docs.example.test"}});
+    assert_eq!(found(&plain), None);
+}
+
+#[test]
+fn a_busy_time_stands_out_from_what_is_under_it() {
+    let source = include_str!("../ui/calendar.slint");
+    let colours = |name: &str| -> Vec<[f64; 3]> {
+        let from = source.split_once(&format!("<color> {name}:")).unwrap().1;
+        let row = from.split_once(';').unwrap().0;
+        row.split('#')
+            .skip(1)
+            .map(|hex| {
+                [0, 2, 4].map(|i| {
+                    let c = f64::from(u8::from_str_radix(&hex[i..i + 2], 16).unwrap()) / 255.;
+                    if c <= 0.04045 {
+                        c / 12.92
+                    } else {
+                        ((c + 0.055) / 1.055).powf(2.4)
+                    }
+                })
+            })
+            .collect()
+    };
+    let light = |[r, g, b]: [f64; 3]| 0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05;
+    let (back, lines) = (colours("hatch"), colours("hatch-line"));
+    assert_eq!((back.len(), lines.len()), (2, 2), "dark and light");
+    for (back, line) in back.into_iter().zip(lines) {
+        let (a, b) = (light(back), light(line));
+        assert!(a.max(b) / a.min(b) >= 3., "{}", a.max(b) / a.min(b));
+    }
+}
