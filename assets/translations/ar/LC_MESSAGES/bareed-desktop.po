@@ -11598,5 +11598,8 @@ msgstr "لا يقبل Proton تسجيل الدخول المباشر من بري�
 msgid "Proton has not yet approved Bareed as a mail app"
 msgstr "لم يوافق Proton بعد على تطبيق بريد"
 
+msgid "Proton Mail Bridge presented a different certificate. Reconnect the account to check it."
+msgstr "قدّم Proton Mail Bridge شهادة مختلفة. أعد توصيل الحساب للتحقق منها."
+
 msgid "Proton Mail Bridge must be on this computer."
 msgstr "يجب أن يكون Proton Mail Bridge على هذا الجهاز."

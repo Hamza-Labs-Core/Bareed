@@ -1115,7 +1115,7 @@ pub(super) fn port(config: &Value, key: &str) -> Result<u16> {
 pub(super) fn on_this_computer(config: &Value) -> Result<()> {
     for k in ["imapHost", "smtpHost"] {
         if !matches!(val(config, &format!("/{k}")).as_str(), "localhost" | "127.0.0.1" | "::1") {
-            return Err("Proton Mail Bridge must be on this computer.".into());
+            return Err(crate::i18n::tr("Proton Mail Bridge must be on this computer.").into());
         }
     }
     Ok(())

@@ -8371,6 +8371,11 @@ impl Workspace {
         }
         change_field(&mut self.fields, i, value, model_rc.clone());
         let form = ui.get_form();
+        if form.as_str() == BRIDGE && self.setup_keys.get(i) == Some(&"certificateFile") {
+            let file = self.fields[i].value.to_string();
+            self.certificate_chosen(&file);
+            return;
+        }
         if form.as_str() == "IMAP / SMTP"
             && self
                 .setup_keys
@@ -10865,8 +10870,11 @@ impl Workspace {
                 if is_proton {
                     // The file found in Bridge's own folder is one of the places
                     // Bareed looks; only a file somebody named is binding.
-                    let file = val(&config, "/certificateFile");
-                    if file.is_empty() || file == val(&values, "/foundCertificate") {
+                    let file = val(&config, "/certificateFile").trim().to_owned();
+                    let chosen = values["certificateChosen"] == true;
+                    if !file.is_empty() && (chosen || file != val(&values, "/foundCertificate")) {
+                        config["certificateFile"] = json!(file);
+                    } else {
                         crate::store::remove_field(&mut config, "certificateFile");
                         if !val(&values, "/trustedCertificate").is_empty() {
                             config["certificate"] = values["trustedCertificate"].clone();
@@ -11343,8 +11351,7 @@ impl Workspace {
             return;
         }
         // The certificate somebody chose stays; one found earlier is replaced.
-        let shown = val(&self.setup_values(), "/certificateFile");
-        let chosen = !shown.is_empty() && shown != val(&self.setup, "/foundCertificate");
+        let chosen = self.setup["certificateChosen"] == true;
         for (key, value) in found.as_object().into_iter().flatten() {
             self.setup[key] = value.clone();
         }
@@ -11425,6 +11432,7 @@ impl Workspace {
         }
         crate::store::remove_field(&mut settings, "certificate");
         settings["certificateFile"] = settings["foundCertificate"].clone();
+        settings["certificateChosen"] = json!(false);
         settings["trustedCertificate"] = if trusted { prompt["pem"].clone() } else { Value::Null };
         self.setup_form(BRIDGE, &settings, true, ui);
         if ui.get_form() != BRIDGE {
@@ -11440,6 +11448,12 @@ impl Workspace {
         }
         true
     }
+    /// Somebody named `file`, or cleared the field. A named file is binding,
+    /// even the one Bareed found, and replaces a certificate trusted before.
+    fn certificate_chosen(&mut self, file: &str) {
+        self.setup["certificateChosen"] = json!(!file.trim().is_empty());
+        crate::store::remove_field(&mut self.setup, "trustedCertificate");
+    }
     /// A certificate file was picked while form `version` was open.
     pub fn bridge_certificate_picked(&mut self, version: u64, path: &str, ui: &Desktop) {
         if self.form_version != version || ui.get_busy() {
@@ -11452,6 +11466,7 @@ impl Workspace {
             return;
         }
         if let Some(i) = self.setup_keys.iter().position(|k| *k == "certificateFile") {
+            self.certificate_chosen(path);
             self.set_field(i, path, ui);
         }
     }
@@ -11486,7 +11501,10 @@ impl Workspace {
     /// Puts `value` into field `i` of the open form.
     fn set_field(&mut self, i: usize, value: &str, ui: &Desktop) {
         if i < self.fields.len() {
-            change_field(&mut self.fields, i, value.into(), ui.get_fields());
+            let shown = ui.get_fields();
+            change_field(&mut self.fields, i, value.into(), shown.clone());
+            // Nobody typed it, so the window doesn't have it yet.
+            shown.set_row_data(i, self.fields[i].clone());
         }
     }
     fn legacy_setup(&mut self, kind: &str, ui: &Desktop) {

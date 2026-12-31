@@ -36,6 +36,7 @@ impl Computer {
     #[cfg(not(test))]
     pub fn this(certificates: bool) -> Self {
         Self {
+            // `var_os` by itself takes one lifetime, not any, and doesn't compile here.
             folders: config_folders(std::env::consts::OS, |name| std::env::var_os(name)),
             ports: Some(PORTS),
             installed: if certificates { installed() } else { vec![] },
@@ -251,16 +252,13 @@ pub fn fingerprint(der: &[u8]) -> String {
 /// Bridge's certificates from the rest of those the system already trusts.
 pub fn is_bridge_certificate(der: &[u8], now: i64) -> bool {
     use x509_parser::prelude::GeneralName;
-    let Ok((_, cert)) = x509_parser::parse_x509_certificate(der) else {
+    let Ok((rest, cert)) = x509_parser::parse_x509_certificate(der) else {
         return false;
     };
     let subject = cert.subject();
     let by_proton = subject
         .iter_organization()
-        .any(|o| o.as_str() == Ok("Proton AG"))
-        || subject
-            .iter_common_name()
-            .any(|n| n.as_str() == Ok("Proton Mail Bridge"));
+        .any(|o| o.as_str() == Ok("Proton AG"));
     let current = (cert.validity().not_before.timestamp()..=cert.validity().not_after.timestamp())
         .contains(&now);
     let here = cert
@@ -274,7 +272,7 @@ pub fn is_bridge_certificate(der: &[u8], now: i64) -> bool {
                 .iter()
                 .any(|n| matches!(n, GeneralName::IPAddress(ip) if *ip == [127, 0, 0, 1]))
         });
-    by_proton && current && here && subject.as_raw() == cert.issuer().as_raw()
+    rest.is_empty() && by_proton && current && here && subject.as_raw() == cert.issuer().as_raw()
 }
 
 /// The certificates this person's system trusts. Bridge puts its own there
@@ -341,7 +339,7 @@ pub fn inspect(config: &Value) -> Result<Value> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .take()
-        .ok_or("The incoming mail server refused the connection.")?;
+        .ok_or_else(|| crate::i18n::tr("The incoming mail server refused the connection."))?;
     Ok(json!({"pem": pem(&der)}))
 }
 fn closed() -> &'static str {
@@ -361,9 +359,11 @@ pub fn settle(
     // Where the file was is not part of the account.
     crate::store::remove_field(config, "certificateFile");
     if !file.is_empty() {
-        let bytes = read(Path::new(&file), CERTIFICATE).ok_or(crate::i18n::tr(
-            "Choose the certificate exported from Bridge (a .pem, .cer or .crt file).",
-        ))?;
+        let bytes = read(Path::new(&file), CERTIFICATE).ok_or_else(|| {
+            crate::i18n::tr(
+                "Choose the certificate exported from Bridge (a .pem, .cer or .crt file).",
+            )
+        })?;
         config["certificate"] = json!(certificate_pem(&bytes)?);
         tracing::info!(
             event = "bridge.certificate.pin",
@@ -386,6 +386,10 @@ pub fn settle(
         Some("confirmed")
     } else if saved.is_some_and(same) {
         Some("saved")
+    } else if saved.is_some() || !agreed.is_empty() {
+        // It takes the place of a certificate somebody relied on. Only they
+        // can say whether that is right, whatever else vouches for it.
+        None
     } else {
         let computer = computer();
         if certificate_files(&computer).any(|(_, pem)| same(&pem)) {

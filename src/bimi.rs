@@ -1139,28 +1139,44 @@ fn skip_dns_name(pkt: &[u8], mut offset: usize) -> Option<usize> {
     }
 }
 
-/// A mail server record, whose name may point back into the packet.
+/// The mail server record in `start..end`. Its name may point elsewhere in the
+/// packet, but what is written here must fill the record exactly.
 fn read_dns_mx(pkt: &[u8], start: usize, end: usize) -> Option<String> {
-    let rank = pkt.get(start..end)?.get(..2)?;
+    let record = pkt.get(..end)?;
+    let rank = record.get(start..)?.get(..2)?;
     let rank = u16::from_be_bytes([rank[0], rank[1]]);
     let mut labels: Vec<String> = Vec::new();
-    let mut at = start + 2;
+    let mut at = start.checked_add(2)?;
+    // Up to the first pointer the name is in the record, then in the packet.
+    let mut readable = record;
+    let mut jumped = false;
     // A pointer that leads back to itself ends here.
     for _ in 0..128 {
-        let length = *pkt.get(at)? as usize;
+        let length = *readable.get(at)? as usize;
+        let after = at.checked_add(1)?;
         if length == 0 {
+            if !jumped && after != end {
+                return None;
+            }
             return (!labels.is_empty()).then(|| format!("{rank} {}", labels.join(".")));
         }
         if length & 0xC0 == 0xC0 {
-            at = (length & 0x3F) << 8 | *pkt.get(at + 1)? as usize;
+            let low = *readable.get(after)? as usize;
+            if !jumped && after.checked_add(1)? != end {
+                return None;
+            }
+            at = (length & 0x3F) << 8 | low;
+            readable = pkt;
+            jumped = true;
             continue;
         }
         if length & 0xC0 != 0 {
             return None;
         }
-        let label = pkt.get(at + 1..at + 1 + length)?;
+        let next = after.checked_add(length)?;
+        let label = readable.get(after..next)?;
         labels.push(std::str::from_utf8(label).ok()?.to_owned());
-        at += 1 + length;
+        at = next;
     }
     None
 }

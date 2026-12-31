@@ -1087,7 +1087,7 @@ fn finish_exit_after_save(ui: &Desktop, way: workspace::Leave, failures: usize, 
 /// Asks for the certificate exported from Proton Mail Bridge. Only its place
 /// is kept; the file is read when the account connects.
 fn choose_bridge_certificate(ui: &Desktop) {
-    if ui.get_busy() {
+    if ui.get_busy() || ui.get_cat_manage_open() {
         return;
     }
     let mut form = None;

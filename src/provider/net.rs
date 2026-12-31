@@ -33,6 +33,8 @@ pub fn public_tls() -> Result<Arc<ClientConfig>> {
     ))
 }
 
+const BRIDGE_CERT_MISMATCH: &str = "Proton Mail Bridge presented a different certificate. Reconnect the account to check it.";
+
 /// Accepts exactly the certificate the user exported from Proton Mail Bridge.
 /// Bridge listens on loopback under names that need not match the
 /// certificate, so the pin replaces the hostname check, not the signature check.
@@ -53,9 +55,7 @@ impl ServerCertVerifier for Pinned {
         if self.certs.iter().any(|c| c.as_ref() == end_entity.as_ref()) {
             Ok(ServerCertVerified::assertion())
         } else {
-            Err(rustls::Error::General(
-                "Proton Mail Bridge presented a different certificate. Reconnect the account to check it.".into(),
-            ))
+            Err(rustls::Error::General(crate::i18n::tr(BRIDGE_CERT_MISMATCH).into()))
         }
     }
     fn verify_tls12_signature(
@@ -175,7 +175,10 @@ fn is_rustls_certificate_error(e: &rustls::Error) -> bool {
                 | AlertDescription::CertificateUnknown
                 | AlertDescription::UnknownCA
         ),
-        rustls::Error::General(msg) => msg.to_ascii_lowercase().contains("certificate"),
+        rustls::Error::General(msg) => {
+            msg.to_ascii_lowercase().contains("certificate")
+                || crate::i18n::tr_every(BRIDGE_CERT_MISMATCH).iter().any(|t| msg == t)
+        }
         _ => false,
     }
 }
