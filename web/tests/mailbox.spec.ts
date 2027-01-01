@@ -1,4 +1,4 @@
-import { test, expect } from "@playwright/test";
+﻿import { test, expect } from "@playwright/test";
 import { login, outlook } from "./outlook";
 
 test("unconfigured build stays disconnected", async ({ page }, info) => {
@@ -70,17 +70,15 @@ test("compose recovers local text and file, sends explicitly, checks immutable I
   const provider = await outlook(page);
   provider.wrongId = true;
   await login(page);
-  await page.getByRole("button", { name: "Compose" }).click();
+  await page.getByRole("button", { name: "New message" }).click();
   await page.getByLabel("To", { exact: true }).fill("friend@example.test");
   await page.getByLabel("Subject").fill("Summer trip");
   await page.getByLabel("Message body").fill("Let's go");
-  await page
-    .locator('input[type="file"]')
-    .setInputFiles({
-      name: "notes.txt",
-      mimeType: "text/plain",
-      buffer: Buffer.from("hello"),
-    });
+  await page.locator('input[type="file"]').setInputFiles({
+    name: "notes.txt",
+    mimeType: "text/plain",
+    buffer: Buffer.from("hello"),
+  });
   await expect(page.getByText("notes.txt").first()).toBeVisible();
   await page.reload();
   await page.getByRole("button", { name: "Recover draft" }).click();

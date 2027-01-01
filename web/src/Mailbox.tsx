@@ -1,0 +1,401 @@
+import { useEffect, useMemo, useState, type ReactNode } from "react";
+import type { AccountInfo } from "@azure/msal-browser";
+import {
+  Archive,
+  FilePenLine,
+  Folder as FolderIcon,
+  Inbox,
+  LogOut,
+  Menu,
+  Paperclip,
+  RefreshCw,
+  Search,
+  Send,
+  ShieldAlert,
+  SquarePen,
+  Trash2,
+  Upload,
+  X,
+} from "lucide-react";
+import { mailbox, type Client } from "./auth";
+import { type Draft, type Folder, type Message } from "./graph";
+import { Composer, recover } from "./Composer";
+import { Reader, sender, addresses, Failure } from "./Reader";
+import type { Labels } from "./labels";
+
+const icons = {
+  inbox: Inbox,
+  sentitems: Send,
+  drafts: FilePenLine,
+  archive: Archive,
+  deleteditems: Trash2,
+  junkemail: ShieldAlert,
+  outbox: Upload,
+};
+interface Props {
+  account: AccountInfo;
+  client: Client;
+  t: Labels;
+  lang: string;
+  toggle: ReactNode;
+  login: () => void;
+  logo: string;
+}
+export function Mailbox({
+  account,
+  client,
+  t,
+  lang,
+  toggle,
+  login,
+  logo,
+}: Props) {
+  const graph = useMemo(() => mailbox(client, account), [client, account]);
+  const key = "bareed.draft.v1." + account.homeAccountId;
+  const [draft, setDraft] = useState(() => recover(key));
+  const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [drawer, setDrawer] = useState(false);
+  const [toast, setToast] = useState<keyof Labels>();
+  const [folders, setFolders] = useState<Folder[]>([]);
+  const [folderError, setFolderError] = useState<unknown>();
+  const [folder, setFolder] = useState("inbox");
+  const [input, setInput] = useState("");
+  const [search, setSearch] = useState("");
+  const [version, refresh] = useState(0);
+  const [id, select] = useState("");
+  const [rows, setRows] = useState<Message[]>([]);
+  const [next, setNext] = useState<string>();
+  const [cursor, setCursor] = useState<string>();
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<unknown>();
+  const [retry, setRetry] = useState(0);
+  const folderName = (item: Folder) =>
+    item.role ? t[item.role] : item.displayName;
+  const current = folders.find((f) => f.id === folder || f.role === folder);
+  const name = account.name || account.username;
+  useEffect(() => {
+    if (!toast) return;
+    const timer = setTimeout(() => setToast(undefined), 5000);
+    return () => clearTimeout(timer);
+  }, [toast]);
+  useEffect(() => {
+    let active = true;
+    setFolderError(undefined);
+    graph
+      .folders()
+      .then((items) => {
+        if (active) setFolders(items);
+      })
+      .catch((e) => {
+        if (active) setFolderError(e);
+      });
+    return () => {
+      active = false;
+    };
+  }, [graph, version]);
+  useEffect(() => {
+    let active = true;
+    setLoading(true);
+    setError(undefined);
+    if (!cursor) setRows([]);
+    graph
+      .messages(folder, search, cursor)
+      .then((page) => {
+        if (!active) return;
+        setRows((old) =>
+          cursor
+            ? old.concat(
+                page.value.filter((m) => !old.some((o) => o.id === m.id)),
+              )
+            : page.value,
+        );
+        setNext(page["@odata.nextLink"]);
+      })
+      .catch((e) => {
+        if (active) setError(e);
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [graph, folder, search, version, cursor, retry]);
+  function navigate(target: string, query = "") {
+    setDrawer(false);
+    select("");
+    setCursor(undefined);
+    setFolder(target);
+    setSearch(query);
+    setInput(query);
+    if (target === folder && query === search) refresh((n) => n + 1);
+  }
+  function save(value: Draft | null) {
+    setDraft(value);
+    try {
+      if (value) sessionStorage.setItem(key, JSON.stringify(value));
+      else sessionStorage.removeItem(key);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  function compose(source?: Message) {
+    if (busy) return;
+    setDrawer(false);
+    if (!draft) {
+      save({
+        to: source
+          ? addresses(source.replyTo?.length ? source.replyTo : [source.from!])
+          : "",
+        subject: source ? "Re: " + (source.subject ?? "") : "",
+        body: "",
+        files: [],
+        replyId: source?.id,
+      });
+    } else if (source && source.id !== draft.replyId) setToast("conflict");
+    setOpen(true);
+  }
+  async function signOut() {
+    if (busy || (draft && !confirm(t.confirmExit))) return;
+    await client.clearCache();
+    sessionStorage.removeItem(key);
+    location.replace("/");
+  }
+  return (
+    <div className="app-shell">
+      <header className="topbar">
+        <div className="topbar-start">
+          <button
+            className="menu-btn"
+            aria-label={t.menu}
+            onClick={() => setDrawer(true)}
+          >
+            <Menu size={18} />
+          </button>
+          <div className="brand">
+            <img className="brand-logo" src={logo} alt="" />
+            <div className="brand-name">
+              <span>{t.brand}</span>
+            </div>
+          </div>
+        </div>
+        <form
+          className="search-wrap"
+          onSubmit={(e) => {
+            e.preventDefault();
+            navigate(folder, input.trim());
+          }}
+        >
+          <Search className="search-icon" />
+          <input
+            className="search-input"
+            type="search"
+            aria-label={t.search}
+            placeholder={t.search}
+            autoComplete="off"
+            maxLength={256}
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+          />
+          {(input || search) && (
+            <button
+              type="button"
+              className="search-clear visible"
+              aria-label={t.clear}
+              onClick={() => navigate(folder)}
+            >
+              <X size={14} />
+            </button>
+          )}
+        </form>
+        <div className="topbar-end">
+          {toggle}
+          <button
+            className="top-chip"
+            disabled={busy}
+            aria-label={t.signOut}
+            onClick={signOut}
+          >
+            <LogOut />
+            <span>{t.signOut}</span>
+          </button>
+        </div>
+      </header>
+      {drawer && (
+        <div
+          className="drawer-backdrop open"
+          onClick={() => setDrawer(false)}
+        />
+      )}
+      <main className="workspace">
+        <aside className={"rail" + (drawer ? " open" : "")}>
+          <button
+            className="compose-btn"
+            disabled={busy}
+            onClick={() => compose()}
+          >
+            <SquarePen />
+            {t.compose}
+          </button>
+          <ul className="folder-list">
+            {folders.map((item) => {
+              const Icon = item.role ? icons[item.role] : FolderIcon;
+              const active = !search && item === current;
+              return (
+                <li key={item.id}>
+                  <button
+                    className={"folder-item" + (active ? " active" : "")}
+                    aria-current={active}
+                    onClick={() => navigate(item.role ?? item.id)}
+                  >
+                    <span className="folder-label">
+                      <Icon className="folder-icon" />
+                      <bdi>{folderName(item)}</bdi>
+                    </span>
+                    {!!item.unreadItemCount && (
+                      <span className="folder-count">
+                        {item.unreadItemCount}
+                      </span>
+                    )}
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+          {!!folderError && (
+            <Failure
+              error={folderError}
+              t={t}
+              login={login}
+              retry={() => refresh((n) => n + 1)}
+            />
+          )}
+          {draft && !open && (
+            <div className="draft-recovery visible">
+              <div className="draft-recovery-title">
+                <span className="draft-recovery-dot" />
+                {draft.pending ? t.check : t.saved}
+              </div>
+              <div className="draft-recovery-sub" dir="auto">
+                {draft.subject || t.noSubject}
+              </div>
+              <button className="draft-recovery-btn" onClick={() => compose()}>
+                {t.recover}
+              </button>
+            </div>
+          )}
+          <div className="rail-footer">
+            <div className="user-avatar">{name[0]}</div>
+            <div className="user-meta">
+              <bdi className="user-name">{name}</bdi>
+              <bdi className="user-email">{account.username}</bdi>
+            </div>
+          </div>
+        </aside>
+        <section className="list-pane">
+          <div className="list-header">
+            <h1 className="list-title">
+              {search ? t.results : current ? folderName(current) : t.inbox}
+            </h1>
+            <span className="list-count">{rows.length}</span>
+            <button
+              className="icon-btn"
+              aria-label={t.refresh}
+              onClick={() => navigate(folder, search)}
+            >
+              <RefreshCw size={16} />
+            </button>
+          </div>
+          <ul className="message-list">
+            {rows.map((m) => (
+              <li key={m.id}>
+                <button
+                  className={
+                    "message-row" +
+                    (id === m.id ? " active" : "") +
+                    (m.isRead ? "" : " unread")
+                  }
+                  onClick={() => select(m.id)}
+                >
+                  <div className="row-top">
+                    <span className="row-sender">
+                      {!m.isRead && <span className="unread-dot" />}
+                      <bdi className="row-sender-text">
+                        {folder === "sentitems" || m.isDraft
+                          ? addresses(m.toRecipients) || t.noSubject
+                          : sender(m)}
+                      </bdi>
+                    </span>
+                    <span className="row-time">
+                      {m.receivedDateTime &&
+                        new Date(m.receivedDateTime).toLocaleDateString(lang, {
+                          month: "short",
+                          day: "numeric",
+                        })}
+                    </span>
+                  </div>
+                  <div className="row-subject">
+                    <span dir="auto">{m.subject || t.noSubject}</span>
+                    {m.hasAttachments && <Paperclip className="attach-mini" />}
+                  </div>
+                  <div className="row-snippet" dir="auto">
+                    {m.bodyPreview}
+                  </div>
+                </button>
+              </li>
+            ))}
+            {loading ? (
+              <li className="empty-state">{t.loading}</li>
+            ) : error ? (
+              <li>
+                <Failure
+                  {...{ error, t, login }}
+                  retry={() => setRetry((n) => n + 1)}
+                />
+              </li>
+            ) : next ? (
+              <li className="empty-state">
+                <button className="top-chip" onClick={() => setCursor(next)}>
+                  {t.more}
+                </button>
+              </li>
+            ) : !rows.length ? (
+              <li className="empty-state">{t.empty}</li>
+            ) : null}
+          </ul>
+        </section>
+        {id ? (
+          <Reader
+            key={id}
+            {...{ id, t, graph, lang, login }}
+            back={() => select("")}
+            reply={compose}
+          />
+        ) : (
+          <section className="reading-pane">
+            <p className="empty-state">{t.select}</p>
+          </section>
+        )}
+      </main>
+      {open && draft && (
+        <Composer
+          {...{ graph, t, draft, busy, setBusy, save, login }}
+          close={() => setOpen(false)}
+          sent={() => {
+            setOpen(false);
+            setToast("sent");
+            navigate("sentitems");
+            refresh((n) => n + 1);
+          }}
+        />
+      )}
+      {toast && (
+        <div role="status" className="toast show">
+          {t[toast]}
+        </div>
+      )}
+    </div>
+  );
+}
