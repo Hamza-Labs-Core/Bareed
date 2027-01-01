@@ -1,4 +1,5 @@
 .rules-dialog {
+  color-scheme: dark;
   margin: auto;
   width: min(760px, calc(100vw - 32px));
   max-height: calc(100dvh - 40px);
@@ -68,6 +69,24 @@
   border: 1px solid var(--border);
   border-radius: var(--radius-item);
 }
+/* WebKit can paint a native menu light and keep our light text on it. */
+.rules-content select {
+  appearance: none;
+  padding-inline-end: 30px;
+  background-image:
+    linear-gradient(45deg, transparent 50%, currentColor 50%),
+    linear-gradient(-45deg, transparent 50%, currentColor 50%);
+  background-position:
+    right 16px center,
+    right 11px center;
+  background-repeat: no-repeat;
+  background-size: 5px 5px;
+}
+html[dir="rtl"] .rules-content select {
+  background-position:
+    left 11px center,
+    left 16px center;
+}
 .rules-content select:focus-visible {
   outline: 2px solid var(--accent);
 }
@@ -129,6 +148,8 @@
   min-width: 0;
   display: flex;
   flex-direction: column;
+  /* Names keep their own direction but start where the line does. */
+  align-items: flex-start;
 }
 .rule-summary span {
   font-size: 12px;
@@ -141,6 +162,7 @@
 .rules-rows li {
   display: flex;
   flex-direction: column;
+  align-items: flex-start;
   gap: 2px;
   padding: 10px 0;
   border-top: 1px solid var(--border-subtle);

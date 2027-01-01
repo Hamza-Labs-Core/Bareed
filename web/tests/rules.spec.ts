@@ -617,6 +617,15 @@ test("Arabic rules fit a phone from the editor to the result", async ({
       .locator(".rules-content")
       .evaluate((el) => el.scrollWidth <= el.clientWidth);
   await expect(rules).toHaveCSS("direction", "rtl");
+  // Latin text starts at the right edge, like the Arabic around it.
+  const startsRight = (selector: string) =>
+    rules.locator(selector).evaluate((el) => {
+      const edge = el.parentElement!.getBoundingClientRect().right;
+      return Math.abs(edge - el.getBoundingClientRect().right) < 1;
+    });
+  expect(await startsRight(".rule-summary > bdi")).toBe(true);
+  for (const menu of await rules.getByRole("combobox").all())
+    await expect(menu).toHaveCSS("appearance", "none");
   await button(page, "تعديل القاعدة").click();
   await button(page, "إضافة استثناء").click();
   expect(await fits()).toBe(true);
@@ -627,6 +636,7 @@ test("Arabic rules fit a phone from the editor to the result", async ({
   await button(page, "إلغاء").click();
   await button(page, "معاينة").click();
   await expect(rules.locator(".rules-rows li")).toHaveCount(1);
+  expect(await startsRight(".rules-rows li > bdi")).toBe(true);
   expect(await fits()).toBe(true);
   page.once("dialog", (dialog) => dialog.accept());
   await rules.getByRole("button", { name: /^تطبيق على/ }).click();
