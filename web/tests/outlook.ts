@@ -50,6 +50,7 @@ export async function outlook(page: Page, configured = true) {
     confirmed: true,
     failList: false,
     loseSend: false,
+    failUpload: false,
     deny: false,
     wrongId: false,
   };
@@ -149,7 +150,7 @@ export async function outlook(page: Page, configured = true) {
       if (part === "/messages" || part === "/messages/msg+1=/createReply")
         return json({ id: "draft+1=", isDraft: true }, 201);
       if (part === "/messages/draft+1=/attachments")
-        return json({ id: "uploaded" }, 201);
+        return state.failUpload ? json({}, 413) : json({ id: "uploaded" }, 201);
       if (part === "/messages/draft+1=/send") {
         if (state.loseSend) return route.abort();
         return route.fulfill({ status: 202 });

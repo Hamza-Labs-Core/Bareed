@@ -5,6 +5,13 @@ test("unconfigured build stays disconnected", async ({ page }, info) => {
   const provider = await outlook(page, false);
   await page.goto("/");
   await expect(page.getByText(/not configured/i)).toBeVisible();
+  await expect
+    .poll(() =>
+      page
+        .locator(".brand-logo")
+        .evaluate((img: HTMLImageElement) => img.naturalWidth),
+    )
+    .toBeGreaterThan(0);
   await expect(
     page.getByRole("button", { name: "Sign in with Microsoft" }),
   ).toBeDisabled();
@@ -47,7 +54,7 @@ test("MSAL redirect, folders, paging, reading text, download, search and sign ou
   const search = page.getByRole("searchbox");
   await search.fill("summer");
   await search.press("Enter");
-  await expect(page.getByText("Search result")).toBeVisible();
+  await expect(page.getByText("Search result", { exact: true })).toBeVisible();
   expect(
     provider.calls.some(
       (r) => new URL(r.url()).searchParams.get("$search") === '"summer"',
@@ -60,7 +67,8 @@ test("MSAL redirect, folders, paging, reading text, download, search and sign ou
   await page.reload();
   await expect(
     page.getByRole("button", { name: "Sign in with Microsoft" }),
-  ).toBeVisible();
+  ).toBeEnabled();
+  await expect(page.locator(".app-shell")).toHaveCount(0);
   expect(provider.unexpected).toEqual([]);
 });
 
@@ -168,4 +176,59 @@ test("errors are private and recoverable, Arabic navigation fits phones", async 
   await page.getByRole("button", { name: "القائمة" }).click();
   await page.getByRole("button", { name: /المرسل/ }).click();
   await expect(page.getByText("لا توجد رسائل")).toBeVisible();
+});
+
+test("a matching Sent copy is confirmed immediately on a narrow English screen", async ({
+  page,
+}, info) => {
+  const provider = await outlook(page);
+  await page.setViewportSize({ width: 375, height: 720 });
+  await login(page);
+  await page.getByText("Trip plans").click();
+  await page.getByRole("button", { name: "Reply", exact: true }).click();
+  await page.getByLabel("Message body").fill("See you there");
+  await page.screenshot({ path: info.outputPath("mobile-reply.png") });
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  await expect(page.getByText("Confirmed in Sent")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Sent" })).toBeVisible();
+  expect(provider.calls.filter((r) => r.url().endsWith("/send"))).toHaveLength(
+    1,
+  );
+});
+
+test("file size, local quota and provider upload errors never cause a send", async ({
+  page,
+}) => {
+  const provider = await outlook(page);
+  await login(page);
+  await page.getByRole("button", { name: "New message" }).click();
+  await page.getByLabel("To", { exact: true }).fill("friend@example.test");
+  await page.getByLabel("Message body").fill("Travel details");
+  const picker = page.locator('input[type="file"]');
+  await picker.setInputFiles({
+    name: "too-big.txt",
+    mimeType: "text/plain",
+    buffer: Buffer.alloc(2 * 1024 * 1024 + 1),
+  });
+  await expect(page.getByText(/2 MiB/)).toBeVisible();
+  await page.evaluate(() =>
+    sessionStorage.setItem("quota", "x".repeat(4500000)),
+  );
+  await picker.setInputFiles({
+    name: "fits.txt",
+    mimeType: "text/plain",
+    buffer: Buffer.alloc(1024 * 1024),
+  });
+  await expect(page.getByText(/reduce the size/i)).toBeVisible();
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  expect(provider.calls.filter((r) => r.method() === "POST")).toHaveLength(0);
+  await page.evaluate(() => sessionStorage.removeItem("quota"));
+  provider.failUpload = true;
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  await expect(page.getByText(/check Outlook Drafts/i)).toBeVisible();
+  expect(provider.calls.some((r) => r.url().endsWith("/send"))).toBe(false);
+  await page.reload();
+  await page.getByRole("button", { name: "Recover draft" }).click();
+  await expect(page.getByLabel("Message body")).toHaveValue("Travel details");
+  await expect(page.getByText("fits.txt")).toBeVisible();
 });
