@@ -610,6 +610,26 @@ fn review_14_a_picture_inside_the_message_says_its_size_in_its_first_bytes() {
 // What must stay true.
 
 #[test]
+fn a_background_attribute_survives_the_sanitizer_as_an_inert_identifier() {
+    let sources = |copy: &str| -> Vec<String> {
+        let (_, leaves) = tree::parse(copy).unwrap();
+        leaves.iter().filter(|l| !l.src.is_empty()).map(|l| l.src.clone()).collect()
+    };
+    let cell = |src: &str| format!(r#"<table><tr><td background="{src}">Words</td></tr></table>"#);
+    let copy = crate::provider::mime::picture_html(&cell("https://example.test/cell.png"));
+    assert!(copy.contains(r#"background="picture:"#), "{copy}");
+    assert!(!copy.contains("example.test"), "the copy names no address: {copy}");
+    assert_eq!(sources(&copy), ["https://example.test/cell.png"]);
+    // A copy stored by an earlier version has the identifier alone.
+    assert_eq!(sources(&copy.replace("picture:", "")), ["https://example.test/cell.png"]);
+    // What the policy doesn't allow is still dropped, and a sender can't write an identifier.
+    for src in ["cell.png", "//example.test/cell.png", "http://example.test/cell.png", "javascript:alert(1)", "picture:aHR0cHM6Ly9leGFtcGxlLnRlc3QvYS5wbmc"] {
+        let copy = crate::provider::mime::picture_html(&format!(r#"{}<img src="https://example.test/a.png">"#, cell(src)));
+        assert!(!copy.contains("background="), "{src}: {copy}");
+    }
+}
+
+#[test]
 fn every_source_is_a_leaf_the_picture_policy_decides_about() {
     let html = format!(
         r##"<!DOCTYPE html><html><body style="margin:0;background-image:url(https://example.test/body.png)">{TABLE} width="600"><tr><td background="https://example.test/cell.png" style="color:#ffffff">Words<!--[if gte mso 9]><v:rect><v:fill type="tile" src="https://vml.example.test/fill.png" /></v:rect><![endif]--></td></tr><tr><td style="background:url('https://example.test/css.png') no-repeat"><img src="https://example.test/img.png" width="20" height="20" alt="x"><img src="http://plain.example.test/insecure.png" alt=""></td></tr></table></body></html>"##
