@@ -1346,6 +1346,10 @@ for (const [name, role, answer] of [
       delete state.special[role];
       await button(page, "Close").click();
       await button(page, "Refresh").click();
+      // The malformed copy leaves the list, which moves the button below it.
+      await expect(page.locator(".folder-list li")).toHaveCount(
+        state.folders.length,
+      );
       await open(page);
       await expect(button(page, "Preview")).toBeVisible();
     };
@@ -1470,8 +1474,10 @@ for (const [language, text] of [
       "f-Fake2": `${archive} ${custom} ${custom}`,
     };
     const choices = async (label: string) => {
-      const options = await dialog
-        .getByLabel(label, { exact: true })
+      // Not exact: the options are part of the label's text.
+      const select = dialog.getByLabel(label);
+      await expect(select).toBeVisible();
+      const options = await select
         .locator("option")
         .evaluateAll((list) =>
           list.map((o) => [(o as HTMLOptionElement).value, o.textContent ?? ""]),
@@ -1489,9 +1495,7 @@ for (const [language, text] of [
     await choices(text.moveTo);
     await button(page, text.cancel).click();
 
-    await dialog
-      .getByLabel(text.runFolder, { exact: true })
-      .selectOption("f-Custom");
+    await dialog.getByLabel(text.runFolder).selectOption("f-Custom");
     await button(page, text.preview).click();
     await expect(dialog.locator(".rules-preview h3")).toHaveText(
       expected["f-Custom"],
@@ -1572,6 +1576,7 @@ for (const [language, text] of [
       "f-Arabic": "إجازة أحمد",
       "f-Marks": "مُهِمّ",
       "f-Joiner": "می\u200cخواهم",
+      "f-Directed": "\u200fتقرير\u061c 2\u200e",
     };
     const refused = {
       "f-Hidden1": "\u200b",
@@ -1584,6 +1589,11 @@ for (const [language, text] of [
       "f-Alef2": "\u0627\u200b\u0654رشيف قديم",
       "f-Accent1": "Caf\u00e9",
       "f-Accent2": "Cafe\u2060\u0301",
+      // Direction marks alone don't tell two folders apart.
+      "f-Work1": "عمل",
+      "f-Work2": "عمل\u200f",
+      "f-Control": "سفر\u0085قديم",
+      "f-Override": "\u202eسفر",
     };
     for (const [id, displayName] of Object.entries({ ...offered, ...refused }))
       state.folders.push({
@@ -1606,8 +1616,10 @@ for (const [language, text] of [
       "f-Lost": `${offered["f-Lost"]} ${text.custom}`,
     };
     const choices = async (label: string) => {
-      const options = await dialog
-        .getByLabel(label, { exact: true })
+      // Not exact: the options are part of the label's text.
+      const select = dialog.getByLabel(label);
+      await expect(select).toBeVisible();
+      const options = await select
         .locator("option")
         .evaluateAll((list) =>
           list.map((o) => [(o as HTMLOptionElement).value, o.textContent ?? ""]),
@@ -1640,9 +1652,7 @@ for (const [language, text] of [
     expect((await choices(text.moveTo))["f-Gone"]).toBe(text.missing);
     await button(page, text.cancel).click();
 
-    await dialog
-      .getByLabel(text.runFolder, { exact: true })
-      .selectOption("f-Lost");
+    await dialog.getByLabel(text.runFolder).selectOption("f-Lost");
     const on = dialog.getByRole("checkbox", { name: text.enabled, exact: true });
     for (const i of [0, 1]) {
       await button(page, text.preview).click();
@@ -1669,6 +1679,97 @@ for (const [language, text] of [
     await run.click();
     await expect(dialog).toContainText(text.finished);
     expect(state.writes).toEqual(['POST a {"destinationId":"f-Stay"}']);
+  });
+
+for (const [language, name, text] of [
+  [
+    "English",
+    "Don’t\u2800move",
+    {
+      noMove: "Don’t move",
+      missing: "(folder not found)",
+      rules: "Rules",
+      edit: "Edit rule",
+      cancel: "Cancel",
+      moveTo: "Move to",
+      runFolder: "Folder to check",
+      preview: "Preview",
+      unavailable: "A rule uses a folder that isn’t available.",
+    },
+  ],
+  [
+    "Arabic",
+    "عدم\u2800النقل",
+    {
+      noMove: "عدم النقل",
+      missing: "(المجلد غير موجود)",
+      rules: "القواعد",
+      edit: "تعديل القاعدة",
+      cancel: "إلغاء",
+      moveTo: "نقل إلى",
+      runFolder: "المجلد المراد فحصه",
+      preview: "معاينة",
+      unavailable: "تستخدم إحدى القواعد مجلدًا غير متاح.",
+    },
+  ],
+] as const)
+  test(`a Braille blank can't imitate the choice not to move in ${language}`, async ({
+    page,
+  }) => {
+    const state = await mailbox(
+      page,
+      [mail("a")],
+      [
+        rule("braille", { actions: { move: "f-Braille" } }),
+        rule("none", { enabled: false, actions: { read: true } }),
+      ],
+    );
+    state.folders.push({
+      id: "f-Braille",
+      displayName: name,
+      parentFolderId: "root",
+      unreadItemCount: 0,
+      isHidden: false,
+    });
+    await button(page, "Refresh").click();
+    await expect(page.locator(".rail").getByText(name)).toBeAttached();
+    if (language === "Arabic") await button(page, "العربية").click();
+    await button(page, text.rules).click();
+    const dialog = page.getByRole("dialog", { name: text.rules, exact: true });
+    const options = async (label: string) => {
+      // Not exact: the options are part of the label's text.
+      const select = dialog.getByLabel(label);
+      await expect(select).toBeVisible();
+      return select
+        .locator("option")
+        .evaluateAll((list) =>
+          list.map((o) => [(o as HTMLOptionElement).value, o.textContent ?? ""]),
+        );
+    };
+    const source = Object.fromEntries(await options(text.runFolder));
+    expect(source).toHaveProperty("f-Projects");
+    expect(source).not.toHaveProperty("f-Braille");
+    // A rule without a move can't pick it up under the no-move text.
+    await button(page, text.edit).nth(1).click();
+    const targets = await options(text.moveTo);
+    expect(targets[0]).toEqual(["", text.noMove]);
+    expect(Object.fromEntries(targets)).not.toHaveProperty("f-Braille");
+    await button(page, text.cancel).click();
+    // A rule that already names it shows it as missing and can't run.
+    await button(page, text.edit).first().click();
+    expect(Object.fromEntries(await options(text.moveTo))).toMatchObject({
+      "": text.noMove,
+      "f-Braille": text.missing,
+    });
+    await button(page, text.cancel).click();
+    await expect(dialog.locator(".rule-summary").first()).toContainText(
+      text.missing,
+    );
+    await button(page, text.preview).click();
+    await expect(dialog.getByRole("alert")).toContainText(text.unavailable);
+    await expect(dialog.locator(".rules-preview")).toHaveCount(0);
+    expect(state.scans).toBe(0);
+    expect(state.writes).toEqual([]);
   });
 
 test("a large folder stops at 200 messages and says so", async ({ page }) => {

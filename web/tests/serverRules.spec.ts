@@ -263,6 +263,8 @@ test("cancelled consent permits normal sign-in and preserves an older account ca
   state.mail.account = "bea";
   await click(page, "Sign in with Microsoft");
   await expect(page.getByText("bea@example.test")).toBeVisible();
+  // The folders arrive above the rules button and move it.
+  await expect(button(page, "Projects")).toBeVisible();
   state.mail.account = "alex";
   await click(page, "Outlook Inbox rules");
   await click(page, "Allow reading rules");

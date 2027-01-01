@@ -244,17 +244,17 @@ export function saveRules(key: string, rules: Rule[]) {
 /**
  * What a folder name looks like: no case, width, spacing, apostrophe style or
  * hidden characters. One of those can keep a letter and its mark apart, so the
- * name is composed again without them. The Braille blank shows nothing either.
+ * name is composed again without them. The Braille blank looks like a space.
  */
 export const nameKey = (name: unknown) =>
   typeof name === "string"
     ? name
         .normalize("NFKC")
-        .replace(/[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\u2800]/gu, "")
+        .replace(/[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}]/gu, "")
         .replace(/[\u2018\u2019\u02bc\u2032]/g, "'")
         .toLowerCase()
         .normalize("NFKC")
-        .replace(/\s+/g, " ")
+        .replace(/[\s\u2800]+/g, " ")
         .trim()
     : "";
 
@@ -263,7 +263,8 @@ export const nameKey = (name: unknown) =>
  * Sent and Outbox are excluded. If Outlook didn't identify each of them, one
  * could look like an ordinary folder, so none is offered. Folders whose names
  * look the same can't be told apart, so neither is offered. Nor is one whose
- * name shows nothing, or only marks without a letter to sit on.
+ * name shows nothing, or only marks without a letter to sit on, or has a control
+ * character or Braille blank. Arabic may use direction marks, joiners and vowels.
  */
 export function ruleFolders(folders: Folder[]) {
   const excluded = [
@@ -294,6 +295,7 @@ export function ruleFolders(folders: Folder[]) {
       isFolderId(f.id) &&
       f.id !== root &&
       isPlain(f.displayName) &&
+      !/[\u0080-\u009f\u2800]/.test(f.displayName) &&
       /[^\p{M}\s]/u.test(nameKey(f.displayName)) &&
       names.get(nameKey(f.displayName)) === 1 &&
       // Everything beside Inbox is top-level. Deleted folders keep their ID
