@@ -708,6 +708,7 @@ export function runRules(
             !updated ||
             updated.id !== mail.id ||
             updated.folder !== mail.folder ||
+            updated.draft ||
             (change.read !== undefined && updated.read !== change.read) ||
             (change.flag !== undefined && updated.flag !== expected.flag)
           ) {

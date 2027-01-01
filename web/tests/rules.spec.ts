@@ -52,6 +52,15 @@ async function mailbox(page: Page, mails: Mail[], rules?: unknown) {
     writes: [] as string[],
     patch: {} as { status?: number; change?: Record<string, unknown> },
     move: {} as { status?: number; change?: Record<string, unknown> },
+    gate: Promise.resolve(),
+    // Writes are recorded on arrival, then wait here for their answer.
+    hold(): () => void {
+      let release = () => {};
+      state.gate = new Promise<void>((resolve) => {
+        release = () => resolve();
+      });
+      return release;
+    },
   };
   await page
     .context()
@@ -91,6 +100,7 @@ async function mailbox(page: Page, mails: Mail[], rules?: unknown) {
       state.writes.push(
         request.method() + " " + id + " " + JSON.stringify(body),
       );
+      await state.gate;
       const answer = move ? state.move : state.patch;
       if (answer.status) return reply({}, answer.status);
       Object.assign(
@@ -100,15 +110,18 @@ async function mailbox(page: Page, mails: Mail[], rules?: unknown) {
       );
       return reply({ ...found, ...answer.change }, move ? 201 : 200);
     });
+  await enter(page, rules);
+  return state;
+}
+async function enter(page: Page, rules?: unknown) {
   await login(page);
   // On a phone the folder rail is there but hidden.
   await expect(page.locator(".rail").getByText("Projects")).toBeAttached();
   if (rules)
     await page.evaluate(([k, v]) => sessionStorage.setItem(k, v), [
       key,
-      typeof rules === "string" ? rules : JSON.stringify(rules),
+      JSON.stringify(rules),
     ] as const);
-  return state;
 }
 async function open(page: Page) {
   await button(page, "Rules").click();
@@ -116,6 +129,7 @@ async function open(page: Page) {
 }
 const preview = (page: Page) => button(page, "Preview").click();
 async function apply(page: Page, count: number) {
+  await page.bringToFront();
   page.once("dialog", (dialog) => dialog.accept());
   await button(page, `Apply to ${count} messages`).click();
 }
@@ -144,9 +158,18 @@ test("a rule from an open message previews without writing, then marks before it
   await expect(rows(page)).toContainText("Mark as read");
   expect(state.writes).toEqual([]);
 
+  // The risks are on the page and in the question, before anything is written.
+  await expect(editor).toContainText("Closing or reloading it interrupts");
+  await expect(editor).toContainText("can’t be undone");
   // Declining the confirmation is not a run.
-  page.once("dialog", (dialog) => dialog.dismiss());
+  let question = "";
+  page.once("dialog", (dialog) => {
+    question = dialog.message();
+    return dialog.dismiss();
+  });
   await button(page, "Apply to 1 messages").click();
+  expect(question).toContain("Closing or reloading it interrupts");
+  expect(question).toContain("can’t be undone");
   await expect(button(page, "Apply to 1 messages")).toBeEnabled();
   expect(state.writes).toEqual([]);
 
@@ -352,6 +375,110 @@ for (const [name, answer, kind, stop, writes] of [
     expect(state.writes).toHaveLength(writes);
     expect(state.writes.every((w) => w.includes(" a "))).toBeTruthy();
   });
+
+test("Stop during a write finishes that message and starts no other", async ({
+  page,
+}) => {
+  const state = await mailbox(
+    page,
+    [mail("a"), mail("b"), mail("c")],
+    [rule("r")],
+  );
+  // True when the page asks the browser to confirm leaving.
+  const guarded = () =>
+    page.evaluate(
+      () => !dispatchEvent(new Event("beforeunload", { cancelable: true })),
+    );
+  await open(page);
+  await preview(page);
+  expect(await guarded()).toBe(false);
+  const release = state.hold();
+  await apply(page, 3);
+  await expect.poll(() => state.writes).toEqual(['PATCH a {"isRead":true}']);
+  expect(await guarded()).toBe(true);
+  await expect(button(page, "Close")).toBeDisabled();
+  await expect(button(page, "Preview")).toBeDisabled();
+  await button(page, "Stop after this message").click();
+  await expect(button(page, "Stop after this message")).toBeDisabled();
+  await expect(panel(page)).toContainText("Stopping after this message…");
+  expect(state.writes).toHaveLength(1);
+  release();
+  await expect(panel(page)).toContainText("Stopped as you asked.");
+  await expect(panel(page).locator(".rules-result li")).toHaveText([
+    "Applied: 1",
+    "Not attempted: 2",
+  ]);
+  expect(await guarded()).toBe(false);
+  expect(state.writes).toEqual([
+    'PATCH a {"isRead":true}',
+    'POST a {"destinationId":"f-Projects"}',
+  ]);
+  expect(state.mails.slice(1)).toEqual([mail("b"), mail("c")]);
+});
+
+test("two tabs never apply rules at once and a run always frees the account", async ({
+  page,
+}) => {
+  const rules = [rule("r", { actions: { flag: true } })];
+  const state = await mailbox(
+    page,
+    [mail("a"), mail("b"), mail("c")],
+    rules,
+  );
+  const other = await page.context().newPage();
+  await enter(other, rules);
+  const result = (tab: Page) => panel(tab).locator(".rules-result li");
+  const flag = (id: string) =>
+    `PATCH ${id} {"flag":{"flagStatus":"flagged"}}`;
+  for (const tab of [page, other]) {
+    await open(tab);
+    await preview(tab);
+    await expect(rows(tab)).toHaveCount(3);
+  }
+
+  // The first tab is mid-write when the second one tries the same preview.
+  state.patch = { status: 503 };
+  let release = state.hold();
+  await apply(page, 3);
+  await expect.poll(() => state.writes).toEqual([flag("a")]);
+  await apply(other, 3);
+  await expect(panel(other)).toContainText("Another tab is running rules");
+  await expect(result(other)).toHaveText(["Not attempted: 3"]);
+  expect(state.writes).toEqual([flag("a")]);
+  release();
+  await expect(result(page)).toHaveText([
+    "Uncertain, check in Outlook: 1",
+    "Not attempted: 2",
+  ]);
+  expect(state.writes).toEqual([flag("a")]);
+  expect(state.mails).toEqual([mail("a"), mail("b"), mail("c")]);
+
+  // The failed run let go. The turned-away tab needs a new preview.
+  state.patch = {};
+  await expect(
+    other.getByRole("button", { name: /^Apply to/ }),
+  ).toHaveCount(0);
+  await preview(other);
+  release = state.hold();
+  await apply(other, 3);
+  await expect.poll(() => state.writes).toEqual([flag("a"), flag("a")]);
+  await button(other, "Stop after this message").click();
+  release();
+  await expect(result(other)).toHaveText(["Applied: 1", "Not attempted: 2"]);
+  expect(state.mails.slice(1)).toEqual([mail("b"), mail("c")]);
+
+  // So did the stopped run. Only what is left gets written.
+  await preview(page);
+  await apply(page, 2);
+  await expect(result(page)).toHaveText(["Applied: 2"]);
+  expect(state.writes).toEqual([
+    flag("a"),
+    flag("a"),
+    flag("b"),
+    flag("c"),
+  ]);
+  expect(state.provider.unexpected).toEqual([]);
+});
 
 test("a large folder stops at 200 messages and says so", async ({ page }) => {
   const state = await mailbox(

@@ -199,6 +199,7 @@ export function Rules({
   const [failure, setFailure] = useState<
     "noRules" | "folders" | "previewFailed" | "expired"
   >();
+  const [stopAsked, setStopAsked] = useState(false);
   const [outcomes, setOutcomes] = useState<Outcome[]>();
   const [stop, setStop] = useState<Stop>();
   const count = (n: number) => n.toLocaleString(lang);
@@ -329,11 +330,14 @@ export function Rules({
           r.confirmRun,
           preview.items.length,
           isolate(nameOf(preview.source.id)),
-        ),
+        ) +
+          "\n\n" +
+          r.warning,
       )
     )
       return;
     stopping.current = false;
+    setStopAsked(false);
     setWorking("run");
     setBusy(true);
     try {
@@ -722,11 +726,15 @@ export function Rules({
                 )}
                 {working === "run" ? (
                   <div className="rules-buttons">
-                    <span role="status">{r.running}</span>
+                    <span role="status">
+                      {stopAsked ? r.stopping : r.running}
+                    </span>
                     <button
                       className="top-chip"
+                      disabled={stopAsked}
                       onClick={() => {
                         stopping.current = true;
+                        setStopAsked(true);
                       }}
                     >
                       {r.stopRun}
@@ -753,9 +761,12 @@ export function Rules({
                   </div>
                 ) : (
                   !!preview.items.length && (
-                    <button className="send-btn" onClick={apply}>
-                      {fill(r.apply, preview.items.length)}
-                    </button>
+                    <>
+                      <p>{r.warning}</p>
+                      <button className="send-btn" onClick={apply}>
+                        {fill(r.apply, preview.items.length)}
+                      </button>
+                    </>
                   )
                 )}
                 <ul className="rules-rows">

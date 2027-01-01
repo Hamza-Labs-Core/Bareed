@@ -88,9 +88,12 @@ const en = {
     "{0} messages are left alone because rules send them to different folders. Use “Stop processing more rules” to choose one.",
   apply: "Apply to {0} messages",
   confirmRun:
-    "Change {0} messages in {1}? Keep this tab open. Changes can’t be undone here.",
+    "Change {0} messages in {1}?",
+  warning:
+    "Keep this tab open until the run ends. Closing or reloading it interrupts the run and loses the result. Some messages may already be changed. Changes can’t be undone here.",
   running: "Applying rules. Keep this tab open.",
   stopRun: "Stop after this message",
+  stopping: "Stopping after this message…",
   finished: "Finished.",
   user: "Stopped as you asked.",
   busy: "Another tab is running rules for this account. Nothing was changed here.",
@@ -197,9 +200,12 @@ const ar: RuleLabels = {
     "عدد الرسائل المتروكة لأن القواعد تنقلها إلى مجلدات مختلفة: {0}. استخدم «إيقاف معالجة القواعد التالية» لاختيار واحد.",
   apply: "تطبيق على {0} من الرسائل",
   confirmRun:
-    "عدد الرسائل التي ستتغير في {1}: {0}. هل تريد المتابعة؟ أبقِ علامة التبويب مفتوحة. لا يمكن التراجع عن التغييرات من هنا.",
+    "عدد الرسائل التي ستتغير في {1}: {0}. هل تريد المتابعة؟",
+  warning:
+    "أبقِ علامة التبويب مفتوحة حتى ينتهي التطبيق. إغلاقها أو إعادة تحميلها يقطع التطبيق ويُفقدك النتيجة، وقد تكون بعض الرسائل تغيرت. لا يمكن التراجع عن التغييرات من هنا.",
   running: "جارٍ تطبيق القواعد. أبقِ علامة التبويب مفتوحة.",
   stopRun: "التوقف بعد هذه الرسالة",
+  stopping: "سيتوقف التطبيق بعد هذه الرسالة…",
   finished: "اكتمل التطبيق.",
   user: "توقف التطبيق كما طلبت.",
   busy: "تعمل القواعد لهذا الحساب في علامة تبويب أخرى. لم يتغير شيء هنا.",
