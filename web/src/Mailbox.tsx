@@ -53,6 +53,7 @@ export function Mailbox({
   const graph = useMemo(() => mailbox(client, account), [client, account]);
   const key = "bareed.draft.v1." + account.homeAccountId;
   const [draft, setDraft] = useState(() => recover(key));
+  const [stored, setStored] = useState(true);
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [drawer, setDrawer] = useState(false);
@@ -136,8 +137,10 @@ export function Mailbox({
     try {
       if (value) sessionStorage.setItem(key, JSON.stringify(value));
       else sessionStorage.removeItem(key);
+      setStored(true);
       return true;
     } catch {
+      setStored(false);
       return false;
     }
   }
@@ -160,7 +163,10 @@ export function Mailbox({
   async function signOut() {
     if (busy || (draft && !confirm(t.confirmExit))) return;
     await client.clearCache();
-    sessionStorage.removeItem(key);
+    for (const storageKey of Object.keys(sessionStorage)) {
+      if (storageKey.startsWith("bareed.draft.v1."))
+        sessionStorage.removeItem(storageKey);
+    }
     location.replace("/");
   }
   return (
@@ -381,7 +387,7 @@ export function Mailbox({
       </main>
       {open && draft && (
         <Composer
-          {...{ graph, t, draft, busy, setBusy, save, login }}
+          {...{ graph, t, draft, stored, busy, setBusy, save, login }}
           close={() => setOpen(false)}
           sent={() => {
             setOpen(false);

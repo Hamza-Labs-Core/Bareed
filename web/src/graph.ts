@@ -111,7 +111,7 @@ export class Graph {
       } catch (error) {
         if (!(
           error instanceof GraphError &&
-          error.status === 404 &&
+          [400, 403, 404].includes(error.status) &&
           role !== "inbox"
         ))
           throw error;

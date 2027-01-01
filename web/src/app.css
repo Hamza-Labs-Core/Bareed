@@ -68,7 +68,13 @@ svg {
   max-width: 100%;
 }
 .list-header .list-count {
+  margin-inline-start: 8px;
   margin-inline-end: auto;
+}
+.list-title {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 .compose-fields .attachment-card {
   margin: 8px 16px;

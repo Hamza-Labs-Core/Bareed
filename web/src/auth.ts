@@ -13,7 +13,8 @@ export async function initialize() {
     redirect: "error",
   });
   if (!response.ok) return null;
-  const { clientId } = await response.json();
+  const config = await response.json().catch(() => null);
+  const clientId = config?.clientId;
   if (
     typeof clientId !== "string" ||
     !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(clientId)

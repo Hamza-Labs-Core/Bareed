@@ -5,7 +5,12 @@ import type { Labels } from "./labels";
 
 export function recover(key: string): Draft | null {
   const data = sessionStorage.getItem(key);
-  return data ? JSON.parse(data) : null;
+  if (!data) return null;
+  try {
+    return JSON.parse(data);
+  } catch {
+    return null;
+  }
 }
 function encode(file: File): Promise<Draft["files"][number]> {
   return new Promise((resolve, reject) => {
@@ -28,6 +33,7 @@ interface Props {
   busy: boolean;
   setBusy: (busy: boolean) => void;
   save: (draft: Draft | null) => boolean;
+  stored: boolean;
   close: () => void;
   sent: () => void;
   login: () => void;
@@ -40,6 +46,7 @@ export function Composer({
   busy,
   setBusy,
   save,
+  stored,
   close,
   sent,
   login,
@@ -129,19 +136,21 @@ export function Composer({
     }
   }
   const title = draft.replyId ? t.reply : t.compose;
-  const status = problem ?? (draft.pending ? "pending" : undefined);
+  const status = !stored
+    ? "storage"
+    : (problem ?? (draft.pending ? "pending" : undefined));
   return (
     <section role="dialog" aria-label={title} className="compose-sheet open">
       <div className="compose-header">
         <div className="compose-title">
           {title}
           <span className="draft-status">
-            {busy ? t.working : problem === "storage" ? "" : t.save}
+            {busy ? t.working : stored ? t.save : ""}
           </span>
         </div>
         <button
           className="icon-btn"
-          disabled={busy}
+          disabled={busy || !stored}
           aria-label={t.close}
           onClick={close}
         >
