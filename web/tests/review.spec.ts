@@ -162,8 +162,27 @@ test("an ambiguous failure stays locked after reload and Check Sent never posts"
   await compose(page);
   await send(page);
   await expect(button(page, "Check Sent")).toBeEnabled();
+  // Folder discovery can finish between pointer down and up on Recover draft.
+  // The incoming list must not move the button out from under the pointer.
+  let finishFolders!: () => void;
+  const held = new Promise<void>((resolve) => {
+    finishFolders = resolve;
+  });
+  await page.route(
+    (url) => url.pathname === "/v1.0/me/mailFolders",
+    async (route) => {
+      await held;
+      await route.fallback();
+    },
+  );
   await page.reload();
-  await button(page, "Recover draft").click();
+  await button(page, "Recover draft").hover();
+  await page.mouse.down();
+  finishFolders();
+  await expect(button(page, "Projects")).toBeVisible();
+  await page.mouse.up();
+  await expect(body(page)).toHaveValue("Travel details");
+  await expect(button(page, "Send")).toHaveCount(0);
   await button(page, "Check Sent").click();
   await expect(page.getByText("Confirmed in Sent")).toBeVisible();
   expect(sends(provider)).toHaveLength(1);
