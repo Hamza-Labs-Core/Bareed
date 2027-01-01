@@ -21,25 +21,16 @@ jobs:
       - run: npm ci
       - run: npm audit --omit=dev
       - run: npm run build
-      - name: Verify disconnected distribution and bundled notices
+      - name: Package and verify the disconnected static site
         run: |
-          node --input-type=module <<'NODE'
-          import { readFileSync } from "node:fs";
-          import assert from "node:assert/strict";
-          const asset = name => readFileSync("dist/" + name, "utf8");
-          assert.deepEqual(JSON.parse(asset("config.json")), { clientId: "" });
-          const bridge = asset("redirect.html");
-          assert.match(bridge, /Content-Security-Policy/);
-          const script = bridge.match(/<script[^>]+src="\/(assets\/[^"]+\.js)"/);
-          assert.ok(script && asset(script[1]).length > 0);
-          const notices = asset("licenses.txt");
-          for (const name of ["Bareed", "Noto Sans Arabic", "@azure/msal-common", "scheduler",
-                              ...Object.keys(JSON.parse(readFileSync("package.json", "utf8")).dependencies)]) {
-            assert.ok(notices.includes(name + "\n"), "Missing notice for " + name);
-          }
-          NODE
+          tar -czf "$RUNNER_TEMP/bareed-web.tar.gz" wrangler.jsonc dist
+          mkdir "$RUNNER_TEMP/bareed-web"
+          tar -xzf "$RUNNER_TEMP/bareed-web.tar.gz" -C "$RUNNER_TEMP/bareed-web"
+          node tests/distribution.mjs "$RUNNER_TEMP/bareed-web"
       - run: npx playwright install --with-deps chromium firefox webkit
-      - name: Exercise the same mailbox build in Chromium, Firefox and WebKit
+      - name: Exercise the extracted site on local Wrangler in Chromium, Firefox and WebKit
+        env:
+          BAREED_WEB_PACKAGE: ${{ runner.temp }}/bareed-web
         run: npm test -- --browser=all
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
@@ -47,3 +38,10 @@ jobs:
           name: synthetic-mailbox
           path: web/test-results/**/*.png
           retention-days: 5
+      - name: Save the tested mailbox for manual deployment
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bareed-web-${{ github.sha }}
+          path: ${{ runner.temp }}/bareed-web.tar.gz
+          if-no-files-found: error
