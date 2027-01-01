@@ -177,12 +177,15 @@ export function Mailbox({
   }
   async function signOut() {
     if (busy || (draft && !confirm(t.confirmExit))) return;
-    await client.clearCache();
-    for (const storageKey of Object.keys(sessionStorage)) {
-      if (storageKey.startsWith("bareed.draft.v1."))
-        sessionStorage.removeItem(storageKey);
+    setBusy(true);
+    try {
+      sessionStorage.removeItem(key);
+      await client.clearCache({ account });
+      location.replace("/");
+    } catch {
+      setBusy(false);
+      setToast("signOutError");
     }
-    location.replace("/");
   }
   return (
     <div className="app-shell">

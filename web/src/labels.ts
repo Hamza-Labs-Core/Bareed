@@ -3,6 +3,7 @@ const en = {
   language: "العربية",
   signIn: "Sign in with Microsoft",
   signOut: "Sign out",
+  signOutError: "Couldn’t finish signing out. Close this tab.",
   personal:
     "Use your personal or family Outlook mailbox. Sign out to clear this tab’s local draft and session.",
   setup:
@@ -69,6 +70,7 @@ const ar: Labels = {
   language: "English",
   signIn: "تسجيل الدخول باستخدام Microsoft",
   signOut: "تسجيل الخروج",
+  signOutError: "تعذّر إكمال تسجيل الخروج. أغلق علامة التبويب.",
   personal:
     "استخدم بريد Outlook الشخصي أو العائلي. سجّل الخروج لمسح المسودة المحلية وجلسة علامة التبويب.",
   setup: "تسجيل الدخول غير مهيأ. اضبط معرّف تطبيق الويب في config.json.",

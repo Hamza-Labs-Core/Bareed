@@ -1,5 +1,6 @@
 import {
   BrowserCacheLocation,
+  InteractionRequiredAuthError,
   PublicClientApplication,
   type AccountInfo,
 } from "@azure/msal-browser";
@@ -33,15 +34,24 @@ export async function initialize() {
 }
 export type Client = PublicClientApplication;
 export function signIn(app: Client) {
+  // A cancelled account selection must not silently reopen the previous mailbox.
+  app.setActiveAccount(null);
   return app.loginRedirect({ scopes, prompt: "select_account" });
 }
 export function mailbox(app: Client, account: AccountInfo) {
   return new Graph(async () => {
     try {
       const result = await app.acquireTokenSilent({ account, scopes });
+      if (result.account?.homeAccountId !== account.homeAccountId)
+        throw new GraphError(401);
       return result.accessToken;
-    } catch {
-      throw new GraphError(401);
+    } catch (error) {
+      if (error instanceof GraphError) throw error;
+      // No Graph request has left the browser. Only an interactive challenge
+      // should send the user through sign-in again.
+      throw new GraphError(
+        error instanceof InteractionRequiredAuthError ? 401 : 0,
+      );
     }
   });
 }

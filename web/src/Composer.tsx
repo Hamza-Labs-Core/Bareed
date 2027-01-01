@@ -1,13 +1,40 @@
 import { useRef, useState } from "react";
 import { Paperclip, Send, Trash2, X } from "lucide-react";
-import { GraphError, type Draft, type Graph } from "./graph";
+import { GraphError, validId, type Draft, type Graph } from "./graph";
 import type { Labels } from "./labels";
 
+const fileLimit = 2 * 1024 * 1024;
+
 export function recover(key: string): Draft | null {
-  const data = sessionStorage.getItem(key);
-  if (!data) return null;
   try {
-    return JSON.parse(data);
+    const data = sessionStorage.getItem(key);
+    if (!data) return null;
+    const draft: Draft = JSON.parse(data);
+    if (
+      !draft ||
+      typeof draft.body !== "string" ||
+      typeof draft.subject !== "string" ||
+      typeof draft.to !== "string" ||
+      (draft.replyId !== undefined && !validId(draft.replyId)) ||
+      (draft.pending !== undefined && !validId(draft.pending)) ||
+      !Array.isArray(draft.files)
+    )
+      return null;
+    let total = 0;
+    for (const file of draft.files) {
+      if (
+        !file ||
+        typeof file.name !== "string" ||
+        typeof file.contentType !== "string" ||
+        typeof file.contentBytes !== "string" ||
+        !Number.isSafeInteger(file.size) ||
+        file.size < 0 ||
+        (total += file.size) > fileLimit ||
+        atob(file.contentBytes).length !== file.size
+      )
+        return null;
+    }
+    return draft;
   } catch {
     return null;
   }
@@ -64,7 +91,7 @@ export function Composer({
   async function attach(chosen: File[]) {
     if (
       [...draft.files, ...chosen].reduce((sum, f) => sum + f.size, 0) >
-      2 * 1024 * 1024
+      fileLimit
     ) {
       setProblem("limit");
       return;
