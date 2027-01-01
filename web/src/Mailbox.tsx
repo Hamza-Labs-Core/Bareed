@@ -53,6 +53,7 @@ export function Mailbox({
   const graph = useMemo(() => mailbox(client, account), [client, account]);
   const key = "bareed.draft.v1." + account.homeAccountId;
   const [draft, setDraft] = useState(() => recover(key));
+  const [initialDraft, setInitialDraft] = useState<Draft>();
   const [stored, setStored] = useState(true);
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -147,8 +148,13 @@ export function Mailbox({
   function compose(source?: Message) {
     if (busy) return;
     setDrawer(false);
+    if (draft && source?.id !== draft.replyId) {
+      setToast("conflict");
+      return;
+    }
     if (!draft) {
-      save({
+      // Prefilled Reply-To and subject alone are not user edits.
+      const initial = {
         to: source
           ? addresses(source.replyTo?.length ? source.replyTo : [source.from!])
           : "",
@@ -156,8 +162,10 @@ export function Mailbox({
         body: "",
         files: [],
         replyId: source?.id,
-      });
-    } else if (source && source.id !== draft.replyId) setToast("conflict");
+      };
+      setInitialDraft(initial);
+      setDraft(initial);
+    }
     setOpen(true);
   }
   async function signOut() {
@@ -287,7 +295,13 @@ export function Mailbox({
               <div className="draft-recovery-sub" dir="auto">
                 {draft.subject || t.noSubject}
               </div>
-              <button className="draft-recovery-btn" onClick={() => compose()}>
+              <button
+                className="draft-recovery-btn"
+                onClick={() => {
+                  setDrawer(false);
+                  setOpen(true);
+                }}
+              >
                 {t.recover}
               </button>
             </div>
@@ -388,7 +402,12 @@ export function Mailbox({
       {open && draft && (
         <Composer
           {...{ graph, t, draft, stored, busy, setBusy, save, login }}
-          close={() => setOpen(false)}
+          pristine={draft === initialDraft}
+          close={() => {
+            if (draft === initialDraft) setDraft(null);
+            setInitialDraft(undefined);
+            setOpen(false);
+          }}
           sent={() => {
             setOpen(false);
             setToast("sent");

@@ -34,6 +34,7 @@ interface Props {
   setBusy: (busy: boolean) => void;
   save: (draft: Draft | null) => boolean;
   stored: boolean;
+  pristine: boolean;
   close: () => void;
   sent: () => void;
   login: () => void;
@@ -47,6 +48,7 @@ export function Composer({
   setBusy,
   save,
   stored,
+  pristine,
   close,
   sent,
   login,
@@ -145,7 +147,7 @@ export function Composer({
         <div className="compose-title">
           {title}
           <span className="draft-status">
-            {busy ? t.working : stored ? t.save : ""}
+            {busy ? t.working : stored && !pristine ? t.save : ""}
           </span>
         </div>
         <button
