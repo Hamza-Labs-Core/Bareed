@@ -356,7 +356,8 @@ function importOne(raw: unknown, place: (id: unknown) => string | undefined) {
     ]) ||
     (raw.includeSubfolders ?? false) !== false ||
     typeof (raw.enabled ?? false) !== "boolean" ||
-    !Array.isArray(raw.actions)
+    !Array.isArray(raw.actions) ||
+    raw.actions.length > 3
   )
     return;
   const actions: Change = {};
@@ -402,11 +403,13 @@ async function placer(graph: Graph, file: Json, all: Folder[]) {
   const eligible = ruleFolders(all);
   const record = (id: string) =>
     Object.hasOwn(named, id) ? named[id] : undefined;
+  // A usable rule has one folder and at most three actions: read, flag, move.
+  // The rest of the file can't make Bareed look up more than that.
   const wanted = (file.rules as unknown[]).flatMap((raw) =>
-    isObject(raw)
+    isObject(raw) && Array.isArray(raw.actions) && raw.actions.length <= 3
       ? [
           raw.folder,
-          ...(Array.isArray(raw.actions) ? raw.actions : []).map((a: unknown) =>
+          ...raw.actions.map((a: unknown) =>
             isObject(a) && a.type === "move" ? a.value : undefined,
           ),
         ]

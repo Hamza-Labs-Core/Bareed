@@ -72,6 +72,7 @@ async function mailbox(page: Page, mails: Mail[], rules?: unknown) {
     // Replaces the answer for one folder name or ID. A number is a status.
     special: {} as Record<string, unknown>,
     scans: 0,
+    folderReads: [] as string[],
     pageSize: 50,
     writes: [] as string[],
     patch: {} as { status?: number; change?: Record<string, unknown> },
@@ -107,6 +108,7 @@ async function mailbox(page: Page, mails: Mail[], rules?: unknown) {
         });
       const name = /^\/mailFolders\/([^/]+)$/.exec(part)?.[1];
       if (name) {
+        state.folderReads.push(name);
         const id = roles.includes(name) ? "f-" + name : name;
         const answer =
           state.special[name] ?? state.folders.find((f) => f.id === id);
@@ -1175,6 +1177,7 @@ test("import takes whole rules only, leaves them off, and export reads back", as
               "inbox-there": { name: "Posteingang", role: "inbox" },
               p: { name: "Projects", role: "" },
               trash: { name: "Deleted Items", role: "trash" },
+              crowd: { name: "Crowd", role: "" },
             },
             templates: {},
             rules,
@@ -1195,6 +1198,12 @@ test("import takes whole rules only, leaves them off, and export reads back", as
       actions: [{ type: "mark read" }, { type: "forward", value: "x@y.test" }],
     }),
     desktop("Future", { unknown: true }),
+    desktop("Crowd", {
+      actions: Array.from({ length: 500 }, () => ({
+        type: "move",
+        value: "crowd",
+      })),
+    }),
     desktop("Long label", {
       conditions: [{ field: "sender", op: "domain", value: label64 }],
     }),
@@ -1211,9 +1220,13 @@ test("import takes whole rules only, leaves them off, and export reads back", as
     "Deletes",
     "Forwards",
     "Future",
+    "Crowd",
     "Long label",
     "Dots",
   ]);
+  // A rule that can't be used never makes Bareed look its folders up.
+  expect(state.folderReads).not.toContain("crowd");
+  expect(state.folderReads).toContain("p");
   await expect(panel(page).getByRole("checkbox")).not.toBeChecked();
   const saving = page.waitForEvent("download");
   await button(page, "Export").click();
