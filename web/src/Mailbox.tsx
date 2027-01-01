@@ -26,6 +26,7 @@ import {
   type Message,
 } from "./graph";
 import { Composer, recover } from "./Composer";
+import { ServerRules } from "./ServerRules";
 import { Reader, sender, addresses, Failure } from "./Reader";
 import type { Labels } from "./labels";
 
@@ -325,6 +326,10 @@ export function Mailbox({
               retry={() => refresh((n) => n + 1)}
             />
           )}
+          <ServerRules
+            {...{ client, account, lang, graph, folders }}
+            disabled={busy || open}
+          />
           <div className="rail-footer">
             <div className="user-avatar">{name[0]}</div>
             <div className="user-meta">

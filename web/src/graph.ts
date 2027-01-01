@@ -72,6 +72,8 @@ export interface Folder {
   displayName: string;
   unreadItemCount: number;
   role?: Role;
+  isHidden?: boolean;
+  "@odata.type"?: string;
 }
 export interface Page<T> {
   value: T[];
@@ -132,7 +134,7 @@ export class GraphError extends Error {
 
 export class Graph {
   constructor(private readonly token: () => Promise<string>) {}
-  private async request(path: string, method = "GET", body?: unknown) {
+  protected async request(path: string, method = "GET", body?: unknown) {
     const url = graphUrl(path.startsWith("/") ? root + path : path);
     const token = await this.token();
     const sendRequest = () =>
@@ -187,7 +189,7 @@ export class Graph {
     return items;
   }
   async folders() {
-    const select = "?$select=id,displayName,unreadItemCount";
+    const select = "?$select=id,displayName,unreadItemCount,isHidden";
     const named: Folder[] = [];
     for (const role of roles) {
       try {

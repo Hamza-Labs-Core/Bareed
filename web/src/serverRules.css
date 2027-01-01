@@ -1,0 +1,114 @@
+.server-rules {
+  color-scheme: dark;
+  margin: auto;
+  width: min(42rem, 96vw);
+  max-height: 92dvh;
+  padding: clamp(14px, 4vw, 26px);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-window);
+  background: var(--bg-window);
+  box-shadow: var(--shadow-compose);
+  color: var(--ink-primary);
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
+}
+.server-rules::backdrop {
+  background: rgb(0 0 0 / 60%);
+}
+.server-rules header,
+.server-rules .rule-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.server-rules header {
+  justify-content: space-between;
+}
+.server-rules .rule-tools {
+  flex-wrap: wrap;
+  margin-block: 14px 4px;
+}
+.server-rules h2 {
+  font-size: 1.25rem;
+}
+.server-rules h3 {
+  font-size: 1.05rem;
+}
+.server-rules p,
+.server-rules dl > div {
+  color: var(--ink-secondary);
+  margin-block: 8px;
+}
+.server-rules p[role="status"]:not(:empty) {
+  padding: 12px;
+  border-inline-start: 3px solid var(--accent);
+  background: var(--accent-soft);
+  color: var(--ink-primary);
+}
+.server-rules li {
+  list-style: none;
+  background: var(--bg-card);
+  border-radius: var(--radius-card);
+  margin-block-start: 14px;
+  padding: 14px;
+}
+.server-rules dl > div {
+  display: grid;
+  grid-template-columns: minmax(6em, 24%) 1fr;
+  gap: 10px;
+}
+.server-rules dd {
+  min-width: 0;
+  color: var(--ink-primary);
+}
+.server-rules button,
+.server-rules select,
+.server-rules input:not([type="checkbox"]) {
+  font: inherit;
+  padding: 8px 12px;
+  min-height: 42px;
+  border: 1px solid var(--accent-border);
+  border-radius: var(--radius-chip);
+  color: inherit;
+  background: var(--bg-input);
+}
+.server-rules button.primary {
+  color: var(--btn-light-ink);
+  background: var(--btn-light);
+  font-weight: 600;
+}
+.server-rules button:enabled:hover,
+.server-rules :focus-visible {
+  outline: 2px solid var(--accent-hover);
+  outline-offset: 2px;
+}
+.server-rules header button {
+  display: grid;
+  place-items: center;
+}
+.server-rules label {
+  display: block;
+  margin-block: 14px;
+}
+.server-rules input:not([type="checkbox"]),
+.server-rules select {
+  display: block;
+  width: 100%;
+  font-size: 16px;
+  margin-block-start: 4px;
+}
+.server-rules input[type="checkbox"] {
+  vertical-align: middle;
+  width: 18px;
+  height: 18px;
+  accent-color: var(--accent);
+}
+@media (max-width: 480px) {
+  .server-rules dl > div {
+    grid-template-columns: 1fr;
+    gap: 2px;
+  }
+  .server-rules .rule-tools button {
+    flex-grow: 1;
+  }
+}

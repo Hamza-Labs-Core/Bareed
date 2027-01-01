@@ -20,6 +20,7 @@ const folder = (id: string) => ({
   id: "f-" + id,
   displayName: id,
   childFolderCount: 0,
+  isHidden: false,
   unreadItemCount: id === "inbox" ? 1 : 0,
 });
 const recipient = (address: string, name: string) => ({
@@ -48,6 +49,8 @@ export async function outlook(page: Page, configured = true) {
     calls: [] as Request[],
     unexpected: [] as string[],
     auth: new URLSearchParams(),
+    settingsGrant: undefined as string | undefined,
+    prompts: [] as URLSearchParams[],
     confirmed: true,
     failList: false,
     loseSend: false,
@@ -93,6 +96,7 @@ export async function outlook(page: Page, configured = true) {
     if (url.origin === "https://login.microsoftonline.com") {
       if (path.endsWith("/authorize")) {
         state.auth = url.searchParams;
+        state.prompts.push(state.auth);
         const callback = new URL(state.auth.get("redirect_uri")!);
         const response = new URLSearchParams({
           state: state.auth.get("state")!,
@@ -121,7 +125,12 @@ export async function outlook(page: Page, configured = true) {
             { error: state.refreshError, error_description: "synthetic" },
             400,
           );
-        active = state.account;
+        const settings = state.auth
+          .get("scope")
+          ?.split(" ")
+          .find((s) => s.startsWith("MailboxSettings."));
+        const grant = settings ? state.settingsGrant ?? settings : undefined;
+        if (!settings) active = state.account;
         const now = Math.floor(Date.now() / 1000);
         const tid = "9188040d-6c67-4c5b-b112-36a304b66dad";
         const claims = {
@@ -138,10 +147,10 @@ export async function outlook(page: Page, configured = true) {
         };
         return json({
           token_type: "Bearer",
-          scope: "Mail.ReadWrite Mail.Send",
+          scope: grant ?? "Mail.ReadWrite Mail.Send",
           expires_in: 3600,
           refresh_token: "synthetic-refresh-" + state.account,
-          access_token: "synthetic-" + state.account,
+          access_token: (grant ?? "synthetic") + "-" + state.account,
           client_info: encode({ uid: state.account, utid: tid }),
           id_token: [encode({ alg: "none" }), encode(claims), "fixture"].join(
             ".",
