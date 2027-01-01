@@ -1,0 +1,214 @@
+import { expect, type Page, type Request } from "@playwright/test";
+
+const clientId = "11111111-1111-4111-8111-111111111111";
+const authority = "https://login.microsoftonline.com/consumers";
+const graph = "https://graph.microsoft.com/v1.0/me";
+const encode = (value: unknown) =>
+  Buffer.from(JSON.stringify(value)).toString("base64url");
+const folders = [
+  "inbox",
+  "drafts",
+  "sentitems",
+  "archive",
+  "junkemail",
+  "deleteditems",
+  "outbox",
+  "Projects",
+];
+const folder = (id: string) => ({
+  id: "f-" + id,
+  displayName: id,
+  childFolderCount: 0,
+  unreadItemCount: id === "inbox" ? 1 : 0,
+});
+const recipient = (address: string, name: string) => ({
+  emailAddress: { name, address },
+});
+const message = {
+  id: "msg+1=",
+  subject: "Trip plans",
+  bodyPreview: "See attached",
+  isRead: false,
+  from: recipient("maya@example.test", "Maya Green"),
+  replyTo: [recipient("family@example.test", "Family")],
+  toRecipients: [recipient("alex@example.test", "Alex Lee")],
+  receivedDateTime: "2026-12-31T19:00:00Z",
+  hasAttachments: true,
+  body: {
+    contentType: "text",
+    content: 'Travel notes <img src="https://tracker.invalid/pixel">',
+  },
+};
+
+// Route at the context boundary, including identity redirects. No request to a
+// non-local origin is ever continued. The browser runs the real production bundle.
+export async function outlook(page: Page, configured = true) {
+  const state = {
+    calls: [] as Request[],
+    unexpected: [] as string[],
+    auth: new URLSearchParams(),
+    confirmed: true,
+    failList: false,
+    loseSend: false,
+    deny: false,
+    wrongId: false,
+  };
+  await page.context().route("**/*", async (route) => {
+    const request = route.request(),
+      url = new URL(request.url()),
+      path = url.pathname;
+    const json = (data: unknown, status = 200) =>
+      route.fulfill({
+        json: data,
+        status,
+        headers: { "access-control-allow-origin": "*" },
+      });
+    if (url.origin === "http://localhost:4173") {
+      if (path === "/config.json" && configured) return json({ clientId });
+      return route.continue();
+    }
+    const unexpected = () => {
+      state.unexpected.push(url.origin + path);
+      return route.abort();
+    };
+    if (url.origin === "https://login.microsoftonline.com") {
+      if (path.endsWith("/authorize")) {
+        state.auth = url.searchParams;
+        const callback = new URL(state.auth.get("redirect_uri")!);
+        const response = new URLSearchParams({
+          state: state.auth.get("state")!,
+        });
+        if (state.deny) response.set("error", "access_denied");
+        else response.set("code", "synthetic");
+        if (state.auth.get("response_mode") === "query")
+          callback.search = response.toString();
+        else callback.hash = response.toString();
+        // A real document navigation so the separate redirect bridge executes.
+        return route.fulfill({
+          contentType: "text/html",
+          body:
+            "<script>location.replace(" +
+            JSON.stringify(callback.href) +
+            ")</script>",
+        });
+      }
+      if (path.endsWith("/token")) {
+        const now = Math.floor(Date.now() / 1000);
+        const tid = "9188040d-6c67-4c5b-b112-36a304b66dad";
+        const claims = {
+          aud: clientId,
+          iss: authority + "/v2.0",
+          iat: now,
+          exp: now + 3600,
+          nonce: state.auth.get("nonce"),
+          tid,
+          oid: "alex",
+          sub: "alex",
+          name: "Alex Lee",
+          preferred_username: "alex@example.test",
+        };
+        return json({
+          token_type: "Bearer",
+          scope: "Mail.ReadWrite Mail.Send",
+          expires_in: 3600,
+          access_token: "synthetic-only",
+          client_info: encode({ uid: "alex", utid: tid }),
+          id_token: [encode({ alg: "none" }), encode(claims), "fixture"].join(
+            ".",
+          ),
+        });
+      }
+      if (path.endsWith("openid-configuration"))
+        return json({
+          issuer: authority + "/v2.0",
+          authorization_endpoint: authority + "/oauth2/v2.0/authorize",
+          token_endpoint: authority + "/oauth2/v2.0/token",
+          end_session_endpoint: authority + "/oauth2/v2.0/logout",
+          jwks_uri: authority + "/discovery/v2.0/keys",
+        });
+      if (path.endsWith("/discovery/instance"))
+        return json({
+          tenant_discovery_endpoint:
+            authority + "/v2.0/.well-known/openid-configuration",
+          metadata: [
+            {
+              preferred_network: url.host,
+              preferred_cache: url.host,
+              aliases: [url.host],
+            },
+          ],
+        });
+      return unexpected();
+    }
+    if (!url.href.startsWith(graph + "/")) return unexpected();
+    expect(request.headers().authorization).toBe("Bearer synthetic-only");
+    expect(request.headers().prefer).toContain('IdType="ImmutableId"');
+    state.calls.push(request);
+    const part = decodeURIComponent(path.slice(new URL(graph).pathname.length));
+    if (request.method() === "POST") {
+      if (part === "/messages" || part === "/messages/msg+1=/createReply")
+        return json({ id: "draft+1=", isDraft: true }, 201);
+      if (part === "/messages/draft+1=/attachments")
+        return json({ id: "uploaded" }, 201);
+      if (part === "/messages/draft+1=/send") {
+        if (state.loseSend) return route.abort();
+        return route.fulfill({ status: 202 });
+      }
+      return unexpected();
+    }
+    if (part === "/mailFolders") return json({ value: folders.map(folder) });
+    if (/^\/mailFolders\/[^/]+$/.test(part))
+      return json(folder(part.split("/").pop()!));
+    if (part === "/mailFolders/sentitems/messages/draft+1=")
+      return state.confirmed
+        ? json({ id: state.wrongId ? "other" : "draft+1=", isDraft: false })
+        : json({}, 404);
+    if (part === "/messages/msg+1=") {
+      expect(request.headers().prefer).toContain(
+        'outlook.body-content-type="text"',
+      );
+      return json(message);
+    }
+    if (part === "/messages/msg+1=/attachments")
+      return json({
+        value: [
+          {
+            "@odata.type": "#microsoft.graph.fileAttachment",
+            id: "file",
+            name: "plan.txt",
+            size: 4,
+          },
+        ],
+      });
+    if (part === "/messages/msg+1=/attachments/file/$value")
+      return route.fulfill({ body: "plan" });
+    if (part.endsWith("/messages")) {
+      if (state.failList)
+        return json({ error: { message: "private diagnostic" } }, 500);
+      if (url.searchParams.has("$search"))
+        return json({ value: [{ ...message, subject: "Search result" }] });
+      if (part.includes("Projects"))
+        return json({ value: [{ ...message, subject: "Project notes" }] });
+      if (part.includes("inbox")) {
+        if (url.searchParams.has("$skip"))
+          return json({
+            value: [{ ...message, id: "two", subject: "Earlier mail" }],
+          });
+        return json({
+          value: [message],
+          "@odata.nextLink": graph + part + "?$skip=1",
+        });
+      }
+      return json({ value: [] });
+    }
+    return unexpected();
+  });
+  return state;
+}
+export async function login(page: Page) {
+  await page.goto("/");
+  await page.getByRole("button", { name: "Sign in with Microsoft" }).click();
+  await expect(page.getByText("Trip plans").first()).toBeVisible({
+    timeout: 12000,
+  });
+}
