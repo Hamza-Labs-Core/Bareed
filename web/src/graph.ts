@@ -105,17 +105,20 @@ const recipientFields = [
   "bccRecipients",
 ] as const;
 type Recipients = Record<(typeof recipientFields)[number], Recipient[]>;
+const addressKey = (r: Recipient) => r.emailAddress.address.toLowerCase();
 // To is required. Blank Cc and Bcc fields are explicit empty lists.
 export function draftRecipients(
   draft: Pick<Draft, "to" | "cc" | "bcc">,
-): Recipients | null {
+): Recipients | "required" | "bccOverlap" {
   const optional = (list: string) => (list.trim() ? recipients(list) : []);
   const toRecipients = recipients(draft.to);
   const ccRecipients = optional(draft.cc);
   const bccRecipients = optional(draft.bcc);
-  return toRecipients && ccRecipients && bccRecipients
-    ? { toRecipients, ccRecipients, bccRecipients }
-    : null;
+  if (!toRecipients || !ccRecipients || !bccRecipients) return "required";
+  const visible = new Set([...toRecipients, ...ccRecipients].map(addressKey));
+  if (bccRecipients.some((r) => visible.has(addressKey(r))))
+    return "bccOverlap";
+  return { toRecipients, ccRecipients, bccRecipients };
 }
 export interface Draft {
   to: string;
@@ -278,9 +281,7 @@ export class Graph {
         "?$select=id,isDraft,changeKey,toRecipients,ccRecipients,bccRecipients",
     );
     const addresses = (list: Recipient[]) =>
-      JSON.stringify(
-        list.map((r) => r.emailAddress.address.toLowerCase()).sort(),
-      );
+      JSON.stringify(list.map(addressKey).sort());
     if (
       current.id !== id ||
       current.isDraft !== true ||
@@ -295,7 +296,7 @@ export class Graph {
   }
   async prepare(draft: Draft) {
     const expected = draftRecipients(draft);
-    if (!expected) throw new Error("Invalid recipients");
+    if (typeof expected === "string") throw new Error("Invalid recipients");
     if (draft.rejected && !draft.rejected.edited) {
       const current = await this.inspectDraft(draft.rejected.id, expected);
       if (current.changeKey !== draft.rejected.changeKey)

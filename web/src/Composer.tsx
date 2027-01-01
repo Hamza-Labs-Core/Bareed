@@ -144,9 +144,13 @@ export function Composer({
     }
   }
   async function send() {
+    const recipients = draftRecipients(draft);
+    if (typeof recipients === "string") {
+      setProblem(recipients);
+      return;
+    }
     if (
       !editable ||
-      !draftRecipients(draft) ||
       fields.current?.querySelector("input:invalid") ||
       !draft.body.trim()
     ) {

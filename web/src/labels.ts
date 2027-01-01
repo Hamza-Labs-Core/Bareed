@@ -67,6 +67,7 @@ const en = {
   sent: "Confirmed in Sent",
   working: "Working…",
   required: "Enter valid recipients and a message.",
+  bccOverlap: "Remove the duplicate address from Bcc or from To and Cc.",
 };
 export type Labels = typeof en;
 const ar: Labels = {
@@ -136,5 +137,6 @@ const ar: Labels = {
   sent: "تم التأكيد في المرسل",
   working: "جارٍ التنفيذ…",
   required: "أدخل عناوين صحيحة ونص الرسالة.",
+  bccOverlap: "احذف العنوان المكرر من «نسخة مخفية» أو من «إلى» و«نسخة».",
 };
 export const labels = { en, ar };
