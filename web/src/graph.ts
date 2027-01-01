@@ -69,9 +69,12 @@ export interface Attachment {
 }
 export interface Folder {
   id: string;
+  parentFolderId?: string;
   displayName: string;
   unreadItemCount: number;
   role?: Role;
+  isHidden?: boolean;
+  "@odata.type"?: string;
 }
 export interface Page<T> {
   value: T[];
@@ -136,7 +139,7 @@ export interface Draft {
   pending?: string;
   rejected?: Prepared & { edited?: boolean };
 }
-const roles = [
+export const roles = [
   "inbox",
   "sentitems",
   "drafts",
@@ -155,7 +158,7 @@ export class GraphError extends Error {
 
 export class Graph {
   constructor(private readonly token: () => Promise<string>) {}
-  private async request(path: string, method = "GET", body?: unknown) {
+  protected async request(path: string, method = "GET", body?: unknown) {
     const url = graphUrl(path.startsWith("/") ? root + path : path);
     const token = await this.token();
     const sendRequest = () =>
@@ -209,8 +212,13 @@ export class Graph {
     } while (cursor);
     return items;
   }
-  async folders() {
-    const select = "?$select=id,displayName,unreadItemCount";
+  ruleFolder(id: string) {
+    return this.get<Folder>(
+      "/mailFolders/" + quote(id) + "?$select=id,displayName,parentFolderId,isHidden",
+    );
+  }
+  async folders(requireUniqueListing = false) {
+    const select = "?$select=id,displayName,parentFolderId,unreadItemCount,isHidden";
     const named: Folder[] = [];
     for (const role of roles) {
       try {
@@ -226,6 +234,16 @@ export class Graph {
       }
     }
     const all = await this.all<Folder>("/mailFolders" + select);
+    // The normal sidebar merges well-known lookups with root pages. Do
+    // not hide duplicate or conflicting identities from a rules preflight.
+    if (requireUniqueListing && (
+      new Set(all.map((f) => f.id)).size !== all.length ||
+      named.some((f) => {
+        const listed = all.find((item) => item.id === f.id);
+        return listed && (listed.displayName !== f.displayName ||
+          listed.parentFolderId !== f.parentFolderId || listed.isHidden !== f.isHidden);
+      })
+    )) return [];
     return named.concat(
       all.filter((item) => !named.some((f) => f.id === item.id)),
     );

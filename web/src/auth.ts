@@ -5,6 +5,7 @@ import {
   type AccountInfo,
 } from "@azure/msal-browser";
 import { Graph, GraphError } from "./graph";
+import { finishAbandonedConsent } from "./ruleAuth";
 
 const scopes = ["Mail.ReadWrite", "Mail.Send"];
 
@@ -33,10 +34,17 @@ export async function initialize() {
   return app;
 }
 export type Client = PublicClientApplication;
-export function signIn(app: Client) {
+export async function signIn(app: Client) {
+  await finishAbandonedConsent(app);
   // A cancelled account selection must not silently reopen the previous mailbox.
+  const previous = app.getActiveAccount();
   app.setActiveAccount(null);
-  return app.loginRedirect({ scopes, prompt: "select_account" });
+  try {
+    await app.loginRedirect({ scopes, prompt: "select_account" });
+  } catch (error) {
+    if (!app.getActiveAccount()) app.setActiveAccount(previous);
+    throw error;
+  }
 }
 export function mailbox(app: Client, account: AccountInfo) {
   return new Graph(async () => {

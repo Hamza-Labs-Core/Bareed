@@ -26,6 +26,8 @@ import {
   type Message,
 } from "./graph";
 import { Composer, recover } from "./Composer";
+import { ServerRules } from "./ServerRules";
+import { finishAbandonedConsent } from "./ruleAuth";
 import { Reader, sender, addresses, Failure } from "./Reader";
 import type { Labels } from "./labels";
 
@@ -189,6 +191,7 @@ export function Mailbox({
     if (busy || (draft && !confirm(t.confirmExit))) return;
     setBusy(true);
     try {
+      await finishAbandonedConsent(client);
       sessionStorage.removeItem(key);
       await client.clearCache({ account });
       location.replace("/");
@@ -327,6 +330,10 @@ export function Mailbox({
               retry={() => refresh((n) => n + 1)}
             />
           )}
+          <ServerRules
+            {...{ client, account, lang, graph }}
+            disabled={busy || open}
+          />
           <div className="rail-footer">
             <div className="user-avatar">{name[0]}</div>
             <div className="user-meta">
