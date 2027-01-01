@@ -1,0 +1,47 @@
+name: Web mailbox
+on:
+  push:
+    paths: ['web/**', 'website/logo.svg', 'website/fonts/**', '.github/workflows/web.yml']
+  pull_request:
+    paths: ['web/**', 'website/logo.svg', 'website/fonts/**', '.github/workflows/web.yml']
+permissions:
+  contents: read
+jobs:
+  mailbox:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+      - run: npm ci
+      - run: npm audit --omit=dev
+      - run: npm run build
+      - name: Package and verify the disconnected static site
+        run: |
+          tar -czf "$RUNNER_TEMP/bareed-web.tar.gz" wrangler.jsonc dist
+          mkdir "$RUNNER_TEMP/bareed-web"
+          tar -xzf "$RUNNER_TEMP/bareed-web.tar.gz" -C "$RUNNER_TEMP/bareed-web"
+          node tests/distribution.mjs "$RUNNER_TEMP/bareed-web"
+      - run: npx playwright install --with-deps chromium firefox webkit
+      - name: Exercise the extracted site on local Wrangler in Chromium, Firefox and WebKit
+        env:
+          BAREED_WEB_PACKAGE: ${{ runner.temp }}/bareed-web
+        run: npm test -- --browser=all
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: synthetic-mailbox
+          path: web/test-results/**/*.png
+          retention-days: 5
+      - name: Save the tested mailbox for manual deployment
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bareed-web-${{ github.sha }}
+          path: ${{ runner.temp }}/bareed-web.tar.gz
+          if-no-files-found: error

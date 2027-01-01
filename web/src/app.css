@@ -1,0 +1,123 @@
+@font-face {
+  font-family: Inter;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("@fontsource-variable/inter/files/inter-latin-wght-normal.woff2")
+    format("woff2");
+}
+@font-face {
+  font-family: "Noto Sans Arabic";
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("../../website/fonts/NotoSansArabic.woff2") format("woff2");
+}
+button:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+svg {
+  stroke-width: 1.75;
+}
+.rail,
+.compose-sheet,
+.signout-overlay {
+  overflow-y: auto;
+}
+.rail > *,
+.compose-sheet > * {
+  flex-shrink: 0;
+}
+.compose-sheet {
+  max-height: calc(100dvh - 40px);
+}
+.reading-pane,
+.msg-sender-block,
+.search-wrap,
+.search-input,
+.folder-label,
+.row-subject span,
+.attachment-info,
+.list-pane {
+  min-width: 0;
+}
+.folder-label bdi,
+.row-subject span,
+.draft-recovery-sub {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.reading-inner,
+.compose-sheet,
+.folder-label {
+  overflow-wrap: anywhere;
+}
+.msg-header {
+  flex-wrap: wrap;
+}
+.msg-body {
+  white-space: pre-wrap;
+}
+.msg-date {
+  max-width: 100%;
+}
+.msg-recipient {
+  display: block;
+}
+.attachment-card {
+  max-width: 100%;
+}
+.list-header .list-count {
+  margin-inline-start: 8px;
+  margin-inline-end: auto;
+}
+.list-title {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.compose-fields .attachment-card {
+  margin: 8px 16px;
+  align-self: flex-start;
+  max-width: calc(100% - 32px);
+}
+.folder-icon {
+  flex-shrink: 0;
+}
+.signout-card {
+  margin-block: auto;
+}
+.signout-card .top-chip span {
+  display: inline;
+}
+.reading-mobile-bar {
+  position: sticky;
+  top: 0;
+  background: var(--bg-window);
+}
+html[dir="ltr"] .rail.open,
+html[dir="ltr"] .reading-pane.mobile-open {
+  transform: translateX(0);
+}
+@media (max-width: 1024px) {
+  .rail:not(.open) {
+    visibility: hidden;
+  }
+}
+@media (max-width: 700px) {
+  .reading-pane:not(.mobile-open) {
+    visibility: hidden;
+  }
+  .topbar-end {
+    gap: 4px;
+  }
+  .topbar-start {
+    gap: 4px;
+  }
+  .top-chip {
+    flex-shrink: 0;
+  }
+  .compose-sheet {
+    max-height: 100dvh;
+  }
+}

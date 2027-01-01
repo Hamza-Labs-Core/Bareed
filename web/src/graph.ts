@@ -1,0 +1,342 @@
+// Browser counterpart of src/provider/graph.rs. Keep the immutable ID from
+// creation through handover, including on every paged request and Sent lookup.
+const origin = "https://graph.microsoft.com";
+const root = origin + "/v1.0/me";
+const quote = (id: string) => {
+  if (!validId(id)) throw new Error("Invalid mailbox identifier");
+  return encodeURIComponent(id);
+};
+export function validId(id: unknown): id is string {
+  return typeof id === "string" && !!id.trim() && id !== "." && id !== "..";
+}
+export function normalizeSearch(input: string) {
+  return input.replace(/["\\\s]+/g, " ").trim();
+}
+
+const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+function retryDelay(response: Response) {
+  if (![429, 503, 504].includes(response.status)) return null;
+  const header = response.headers.get("Retry-After");
+  if (!header) return response.status === 429 ? 1000 : null;
+  const ms = /^\d+$/.test(header)
+    ? Number(header) * 1000
+    : Date.parse(header) - Date.now();
+  // A longer throttle belongs to a later user attempt. Never retry early.
+  return Number.isFinite(ms) && ms <= 5000 ? Math.max(0, ms) : null;
+}
+
+export interface Cursor {
+  url: string;
+  seen: ReadonlySet<string>;
+}
+function graphUrl(path: string) {
+  const url = new URL(path);
+  // Graph can expand /me into either spelling of the user resource.
+  if (
+    url.origin !== origin ||
+    url.username ||
+    url.password ||
+    url.hash ||
+    !/^\/v1\.0\/(?:me|users\/[^/]+|users\('[^'/]+'\))\//i.test(url.pathname)
+  )
+    throw new Error("Invalid Graph URL");
+  return url;
+}
+const fields =
+  "id,parentFolderId,subject,from,toRecipients,bodyPreview,receivedDateTime,isRead,hasAttachments,isDraft";
+export interface Recipient {
+  emailAddress: { address: string; name?: string };
+}
+export interface Message {
+  id: string;
+  parentFolderId?: string;
+  subject?: string;
+  from?: Recipient;
+  toRecipients?: Recipient[];
+  replyTo?: Recipient[];
+  bodyPreview?: string;
+  receivedDateTime?: string;
+  isRead: boolean;
+  hasAttachments: boolean;
+  isDraft: boolean;
+  body?: { contentType: string; content: string };
+}
+export interface Attachment {
+  id: string;
+  name: string;
+  size: number;
+  "@odata.type": string;
+}
+export interface Folder {
+  id: string;
+  displayName: string;
+  unreadItemCount: number;
+  role?: Role;
+}
+export interface Page<T> {
+  value: T[];
+  "@odata.nextLink"?: string;
+}
+interface Prepared {
+  id: string;
+  changeKey: string;
+}
+export function recipients(to: string) {
+  const list = to.split(",").map((address) => address.trim());
+  // Use the same validation for pasted, prefilled and recovered addresses.
+  for (const address of list) {
+    const [local, domain] = address.split("@");
+    if (
+      !/^[^\s@,]+@[^\s@,]+\.[^\s@,]+$/.test(address) ||
+      local.length > 64 ||
+      address.length > 254 ||
+      local.startsWith(".") ||
+      local.endsWith(".") ||
+      local.includes("..") ||
+      domain.split(".").some((label) => !label || label.length > 63)
+    )
+      return null;
+  }
+  return list.map((address) => ({ emailAddress: { address } }));
+}
+export interface Draft {
+  to: string;
+  subject: string;
+  body: string;
+  replyId?: string;
+  files: {
+    name: string;
+    contentType: string;
+    contentBytes: string;
+    size: number;
+  }[];
+  pending?: string;
+  rejected?: Prepared & { edited?: boolean };
+}
+const roles = [
+  "inbox",
+  "sentitems",
+  "drafts",
+  "archive",
+  "deleteditems",
+  "junkemail",
+  "outbox",
+] as const;
+export type Role = (typeof roles)[number];
+
+export class GraphError extends Error {
+  constructor(readonly status: number) {
+    super("Graph request failed");
+  }
+}
+
+export class Graph {
+  constructor(private readonly token: () => Promise<string>) {}
+  private async request(path: string, method = "GET", body?: unknown) {
+    const url = graphUrl(path.startsWith("/") ? root + path : path);
+    const token = await this.token();
+    const sendRequest = () =>
+      fetch(url, {
+        method,
+        cache: "no-store",
+        redirect: "error",
+        referrerPolicy: "no-referrer",
+        credentials: "omit",
+        signal: AbortSignal.timeout(30000),
+        headers: {
+          Authorization: "Bearer " + token,
+          Prefer: 'IdType="ImmutableId", outlook.body-content-type="text"',
+          ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+        },
+        body: JSON.stringify(body),
+      });
+    let response = await sendRequest();
+    const delay = method === "GET" ? retryDelay(response) : null;
+    if (delay !== null) {
+      await response.body?.cancel();
+      await wait(delay);
+      response = await sendRequest();
+    }
+    if (!response.ok) throw new GraphError(response.status);
+    return response;
+  }
+  private async get<T>(path: string): Promise<T> {
+    return (await this.request(path)).json();
+  }
+  private async page<T>(path: string, cursor?: Cursor) {
+    // Preserve the opaque query and keep history local to this traversal.
+    // Copy it so retrying a failed page doesn't count as a cycle.
+    const url = graphUrl(cursor ? cursor.url : root + path);
+    const seen = new Set(cursor?.seen);
+    if (seen.has(url.href) || seen.size >= 1000)
+      throw new Error("Invalid Graph pagination");
+    seen.add(url.href);
+    const page = await this.get<Page<T>>(url.href);
+    const next = page["@odata.nextLink"];
+    if (next && seen.has(next)) throw new Error("Repeated Graph page");
+    return { value: page.value, next: next ? { url: next, seen } : undefined };
+  }
+  private async all<T>(path: string) {
+    const items: T[] = [];
+    let cursor: Cursor | undefined;
+    do {
+      const page = await this.page<T>(path, cursor);
+      items.push(...page.value);
+      cursor = page.next;
+    } while (cursor);
+    return items;
+  }
+  async folders() {
+    const select = "?$select=id,displayName,unreadItemCount";
+    const named: Folder[] = [];
+    for (const role of roles) {
+      try {
+        const folder = await this.get<Folder>("/mailFolders/" + role + select);
+        named.push({ ...folder, role });
+      } catch (error) {
+        if (!(
+          error instanceof GraphError &&
+          [400, 403, 404].includes(error.status) &&
+          role !== "inbox"
+        ))
+          throw error;
+      }
+    }
+    const all = await this.all<Folder>("/mailFolders" + select);
+    return named.concat(
+      all.filter((item) => !named.some((f) => f.id === item.id)),
+    );
+  }
+  messages(folder: string, search: string, cursor?: Cursor) {
+    const query = new URLSearchParams({ $select: fields, $top: "30" });
+    if (search) query.set("$search", '"' + search + '"');
+    else query.set("$orderby", "receivedDateTime desc");
+    const base = search ? "" : "/mailFolders/" + quote(folder);
+    return this.page<Message>(base + "/messages?" + query, cursor);
+  }
+  async read(id: string) {
+    const message = await this.get<Message>(
+      "/messages/" + quote(id) + "?$select=" + fields + ",body,replyTo",
+    );
+    if (message.id !== id) throw new Error("Unexpected message");
+    return message;
+  }
+  attachments(id: string) {
+    return this.all<Attachment>(
+      "/messages/" + quote(id) + "/attachments?$select=id,name,size",
+    );
+  }
+  async download(id: string, file: Attachment) {
+    const response = await this.request(
+      "/messages/" + quote(id) + "/attachments/" + quote(file.id) + "/$value",
+    );
+    // Never display active content under this origin.
+    const blob = new Blob([await response.arrayBuffer()], {
+      type: "application/octet-stream",
+    });
+    const a = document.createElement("a");
+    a.download = file.name.replace(
+      /[\\/\u0000-\u001f\u202a-\u202e\u2066-\u2069]/g,
+      "_",
+    );
+    a.href = URL.createObjectURL(blob);
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+  }
+  private async inspectDraft(
+    id: string,
+    recipients: Recipient[],
+  ): Promise<Prepared> {
+    // Re-read after uploads because adding an attachment can change the revision.
+    // A reply must target exactly the addresses visible in the composer.
+    const current = await this.get<
+      Message & {
+        changeKey: string;
+        ccRecipients?: Recipient[];
+        bccRecipients?: Recipient[];
+      }
+    >(
+      "/messages/" +
+        quote(id) +
+        "?$select=id,isDraft,changeKey,toRecipients,ccRecipients,bccRecipients",
+    );
+    const addresses = (list: Recipient[]) =>
+      list.map((r) => r.emailAddress.address.toLowerCase()).sort();
+    const expected = addresses(recipients);
+    const actual = addresses(current.toRecipients ?? []);
+    if (
+      current.id !== id ||
+      current.isDraft !== true ||
+      !validId(current.changeKey) ||
+      current.ccRecipients?.length ||
+      current.bccRecipients?.length ||
+      actual.length !== expected.length ||
+      actual.some((value, i) => value !== expected[i])
+    )
+      throw new Error("Unexpected Outlook draft");
+    return { id, changeKey: current.changeKey };
+  }
+  async prepare(draft: Draft) {
+    const toRecipients = recipients(draft.to);
+    if (!toRecipients) throw new Error("Invalid recipients");
+    if (draft.rejected && !draft.rejected.edited) {
+      const current = await this.inspectDraft(draft.rejected.id, toRecipients);
+      if (current.changeKey !== draft.rejected.changeKey)
+        throw new Error("Outlook draft changed");
+      return current;
+    }
+    const message = {
+      subject: draft.subject,
+      body: { contentType: "Text", content: draft.body },
+      toRecipients,
+    };
+    const created = draft.replyId
+      ? await this.request(
+          "/messages/" + quote(draft.replyId) + "/createReply",
+          "POST",
+          { message },
+        )
+      : await this.request("/messages", "POST", message);
+    const { id, isDraft } = await created.json();
+    if (created.status !== 201 || !validId(id) || isDraft !== true)
+      throw new Error("Draft unavailable");
+    for (const { name, contentType, contentBytes } of draft.files) {
+      const upload = await this.request(
+        "/messages/" + quote(id) + "/attachments",
+        "POST",
+        {
+          "@odata.type": "#microsoft.graph.fileAttachment",
+          name,
+          contentType,
+          contentBytes,
+        },
+      );
+      if (upload.status !== 201 || !validId((await upload.json()).id))
+        throw new Error("Attachment unavailable");
+    }
+    return this.inspectDraft(id, toRecipients);
+  }
+  async submit(id: string) {
+    const response = await this.request(
+      "/messages/" + quote(id) + "/send",
+      "POST",
+    );
+    if (response.status !== 202) throw new GraphError(response.status);
+  }
+  async confirmed(id: string, poll = false) {
+    for (const delay of poll ? [0, 300, 700, 1500] : [0]) {
+      if (delay) await wait(delay);
+      try {
+        const sent = await this.get<Message>(
+          "/mailFolders/sentitems/messages/" +
+            quote(id) +
+            "?$select=id,isDraft",
+        );
+        return sent.id === id && sent.isDraft === false;
+      } catch (error) {
+        if (!(error instanceof GraphError && error.status === 404)) throw error;
+      }
+    }
+    return false;
+  }
+}
