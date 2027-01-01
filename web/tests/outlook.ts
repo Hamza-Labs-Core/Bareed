@@ -49,6 +49,7 @@ export async function outlook(page: Page, configured = true) {
     unexpected: [] as string[],
     auth: new URLSearchParams(),
     confirmed: true,
+    showSentCopy: false,
     failList: false,
     loseSend: false,
     failUpload: false,
@@ -231,6 +232,24 @@ export async function outlook(page: Page, configured = true) {
       return state.confirmed && state.missingSent-- <= 0
         ? json({ id: state.wrongId ? "other" : "draft+1=", isDraft: false })
         : json({}, 404);
+    if (state.showSentCopy) {
+      // Include the hidden recipients even when the client didn't request them.
+      const sent = {
+        ...message,
+        id: "sent-copy",
+        parentFolderId: "f-sentitems",
+        subject: "Sent itinerary",
+        isDraft: false,
+        isRead: true,
+        hasAttachments: false,
+        from: recipient("alex@example.test", "Alex Lee"),
+        toRecipients: [recipient("friend@example.test", "Friend")],
+        bccRecipients: [recipient("hidden@example.test", "Private copy")],
+      };
+      if (part === "/mailFolders/sentitems/messages")
+        return json({ value: [sent] });
+      if (part === "/messages/sent-copy") return json(sent);
+    }
     if (part === "/messages/msg+1=") {
       expect(request.headers().prefer).toContain(
         'outlook.body-content-type="text"',

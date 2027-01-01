@@ -480,6 +480,40 @@ test("Cc and Bcc survive a reload and reach Outlook in their own fields", async 
   expect(sends(provider)).toHaveLength(1);
 });
 
+test("Sent list and reader hide Bcc even when Outlook returns it", async ({
+  page,
+}) => {
+  const provider = await outlook(page);
+  provider.showSentCopy = true;
+  await login(page);
+  await page.locator(".rail").getByRole("button", { name: /Sent/ }).click();
+  const list = page.locator(".list-pane");
+  await expect(list).toContainText("friend@example.test");
+  await expect(list).not.toContainText(/hidden@example\.test|Private copy/);
+  await list.getByText("Sent itinerary").click();
+  const reader = page.locator(".reading-pane");
+  await expect(reader).toContainText("friend@example.test");
+  await expect(reader).not.toContainText(/hidden@example\.test|Private copy/);
+});
+
+test("a hidden recipient cannot also appear in To or Cc", async ({ page }) => {
+  const provider = await outlook(page);
+  await login(page);
+  await copied(page);
+  for (const visible of ["Friend", "COPY"]) {
+    await bcc(page).fill(`hidden@example.test, ${visible}@example.test`);
+    await send(page);
+    await expect(page.getByRole("status")).toHaveText(
+      "Remove the duplicate address from Bcc or from To and Cc.",
+    );
+    expect(posts(provider)).toHaveLength(0);
+  }
+  await bcc(page).fill("hidden@example.test");
+  await send(page);
+  await expect(page.getByText("Confirmed in Sent")).toBeVisible();
+  expect(sends(provider)).toHaveLength(1);
+});
+
 test("a reply starts without copies and sends only the ones added", async ({
   page,
 }) => {
