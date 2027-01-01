@@ -27,7 +27,13 @@ const mail = (id: string, change: Record<string, unknown> = {}): Mail => ({
   flag: { flagStatus: "notFlagged" },
   ...change,
 });
-const rule = (id: string, change: Record<string, unknown> = {}) => ({
+interface Rule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  [key: string]: unknown;
+}
+const rule = (id: string, change: Record<string, unknown> = {}): Rule => ({
   id,
   name: "Rule " + id,
   enabled: true,
@@ -63,7 +69,7 @@ async function mailbox(page: Page, mails: Mail[], rules?: unknown) {
       parentFolderId: "root",
       unreadItemCount: 0,
     })),
-    // Replaces the answer for one well-known folder name.
+    // Replaces the answer for one folder name or ID. A number is a status.
     special: {} as Record<string, unknown>,
     scans: 0,
     pageSize: 50,
@@ -95,12 +101,16 @@ async function mailbox(page: Page, mails: Mail[], rules?: unknown) {
           headers: { "access-control-allow-origin": "*" },
         });
       const wanted = url.searchParams.get("$select")?.includes("changeKey");
-      if (part === "/mailFolders") return reply({ value: state.folders });
+      if (part === "/mailFolders")
+        return reply({
+          value: state.folders.filter((f) => f.parentFolderId === "root"),
+        });
       const name = /^\/mailFolders\/([^/]+)$/.exec(part)?.[1];
       if (name) {
         const id = roles.includes(name) ? "f-" + name : name;
         const answer =
           state.special[name] ?? state.folders.find((f) => f.id === id);
+        if (typeof answer === "number") return reply({}, answer);
         return answer ? reply(answer) : reply({}, 404);
       }
       const scanned = /^\/mailFolders\/(f-[^/]+)\/messages$/.exec(part)?.[1];
@@ -617,7 +627,12 @@ test("preview names come from Outlook, and a renamed folder ends the run", async
   expect(state.writes).toEqual(['POST a {"destinationId":"f-Projects"}']);
 });
 
+const label64 = "a".repeat(64) + ".test";
 const badAddresses = [
+  "bill@" + label64,
+  "bill@kite." + label64,
+  // 32 letters, 64 bytes.
+  "bill@" + "é".repeat(32) + ".test",
   " ",
   "@kite.test",
   "bad@@kite.test",
@@ -657,6 +672,7 @@ for (const field of ["sender", "to"])
                   "mixed3",
                   sent("sam@example.test", "bill..smith@example.test"),
                 ),
+                mail("mixed4", sent("sam@example.test", "bill@" + label64)),
               ]
             : []),
           mail("inside", sent("bill@kite.test")),
@@ -671,7 +687,7 @@ for (const field of ["sender", "to"])
       await open(page);
       await preview(page);
       await expect(panel(page)).toContainText(
-        `${badAddresses.length + (field === "to" ? 3 : 0)} messages are left alone because Outlook`,
+        `${badAddresses.length + (field === "to" ? 4 : 0)} messages are left alone because Outlook`,
       );
       await expect(panel(page)).toContainText("1 not matched");
       await expect(rows(page)).toHaveCount(1);
@@ -709,6 +725,32 @@ test("the editor and saved rules refuse malformed addresses", async ({
   await open(page);
   await expect(panel(page).getByRole("alert")).toContainText("can’t be read");
   await expect(panel(page).getByRole("checkbox")).toHaveCount(0);
+});
+
+test("a domain label may hold 63 bytes and no more, in rules and in mail", async ({
+  page,
+}) => {
+  const label63 = "a".repeat(63) + ".test";
+  const state = await mailbox(page, [
+    mail("in", { from: person("bill@" + label63) }),
+    mail("over", { from: person("bill@" + label64) }),
+  ]);
+  await open(page);
+  await button(page, "New rule").click();
+  const editor = panel(page);
+  await editor.getByLabel("Rule name").fill("Label");
+  await editor.getByLabel("Flag").selectOption({ label: "Flag" });
+  await editor.getByLabel("How").selectOption({ label: "is at domain" });
+  await editor.getByLabel("Value").fill(label64);
+  await button(page, "Save rule").click();
+  await expect(editor.getByRole("alert")).toContainText("full address");
+  await editor.getByLabel("Value").fill(label63);
+  await button(page, "Save rule").click();
+  await preview(page);
+  await expect(rows(page)).toHaveCount(1);
+  await expect(rows(page)).toContainText("Invoice in");
+  await expect(editor).toContainText("1 messages are left alone because");
+  expect(state.writes).toEqual([]);
 });
 
 for (const [name, answer, results, writes] of [
@@ -805,25 +847,206 @@ test("a large export comes back byte for byte after its rules are gone", async (
   expect((await readFile(await download(page))).equals(first)).toBe(true);
 });
 
-test("a list too large to restore is never saved or exported", async ({
+const cap = 512 * 1024;
+// What the limit counts: the exported rules, all off, without folder IDs.
+const counted = (rules: Rule[]) =>
+  Buffer.byteLength(
+    JSON.stringify({
+      format: "bareed-rules",
+      version: 1,
+      folders: {},
+      templates: {},
+      rules: rules.map(({ id: _, ...rest }) => ({
+        ...rest,
+        enabled: false,
+        folder: "",
+        actions: [{ type: "mark read" }, { type: "move", value: "" }],
+      })),
+    }),
+  );
+// 100 rules that are on, lengthened by their names to one exact size.
+function sized(target: number) {
+  const rules = long([
+    'é漢🙂"\\\n\u0001'.repeat(20) + "end",
+    ..."abcdefgh".split("").map((c) => c.repeat(500)),
+  ]);
+  let left = target - counted(rules);
+  for (const r of rules) {
+    const more = Math.min(left, 290);
+    r.name += "n".repeat(more);
+    r.enabled = true;
+    left -= more;
+  }
+  expect(left).toBe(0);
+  expect(counted(rules)).toBe(target);
+  return rules;
+}
+
+test("a full list that is on restores into a mailbox with longer folder IDs", async ({
   page,
 }) => {
-  // 200,000 characters, but 600,000 bytes.
-  const rules = long(Array(4).fill("漢".repeat(500)));
+  const rules = sized(cap);
+  const state = await mailbox(page, [], rules);
+  await open(page);
+  const first = await readFile(await download(page));
+  await button(page, "Close").click();
+  await page.evaluate((k) => sessionStorage.removeItem(k), key);
+  // The same folder name under another, much longer ID.
+  const id = "f-Projects-" + "x".repeat(150);
+  change("f-Projects", { id })(state);
+  await open(page);
+  await panel(page).locator('input[type="file"]').setInputFiles({
+    name: "rules.json",
+    mimeType: "application/json",
+    buffer: first,
+  });
+  await expect(panel(page)).toContainText("Imported 100 rules.");
+  await expect(panel(page).locator(".rules-rejected")).toHaveCount(0);
+  const again = JSON.parse(await readFile(await download(page), "utf8"));
+  const expected = JSON.parse(first.toString("utf8"));
+  expect(again.rules).toEqual(
+    expected.rules.map((r: object) => ({
+      ...r,
+      enabled: false,
+      actions: [{ type: "mark read" }, { type: "move", value: id }],
+    })),
+  );
+});
+
+test("one byte over the limit is neither exported nor imported", async ({
+  page,
+}) => {
+  const rules = sized(cap + 1);
   await mailbox(page, [], rules);
   await open(page);
   await button(page, "Export").click();
   await expect(panel(page).getByRole("alert")).toContainText(
     "no file was made",
   );
-  await panel(page).getByRole("checkbox").first().click();
-  // Turning one on makes the list a byte smaller. Turning it off again doesn't.
-  await expect(panel(page).getByRole("checkbox").first()).toBeChecked();
-  await panel(page).getByRole("checkbox").first().click();
+  await button(page, "Close").click();
+  await page.evaluate((k) => sessionStorage.removeItem(k), key);
+  await open(page);
+  await panel(page)
+    .locator('input[type="file"]')
+    .setInputFiles({
+      name: "rules.json",
+      mimeType: "application/json",
+      buffer: Buffer.from(
+        JSON.stringify({
+          format: "bareed-rules",
+          version: 1,
+          rules: rules.map(({ id: _, ...rest }) => ({
+            ...rest,
+            actions: [
+              { type: "mark read" },
+              { type: "move", value: "f-Projects" },
+            ],
+          })),
+        }),
+      ),
+    });
   await expect(panel(page).getByRole("alert")).toContainText(
-    "Nothing was saved",
+    "There’s no room",
   );
-  await expect(panel(page).getByRole("checkbox").first()).toBeChecked();
+  expect(
+    await page.evaluate((k) => sessionStorage.getItem(k), key),
+  ).toBeNull();
+});
+
+for (const [name, act, result] of [
+  ["renamed", change("f-Projects", { displayName: "Personal" }), "rejected"],
+  [
+    "put inside another folder",
+    change("f-Projects", { parentFolderId: "f-Clients" }),
+    "rejected",
+  ],
+  [
+    "unreadable just now",
+    (state: State) => {
+      state.folders = state.folders.filter((f) => f.id !== "f-Projects");
+      state.special["f-Projects"] = 500;
+    },
+    "failed",
+  ],
+  [
+    "not in this mailbox",
+    (state: State) => {
+      state.folders = state.folders.filter((f) => f.id !== "f-Projects");
+    },
+    "imported",
+  ],
+] as const)
+  test(`import handles an exported folder that is ${name} while another has its name`, async ({
+    page,
+  }) => {
+    const state = await mailbox(page, [], [rule("r")]);
+    await open(page);
+    const buffer = await readFile(await download(page));
+    await button(page, "Close").click();
+    await page.evaluate((k) => sessionStorage.removeItem(k), key);
+    act(state);
+    state.folders.push({
+      id: "f-New",
+      displayName: "Projects",
+      parentFolderId: "root",
+      unreadItemCount: 0,
+    });
+    await open(page);
+    await panel(page)
+      .locator('input[type="file"]')
+      .setInputFiles({ name: "r.json", mimeType: "application/json", buffer });
+    const stored = () => page.evaluate((k) => sessionStorage.getItem(k), key);
+    if (result === "imported") {
+      await expect(panel(page)).toContainText("Imported 1 rules.");
+      expect(await stored()).toContain('"move":"f-New"');
+      return;
+    }
+    if (result === "rejected")
+      await expect(panel(page).locator(".rules-rejected li")).toHaveText([
+        "Rule r",
+      ]);
+    else
+      await expect(panel(page).getByRole("alert")).toContainText(
+        "Couldn’t check your Outlook folders",
+      );
+    expect(await stored()).toBeNull();
+    expect(state.writes).toEqual([]);
+  });
+
+test("a list too large to restore is never saved or exported", async ({
+  page,
+}) => {
+  // 200,000 characters, but 600,000 bytes.
+  const rules = long(Array(4).fill("漢".repeat(500)));
+  rules[0].enabled = true;
+  await mailbox(page, [], rules);
+  await open(page);
+  await button(page, "Export").click();
+  await expect(panel(page).getByRole("alert")).toContainText(
+    "no file was made",
+  );
+  // Such a list can be turned off and deleted from, but not on or reordered.
+  const boxes = panel(page).getByRole("checkbox");
+  await boxes.first().click();
+  await expect(boxes.first()).not.toBeChecked();
+  await expect(panel(page).getByRole("alert")).toHaveCount(0);
+  const before = await page.evaluate((k) => sessionStorage.getItem(k), key);
+  for (const act of [
+    () => boxes.first().click(),
+    () => button(page, "Move down").first().click(),
+  ]) {
+    await act();
+    await expect(panel(page).getByRole("alert")).toContainText(
+      "Nothing was saved",
+    );
+    await expect(boxes.first()).not.toBeChecked();
+    expect(await page.evaluate((k) => sessionStorage.getItem(k), key)).toBe(
+      before,
+    );
+  }
+  page.once("dialog", (dialog) => dialog.accept());
+  await button(page, "Delete rule").first().click();
+  await expect(boxes).toHaveCount(99);
   await button(page, "Close").click();
 
   // The same rules from a file are refused whole.
@@ -843,7 +1066,7 @@ test("a list too large to restore is never saved or exported", async ({
   };
   await upload(Buffer.from(JSON.stringify(file)));
   await expect(panel(page).getByRole("alert")).toContainText(
-    "Nothing was imported",
+    "There’s no room",
   );
   await upload(Buffer.alloc(1024 * 1024 + 1, " "));
   await expect(panel(page).getByRole("alert")).toContainText("isn’t a Bareed");
@@ -972,6 +1195,9 @@ test("import takes whole rules only, leaves them off, and export reads back", as
       actions: [{ type: "mark read" }, { type: "forward", value: "x@y.test" }],
     }),
     desktop("Future", { unknown: true }),
+    desktop("Long label", {
+      conditions: [{ field: "sender", op: "domain", value: label64 }],
+    }),
     desktop("Dots", {
       exceptions: [
         { field: "sender", op: "equals", value: "bill..smith@kite.test" },
@@ -985,6 +1211,7 @@ test("import takes whole rules only, leaves them off, and export reads back", as
     "Deletes",
     "Forwards",
     "Future",
+    "Long label",
     "Dots",
   ]);
   await expect(panel(page).getByRole("checkbox")).not.toBeChecked();

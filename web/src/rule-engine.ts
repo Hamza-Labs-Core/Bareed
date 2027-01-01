@@ -49,6 +49,8 @@ export const maxName = 300;
 // is room for the folder names an export adds.
 export const maxFile = 1024 * 1024;
 const maxRuleBytes = 512 * 1024;
+// Outlook's folder IDs are far shorter.
+const maxFolderId = 1000;
 export const maxPages = 4;
 export const maxMessages = 200;
 
@@ -62,22 +64,30 @@ const only = (v: Json, keys: string[]) =>
 // invisible and bidi characters, full-width forms and letters that fold to ASCII.
 const confusable =
   /[\p{Cc}\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff\uff01-\uff5e\u3000\u2126\u212a\u212b\u017f]/u;
+const bytes = (text: string) => new TextEncoder().encode(text).length;
 // Unquoted addresses only: text between single dots, one @, then a domain whose
-// labels don't start or end with a hyphen. The editor, saved rules, imports and
-// received mail all use this. A received address in any other form is unknown,
-// neither a match nor a mismatch.
-const localPart =
-  /^[^\s\p{Cc}@<>(),;:"\\[\].]+(?:\.[^\s\p{Cc}@<>(),;:"\\[\].]+)*$/u;
-const domainName =
-  /^(?!-)[^\s\p{Cc}@<>(),;:"\\[\].]+(?<!-)(?:\.(?!-)[^\s\p{Cc}@<>(),;:"\\[\].]+(?<!-))*$/u;
+// labels hold at most 63 bytes and don't start or end with a hyphen. The editor,
+// saved rules, imports and received mail all use this. A received address in any
+// other form is unknown, neither a match nor a mismatch.
+const dotted = /^[^\s\p{Cc}@<>(),;:"\\[\].]+(?:\.[^\s\p{Cc}@<>(),;:"\\[\].]+)*$/u;
+const isDomain = (s: string) =>
+  dotted.test(s) &&
+  bytes(s) <= 253 &&
+  s
+    .split(".")
+    .every(
+      (label) =>
+        bytes(label) <= 63 && !label.startsWith("-") && !label.endsWith("-"),
+    );
 function isAddress(s: string) {
   const at = s.indexOf("@");
+  const local = s.slice(0, at);
   return (
     at > 0 &&
-    at <= 64 &&
-    s.length <= 254 &&
-    localPart.test(s.slice(0, at)) &&
-    domainName.test(s.slice(at + 1))
+    dotted.test(local) &&
+    bytes(local) <= 64 &&
+    bytes(s) <= 254 &&
+    isDomain(s.slice(at + 1))
   );
 }
 const trim = (s: string) =>
@@ -120,7 +130,7 @@ export function condition(raw: unknown): Condition | undefined {
     if (
       confusable.test(value) ||
       !(op === "domain"
-        ? value.includes(".") && domainName.test(value)
+        ? value.includes(".") && isDomain(value)
         : isAddress(value))
     )
       return;
@@ -296,20 +306,41 @@ function interchange(rules: Rule[], folders: Folder[]) {
     })),
   });
 }
-// UTF-8 bytes as written to a file, with JSON escapes.
-const bytes = (text: string) => new TextEncoder().encode(text).length;
-const ruleBytes = (rules: Rule[]) => bytes(interchange(rules, []));
+// The size of a list as an import leaves it: every rule off. Folder IDs don't
+// count, because another mailbox has its own. An import therefore measures
+// exactly what its export did.
+const ruleBytes = (rules: Rule[]) =>
+  bytes(
+    interchange(
+      rules.map((rule) => ({
+        ...rule,
+        enabled: false,
+        folder: "",
+        actions: {
+          ...rule.actions,
+          ...(rule.actions.move === undefined ? {} : { move: "" }),
+        },
+      })),
+      [],
+    ),
+  );
 /** Whether a list is too large to come back from its own export. */
-export const tooLarge = (rules: Rule[]) => ruleBytes(rules) > maxRuleBytes;
-/** Making an oversized list smaller is always allowed. */
-export const mayReplace = (old: Rule[], next: Rule[]) =>
-  !tooLarge(next) || ruleBytes(next) < ruleBytes(old);
+const tooLarge = (rules: Rule[]) => ruleBytes(rules) > maxRuleBytes;
+/** An oversized list can only get smaller or have rules turned off. */
+export function mayReplace(old: Rule[], next: Rule[]) {
+  if (!tooLarge(next) || ruleBytes(next) < ruleBytes(old)) return true;
+  const off = (rules: Rule[]) =>
+    JSON.stringify(rules.map((rule) => ({ ...rule, enabled: false })));
+  return (
+    off(old) === off(next) && next.every((r, i) => !r.enabled || old[i].enabled)
+  );
+}
 /** The file, or undefined when it couldn't be imported here again. */
 export function exportRules(rules: Rule[], folders: Folder[]) {
   const text = interchange(rules, folders);
   return tooLarge(rules) || bytes(text) > maxFile ? undefined : text;
 }
-function importOne(raw: unknown, named: Json, folders: Folder[]) {
+function importOne(raw: unknown, place: (id: unknown) => string | undefined) {
   if (
     !isObject(raw) ||
     !only(raw, [
@@ -328,27 +359,6 @@ function importOne(raw: unknown, named: Json, folders: Folder[]) {
     !Array.isArray(raw.actions)
   )
     return;
-  const place = (id: unknown) => {
-    if (!validId(id)) return;
-    const known = Object.hasOwn(named, id) ? named[id] : undefined;
-    const same = folders.find((f) => f.id === id);
-    if (known === undefined) return same?.id;
-    if (
-      !isObject(known) ||
-      typeof known.name !== "string" ||
-      typeof (known.role ?? "") !== "string"
-    )
-      return;
-    const role = known.role || "";
-    // Inbox and Archive have the same role names on the desktop.
-    if (role) return folders.find((f) => f.role === role)?.id;
-    if (same && !same.role && same.displayName === known.name) return same.id;
-    // Two folders with one name leave the target unknown.
-    const matches = folders.filter(
-      (f) => !f.role && f.displayName === known.name,
-    );
-    return matches.length === 1 ? matches[0].id : undefined;
-  };
   const actions: Change = {};
   for (const a of raw.actions) {
     if (!isObject(a) || !only(a, ["type", "value"])) return;
@@ -382,8 +392,86 @@ function importOne(raw: unknown, named: Json, folders: Folder[]) {
     stop: raw.stop ?? false,
   });
 }
-/** Whole rules only. The rest are named, never trimmed down to fit. */
-export function importRules(text: string, folders: Folder[]) {
+/**
+ * Finds the folder a file means, or none. An ID this mailbox knows is that
+ * folder only while its name and role are as exported. Names and roles stand in
+ * for an ID only when the mailbox has no folder with it.
+ */
+async function placer(graph: Graph, file: Json, all: Folder[]) {
+  const named = (file.folders ?? {}) as Json;
+  const eligible = ruleFolders(all);
+  const record = (id: string) =>
+    Object.hasOwn(named, id) ? named[id] : undefined;
+  const wanted = (file.rules as unknown[]).flatMap((raw) =>
+    isObject(raw)
+      ? [
+          raw.folder,
+          ...(Array.isArray(raw.actions) ? raw.actions : []).map((a: unknown) =>
+            isObject(a) && a.type === "move" ? a.value : undefined,
+          ),
+        ]
+      : [],
+  );
+  const unlisted = [...new Set(wanted)].filter(
+    (id): id is string =>
+      validId(id) &&
+      record(id) !== undefined &&
+      !all.some((folder) => folder.id === id),
+  );
+  // The listing holds top-level folders. One with this ID may sit deeper now.
+  const elsewhere = new Set<string>();
+  for (let i = 0; i < unlisted.length; i += 3)
+    await Promise.all(
+      unlisted.slice(i, i + 3).map(async (id) => {
+        try {
+          if (id.length <= maxFolderId) await graph.folder(id);
+          elsewhere.add(id);
+        } catch (error) {
+          // Outlook has no such folder, or the ID isn't one of its own.
+          if (!(
+            error instanceof GraphError && [400, 404].includes(error.status)
+          ))
+            throw error;
+        }
+      }),
+    );
+  return (id: unknown) => {
+    if (!validId(id) || elsewhere.has(id)) return;
+    const known = record(id);
+    const same = all.find((f) => f.id === id);
+    if (known === undefined)
+      return same && eligible.includes(same) ? id : undefined;
+    if (
+      !isObject(known) ||
+      typeof known.name !== "string" ||
+      typeof (known.role ?? "") !== "string"
+    )
+      return;
+    // Inbox and Archive have the same role names on the desktop.
+    const role = known.role || "";
+    if (same)
+      return eligible.includes(same) &&
+        same.displayName === known.name &&
+        (same.role ?? "") === role
+        ? id
+        : undefined;
+    if (role) return eligible.find((f) => f.role === role)?.id;
+    // Two folders with one name leave the target unknown.
+    const matches = eligible.filter(
+      (f) => !f.role && f.displayName === known.name,
+    );
+    return matches.length === 1 ? matches[0].id : undefined;
+  };
+}
+/**
+ * Whole rules only. The rest are named, never trimmed down to fit. Returns null
+ * for an unreadable file. Reads folders from Outlook and passes them to `found`.
+ */
+export async function importRules(
+  graph: Graph,
+  text: string,
+  found: (folders: Folder[]) => void,
+) {
   let file: unknown;
   try {
     file = JSON.parse(text);
@@ -400,11 +488,13 @@ export function importRules(text: string, folders: Folder[]) {
     file.rules.length > maxRules
   )
     return null;
-  const named = (file.folders ?? {}) as Json;
+  const all = await graph.folders();
+  found(all);
+  const place = await placer(graph, file, all);
   const rules: Rule[] = [];
   const rejected: string[] = [];
   file.rules.forEach((raw: unknown, i) => {
-    const rule = importOne(raw, named, folders);
+    const rule = importOne(raw, place);
     if (rule) rules.push(rule);
     else
       rejected.push(

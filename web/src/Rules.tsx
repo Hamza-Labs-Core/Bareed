@@ -193,6 +193,7 @@ export function Rules({
     | "invalid"
     | "importBad"
     | "importFull"
+    | "importFailed"
     | "listLarge"
     | "exportLarge"
   >();
@@ -300,8 +301,15 @@ export function Rules({
     setWorking("import");
     const text =
       file.size <= maxFile ? await file.text().catch(() => "") : "";
-    setWorking(undefined);
-    const found = importRules(text, folders);
+    let found: Awaited<ReturnType<typeof importRules>>;
+    try {
+      found = await importRules(graph, text, setFolders);
+    } catch {
+      setProblem("importFailed");
+      return;
+    } finally {
+      setWorking(undefined);
+    }
     if (!found) setProblem("importBad");
     else if (found.rules.length && !commit([...rules, ...found.rules]))
       setProblem("importFull");
@@ -724,6 +732,7 @@ export function Rules({
               </div>
             </fieldset>
             {working === "preview" && <p role="status">{r.previewing}</p>}
+            {working === "import" && <p role="status">{t.working}</p>}
             {failure && (
               <p role="alert">
                 {failure === "expired" ? t.expired : r[failure]}{" "}

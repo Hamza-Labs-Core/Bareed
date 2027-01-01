@@ -68,6 +68,8 @@ const en = {
   exportRules: "Export",
   importBad: "This isn’t a Bareed rules file this version can read.",
   importFull: "There’s no room for these rules. Nothing was imported.",
+  importFailed:
+    "Couldn’t check your Outlook folders. Nothing was imported. Try again.",
   imported: "Imported {0} rules. They are off until you turn them on.",
   rejected:
     "Left out {0} rules because they use something the web version doesn’t support or a folder it can’t find:",
@@ -186,6 +188,8 @@ const ar: RuleLabels = {
   exportRules: "تصدير",
   importBad: "هذا ليس ملف قواعد من بريد يمكن لهذا الإصدار قراءته.",
   importFull: "لا توجد مساحة لهذه القواعد. لم يُستورد شيء.",
+  importFailed:
+    "تعذّر التحقق من مجلدات Outlook. لم يُستورد شيء. حاول مجددًا.",
   imported: "عدد القواعد المستوردة: {0}. تبقى متوقفة حتى تفعّلها.",
   rejected:
     "عدد القواعد المستبعدة: {0}، لأنها تستخدم ما لا يدعمه إصدار الويب أو مجلدًا غير موجود:",
