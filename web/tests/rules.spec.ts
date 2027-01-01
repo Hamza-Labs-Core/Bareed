@@ -1612,6 +1612,8 @@ for (const [language, text] of [
     const dialog = page.getByRole("dialog", { name: text.rules, exact: true });
     const labels = {
       ...offered,
+      // Direction marks are not shown.
+      "f-Directed": "تقرير 2",
       "f-Stay": `${offered["f-Stay"]} ${text.custom}`,
       "f-Lost": `${offered["f-Lost"]} ${text.custom}`,
     };
@@ -1636,15 +1638,15 @@ for (const [language, text] of [
     await choices(text.runFolder);
 
     // What rules can't use reads as missing, never as blank or as its twin.
+    const missing =
+      (language === "Arabic" ? "\u2067" : "\u2066") + text.missing + "\u2069";
     const summaries = dialog.locator(".rule-summary");
     for (const i of [0, 1, 3]) {
-      await expect(summaries.nth(i)).toContainText(`\u2068${text.missing}\u2069`);
+      await expect(summaries.nth(i)).toContainText(missing);
       await expect(summaries.nth(i)).not.toContainText("رشيف");
     }
     await expect(summaries.nth(2)).toContainText(labels["f-Lost"]);
-    await expect(summaries.nth(2)).not.toContainText(
-      `\u2068${text.missing}\u2069`,
-    );
+    await expect(summaries.nth(2)).not.toContainText(missing);
     await button(page, text.edit).nth(2).click();
     expect((await choices(text.moveTo))[""]).toBe(text.noMove);
     await button(page, text.cancel).click();
@@ -1769,6 +1771,180 @@ for (const [language, name, text] of [
     await expect(dialog.getByRole("alert")).toContainText(text.unavailable);
     await expect(dialog.locator(".rules-preview")).toHaveCount(0);
     expect(state.scans).toBe(0);
+    expect(state.writes).toEqual([]);
+  });
+
+for (const [language, text] of [
+  [
+    "English",
+    {
+      direction: "ltr",
+      isolate: "\u2066",
+      turned: "f-Move",
+      noMove: "Don’t move",
+      rules: "Rules",
+      edit: "Edit rule",
+      cancel: "Cancel",
+      enabled: "On",
+      moveTo: "Move to",
+      runFolder: "Folder to check",
+      preview: "Preview",
+      apply: /^Apply to/,
+      changed: "Stopped because something changed in Outlook.",
+    },
+  ],
+  [
+    "Arabic",
+    {
+      direction: "rtl",
+      isolate: "\u2067",
+      turned: "f-Naql",
+      noMove: "عدم النقل",
+      rules: "القواعد",
+      edit: "تعديل القاعدة",
+      cancel: "إلغاء",
+      enabled: "مفعّلة",
+      moveTo: "نقل إلى",
+      runFolder: "المجلد المراد فحصه",
+      preview: "معاينة",
+      apply: /^تطبيق على/,
+      changed: "توقف التطبيق لأن شيئًا تغير في Outlook.",
+    },
+  ],
+] as const)
+  test(`folder names keep one direction everywhere in ${language}`, async ({
+    page,
+  }) => {
+    const { direction } = text;
+    const shown = (name: string) => text.isolate + name + "\u2069";
+    const state = await mailbox(
+      page,
+      [
+        mail("a", { parentFolderId: "f-Mixed1" }),
+        mail("b", { parentFolderId: "f-Mixed2" }),
+      ],
+      [
+        rule("one", { folder: "f-Mixed1", actions: { move: "f-Mixed2" } }),
+        rule("two", { folder: "f-Mixed2", actions: { move: text.turned } }),
+      ],
+    );
+    const labels = {
+      // With each in its own direction these two look the same.
+      "f-Mixed1": "عمل ABC",
+      "f-Mixed2": "ABC عمل",
+      // Marks made these look like "Don't move" in one language or the other.
+      "f-Move": "move Don’t",
+      "f-Naql": "النقل عدم",
+      // Dates differ, and their numbers sit in the same places.
+      "f-Day1": "يوم 2027-01-02",
+      "f-Day2": "يوم 2027-02-01",
+    };
+    const names = {
+      ...labels,
+      "f-Move": "\u200fmove\u200f Don’t",
+      "f-Naql": "\u200eالنقل\u200e عدم",
+      "f-Number1": "2027 تقرير",
+      "f-Number2": "تقرير 2027",
+      "f-Number3": "2027 Work",
+      "f-Number4": "Work 2027",
+    };
+    for (const [id, displayName] of Object.entries(names))
+      state.folders.push({
+        id,
+        displayName,
+        parentFolderId: "root",
+        unreadItemCount: 0,
+        isHidden: false,
+      });
+    await button(page, "Refresh").click();
+    await expect(
+      page.locator(".rail").getByText(labels["f-Mixed1"]),
+    ).toBeAttached();
+    if (language === "Arabic") await button(page, "العربية").click();
+    await button(page, text.rules).click();
+    const dialog = page.getByRole("dialog", { name: text.rules, exact: true });
+    await expect(dialog).toHaveCSS("direction", direction);
+
+    const choices = async (label: string) => {
+      const select = dialog.getByLabel(label);
+      await expect(select).toHaveCSS("direction", direction);
+      const options = await select.locator("option").evaluateAll((list) =>
+        list.map((o) => {
+          const { direction, unicodeBidi } = getComputedStyle(o);
+          return {
+            id: (o as HTMLOptionElement).value,
+            name: o.textContent ?? "",
+            direction,
+            automatic: unicodeBidi === "plaintext",
+          };
+        }),
+      );
+      for (const option of options)
+        expect(option).toMatchObject({ direction, automatic: false });
+      const byId = Object.fromEntries(options.map((o) => [o.id, o.name]));
+      expect(byId).toMatchObject(labels);
+      expect(new Set(Object.values(byId)).size).toBe(options.length);
+      for (const i of [1, 2, 3, 4])
+        expect(byId).not.toHaveProperty("f-Number" + i);
+      return byId;
+    };
+    await choices(text.runFolder);
+    await button(page, text.edit).first().click();
+    expect((await choices(text.moveTo))[""]).toBe(text.noMove);
+    await button(page, text.cancel).click();
+
+    // Where the browser really puts the words, not only what the page says.
+    const latinFirst = (at: number) =>
+      dialog
+        .locator(".rule-summary span > bdi")
+        .nth(at)
+        .evaluate((el) => {
+          const node = el.firstChild as Text;
+          const left = (word: string) => {
+            const range = document.createRange();
+            const start = node.data.indexOf(word);
+            range.setStart(node, start);
+            range.setEnd(node, start + word.length);
+            return range.getBoundingClientRect().left;
+          };
+          return left("ABC") < left("عمل");
+        });
+    expect(await latinFirst(0)).toBe(direction === "rtl");
+    expect(await latinFirst(1)).toBe(direction === "ltr");
+    for (const at of [0, 1])
+      await expect(
+        dialog.locator(".rule-summary span > bdi").nth(at),
+      ).toHaveAttribute("dir", direction);
+    const summaries = dialog.locator(".rule-summary");
+    await expect(summaries.nth(0)).toContainText(shown(labels["f-Mixed2"]));
+    await expect(summaries.nth(1)).toContainText(shown(labels[text.turned]));
+
+    await dialog.getByLabel(text.runFolder).selectOption("f-Mixed1");
+    await button(page, text.preview).click();
+    const heading = dialog.locator(".rules-preview h3 > bdi");
+    await expect(heading).toHaveText(labels["f-Mixed1"]);
+    await expect(heading).toHaveAttribute("dir", direction);
+    const row = dialog.locator(".rules-rows li");
+    await expect(row).toContainText(shown(labels["f-Mixed2"]));
+    const run = dialog.getByRole("button", { name: text.apply });
+    let question = "";
+    page.once("dialog", (d) => {
+      question = d.message();
+      return d.dismiss();
+    });
+    await run.click();
+    expect(question).toContain(shown(labels["f-Mixed1"]));
+    expect(state.writes).toEqual([]);
+
+    // Only the shown name loses its marks. A folder renamed to exactly what is
+    // shown is no longer the one that was previewed.
+    await dialog.getByLabel(text.runFolder).selectOption("f-Mixed2");
+    await button(page, text.preview).click();
+    await expect(row).toContainText(shown(labels[text.turned]));
+    change(text.turned, { displayName: labels[text.turned] })(state);
+    page.once("dialog", (d) => d.accept());
+    await run.click();
+    await expect(dialog).toContainText(text.changed);
     expect(state.writes).toEqual([]);
   });
 

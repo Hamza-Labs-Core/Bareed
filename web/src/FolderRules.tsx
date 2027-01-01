@@ -223,6 +223,11 @@ export function Rules({
     "\u2068" +
     text.replace(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "") +
     "\u2069";
+  // Folder names all run in the page's direction. If each followed its own first
+  // letter, two names with their words swapped would look the same.
+  const direction = lang === "ar" ? "rtl" : "ltr";
+  const isolateFolder = (label: string) =>
+    (direction === "rtl" ? "\u2067" : "\u2066") + label + "\u2069";
   // Inbox, Archive and the others are shown translated, so another folder can
   // have the very name one is shown with. Then both say which kind they are. A
   // name that already looks marked, or like "Don't move" or a missing folder,
@@ -247,7 +252,9 @@ export function Rules({
     );
     return new Map(
       ruleFolders(all).map((f) => {
-        const name = folderName(f);
+        // Direction marks could still reorder the words. Only the shown name
+        // loses them. Checks and exports use the name as Outlook gave it.
+        const name = folderName(f).replace(/[\u061c\u200e\u200f]/g, "");
         const key = nameKey(name);
         const label = f.role
           ? custom.has(key)
@@ -393,7 +400,7 @@ export function Rules({
         fill(
           r.confirmRun,
           preview.items.length,
-          isolate(nameOf(preview.source.id, previewLabels)),
+          isolateFolder(nameOf(preview.source.id, previewLabels)),
         ) +
           "\n\n" +
           r.warning,
@@ -429,10 +436,12 @@ export function Rules({
     [
       read === undefined ? "" : read ? r.markRead : r.markUnread,
       flag === undefined ? "" : flag ? r.flag : r.unflag,
-      move === undefined ? "" : fill(r.moveAction, isolate(nameOf(move, among))),
+      move === undefined
+        ? ""
+        : fill(r.moveAction, isolateFolder(nameOf(move, among))),
     ].filter(Boolean);
   const folderOptions = folders.map((f) => (
-    <option key={f.id} value={f.id}>
+    <option key={f.id} value={f.id} dir={direction}>
       {nameOf(f.id)}
     </option>
   ));
@@ -446,6 +455,7 @@ export function Rules({
     <dialog
       ref={dialog}
       className="rules-dialog"
+      dir={direction}
       aria-label={r.rules}
       onCancel={(e) => {
         // File inputs inside also report a cancelled choice.
@@ -647,7 +657,7 @@ export function Rules({
                     <div className="rule-summary">
                       <bdi>{rule.name}</bdi>
                       <span>
-                        <bdi>{nameOf(rule.folder)}</bdi>
+                        <bdi dir={direction}>{nameOf(rule.folder)}</bdi>
                         {" · "}
                         {describe(rule.actions).join(" · ")}
                       </span>
@@ -782,7 +792,9 @@ export function Rules({
         {preview && (
           <section className="rules-preview" aria-label={r.preview}>
             <h3>
-              <bdi>{nameOf(preview.source.id, previewLabels)}</bdi>
+              <bdi dir={direction}>
+                {nameOf(preview.source.id, previewLabels)}
+              </bdi>
             </h3>
             <p>
               {fill(r.scanned, preview.scanned)}{" "}
