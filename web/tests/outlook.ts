@@ -18,6 +18,7 @@ const folders = [
 ];
 const folder = (id: string) => ({
   id: "f-" + id,
+  parentFolderId: "f-msgfolderroot",
   displayName: id,
   childFolderCount: 0,
   isHidden: false,
@@ -233,7 +234,7 @@ export async function outlook(page: Page, configured = true) {
         "@odata.nextLink": continuation(user),
       });
     if (/^\/mailFolders\/[^/]+$/.test(part))
-      return json(folder(part.split("/").pop()!));
+      return json(folder(part.split("/").pop()!.replace(/^f-/, "")));
     if (part === "/mailFolders/sentitems/messages/draft+1=")
       return state.confirmed && state.missingSent-- <= 0
         ? json({ id: state.wrongId ? "other" : "draft+1=", isDraft: false })

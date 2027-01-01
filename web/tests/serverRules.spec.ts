@@ -236,6 +236,59 @@ test("a missing well-known folder during confirmation blocks a move", async ({ p
   expect(state.writes).toHaveLength(0);
 });
 
+test("an unchanged ID and stale root listing cannot conceal a moved or renamed folder", async ({ page }) => {
+  const state = await setup(page);
+  state.rules[1].actions = { moveToFolder: "f-Projects" };
+  await unlock(page);
+  const live = {
+    id: "f-Projects", displayName: "Projects", isHidden: false,
+    parentFolderId: "f-deleteditems",
+  };
+  let lookups = 0;
+  await page.route((url) => url.pathname.endsWith("/mailFolders/f-Projects"), (route) => {
+    lookups++;
+    return route.fulfill({ json: live, headers: { "access-control-allow-origin": "*" } });
+  });
+  await click(page, "Create rule");
+  await page.getByLabel("Rule name").fill("Book trips");
+  await page.getByLabel("Subject contains").fill("Trip");
+  await page.getByLabel("Move to folder").selectOption("f-Projects");
+  await click(page, "Review change");
+  await confirmChange(page, "Rules or folders changed");
+  await click(page, "Refresh rules");
+  await action(page, "Receipts", "Enable");
+  await confirmChange(page, "Rules or folders changed");
+  await click(page, "Refresh rules");
+  live.parentFolderId = "f-msgfolderroot";
+  live.displayName = "Renamed";
+  await action(page, "Tickets", "Edit");
+  await page.getByLabel("Move to folder").selectOption("f-Projects");
+  await click(page, "Review change");
+  await confirmChange(page, "Rules or folders changed");
+  expect(lookups).toBe(3);
+  expect(state.writes).toHaveLength(0);
+});
+
+test("duplicate or malformed well-known IDs fail closed for Archive and custom moves", async ({ page }) => {
+  const state = await setup(page);
+  await unlock(page);
+  let deletedId = "f-junkemail";
+  await page.route((url) => url.pathname.endsWith("/mailFolders/deleteditems"), (route) =>
+    route.fulfill({
+      json: { id: deletedId, displayName: "Deleted", parentFolderId: "f-msgfolderroot", isHidden: false },
+      headers: { "access-control-allow-origin": "*" },
+    }));
+  for (const id of ["f-Projects", "f-archive"]) {
+    await action(page, "Tickets", "Edit");
+    await page.getByLabel("Move to folder").selectOption(id);
+    await click(page, "Review change");
+    await confirmChange(page, "Rules or folders changed");
+    await click(page, "Refresh rules");
+    deletedId = "  malformed  ";
+  }
+  expect(state.writes).toHaveLength(0);
+});
+
 test("live drift, new locks, reorder and duplicate priority block writes", async ({ page }) => {
   const state = await setup(page);
   await unlock(page);

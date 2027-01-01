@@ -1,7 +1,7 @@
 import type { AccountInfo } from "@azure/msal-browser";
 import { Graph, GraphError, validId, type Folder } from "./graph";
 import {
-  editable, equal, fields, neighbor, ordered, parseRule, record, validForm,
+  editable, equal, fields, neighbor, normalFolder, ordered, parseRule, record, validForm,
   type Change, type Fields, type Rule,
 } from "./rules";
 
@@ -129,12 +129,20 @@ export class RuleWriter extends Graph {
           neighbor(rules, change.rule, change.kind).actions?.moveToFolder,
       ].filter(validId);
       if (destinations.length) {
-        const fresh = await mail.folders();
+        const fresh = await mail.folders(true);
         if (!plan(rules, fresh, change)) return { outcome: "conflict" };
-        for (const id of destinations) {
+        // An immutable ID survives moving the folder under Deleted Items.
+        // Check its current parent independently of the paged root listing.
+        const root = await mail.ruleFolder("msgfolderroot");
+        for (const id of new Set(destinations)) {
           const f = fresh.find((f) => f.id === id);
           const old = folders.find((f) => f.id === id);
-          if (!old || !f || old.displayName !== f.displayName || old.role !== f.role)
+          if (!old || !f || old.displayName !== f.displayName || old.role !== f.role ||
+              old.parentFolderId !== root.id || f.parentFolderId !== root.id)
+            return { outcome: "conflict" };
+          const live = await mail.ruleFolder(id);
+          if (!normalFolder(live) || live.id !== id || live.displayName !== old.displayName ||
+              live.parentFolderId !== root.id)
             return { outcome: "conflict" };
         }
       }

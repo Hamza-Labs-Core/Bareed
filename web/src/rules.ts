@@ -1,4 +1,4 @@
-import { recipients, validId, type Folder } from "./graph";
+import { recipients, roles, validId, type Folder } from "./graph";
 
 export type Fields = Record<string, unknown>;
 export interface Rule {
@@ -59,14 +59,27 @@ export function destination(folders: Folder[], id: unknown) {
   if (!folders.some((f) => f !== folder && typeof f.displayName === "string" &&
       f.displayName.trim().normalize("NFKC").toLowerCase() === name)) return folder;
 }
+function folderId(id: unknown): id is string {
+  return validId(id) && /^[A-Za-z0-9_+/-]+={0,2}$/.test(id) &&
+    ![...roles, "msgfolderroot"].some((alias) => alias === id.toLowerCase());
+}
+
+export function normalFolder(f: Folder) {
+  return folderId(f.id) && f.isHidden === false &&
+    (f["@odata.type"] === undefined || f["@odata.type"] === "#microsoft.graph.mailFolder");
+}
+
 function eligible(folders: Folder[], f: Folder) {
-  // A failed well-known lookup can make e.g. Deleted Items look custom.
-  // Never infer safety from a localized display name or a missing role.
-  const complete = ["inbox", "sentitems", "drafts", "deleteditems", "junkemail", "outbox"]
-    .every((role) => folders.some((f) => f.role === role && validId(f.id)));
-  return (f.role === "archive" || (!f.role && complete)) &&
-    f.isHidden === false &&
-    (!f["@odata.type"] || f["@odata.type"] === "#microsoft.graph.mailFolder") &&
+  // A missing or aliased well-known lookup could make Deleted Items look
+  // custom. Require a distinct, unambiguous mapping including Archive.
+  const special = folders.filter((item) => item.role !== undefined);
+  const root = special.find((item) => item.role === "inbox")?.parentFolderId;
+  if (!folderId(root) || special.length !== roles.length ||
+      !roles.every((role) => special.some((item) => item.role === role)) ||
+      !special.every((item) => folderId(item.id) && item.id !== root &&
+        folders.filter((other) => other.id === item.id).length === 1)) return false;
+  return (f.role === "archive" || f.role === undefined) &&
+    f.id !== root && f.parentFolderId === root && normalFolder(f) &&
     destination(folders, f.id) === f;
 }
 export function targets(folders: Folder[]) {
