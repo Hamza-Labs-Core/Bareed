@@ -84,7 +84,7 @@ interface Prepared {
   id: string;
   changeKey: string;
 }
-function recipients(to: string) {
+export function recipients(to: string) {
   const list = to.split(",").map((address) => address.trim());
   // Use the same validation for pasted, prefilled and recovered addresses.
   for (const address of list) {
