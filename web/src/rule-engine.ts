@@ -1,0 +1,760 @@
+// On-demand folder rules. Matching follows src/rules.rs for the conditions and
+// actions offered here. Anything unreadable or ambiguous is left alone.
+import {
+  GraphError,
+  validId,
+  type Cursor,
+  type Folder,
+  type Graph,
+} from "./graph";
+
+export const fields = ["sender", "to", "subject", "attachments"] as const;
+const addressOps = ["equals", "domain"] as const;
+const textOps = ["contains", "equals", "starts with", "ends with"] as const;
+export type Field = (typeof fields)[number];
+export type Op = (typeof addressOps)[number] | (typeof textOps)[number];
+export const opsFor = (field: Field): readonly Op[] =>
+  field === "subject"
+    ? textOps
+    : field === "attachments"
+      ? ["equals"]
+      : addressOps;
+export interface Condition {
+  field: Field;
+  op: Op;
+  value: string;
+}
+export interface Change {
+  read?: boolean;
+  flag?: boolean;
+  move?: string;
+}
+export interface Rule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  folder: string;
+  mode: "all" | "any";
+  conditions: Condition[];
+  exceptions: Condition[];
+  actions: Change;
+  stop: boolean;
+}
+
+const maxRules = 100;
+const maxConditions = 20;
+export const maxValue = 500;
+export const maxName = 300;
+export const maxFile = 256 * 1024;
+export const maxPages = 4;
+export const maxMessages = 200;
+
+type Json = Record<string, unknown>;
+const isObject = (v: unknown): v is Json =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+const only = (v: Json, keys: string[]) =>
+  Object.keys(v).every((key) => keys.includes(key));
+
+// The same set as avatar::is_confusable_email_char on the desktop: controls,
+// invisible and bidi characters, full-width forms and letters that fold to ASCII.
+const confusable =
+  /[\p{Cc}\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff\uff01-\uff5e\u3000\u2126\u212a\u212b\u017f]/u;
+const trim = (s: string) =>
+  s.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+// Lookalikes stay as received, so they never compare equal to ASCII letters.
+const foldAddress = (s: string) =>
+  Array.from(s, (c) => (confusable.test(c) ? c : c.toLowerCase())).join("");
+// Unicode full case folding, one character at a time. Dotless i folds to itself.
+const foldText = (s: string) =>
+  Array.from(s, (c) =>
+    c === "\u0131" ? c : c.toLowerCase().toUpperCase().toLowerCase(),
+  ).join("");
+function inDomain(address: string, domain: string) {
+  const received = trim(address);
+  const at = received.lastIndexOf("@");
+  const actual = trim(received.slice(at + 1));
+  return (
+    at >= 0 &&
+    !!actual &&
+    !confusable.test(actual) &&
+    foldAddress(actual) === foldAddress(domain)
+  );
+}
+
+/** A complete condition, or undefined when it can't be read exactly. */
+export function condition(raw: unknown): Condition | undefined {
+  if (!isObject(raw) || !only(raw, ["field", "op", "value"])) return;
+  const field = fields.find((f) => f === raw.field);
+  if (!field || typeof raw.value !== "string" || raw.value.length > maxValue)
+    return;
+  let value = trim(raw.value);
+  if (field === "attachments") {
+    value = value.toLowerCase();
+    // Both operators mean the same for a yes or no answer.
+    return (raw.op === "equals" || raw.op === "contains") &&
+      (value === "yes" || value === "no")
+      ? { field, op: "equals", value }
+      : undefined;
+  }
+  const op = opsFor(field).find((o) => o === raw.op);
+  if (!op || !value) return;
+  if (field !== "subject") {
+    if (op === "domain") value = value.replace(/^@+/, "");
+    // An address that can never match would make an exception useless.
+    if (
+      confusable.test(value) ||
+      !(op === "domain" ? /^[^\s@]+\.[^\s@]+$/ : /^[^\s@]+@[^\s@]+$/).test(
+        value,
+      )
+    )
+      return;
+  }
+  return { field, op, value };
+}
+function conditions(raw: unknown, least: number) {
+  if (!Array.isArray(raw) || raw.length < least || raw.length > maxConditions)
+    return;
+  const list = raw.map(condition);
+  return list.every((c) => c !== undefined) ? list : undefined;
+}
+/** A copy holding only known fields, or undefined when any part is unusable. */
+export function readRule(raw: unknown): Rule | undefined {
+  if (
+    !isObject(raw) ||
+    !only(raw, [
+      "id",
+      "name",
+      "enabled",
+      "folder",
+      "mode",
+      "conditions",
+      "exceptions",
+      "actions",
+      "stop",
+    ]) ||
+    !validId(raw.id) ||
+    !validId(raw.folder) ||
+    typeof raw.name !== "string" ||
+    !trim(raw.name) ||
+    raw.name.length > maxName ||
+    typeof raw.enabled !== "boolean" ||
+    typeof raw.stop !== "boolean" ||
+    (raw.mode !== "all" && raw.mode !== "any") ||
+    !isObject(raw.actions) ||
+    !only(raw.actions, ["read", "flag", "move"])
+  )
+    return;
+  const when = conditions(raw.conditions, 1);
+  const unless = conditions(raw.exceptions, 0);
+  const { read, flag, move } = raw.actions;
+  if (
+    !when ||
+    !unless ||
+    (read !== undefined && typeof read !== "boolean") ||
+    (flag !== undefined && typeof flag !== "boolean") ||
+    (move !== undefined && (!validId(move) || move === raw.folder)) ||
+    (read === undefined && flag === undefined && move === undefined)
+  )
+    return;
+  return {
+    id: raw.id,
+    name: trim(raw.name),
+    enabled: raw.enabled,
+    folder: raw.folder,
+    mode: raw.mode,
+    conditions: when,
+    exceptions: unless,
+    actions: {
+      ...(read === undefined ? {} : { read }),
+      ...(flag === undefined ? {} : { flag }),
+      ...(move === undefined ? {} : { move }),
+    },
+    stop: raw.stop,
+  };
+}
+
+// Tab storage, one list for each account.
+export const rulesKey = (account: string) => "bareed.rules.v1." + account;
+export function hasRules(key: string) {
+  try {
+    return sessionStorage.getItem(key) !== null;
+  } catch {
+    return false;
+  }
+}
+export function loadRules(key: string): { rules: Rule[]; damaged: boolean } {
+  try {
+    const data = sessionStorage.getItem(key);
+    if (data === null) return { rules: [], damaged: false };
+    const saved: unknown = JSON.parse(data);
+    if (Array.isArray(saved) && saved.length <= maxRules) {
+      const rules = saved.map(readRule);
+      // A missing rule could have protected mail from a later one.
+      if (
+        rules.every((r) => r !== undefined) &&
+        new Set(rules.map((r) => r.id)).size === rules.length
+      )
+        return { rules, damaged: false };
+    }
+  } catch {
+    // Reported below.
+  }
+  return { rules: [], damaged: true };
+}
+export function saveRules(key: string, rules: Rule[]) {
+  if (rules.length > maxRules) return false;
+  try {
+    if (rules.length) sessionStorage.setItem(key, JSON.stringify(rules));
+    else sessionStorage.removeItem(key);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The folders a rule may act in or move to. Deleted, Junk, Drafts, Sent and
+ * Outbox are excluded. If Outlook didn't identify all five, an unnamed one could
+ * look like an ordinary folder, so none is offered.
+ */
+export function ruleFolders(folders: Folder[]) {
+  const excluded = [
+    "deleteditems",
+    "junkemail",
+    "drafts",
+    "sentitems",
+    "outbox",
+  ];
+  if (!excluded.every((role) => folders.some((f) => f.role === role)))
+    return [];
+  return folders.filter(
+    (f) =>
+      validId(f.id) &&
+      f["@odata.type"] !== "#microsoft.graph.mailSearchFolder" &&
+      (!f.role || f.role === "inbox" || f.role === "archive"),
+  );
+}
+
+// Desktop interchange, format "bareed-rules" version 1.
+export function exportRules(rules: Rule[], folders: Folder[]) {
+  const named: [string, { name: string; role: string }][] = [];
+  for (const id of new Set(
+    rules.flatMap((r) => [r.folder, r.actions.move ?? r.folder]),
+  )) {
+    const f = folders.find((f) => f.id === id);
+    if (f)
+      named.push([
+        id,
+        {
+          name: f.displayName,
+          role: f.role === "inbox" || f.role === "archive" ? f.role : "",
+        },
+      ]);
+  }
+  return JSON.stringify(
+    {
+      format: "bareed-rules",
+      version: 1,
+      folders: Object.fromEntries(named),
+      templates: {},
+      rules: rules.map(({ id: _, actions: { read, flag, move }, ...rule }) => ({
+        ...rule,
+        actions: [
+          ...(read === undefined
+            ? []
+            : [{ type: read ? "mark read" : "mark unread" }]),
+          ...(flag === undefined ? [] : [{ type: flag ? "flag" : "unflag" }]),
+          ...(move === undefined ? [] : [{ type: "move", value: move }]),
+        ],
+      })),
+    },
+    null,
+    2,
+  );
+}
+function importOne(raw: unknown, named: Json, folders: Folder[]) {
+  if (
+    !isObject(raw) ||
+    !only(raw, [
+      "name",
+      "enabled",
+      "folder",
+      "includeSubfolders",
+      "mode",
+      "conditions",
+      "exceptions",
+      "actions",
+      "stop",
+    ]) ||
+    (raw.includeSubfolders ?? false) !== false ||
+    typeof (raw.enabled ?? false) !== "boolean" ||
+    !Array.isArray(raw.actions)
+  )
+    return;
+  const place = (id: unknown) => {
+    if (!validId(id)) return;
+    const known = Object.hasOwn(named, id) ? named[id] : undefined;
+    const same = folders.find((f) => f.id === id);
+    if (known === undefined) return same?.id;
+    if (
+      !isObject(known) ||
+      typeof known.name !== "string" ||
+      typeof (known.role ?? "") !== "string"
+    )
+      return;
+    const role = known.role || "";
+    // Inbox and Archive have the same role names on the desktop.
+    if (role) return folders.find((f) => f.role === role)?.id;
+    if (same && !same.role && same.displayName === known.name) return same.id;
+    // Two folders with one name leave the target unknown.
+    const matches = folders.filter(
+      (f) => !f.role && f.displayName === known.name,
+    );
+    return matches.length === 1 ? matches[0].id : undefined;
+  };
+  const actions: Change = {};
+  for (const a of raw.actions) {
+    if (!isObject(a) || !only(a, ["type", "value"])) return;
+    if (a.type === "move") {
+      const move = place(a.value);
+      if (!move || actions.move) return;
+      actions.move = move;
+      continue;
+    }
+    const key =
+      a.type === "mark read" || a.type === "mark unread"
+        ? "read"
+        : a.type === "flag" || a.type === "unflag"
+          ? "flag"
+          : undefined;
+    if (!key || (a.value ?? "") !== "" || actions[key] !== undefined) return;
+    actions[key] = a.type === "mark read" || a.type === "flag";
+  }
+  const when = conditions(raw.conditions, 1);
+  if (!when || typeof raw.name !== "string") return;
+  return readRule({
+    id: crypto.randomUUID(),
+    name: trim(raw.name) || when[0].value,
+    // Nothing from a file acts until its owner turns it on.
+    enabled: false,
+    folder: place(raw.folder),
+    mode: raw.mode ?? "all",
+    conditions: when,
+    exceptions: raw.exceptions ?? [],
+    actions,
+    stop: raw.stop ?? false,
+  });
+}
+/** Whole rules only. The rest are named, never trimmed down to fit. */
+export function importRules(text: string, folders: Folder[]) {
+  let file: unknown;
+  try {
+    file = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (
+    !isObject(file) ||
+    !only(file, ["format", "version", "folders", "templates", "rules"]) ||
+    file.format !== "bareed-rules" ||
+    file.version !== 1 ||
+    !isObject(file.folders ?? {}) ||
+    !Array.isArray(file.rules) ||
+    file.rules.length > maxRules
+  )
+    return null;
+  const named = (file.folders ?? {}) as Json;
+  const rules: Rule[] = [];
+  const rejected: string[] = [];
+  file.rules.forEach((raw: unknown, i) => {
+    const rule = importOne(raw, named, folders);
+    if (rule) rules.push(rule);
+    else
+      rejected.push(
+        isObject(raw) && typeof raw.name === "string" && trim(raw.name)
+          ? trim(raw.name).slice(0, maxName)
+          : "#" + (i + 1),
+      );
+  });
+  return { rules, rejected };
+}
+
+// Messages.
+type FlagStatus = "notFlagged" | "flagged" | "complete";
+export interface Mail {
+  id: string;
+  changeKey: string;
+  folder: string;
+  draft: boolean;
+  read: boolean;
+  attachments: boolean;
+  flag: FlagStatus;
+  received: string;
+  // Undefined means Outlook's answer didn't say, never that there is none.
+  subject?: string;
+  from?: string;
+  to?: string[];
+}
+function address(raw: unknown) {
+  const mail = isObject(raw) ? raw.emailAddress : undefined;
+  return isObject(mail) && typeof mail.address === "string" && mail.address
+    ? mail.address
+    : undefined;
+}
+export function readMail(raw: unknown): Mail | undefined {
+  if (
+    !isObject(raw) ||
+    !validId(raw.id) ||
+    !validId(raw.changeKey) ||
+    !validId(raw.parentFolderId) ||
+    typeof raw.isDraft !== "boolean" ||
+    typeof raw.isRead !== "boolean" ||
+    typeof raw.hasAttachments !== "boolean" ||
+    !isObject(raw.flag)
+  )
+    return;
+  const status = raw.flag.flagStatus;
+  if (status !== "notFlagged" && status !== "flagged" && status !== "complete")
+    return;
+  const to = Array.isArray(raw.toRecipients)
+    ? raw.toRecipients.map(address)
+    : undefined;
+  return {
+    id: raw.id,
+    changeKey: raw.changeKey,
+    folder: raw.parentFolderId,
+    draft: raw.isDraft,
+    read: raw.isRead,
+    attachments: raw.hasAttachments,
+    flag: status,
+    received:
+      typeof raw.receivedDateTime === "string" ? raw.receivedDateTime : "",
+    subject:
+      raw.subject === null
+        ? ""
+        : typeof raw.subject === "string"
+          ? raw.subject
+          : undefined,
+    from: address(raw.from),
+    to: to && to.every((a) => a !== undefined) ? to : undefined,
+  };
+}
+
+function hit(c: Condition, mail: Mail): boolean | undefined {
+  if (c.field === "attachments") return mail.attachments === (c.value === "yes");
+  if (c.field === "subject") {
+    if (mail.subject === undefined) return;
+    const text = foldText(mail.subject);
+    const wanted = foldText(c.value);
+    return c.op === "contains"
+      ? text.includes(wanted)
+      : c.op === "starts with"
+        ? text.startsWith(wanted)
+        : c.op === "ends with"
+          ? text.endsWith(wanted)
+          : text === wanted;
+  }
+  const test = (a: string) =>
+    c.op === "domain"
+      ? inDomain(a, c.value)
+      : foldAddress(a) === foldAddress(c.value);
+  return c.field === "sender"
+    ? mail.from === undefined
+      ? undefined
+      : test(mail.from)
+    : mail.to?.some(test);
+}
+const some = (hits: (boolean | undefined)[]) =>
+  hits.includes(true) ? true : hits.includes(undefined) ? undefined : false;
+const every = (hits: (boolean | undefined)[]) =>
+  hits.includes(false) ? false : hits.includes(undefined) ? undefined : true;
+function matches(rule: Rule, mail: Mail): boolean | undefined {
+  const test = (c: Condition) => hit(c, mail);
+  const when = (rule.mode === "any" ? some : every)(rule.conditions.map(test));
+  const except = some(rule.exceptions.map(test));
+  return every([when, except === undefined ? undefined : !except]);
+}
+
+type Decision =
+  | { kind: "none" | "noop" | "incomplete" | "conflict" }
+  | { kind: "change"; change: Change; rules: string[] };
+/** What the rules, in order, do to a message as it is now. */
+export function decide(rules: Rule[], mail: Mail): Decision {
+  const wanted: Change = {};
+  const names: string[] = [];
+  for (const rule of rules) {
+    const matched = matches(rule, mail);
+    // A rule that can't be decided might have stopped the ones after it.
+    if (matched === undefined) return { kind: "incomplete" };
+    if (!matched) continue;
+    const { move } = rule.actions;
+    if (move && wanted.move && move !== wanted.move)
+      return { kind: "conflict" };
+    Object.assign(wanted, rule.actions);
+    names.push(rule.name);
+    if (rule.stop) break;
+  }
+  if (!names.length) return { kind: "none" };
+  const change: Change = {};
+  if (wanted.read !== undefined && wanted.read !== mail.read)
+    change.read = wanted.read;
+  if (wanted.flag !== undefined && wanted.flag !== (mail.flag === "flagged"))
+    change.flag = wanted.flag;
+  if (wanted.move !== undefined && wanted.move !== mail.folder)
+    change.move = wanted.move;
+  return Object.keys(change).length
+    ? { kind: "change", change, rules: names }
+    : { kind: "noop" };
+}
+
+// Preview, then run.
+export class RuleError extends Error {
+  constructor(readonly reason: "noRules" | "folders") {
+    super("Rules can't run");
+  }
+}
+export interface Item {
+  mail: Mail;
+  change: Change;
+  rules: string[];
+}
+export interface Preview {
+  source: Folder;
+  targets: Folder[];
+  items: Item[];
+  scanned: number;
+  truncated: boolean;
+  drafts: number;
+  none: number;
+  noop: number;
+  incomplete: number;
+  conflict: number;
+}
+/** Reads only. Nothing in here may change the mailbox. */
+export async function previewRules(
+  graph: Graph,
+  rules: Rule[],
+  folder: string,
+): Promise<Preview> {
+  const active = rules.filter((r) => r.enabled && r.folder === folder);
+  if (!active.length) throw new RuleError("noRules");
+  const folders = ruleFolders(await graph.folders());
+  const source = folders.find((f) => f.id === folder);
+  const wanted = new Set(active.flatMap((r) => r.actions.move ?? []));
+  const targets = folders.filter((f) => wanted.has(f.id));
+  if (!source || targets.length !== wanted.size) throw new RuleError("folders");
+  const result: Preview = {
+    source,
+    targets,
+    items: [],
+    scanned: 0,
+    truncated: false,
+    drafts: 0,
+    none: 0,
+    noop: 0,
+    incomplete: 0,
+    conflict: 0,
+  };
+  const seen = new Set<string>();
+  let cursor: Cursor | undefined;
+  for (let page = 0; page < maxPages; page++) {
+    const found = await graph.scan(folder, cursor);
+    if (!Array.isArray(found.value)) throw new Error("Unexpected mail page");
+    for (const raw of found.value) {
+      const mail = readMail(raw);
+      // New mail can push a message onto the next page as well.
+      if (mail && seen.has(mail.id)) continue;
+      if (result.scanned === maxMessages) {
+        result.truncated = true;
+        break;
+      }
+      result.scanned++;
+      if (mail) seen.add(mail.id);
+      if (!mail || mail.folder !== folder) result.incomplete++;
+      else if (mail.draft) result.drafts++;
+      else {
+        const decision = decide(active, mail);
+        if (decision.kind === "change")
+          result.items.push({
+            mail,
+            change: decision.change,
+            rules: decision.rules,
+          });
+        else result[decision.kind]++;
+      }
+    }
+    cursor = found.next;
+    if (!cursor || result.truncated) break;
+  }
+  if (cursor) result.truncated = true;
+  return result;
+}
+
+export type Outcome =
+  | "applied"
+  | "skipped"
+  | "refused"
+  | "partial"
+  | "uncertain"
+  | "uncertainMove"
+  | "notAttempted";
+export type Stop =
+  | "user"
+  | "busy"
+  | "changed"
+  | "throttled"
+  | "expired"
+  | "failure";
+const signature = (mail: Mail) => JSON.stringify(mail);
+function stopFor(error: unknown): Stop {
+  const status = error instanceof GraphError ? error.status : undefined;
+  return status === 401
+    ? "expired"
+    : status === 429
+      ? "throttled"
+      : "failure";
+}
+// Status 0 is a token failure before anything left the browser. Other errors,
+// including timeouts and server errors, say nothing about what Outlook did.
+const refused = (error: unknown) =>
+  error instanceof GraphError &&
+  (error.status === 0 ||
+    (error.status >= 400 && error.status < 500 && error.status !== 408));
+
+const spent = new WeakSet<Preview>();
+/**
+ * Applies one preview once, a message at a time. Mutations are never retried.
+ * The first refusal or unverified answer ends the run.
+ */
+export function runRules(
+  graph: Graph,
+  lockName: string,
+  preview: Preview,
+  report: (outcomes: Outcome[]) => void,
+  stopped: () => boolean,
+): Promise<Stop | undefined> {
+  if (spent.has(preview)) return Promise.resolve("busy");
+  spent.add(preview);
+  const outcomes = preview.items.map((): Outcome => "notAttempted");
+  const set = (i: number, outcome: Outcome) => {
+    outcomes[i] = outcome;
+    report([...outcomes]);
+  };
+  report([...outcomes]);
+  // Other tabs with this account share the mailbox.
+  return navigator.locks.request(
+    lockName,
+    { ifAvailable: true },
+    async (lock): Promise<Stop | undefined> => {
+      if (!lock) return "busy";
+      try {
+        const now = ruleFolders(await graph.folders());
+        if (
+          [preview.source, ...preview.targets].some(
+            (f) =>
+              !now.some(
+                (n) =>
+                  n.id === f.id &&
+                  n.role === f.role &&
+                  n.displayName === f.displayName,
+              ),
+          )
+        )
+          return "changed";
+      } catch (error) {
+        return stopFor(error);
+      }
+      for (const [i, { mail, change }] of preview.items.entries()) {
+        if (stopped()) return "user";
+        let current: Mail | undefined;
+        try {
+          current = readMail(await graph.inspect(mail.id));
+        } catch (error) {
+          if (!(error instanceof GraphError && error.status === 404))
+            return stopFor(error);
+        }
+        if (!current || signature(current) !== signature(mail)) {
+          set(i, "skipped");
+          continue;
+        }
+        if (stopped()) return "user";
+        const expected: Mail = {
+          ...mail,
+          read: change.read ?? mail.read,
+          flag:
+            change.flag === undefined
+              ? mail.flag
+              : change.flag
+                ? "flagged"
+                : "notFlagged",
+        };
+        const marks = change.read !== undefined || change.flag !== undefined;
+        if (marks) {
+          let updated: Mail | undefined;
+          try {
+            updated = readMail(
+              await graph.update(mail.id, {
+                ...(change.read === undefined ? {} : { isRead: change.read }),
+                ...(change.flag === undefined
+                  ? {}
+                  : { flag: { flagStatus: expected.flag } }),
+              }),
+            );
+          } catch (error) {
+            set(i, refused(error) ? "refused" : "uncertain");
+            return stopFor(error);
+          }
+          if (
+            !updated ||
+            updated.id !== mail.id ||
+            updated.folder !== mail.folder ||
+            (change.read !== undefined && updated.read !== change.read) ||
+            (change.flag !== undefined && updated.flag !== expected.flag)
+          ) {
+            set(i, "uncertain");
+            return "failure";
+          }
+          // Something else changed it meanwhile. It may no longer match.
+          if (
+            change.move &&
+            signature({ ...updated, changeKey: "" }) !==
+              signature({ ...expected, changeKey: "" })
+          ) {
+            set(i, "partial");
+            return "changed";
+          }
+        }
+        if (change.move) {
+          let moved: Mail | undefined;
+          try {
+            moved = readMail(await graph.move(mail.id, change.move));
+          } catch (error) {
+            set(
+              i,
+              refused(error)
+                ? marks
+                  ? "partial"
+                  : "refused"
+                : marks
+                  ? "uncertainMove"
+                  : "uncertain",
+            );
+            return stopFor(error);
+          }
+          if (
+            !moved ||
+            moved.id !== mail.id ||
+            moved.folder !== change.move ||
+            moved.draft ||
+            moved.read !== expected.read ||
+            moved.flag !== expected.flag
+          ) {
+            set(i, marks ? "uncertainMove" : "uncertain");
+            return "failure";
+          }
+        }
+        set(i, "applied");
+      }
+    },
+  );
+}

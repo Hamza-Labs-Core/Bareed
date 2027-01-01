@@ -44,6 +44,9 @@ function graphUrl(path: string) {
 }
 const fields =
   "id,parentFolderId,subject,from,toRecipients,bodyPreview,receivedDateTime,isRead,hasAttachments,isDraft";
+// What a folder rule compares and verifies. See rule-engine.ts.
+const ruleFields =
+  "id,changeKey,parentFolderId,subject,from,toRecipients,receivedDateTime,isRead,hasAttachments,isDraft,flag";
 export interface Recipient {
   emailAddress: { address: string; name?: string };
 }
@@ -72,6 +75,7 @@ export interface Folder {
   displayName: string;
   unreadItemCount: number;
   role?: Role;
+  "@odata.type"?: string;
 }
 export interface Page<T> {
   value: T[];
@@ -213,6 +217,44 @@ export class Graph {
     else query.set("$orderby", "receivedDateTime desc");
     const base = search ? "" : "/mailFolders/" + quote(folder);
     return this.page<Message>(base + "/messages?" + query, cursor);
+  }
+  scan(folder: string, cursor?: Cursor) {
+    const query = new URLSearchParams({
+      $select: ruleFields,
+      $top: "50",
+      $orderby: "receivedDateTime desc",
+    });
+    return this.page<unknown>(
+      "/mailFolders/" + quote(folder) + "/messages?" + query,
+      cursor,
+    );
+  }
+  inspect(id: string) {
+    return this.get<unknown>(
+      "/messages/" + quote(id) + "?$select=" + ruleFields,
+    );
+  }
+  // request() retries only GET. Callers verify the message these return.
+  async update(
+    id: string,
+    changes: { isRead?: boolean; flag?: { flagStatus: string } },
+  ): Promise<unknown> {
+    const response = await this.request(
+      "/messages/" + quote(id),
+      "PATCH",
+      changes,
+    );
+    if (response.status !== 200) throw new Error("Unexpected update response");
+    return response.json();
+  }
+  async move(id: string, destinationId: string): Promise<unknown> {
+    const response = await this.request(
+      "/messages/" + quote(id) + "/move",
+      "POST",
+      { destinationId },
+    );
+    if (response.status !== 201) throw new Error("Unexpected move response");
+    return response.json();
   }
   async read(id: string) {
     const message = await this.get<Message>(

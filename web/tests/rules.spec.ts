@@ -1,0 +1,509 @@
+import { readFile } from "node:fs/promises";
+import { expect, test, type Page } from "@playwright/test";
+import { login, outlook } from "./outlook";
+
+const key = "bareed.rules.v1.alex.9188040d-6c67-4c5b-b112-36a304b66dad";
+const button = (page: Page, name: string) =>
+  page.getByRole("button", { name, exact: true });
+const panel = (page: Page) => page.getByRole("dialog", { name: "Rules" });
+const person = (address: string) => ({ emailAddress: { address } });
+interface Mail {
+  id: string;
+  changeKey: string;
+  parentFolderId: string;
+  [key: string]: unknown;
+}
+const mail = (id: string, change: Record<string, unknown> = {}): Mail => ({
+  id,
+  changeKey: id + "-1",
+  parentFolderId: "f-inbox",
+  subject: "Invoice " + id,
+  from: person("maya@example.test"),
+  toRecipients: [person("alex@example.test")],
+  receivedDateTime: "2026-12-31T19:00:00Z",
+  isRead: false,
+  hasAttachments: false,
+  isDraft: false,
+  flag: { flagStatus: "notFlagged" },
+  ...change,
+});
+const rule = (id: string, change: Record<string, unknown> = {}) => ({
+  id,
+  name: "Rule " + id,
+  enabled: true,
+  folder: "f-inbox",
+  mode: "all",
+  conditions: [{ field: "subject", op: "contains", value: "INVOICE" }],
+  exceptions: [],
+  actions: { read: true, move: "f-Projects" },
+  stop: false,
+  ...change,
+});
+
+// A small mailbox in front of the shared fixture. Only requests that rules make
+// are answered here. Everything else falls back to outlook().
+async function mailbox(page: Page, mails: Mail[], rules?: unknown) {
+  const provider = await outlook(page);
+  const state = {
+    provider,
+    mails,
+    scans: 0,
+    pageSize: 50,
+    writes: [] as string[],
+    patch: {} as { status?: number; change?: Record<string, unknown> },
+    move: {} as { status?: number; change?: Record<string, unknown> },
+  };
+  await page
+    .context()
+    .route("https://graph.microsoft.com/**", async (route) => {
+      const request = route.request();
+      const url = new URL(request.url());
+      const part = decodeURIComponent(url.pathname).replace("/v1.0/me", "");
+      const reply = (json: unknown, status = 200) =>
+        route.fulfill({
+          json,
+          status,
+          headers: { "access-control-allow-origin": "*" },
+        });
+      const wanted = url.searchParams.get("$select")?.includes("changeKey");
+      if (part === "/mailFolders/f-inbox/messages" && wanted) {
+        expect(request.method()).toBe("GET");
+        expect(request.headers().prefer).toContain('IdType="ImmutableId"');
+        state.scans++;
+        const start = Number(url.searchParams.get("$skiptoken") ?? 0);
+        const end = start + state.pageSize;
+        url.searchParams.set("$skiptoken", String(end));
+        return reply({
+          value: state.mails.slice(start, end),
+          ...(end < state.mails.length ? { "@odata.nextLink": url.href } : {}),
+        });
+      }
+      const [, id, move] =
+        /^\/messages\/([^/]+?)(\/move)?$/.exec(part) ?? [];
+      const found = state.mails.find((m) => m.id === id);
+      if (request.method() === "GET") {
+        if (!id || !wanted || id === "draft+1=") return route.fallback();
+        return found ? reply(found) : reply({}, 404);
+      }
+      if (!found) return route.fallback();
+      expect(request.headers().prefer).toContain('IdType="ImmutableId"');
+      const body = request.postDataJSON();
+      state.writes.push(
+        request.method() + " " + id + " " + JSON.stringify(body),
+      );
+      const answer = move ? state.move : state.patch;
+      if (answer.status) return reply({}, answer.status);
+      Object.assign(
+        found,
+        move ? { parentFolderId: body.destinationId } : body,
+        { changeKey: found.changeKey + "+" },
+      );
+      return reply({ ...found, ...answer.change }, move ? 201 : 200);
+    });
+  await login(page);
+  // On a phone the folder rail is there but hidden.
+  await expect(page.locator(".rail").getByText("Projects")).toBeAttached();
+  if (rules)
+    await page.evaluate(([k, v]) => sessionStorage.setItem(k, v), [
+      key,
+      typeof rules === "string" ? rules : JSON.stringify(rules),
+    ] as const);
+  return state;
+}
+async function open(page: Page) {
+  await button(page, "Rules").click();
+  await expect(panel(page)).toBeVisible();
+}
+const preview = (page: Page) => button(page, "Preview").click();
+async function apply(page: Page, count: number) {
+  page.once("dialog", (dialog) => dialog.accept());
+  await button(page, `Apply to ${count} messages`).click();
+}
+const rows = (page: Page) => panel(page).locator(".rules-rows li");
+
+test("a rule from an open message previews without writing, then marks before it moves", async ({
+  page,
+}, info) => {
+  const state = await mailbox(page, [
+    mail("a"),
+    mail("other", { from: person("sam@example.test") }),
+  ]);
+  await page.getByText("Trip plans").first().click();
+  await button(page, "Create rule").click();
+  const editor = panel(page);
+  await expect(editor.getByLabel("Value")).toHaveValue("maya@example.test");
+  await editor.getByLabel("Read state").selectOption({ label: "Mark as read" });
+  await editor.getByLabel("Move to").selectOption({ label: "Projects" });
+  await page.screenshot({ path: info.outputPath("rule-editor.png") });
+  await button(page, "Save rule").click();
+  await preview(page);
+  await expect(editor).toContainText("Checked 2 messages.");
+  await expect(editor).toContainText("That is the whole folder.");
+  await expect(rows(page)).toHaveCount(1);
+  await expect(rows(page)).toContainText("Invoice a");
+  await expect(rows(page)).toContainText("Mark as read");
+  expect(state.writes).toEqual([]);
+
+  // Declining the confirmation is not a run.
+  page.once("dialog", (dialog) => dialog.dismiss());
+  await button(page, "Apply to 1 messages").click();
+  await expect(button(page, "Apply to 1 messages")).toBeEnabled();
+  expect(state.writes).toEqual([]);
+
+  await apply(page, 1);
+  await expect(editor).toContainText("Finished.");
+  await expect(editor).toContainText("Applied: 1");
+  await page.screenshot({ path: info.outputPath("rule-result.png") });
+  expect(state.writes).toEqual([
+    'PATCH a {"isRead":true}',
+    'POST a {"destinationId":"f-Projects"}',
+  ]);
+  // One preview is good for one run.
+  await expect(page.getByRole("button", { name: /^Apply to/ })).toHaveCount(0);
+  expect(state.provider.unexpected).toEqual([]);
+});
+
+test("order, stop, exceptions, lookalikes, missing senders and drafts decide the preview", async ({
+  page,
+}) => {
+  const from = (address: string) => ({ from: person(address) });
+  const state = await mailbox(
+    page,
+    [
+      mail("a", from("Bill@KITE.test")),
+      mail("b", { ...from("bill@kite.test"), subject: "Invoice: Keep" }),
+      // Kelvin sign, a longer domain and an invisible character are not kite.test.
+      mail("c", { ...from("bill@\u212aite.test"), subject: "Hello" }),
+      mail("d", { ...from("bill@kite.test.evil.test"), subject: "Hello" }),
+      mail("e", { ...from("bill@ki\u200bte.test"), subject: "Hello" }),
+      mail("f", { from: undefined }),
+      mail("g", { isDraft: true }),
+      mail("h", { subject: undefined }),
+      // The next page repeats a message that moved down.
+      mail("a", from("Bill@KITE.test")),
+    ],
+    [
+      rule("first", {
+        conditions: [{ field: "sender", op: "domain", value: "kite.test" }],
+        exceptions: [{ field: "subject", op: "contains", value: "keep" }],
+        actions: { flag: true },
+        stop: true,
+      }),
+      rule("second", { actions: { move: "f-Projects" } }),
+    ],
+  );
+  state.pageSize = 8;
+  await open(page);
+  await preview(page);
+  await expect(panel(page)).toContainText("Checked 8 messages.");
+  await expect(panel(page)).toContainText(
+    "3 not matched, 0 already as the rules want, 1 drafts",
+  );
+  await expect(panel(page)).toContainText("2 messages are left alone because");
+  await expect(rows(page)).toHaveCount(2);
+  await expect(rows(page).nth(0)).toContainText("Invoice a");
+  await expect(rows(page).nth(0)).toContainText("Flag");
+  await expect(rows(page).nth(0)).not.toContainText("Move to");
+  await expect(rows(page).nth(1)).toContainText("Invoice: Keep");
+  await expect(rows(page).nth(1)).toContainText("Move to");
+
+  // Changing the order discards the preview and changes the outcome.
+  await button(page, "Move down").first().click();
+  await expect(rows(page)).toHaveCount(0);
+  await expect(page.getByRole("button", { name: /^Apply to/ })).toHaveCount(0);
+  await preview(page);
+  await expect(rows(page).nth(0)).toContainText("Flag");
+  await expect(rows(page).nth(0)).toContainText("Move to");
+  expect(state.writes).toEqual([]);
+});
+
+test("rules that disagree on a folder and messages already done are left alone", async ({
+  page,
+}) => {
+  const state = await mailbox(
+    page,
+    [
+      mail("both", { hasAttachments: true }),
+      mail("done", {
+        subject: "Report",
+        isRead: true,
+        toRecipients: [person("team@example.test")],
+      }),
+    ],
+    [
+      rule("one", { actions: { move: "f-Projects" } }),
+      rule("two", {
+        conditions: [{ field: "attachments", op: "equals", value: "yes" }],
+        actions: { move: "f-archive" },
+      }),
+      rule("three", {
+        mode: "any",
+        conditions: [
+          { field: "to", op: "equals", value: "TEAM@example.test" },
+          { field: "subject", op: "equals", value: "nothing" },
+        ],
+        actions: { read: true },
+      }),
+    ],
+  );
+  await open(page);
+  await preview(page);
+  await expect(panel(page)).toContainText("to different folders");
+  await expect(panel(page)).toContainText("1 already as the rules want");
+  await expect(rows(page)).toHaveCount(0);
+
+  // Turned-off rules never count.
+  for (const box of await panel(page).getByRole("checkbox").all())
+    await box.uncheck();
+  await preview(page);
+  await expect(panel(page)).toContainText(
+    "No rule that is on uses this folder.",
+  );
+  expect(state.scans).toBe(1);
+  page.once("dialog", (dialog) => dialog.accept());
+  await button(page, "Delete rule").first().click();
+  await expect(panel(page).getByRole("checkbox")).toHaveCount(2);
+  expect(state.writes).toEqual([]);
+});
+
+test("messages that changed or disappeared after the preview are skipped", async ({
+  page,
+}) => {
+  const state = await mailbox(
+    page,
+    [mail("same"), mail("edited"), mail("moved"), mail("gone")],
+    [rule("r", { actions: { flag: true } })],
+  );
+  await open(page);
+  await preview(page);
+  await expect(rows(page)).toHaveCount(4);
+  state.mails[1].changeKey = "newer";
+  state.mails[2].parentFolderId = "f-archive";
+  state.mails.pop();
+  await apply(page, 4);
+  await expect(panel(page)).toContainText("Applied: 1");
+  await expect(panel(page)).toContainText("changed since the preview: 3");
+  expect(state.writes).toEqual([
+    'PATCH same {"flag":{"flagStatus":"flagged"}}',
+  ]);
+});
+
+for (const [name, answer, kind, stop, writes] of [
+  [
+    "a lost move after a mark",
+    { move: { status: 503 } },
+    "Read state or flag changed, move uncertain: 1",
+    "didn’t confirm",
+    2,
+  ],
+  [
+    "a refused move after a mark",
+    { move: { status: 403 } },
+    "Partly applied, not moved: 1",
+    "didn’t confirm",
+    2,
+  ],
+  [
+    "a move that lands in another folder",
+    { move: { change: { parentFolderId: "f-archive" } } },
+    "move uncertain: 1",
+    "didn’t confirm",
+    2,
+  ],
+  [
+    "a move that returns another message",
+    { move: { change: { id: "copy" } } },
+    "move uncertain: 1",
+    "didn’t confirm",
+    2,
+  ],
+  [
+    "a mark that Outlook didn’t keep",
+    { patch: { change: { isRead: false } } },
+    "Uncertain, check in Outlook: 1",
+    "didn’t confirm",
+    1,
+  ],
+  [
+    "a message that changed between the mark and the move",
+    { patch: { change: { subject: "Other" } } },
+    "Partly applied, not moved: 1",
+    "something changed in Outlook",
+    1,
+  ],
+  [
+    "a throttled mark",
+    { patch: { status: 429 } },
+    "Refused by Outlook, not changed: 1",
+    "limiting requests",
+    1,
+  ],
+] as const)
+  test(name + " stops the run without a retry", async ({ page }) => {
+    const state = await mailbox(page, [mail("a"), mail("b")], [rule("r")]);
+    Object.assign(state, answer);
+    await open(page);
+    await preview(page);
+    await apply(page, 2);
+    await expect(panel(page)).toContainText(kind);
+    await expect(panel(page)).toContainText("Not attempted: 1");
+    await expect(panel(page)).toContainText(stop);
+    await expect(panel(page)).not.toContainText("Applied:");
+    expect(state.writes).toHaveLength(writes);
+    expect(state.writes.every((w) => w.includes(" a "))).toBeTruthy();
+  });
+
+test("a large folder stops at 200 messages and says so", async ({ page }) => {
+  const state = await mailbox(
+    page,
+    Array.from({ length: 230 }, (_, i) => mail("m" + i)),
+    [rule("r")],
+  );
+  await open(page);
+  await preview(page);
+  await expect(panel(page)).toContainText("Checked 200 messages.");
+  await expect(panel(page)).toContainText("Older messages in this folder");
+  expect(state.scans).toBe(4);
+  expect(state.writes).toEqual([]);
+});
+
+test("sign-out warns about rules, deletes them and unreadable rules never run", async ({
+  page,
+}) => {
+  const state = await mailbox(page, [mail("a")], [
+    rule("good"),
+    rule("bad", { exceptions: [{ field: "sender", op: "regex", value: "(" }] }),
+  ]);
+  await open(page);
+  await expect(panel(page).getByRole("alert")).toContainText("can’t be read");
+  await expect(panel(page).getByRole("checkbox")).toHaveCount(0);
+  await button(page, "Close").click();
+  const stored = () =>
+    page.evaluate((k) => sessionStorage.getItem(k) !== null, key);
+  const messages: string[] = [];
+  page.once("dialog", (dialog) => {
+    messages.push(dialog.message());
+    return dialog.dismiss();
+  });
+  await button(page, "Sign out").click();
+  expect(await stored()).toBe(true);
+  page.once("dialog", (dialog) => dialog.accept());
+  await button(page, "Sign out").click();
+  await expect(button(page, "Sign in with Microsoft")).toBeEnabled();
+  expect(await stored()).toBe(false);
+  expect(messages.join()).toContain("delete the folder rules");
+  expect(state.writes).toEqual([]);
+});
+
+test("import takes whole rules only, leaves them off, and export reads back", async ({
+  page,
+}) => {
+  const state = await mailbox(page, [mail("a")]);
+  const desktop = (name: string, change: Record<string, unknown> = {}) => ({
+    name,
+    enabled: true,
+    mode: "all",
+    folder: "inbox-there",
+    conditions: [{ field: "subject", op: "contains", value: "invoice" }],
+    exceptions: [],
+    actions: [{ type: "mark read" }, { type: "move", value: "p" }],
+    stop: false,
+    ...change,
+  });
+  const upload = (rules: unknown[], version = 1) =>
+    panel(page)
+      .locator('input[type="file"]')
+      .setInputFiles({
+        name: "rules.json",
+        mimeType: "application/json",
+        buffer: Buffer.from(
+          JSON.stringify({
+            format: "bareed-rules",
+            version,
+            folders: {
+              "inbox-there": { name: "Posteingang", role: "inbox" },
+              p: { name: "Projects", role: "" },
+              trash: { name: "Deleted Items", role: "trash" },
+            },
+            templates: {},
+            rules,
+          }),
+        ),
+      });
+  await open(page);
+  await upload([desktop("Newer")], 2);
+  await expect(panel(page).getByRole("alert")).toContainText("isn’t a Bareed");
+  await upload([
+    desktop("Good"),
+    desktop("Regex exception", {
+      exceptions: [{ field: "subject", op: "regex", value: "a|b" }],
+    }),
+    desktop("Any folder", { folder: "" }),
+    desktop("Deletes", { actions: [{ type: "move", value: "trash" }] }),
+    desktop("Forwards", {
+      actions: [{ type: "mark read" }, { type: "forward", value: "x@y.test" }],
+    }),
+    desktop("Future", { unknown: true }),
+  ]);
+  await expect(panel(page)).toContainText("Imported 1 rules.");
+  await expect(panel(page).locator(".rules-rejected li")).toHaveText([
+    "Regex exception",
+    "Any folder",
+    "Deletes",
+    "Forwards",
+    "Future",
+  ]);
+  await expect(panel(page).getByRole("checkbox")).not.toBeChecked();
+  const saving = page.waitForEvent("download");
+  await button(page, "Export").click();
+  const file = JSON.parse(await readFile(await (await saving).path(), "utf8"));
+  expect(file).toEqual({
+    format: "bareed-rules",
+    version: 1,
+    folders: {
+      "f-inbox": { name: "inbox", role: "inbox" },
+      "f-Projects": { name: "Projects", role: "" },
+    },
+    templates: {},
+    rules: [
+      desktop("Good", {
+        enabled: false,
+        folder: "f-inbox",
+        actions: [{ type: "mark read" }, { type: "move", value: "f-Projects" }],
+      }),
+    ],
+  });
+  expect(state.writes).toEqual([]);
+});
+
+test("Arabic rules fit a phone from the editor to the result", async ({
+  page,
+}, info) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const state = await mailbox(page, [mail("a")], [rule("r")]);
+  await button(page, "العربية").click();
+  await button(page, "القائمة").click();
+  await button(page, "القواعد").click();
+  const rules = page.getByRole("dialog", { name: "القواعد" });
+  const fits = () =>
+    rules
+      .locator(".rules-content")
+      .evaluate((el) => el.scrollWidth <= el.clientWidth);
+  await expect(rules).toHaveCSS("direction", "rtl");
+  await button(page, "تعديل القاعدة").click();
+  await button(page, "إضافة استثناء").click();
+  expect(await fits()).toBe(true);
+  await page.screenshot({ path: info.outputPath("arabic-rule-editor.png") });
+  // An incomplete exception can't be saved.
+  await button(page, "حفظ القاعدة").click();
+  await expect(rules.getByRole("alert")).toBeVisible();
+  await button(page, "إلغاء").click();
+  await button(page, "معاينة").click();
+  await expect(rules.locator(".rules-rows li")).toHaveCount(1);
+  expect(await fits()).toBe(true);
+  page.once("dialog", (dialog) => dialog.accept());
+  await rules.getByRole("button", { name: /^تطبيق على/ }).click();
+  await expect(rules).toContainText("اكتمل التطبيق.");
+  await page.screenshot({ path: info.outputPath("arabic-rule-result.png") });
+  expect(state.writes).toHaveLength(2);
+});
