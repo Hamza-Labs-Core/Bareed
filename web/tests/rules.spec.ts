@@ -527,6 +527,10 @@ test("two tabs never apply rules at once and a run always frees the account", as
   expect(state.provider.unexpected).toEqual([]);
 });
 
+// Folder rules hold each number in a shown folder name in place.
+const numbered = (name: string) =>
+  name.replace(/\p{N}+/gu, "\u200e$&\u200e");
+
 type State = Awaited<ReturnType<typeof mailbox>>;
 const change = (id: string, to: Record<string, string>) => (state: State) => {
   Object.assign(state.folders.find((f) => f.id === id)!, to);
@@ -1612,8 +1616,8 @@ for (const [language, text] of [
     const dialog = page.getByRole("dialog", { name: text.rules, exact: true });
     const labels = {
       ...offered,
-      // Direction marks are not shown.
-      "f-Directed": "تقرير 2",
+      // Its own direction marks are not shown.
+      "f-Directed": numbered("تقرير 2"),
       "f-Stay": `${offered["f-Stay"]} ${text.custom}`,
       "f-Lost": `${offered["f-Lost"]} ${text.custom}`,
     };
@@ -1816,6 +1820,24 @@ for (const [language, text] of [
     page,
   }) => {
     const { direction } = text;
+    // Name, then its words and numbers from left to right on each page.
+    const numbers = {
+      "f-Split": ["1عمل2", "1 عمل 2", "2 عمل 1"],
+      "f-Joined": ["12عمل", "12 عمل", "عمل 12"],
+      "f-After": ["عمل12", "عمل 12", "12 عمل"],
+      "f-Year1": ["2027 تقرير", "2027 تقرير", "تقرير 2027"],
+      "f-Year2": ["تقرير 2027", "تقرير 2027", "2027 تقرير"],
+      "f-Year3": ["2027 Work", "2027 Work", "2027 Work"],
+      "f-Year4": ["Work 2027", "Work 2027", "Work 2027"],
+      "f-Date1": ["2027-01-02 Work", "2027 01 02 Work", "2027 01 02 Work"],
+      "f-Date2": ["Work 2027-02-01", "Work 2027 02 01", "Work 2027 02 01"],
+      "f-Date3": ["يوم 2027-01-02", "يوم 2027 01 02", "2027 01 02 يوم"],
+      "f-Date4": ["يوم 2027-02-01", "يوم 2027 02 01", "2027 02 01 يوم"],
+      "f-Date5": ["2027-01-02 يوم", "2027 01 02 يوم", "يوم 2027 01 02"],
+      "f-Indic1": ["يوم ٢٠٢٧-٠١-٠٢", "يوم ٢٠٢٧ ٠١ ٠٢", "٢٠٢٧ ٠١ ٠٢ يوم"],
+      "f-Indic2": ["١عمل٢", "١ عمل ٢", "٢ عمل ١"],
+      "f-Indic3": ["١٢عمل", "١٢ عمل", "عمل ١٢"],
+    } as const;
     const shown = (name: string) => text.isolate + name + "\u2069";
     const state = await mailbox(
       page,
@@ -1826,6 +1848,9 @@ for (const [language, text] of [
       [
         rule("one", { folder: "f-Mixed1", actions: { move: "f-Mixed2" } }),
         rule("two", { folder: "f-Mixed2", actions: { move: text.turned } }),
+        ...Object.keys(numbers).map((folder) =>
+          rule(folder, { folder, enabled: false, actions: { read: true } }),
+        ),
       ],
     );
     const labels = {
@@ -1835,18 +1860,17 @@ for (const [language, text] of [
       // Marks made these look like "Don't move" in one language or the other.
       "f-Move": "move Don’t",
       "f-Naql": "النقل عدم",
-      // Dates differ, and their numbers sit in the same places.
-      "f-Day1": "يوم 2027-01-02",
-      "f-Day2": "يوم 2027-02-01",
+      ...Object.fromEntries(
+        Object.entries(numbers).map(([id, [name]]) => [id, numbered(name)]),
+      ),
     };
     const names = {
       ...labels,
       "f-Move": "\u200fmove\u200f Don’t",
       "f-Naql": "\u200eالنقل\u200e عدم",
-      "f-Number1": "2027 تقرير",
-      "f-Number2": "تقرير 2027",
-      "f-Number3": "2027 Work",
-      "f-Number4": "Work 2027",
+      ...Object.fromEntries(
+        Object.entries(numbers).map(([id, [name]]) => [id, name]),
+      ),
     };
     for (const [id, displayName] of Object.entries(names))
       state.folders.push({
@@ -1884,8 +1908,6 @@ for (const [language, text] of [
       const byId = Object.fromEntries(options.map((o) => [o.id, o.name]));
       expect(byId).toMatchObject(labels);
       expect(new Set(Object.values(byId)).size).toBe(options.length);
-      for (const i of [1, 2, 3, 4])
-        expect(byId).not.toHaveProperty("f-Number" + i);
       return byId;
     };
     await choices(text.runFolder);
@@ -1915,6 +1937,29 @@ for (const [language, text] of [
       await expect(
         dialog.locator(".rule-summary span > bdi").nth(at),
       ).toHaveAttribute("dir", direction);
+    // The same for every word and number, after the first two rules.
+    const drawn = await dialog
+      .locator(".rule-summary span > bdi")
+      .evaluateAll((list) =>
+        list.slice(2).map((el) => {
+          const node = el.firstChild as Text;
+          return [...node.data.matchAll(/\p{L}+|\p{N}+/gu)]
+            .map(({ 0: part, index }) => {
+              const range = document.createRange();
+              range.setStart(node, index);
+              range.setEnd(node, index + part.length);
+              return { part, left: range.getBoundingClientRect().left };
+            })
+            .sort((a, b) => a.left - b.left)
+            .map(({ part }) => part)
+            .join(" ");
+        }),
+      );
+    expect(drawn).toEqual(
+      Object.values(numbers).map(([, ltr, rtl]) =>
+        direction === "ltr" ? ltr : rtl,
+      ),
+    );
     const summaries = dialog.locator(".rule-summary");
     await expect(summaries.nth(0)).toContainText(shown(labels["f-Mixed2"]));
     await expect(summaries.nth(1)).toContainText(shown(labels[text.turned]));
@@ -1946,6 +1991,133 @@ for (const [language, text] of [
     await run.click();
     await expect(dialog).toContainText(text.changed);
     expect(state.writes).toEqual([]);
+  });
+
+for (const [language, text] of [
+  [
+    "English",
+    {
+      isolate: "\u2066",
+      rules: "Rules",
+      runFolder: "Folder to check",
+      preview: "Preview",
+      unavailable: "A rule uses a folder that isn’t available.",
+      apply: /^Apply to/,
+      finished: "Finished.",
+    },
+  ],
+  [
+    "Arabic",
+    {
+      isolate: "\u2067",
+      rules: "القواعد",
+      runFolder: "المجلد المراد فحصه",
+      preview: "معاينة",
+      unavailable: "تستخدم إحدى القواعد مجلدًا غير متاح.",
+      apply: /^تطبيق على/,
+      finished: "اكتمل التطبيق.",
+    },
+  ],
+] as const)
+  test(`dated folders import and run, lookalikes with numbers don't, in ${language}`, async ({
+    page,
+  }) => {
+    const state = await mailbox(
+      page,
+      [mail("a", { parentFolderId: "f-Date1" })],
+      [rule("twin", { folder: "f-Date1", actions: { move: "f-Twin1" } })],
+    );
+    const names = {
+      "f-Date1": "2027-01-02 Work",
+      "f-Date2": "Work 2027-02-01",
+      "f-Joined": "12عمل",
+      // Only a hidden mark apart.
+      "f-Twin1": "1عمل2",
+      "f-Twin2": "1\u200fعمل2",
+    };
+    for (const [id, displayName] of Object.entries(names))
+      state.folders.push({
+        id,
+        displayName,
+        parentFolderId: "root",
+        unreadItemCount: 0,
+        isHidden: false,
+      });
+    await button(page, "Refresh").click();
+    await expect(
+      page.locator(".rail").getByText(names["f-Date1"]),
+    ).toBeAttached();
+    if (language === "Arabic") await button(page, "العربية").click();
+    await button(page, text.rules).click();
+    const dialog = page.getByRole("dialog", { name: text.rules, exact: true });
+    const source = dialog.getByLabel(text.runFolder);
+    for (const [id, offered] of [
+      ["f-Date1", 1],
+      ["f-Date2", 1],
+      ["f-Joined", 1],
+      ["f-Twin1", 0],
+      ["f-Twin2", 0],
+    ] as const)
+      await expect(source.locator(`option[value="${id}"]`)).toHaveCount(offered);
+
+    // A rule into a lookalike stops before any message is read.
+    await source.selectOption("f-Date1");
+    await button(page, text.preview).click();
+    await expect(dialog.getByRole("alert")).toContainText(text.unavailable);
+    expect(state.scans).toBe(0);
+    expect(state.writes).toEqual([]);
+    const boxes = dialog.getByRole("checkbox");
+    await boxes.first().click();
+    await expect(boxes.first()).not.toBeChecked();
+
+    // Another mailbox's IDs, so the names decide.
+    const entry = (name: string, target: string) => ({
+      name,
+      folder: "old-1",
+      conditions: [{ field: "subject", op: "contains", value: "invoice" }],
+      actions: [{ type: "move", value: target }],
+    });
+    await dialog.locator('input[type="file"]').setInputFiles({
+      name: "r.json",
+      mimeType: "application/json",
+      buffer: Buffer.from(
+        JSON.stringify({
+          format: "bareed-rules",
+          version: 1,
+          folders: {
+            "old-1": { name: names["f-Date1"], role: "" },
+            "old-2": { name: names["f-Date2"], role: "" },
+            "old-3": { name: names["f-Twin1"], role: "" },
+          },
+          templates: {},
+          rules: [entry("Dated", "old-2"), entry("Lookalike", "old-3")],
+        }),
+      ),
+    });
+    await expect(dialog.locator(".rules-rejected li")).toHaveText(["Lookalike"]);
+    await expect(boxes).toHaveCount(2);
+    await expect(boxes.nth(1)).not.toBeChecked();
+    await boxes.nth(1).click();
+    await expect(boxes.nth(1)).toBeChecked();
+
+    const shown = (name: string) => text.isolate + numbered(name) + "\u2069";
+    await button(page, text.preview).click();
+    await expect(dialog.locator(".rules-rows li")).toContainText(
+      shown(names["f-Date2"]),
+    );
+    const run = dialog.getByRole("button", { name: text.apply });
+    let question = "";
+    page.once("dialog", (d) => {
+      question = d.message();
+      return d.dismiss();
+    });
+    await run.click();
+    expect(question).toContain(shown(names["f-Date1"]));
+    expect(state.writes).toEqual([]);
+    page.once("dialog", (d) => d.accept());
+    await run.click();
+    await expect(dialog).toContainText(text.finished);
+    expect(state.writes).toEqual(['POST a {"destinationId":"f-Date2"}']);
   });
 
 test("a large folder stops at 200 messages and says so", async ({ page }) => {

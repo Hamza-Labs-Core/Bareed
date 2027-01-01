@@ -252,9 +252,14 @@ export function Rules({
     );
     return new Map(
       ruleFolders(all).map((f) => {
-        // Direction marks could still reorder the words. Only the shown name
-        // loses them. Checks and exports use the name as Outlook gave it.
-        const name = folderName(f).replace(/[\u061c\u200e\u200f]/g, "");
+        // The name's own direction marks could still reorder its words. And a
+        // number takes its side from the words around it, so "1" and "2" could
+        // meet and read as "12". Marks around each number hold it in place, in
+        // both languages. Only the shown name changes. Checks and exports use
+        // the name as Outlook gave it.
+        const name = folderName(f)
+          .replace(/[\u061c\u200e\u200f]/g, "")
+          .replace(/\p{N}[\p{N}\p{M}]*/gu, "\u200e$&\u200e");
         const key = nameKey(name);
         const label = f.role
           ? custom.has(key)

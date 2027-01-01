@@ -258,24 +258,6 @@ export const nameKey = (name: unknown) =>
         .trim()
     : "";
 
-// Beside a word, a number can be drawn on either side whatever side it was typed
-// on: "12 Work" and "Work 12" look the same in a right-to-left page. Two names
-// are told apart only if their numbers sit in the same places.
-const wordsAndNumbers = (key: string): string[] =>
-  key.match(/\p{N}+|[\p{L}\p{M}]+/gu) ?? [];
-const isNumber = (part: string) => /^\p{N}/u.test(part);
-function numberless(key: string) {
-  const parts = wordsAndNumbers(key);
-  return JSON.stringify([
-    parts.filter((part) => !isNumber(part)),
-    parts.filter(isNumber).sort(),
-  ]);
-}
-const places = (key: string) =>
-  wordsAndNumbers(key)
-    .map((part) => (isNumber(part) ? "0" : "a"))
-    .join("");
-
 /**
  * The top-level folders a rule may act in or move to. Deleted, Junk, Drafts,
  * Sent and Outbox are excluded. If Outlook didn't identify each of them, one
@@ -308,11 +290,6 @@ export function ruleFolders(folders: Folder[]) {
   };
   const ids = tally(folders.map((f) => f.id));
   const names = tally(folders.map((f) => nameKey(f.displayName)));
-  const layouts = new Map<string, Set<string>>();
-  for (const key of names.keys()) {
-    const same = layouts.get(numberless(key)) ?? new Set<string>();
-    layouts.set(numberless(key), same.add(places(key)));
-  }
   return folders.filter(
     (f) =>
       isFolderId(f.id) &&
@@ -321,7 +298,6 @@ export function ruleFolders(folders: Folder[]) {
       !/[\u0080-\u009f\u2800]/.test(f.displayName) &&
       /[^\p{M}\s]/u.test(nameKey(f.displayName)) &&
       names.get(nameKey(f.displayName)) === 1 &&
-      layouts.get(numberless(nameKey(f.displayName)))?.size === 1 &&
       // Everything beside Inbox is top-level. Deleted folders keep their ID
       // but sit inside Deleted Items.
       f.parentFolderId === root &&
