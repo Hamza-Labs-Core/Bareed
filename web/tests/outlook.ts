@@ -3,6 +3,8 @@ import { expect, type Page, type Request } from "@playwright/test";
 const clientId = "11111111-1111-4111-8111-111111111111";
 const authority = "https://login.microsoftonline.com/consumers";
 const graph = "https://graph.microsoft.com/v1.0/me";
+const user = "https://graph.microsoft.com/v1.0/users('alex')";
+const slashUser = "https://graph.microsoft.com/v1.0/users/alex";
 const encode = (value: unknown) =>
   Buffer.from(JSON.stringify(value)).toString("base64url");
 const folders = [
@@ -53,6 +55,21 @@ export async function outlook(page: Page, configured = true) {
     failUpload: false,
     deny: false,
     wrongId: false,
+    account: "alex",
+    sendStatus: 202,
+    missingSent: 0,
+    downloadStatus: 200,
+    uploadWithoutId: false,
+    subject: message.subject,
+    replyTo: message.replyTo,
+    listStatus: 200,
+    throttle: 0,
+    retryAfter: "0",
+    cycle: false,
+    next: "",
+    draft: {} as Record<string, unknown>,
+    draftRevision: "revision1",
+    refreshError: "",
   };
   await page.context().route("**/*", async (route) => {
     const request = route.request(),
@@ -94,6 +111,15 @@ export async function outlook(page: Page, configured = true) {
         });
       }
       if (path.endsWith("/token")) {
+        if (
+          state.refreshError &&
+          new URLSearchParams(request.postData() ?? "").get("grant_type") ===
+            "refresh_token"
+        )
+          return json(
+            { error: state.refreshError, error_description: "synthetic" },
+            400,
+          );
         const now = Math.floor(Date.now() / 1000);
         const tid = "9188040d-6c67-4c5b-b112-36a304b66dad";
         const claims = {
@@ -103,17 +129,18 @@ export async function outlook(page: Page, configured = true) {
           exp: now + 3600,
           nonce: state.auth.get("nonce"),
           tid,
-          oid: "alex",
-          sub: "alex",
-          name: "Alex Lee",
-          preferred_username: "alex@example.test",
+          oid: state.account,
+          sub: state.account,
+          name: state.account === "alex" ? "Alex Lee" : "Bea Lee",
+          preferred_username: state.account + "@example.test",
         };
         return json({
           token_type: "Bearer",
           scope: "Mail.ReadWrite Mail.Send",
           expires_in: 3600,
-          access_token: "synthetic-only",
-          client_info: encode({ uid: "alex", utid: tid }),
+          refresh_token: "synthetic-refresh-" + state.account,
+          access_token: "synthetic-" + state.account,
+          client_info: encode({ uid: state.account, utid: tid }),
           id_token: [encode({ alg: "none" }), encode(claims), "fixture"].join(
             ".",
           ),
@@ -141,49 +168,97 @@ export async function outlook(page: Page, configured = true) {
         });
       return unexpected();
     }
-    if (!url.href.startsWith(graph + "/")) return unexpected();
-    expect(request.headers().authorization).toBe("Bearer synthetic-only");
+    const base = [graph, user, slashUser].find((root) =>
+      url.href.startsWith(root + "/"),
+    );
+    if (!base) return unexpected();
+    expect(request.headers().authorization).toBe(
+      "Bearer synthetic-" + state.account,
+    );
     expect(request.headers().prefer).toContain('IdType="ImmutableId"');
     state.calls.push(request);
-    const part = decodeURIComponent(path.slice(new URL(graph).pathname.length));
+    const part = decodeURIComponent(path.slice(new URL(base).pathname.length));
     if (request.method() === "POST") {
-      if (part === "/messages" || part === "/messages/msg+1=/createReply")
-        return json({ id: "draft+1=", isDraft: true }, 201);
+      if (part === "/messages" || part === "/messages/msg+1=/createReply") {
+        const data = request.postDataJSON();
+        state.draft = data.message ?? data;
+        return json(
+          {
+            ...state.draft,
+            id: "draft+1=",
+            isDraft: true,
+            changeKey: state.draftRevision,
+          },
+          201,
+        );
+      }
       if (part === "/messages/draft+1=/attachments")
-        return state.failUpload ? json({}, 413) : json({ id: "uploaded" }, 201);
+        return state.failUpload
+          ? json({}, 413)
+          : json(state.uploadWithoutId ? {} : { id: "uploaded" }, 201);
       if (part === "/messages/draft+1=/send") {
         if (state.loseSend) return route.abort();
-        return route.fulfill({ status: 202 });
+        return route.fulfill({ status: state.sendStatus });
       }
       return unexpected();
     }
-    if (part === "/mailFolders") return json({ value: folders.map(folder) });
+    if (part === "/messages/draft+1=")
+      return json({
+        ...state.draft,
+        id: "draft+1=",
+        isDraft: true,
+        changeKey: state.draftRevision,
+      });
+    const paged = url.searchParams.has("$skip");
+    const continuation = (root: string) =>
+      !paged || state.cycle ? root + part + "?$skip=1" : undefined;
+    if (part === "/mailFolders")
+      return json({
+        value: paged ? [folder("Projects")] : folders.slice(0, -1).map(folder),
+        "@odata.nextLink": continuation(user),
+      });
     if (/^\/mailFolders\/[^/]+$/.test(part))
       return json(folder(part.split("/").pop()!));
     if (part === "/mailFolders/sentitems/messages/draft+1=")
-      return state.confirmed
+      return state.confirmed && state.missingSent-- <= 0
         ? json({ id: state.wrongId ? "other" : "draft+1=", isDraft: false })
         : json({}, 404);
     if (part === "/messages/msg+1=") {
       expect(request.headers().prefer).toContain(
         'outlook.body-content-type="text"',
       );
-      return json(message);
+      return json({
+        ...message,
+        subject: state.subject,
+        replyTo: state.replyTo,
+      });
     }
     if (part === "/messages/msg+1=/attachments")
       return json({
-        value: [
-          {
-            "@odata.type": "#microsoft.graph.fileAttachment",
-            id: "file",
-            name: "plan.txt",
-            size: 4,
-          },
-        ],
+        "@odata.nextLink": continuation(slashUser),
+        value: paged
+          ? [
+              {
+                "@odata.type": "#microsoft.graph.fileAttachment",
+                id: "file",
+                name: "plan.txt",
+                size: 4,
+              },
+            ]
+          : [],
       });
     if (part === "/messages/msg+1=/attachments/file/$value")
-      return route.fulfill({ body: "plan" });
+      return route.fulfill({ status: state.downloadStatus, body: "plan" });
     if (part.endsWith("/messages")) {
+      if (state.listStatus !== 200) return json({}, state.listStatus);
+      if (state.throttle-- > 0)
+        return route.fulfill({
+          status: 429,
+          headers: {
+            "Retry-After": state.retryAfter,
+            "Access-Control-Expose-Headers": "Retry-After",
+          },
+        });
       if (state.failList)
         return json({ error: { message: "private diagnostic" } }, 500);
       if (url.searchParams.has("$search"))
@@ -194,10 +269,11 @@ export async function outlook(page: Page, configured = true) {
         if (url.searchParams.has("$skip"))
           return json({
             value: [{ ...message, id: "two", subject: "Earlier mail" }],
+            "@odata.nextLink": continuation(user),
           });
         return json({
           value: [message],
-          "@odata.nextLink": graph + part + "?$skip=1",
+          "@odata.nextLink": state.next || continuation(user),
         });
       }
       return json({ value: [] });

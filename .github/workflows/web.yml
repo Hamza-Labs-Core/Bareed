@@ -19,7 +19,25 @@ jobs:
         with:
           node-version: 24
       - run: npm ci
+      - run: npm audit --omit=dev
       - run: npm run build
+      - name: Verify disconnected distribution and bundled notices
+        run: |
+          node --input-type=module <<'NODE'
+          import { readFileSync } from "node:fs";
+          import assert from "node:assert/strict";
+          const asset = name => readFileSync("dist/" + name, "utf8");
+          assert.deepEqual(JSON.parse(asset("config.json")), { clientId: "" });
+          const bridge = asset("redirect.html");
+          assert.match(bridge, /Content-Security-Policy/);
+          const script = bridge.match(/<script[^>]+src="\/(assets\/[^"]+\.js)"/);
+          assert.ok(script && asset(script[1]).length > 0);
+          const notices = asset("licenses.txt");
+          for (const name of ["Bareed", "Noto Sans Arabic", "@azure/msal-common", "scheduler",
+                              ...Object.keys(JSON.parse(readFileSync("package.json", "utf8")).dependencies)]) {
+            assert.ok(notices.includes(name + "\n"), "Missing notice for " + name);
+          }
+          NODE
       - run: npx playwright install --with-deps chromium
       - run: npm test
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
