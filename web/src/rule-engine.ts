@@ -2,12 +2,14 @@
 // actions offered here. Anything unreadable or ambiguous is left alone.
 import {
   GraphError,
+  isFolderId,
   validId,
   wellKnownName,
   type Cursor,
   type Folder,
   type Graph,
 } from "./graph";
+import { text as isPlain } from "./rules";
 
 export const fields = ["sender", "to", "subject", "attachments"] as const;
 const addressOps = ["equals", "domain"] as const;
@@ -239,10 +241,22 @@ export function saveRules(key: string, rules: Rule[]) {
   }
 }
 
+/** What a folder name looks like: no case, width, spacing or hidden marks. */
+export const nameKey = (name: unknown) =>
+  typeof name === "string"
+    ? name
+        .normalize("NFKC")
+        .replace(/[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}]/gu, "")
+        .replace(/\s+/g, " ")
+        .trim()
+        .toLowerCase()
+    : "";
+
 /**
  * The top-level folders a rule may act in or move to. Deleted, Junk, Drafts,
  * Sent and Outbox are excluded. If Outlook didn't identify each of them, one
- * could look like an ordinary folder, so none is offered.
+ * could look like an ordinary folder, so none is offered. Folders whose names
+ * look the same can't be told apart, so neither is offered.
  */
 export function ruleFolders(folders: Folder[]) {
   const excluded = [
@@ -255,20 +269,29 @@ export function ruleFolders(folders: Folder[]) {
   const special = folders.filter((f) => f.role);
   const root = special.find((f) => f.role === "inbox")?.parentFolderId;
   if (
-    !validId(root) ||
+    !isFolderId(root) ||
     !excluded.every((role) => special.some((f) => f.role === role)) ||
-    !special.every((f) => validId(f.id)) ||
+    !special.every((f) => isFolderId(f.id) && f.id !== root) ||
     new Set(special.map((f) => f.id)).size !== special.length
   )
     return [];
+  const tally = (list: string[]) => {
+    const counts = new Map<string, number>();
+    for (const item of list) counts.set(item, (counts.get(item) ?? 0) + 1);
+    return counts;
+  };
+  const ids = tally(folders.map((f) => f.id));
+  const names = tally(folders.map((f) => nameKey(f.displayName)));
   return folders.filter(
     (f) =>
-      validId(f.id) &&
-      typeof f.displayName === "string" &&
+      isFolderId(f.id) &&
+      f.id !== root &&
+      isPlain(f.displayName) &&
+      names.get(nameKey(f.displayName)) === 1 &&
       // Everything beside Inbox is top-level. Deleted folders keep their ID
       // but sit inside Deleted Items.
       f.parentFolderId === root &&
-      folders.filter((other) => other.id === f.id).length === 1 &&
+      ids.get(f.id) === 1 &&
       f["@odata.type"] !== "#microsoft.graph.mailSearchFolder" &&
       (!f.role || f.role === "inbox" || f.role === "archive"),
   );
@@ -679,6 +702,8 @@ export interface Item {
   rules: string[];
 }
 export interface Preview {
+  // Every folder at that moment, to name the ones below without ambiguity.
+  folders: Folder[];
   source: Folder;
   targets: Folder[];
   items: Item[];
@@ -708,6 +733,7 @@ export async function previewRules(
   const targets = folders.filter((f) => wanted.has(f.id));
   if (!source || targets.length !== wanted.size) throw new RuleError("folders");
   const result: Preview = {
+    folders: all,
     source,
     targets,
     items: [],

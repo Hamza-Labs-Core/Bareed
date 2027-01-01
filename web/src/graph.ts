@@ -173,6 +173,16 @@ export function wellKnownName(id: string) {
   const name = id.toLowerCase();
   return wellKnown.includes(name) ? name : undefined;
 }
+/**
+ * Whether Outlook could have sent this as a folder's ID. A well-known name in
+ * an answer means it didn't identify the folder. IDs in an imported file are
+ * not Outlook's. They may be such names, or anything else.
+ */
+export function isFolderId(id: unknown): id is string {
+  return (
+    validId(id) && /^[A-Za-z0-9_+/-]+={0,2}$/.test(id) && !wellKnownName(id)
+  );
+}
 
 export class GraphError extends Error {
   constructor(readonly status: number) {

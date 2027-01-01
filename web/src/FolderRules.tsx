@@ -21,6 +21,7 @@ import {
   maxFile,
   maxName,
   maxValue,
+  nameKey,
   opsFor,
   previewRules,
   readRule,
@@ -222,11 +223,42 @@ export function Rules({
     "\u2068" +
     text.replace(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "") +
     "\u2069";
-  // A preview passes its own folders, so its names are the ones it checked.
-  const nameOf = (id: string, among = mailFolders) => {
-    const known = among.find((f) => f.id === id);
-    return known ? folderName(known) : r.missing;
+  // Inbox, Archive and the others are shown translated, so another folder can
+  // have the very name one is shown with. Then both say which kind they are. A
+  // name that already looks marked gets a mark of its own, so none can pass for
+  // another.
+  const labelsFor = (all: Folder[]) => {
+    const mark = nameKey(fill(r.customFolder, ""));
+    const taken = new Set(
+      all
+        .filter((f) => f.role)
+        .flatMap((f) => [
+          nameKey(folderName(f)),
+          nameKey(fill(r.standardFolder, folderName(f))),
+        ]),
+    );
+    const custom = new Set(
+      all.filter((f) => !f.role).map((f) => nameKey(f.displayName)),
+    );
+    return new Map(
+      all.map((f) => {
+        const name = folderName(f);
+        const key = nameKey(name);
+        const label = f.role
+          ? custom.has(key)
+            ? fill(r.standardFolder, name)
+            : name
+          : taken.has(key) || key.endsWith(mark)
+            ? fill(r.customFolder, name)
+            : name;
+        return [f.id, label] as const;
+      }),
+    );
   };
+  const labels = labelsFor(mailFolders);
+  // A preview keeps its own folders, so its names are the ones it checked.
+  const previewLabels = preview ? labelsFor(preview.folders) : labels;
+  const nameOf = (id: string, among = labels) => among.get(id) ?? r.missing;
 
   useEffect(() => {
     if (!dialog.current?.open) dialog.current?.showModal();
@@ -356,7 +388,7 @@ export function Rules({
         fill(
           r.confirmRun,
           preview.items.length,
-          isolate(folderName(preview.source)),
+          isolate(nameOf(preview.source.id, previewLabels)),
         ) +
           "\n\n" +
           r.warning,
@@ -387,7 +419,7 @@ export function Rules({
   }
   const describe = (
     { read, flag, move }: Rule["actions"],
-    among?: Folder[],
+    among = labels,
   ) =>
     [
       read === undefined ? "" : read ? r.markRead : r.markUnread,
@@ -396,7 +428,7 @@ export function Rules({
     ].filter(Boolean);
   const folderOptions = folders.map((f) => (
     <option key={f.id} value={f.id}>
-      {folderName(f)}
+      {nameOf(f.id)}
     </option>
   ));
   const signInAgain = (
@@ -745,7 +777,7 @@ export function Rules({
         {preview && (
           <section className="rules-preview" aria-label={r.preview}>
             <h3>
-              <bdi>{folderName(preview.source)}</bdi>
+              <bdi>{nameOf(preview.source.id, previewLabels)}</bdi>
             </h3>
             <p>
               {fill(r.scanned, preview.scanned)}{" "}
@@ -812,7 +844,7 @@ export function Rules({
                 <li key={mail.id}>
                   <span dir="auto">{mail.subject || t.noSubject}</span>
                   <bdi className="rules-note">{mail.from ?? "—"}</bdi>
-                  <span>{describe(change, preview.targets).join(" · ")}</span>
+                  <span>{describe(change, previewLabels).join(" · ")}</span>
                   <span className="rules-note">
                     {names.map((name, n) => (
                       <span key={n}>

@@ -1,4 +1,4 @@
-import { recipients, roles, validId, wellKnownName, type Folder } from "./graph";
+import { isFolderId, recipients, roles, validId, type Folder } from "./graph";
 
 export type Fields = Record<string, unknown>;
 export interface Rule {
@@ -59,13 +59,9 @@ export function destination(folders: Folder[], id: unknown) {
   if (!folders.some((f) => f !== folder && typeof f.displayName === "string" &&
       f.displayName.trim().normalize("NFKC").toLowerCase() === name)) return folder;
 }
-function folderId(id: unknown): id is string {
-  return validId(id) && /^[A-Za-z0-9_+/-]+={0,2}$/.test(id) &&
-    !wellKnownName(id);
-}
 
 export function normalFolder(f: Folder) {
-  return folderId(f.id) && f.isHidden === false &&
+  return isFolderId(f.id) && f.isHidden === false &&
     (f["@odata.type"] === undefined || f["@odata.type"] === "#microsoft.graph.mailFolder");
 }
 
@@ -74,9 +70,9 @@ function eligible(folders: Folder[], f: Folder) {
   // custom. Require a distinct, unambiguous mapping including Archive.
   const special = folders.filter((item) => item.role !== undefined);
   const root = special.find((item) => item.role === "inbox")?.parentFolderId;
-  if (!folderId(root) || special.length !== roles.length ||
+  if (!isFolderId(root) || special.length !== roles.length ||
       !roles.every((role) => special.some((item) => item.role === role)) ||
-      !special.every((item) => folderId(item.id) && item.id !== root &&
+      !special.every((item) => isFolderId(item.id) && item.id !== root &&
         folders.filter((other) => other.id === item.id).length === 1)) return false;
   return (f.role === "archive" || f.role === undefined) &&
     f.id !== root && f.parentFolderId === root && normalFolder(f) &&
@@ -86,7 +82,7 @@ export function targets(folders: Folder[]) {
   return folders.filter((f) => eligible(folders, f));
 }
 
-const text = (s: unknown): s is string =>
+export const text = (s: unknown): s is string =>
   typeof s === "string" && !!s.trim() && s.trim() === s &&
   !/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/u.test(s);
 function only(value: Fields, keys: string[]) {
