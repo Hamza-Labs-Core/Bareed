@@ -3,11 +3,12 @@ import type { AccountInfo } from "@azure/msal-browser";
 import { ListOrdered, X } from "lucide-react";
 import type { Client } from "./auth";
 import type { Folder, Graph } from "./graph";
+import { distinctFolders, folderLabels } from "./ruleFolders";
 import { allowRules, manageScope, prepareRules, readScope } from "./ruleAuth";
 import { expired, RuleReader, RuleWriter, type Outcome } from "./ruleGraph";
 import { ruleLabels, type RuleLabels } from "./ruleLabels";
 import {
-  blank, destination, editable, equal, fields, neighbor, ordered, record,
+  blank, editable, equal, fields, neighbor, ordered, record,
   targets, validForm, type Change, type Form, type Rule,
 } from "./rules";
 import "./serverRules.css";
@@ -48,8 +49,8 @@ function describe(value: unknown, t: RuleLabels) {
   return t.unknownField;
 }
 
-function Summary({ rule, folders, t }: {
-  rule: Partial<Rule>; folders: Folder[]; t: RuleLabels;
+function Summary({ rule, labels, t }: {
+  rule: Partial<Rule>; labels: ReadonlyMap<string, string>; t: RuleLabels;
 }) {
   return (
     <dl>
@@ -66,9 +67,11 @@ function Summary({ rule, folders, t }: {
               {entries.map(([key, v]) => {
                 if (!Object.hasOwn(t.fields, key)) return <div key={key}>{t.unknownField}</div>;
                 const label = t.fields[key as keyof typeof t.fields];
-                const detail = key === "moveToFolder" || key === "copyToFolder"
-                  ? destination(folders, v)?.displayName ?? t.unresolved
-                  : (Array.isArray(v) ? v : [v]).map((x) => describe(x, t)).join(", ");
+                if (key === "moveToFolder" || key === "copyToFolder") {
+                  const name = typeof v === "string" && labels.get(v);
+                  return <div key={key}>{label} <bdi>{name || t.unresolved}</bdi></div>;
+                }
+                const detail = (Array.isArray(v) ? v : [v]).map((x) => describe(x, t)).join(", ");
                 return <div key={key}>{label} {v !== true && <bdi>{detail}</bdi>}</div>;
               })}
               {group === "actions" &&
@@ -84,7 +87,7 @@ function Summary({ rule, folders, t }: {
 type Editing = { rule?: Rule; form: Form };
 type Notice = Outcome | "denied" | "expired" | "failed";
 
-function RulesDialog({ account, client, graph, t, close }:
+function RulesDialog({ account, client, graph, lang, t, close }:
   Props & { t: RuleLabels; close: () => void }) {
   const modal = useRef<HTMLDialogElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
@@ -92,6 +95,8 @@ function RulesDialog({ account, client, graph, t, close }:
   const [popup, setPopup] = useState<Client>();
   const [attempt, setAttempt] = useState<AbortController>();
   const [folders, setFolders] = useState<Folder[]>([]);
+  // Read-only rules can also name folders outside the allowed move targets.
+  const labels = folderLabels(folders, distinctFolders(folders), lang, [t.stay, t.unresolved]);
   const [reader, setReader] = useState<RuleReader>();
   const [writer, setWriter] = useState<RuleWriter>();
   const [rules, setRules] = useState<Rule[]>();
@@ -261,7 +266,7 @@ function RulesDialog({ account, client, graph, t, close }:
           <select value={form.folder} onChange={(e) => update({ folder: e.target.value })}>
             {!before?.folder && <option value="">{t.stay}</option>}
             {targets(folders).map((f) =>
-              <option key={f.id} dir="auto" value={f.id}>{f.displayName}</option>)}
+              <option key={f.id} dir="auto" value={f.id}>{labels.get(f.id)}</option>)}
           </select>
         </label>
         <label><input type="checkbox" checked={form.read}
@@ -288,7 +293,7 @@ function RulesDialog({ account, client, graph, t, close }:
         <p>{change.kind === "create" ? t.disabledFirst : t.warning}</p>
         <h3>{t[change.kind]} · <bdi>{rule.displayName}</bdi></h3>
         {other && <p>{old?.sequence} → {other.sequence} · <bdi>{other.displayName}</bdi></p>}
-        <Summary {...{ rule, folders, t }} />
+        <Summary {...{ rule, labels, t }} />
         <div className="rule-tools">
           <button className="primary" onClick={apply}>{t.confirm}</button>
           <button onClick={cancel}>{t.cancel}</button>
@@ -342,7 +347,7 @@ function RulesDialog({ account, client, graph, t, close }:
                     {rule.isReadOnly === true && " · " + t.readonly}
                     {!form && " · " + t.locked}
                   </p>
-                  <Summary {...{ rule, folders, t }} />
+                  <Summary {...{ rule, labels, t }} />
                   {form && controls(rule, form)}
                 </li>
               );

@@ -10,6 +10,7 @@ import {
   X,
 } from "lucide-react";
 import { GraphError, type Folder, type Graph, type Message } from "./graph";
+import { folderLabels } from "./ruleFolders";
 import type { Labels } from "./labels";
 import type { RuleLabels } from "./rules-labels";
 import {
@@ -21,7 +22,6 @@ import {
   maxFile,
   maxName,
   maxValue,
-  nameKey,
   opsFor,
   previewRules,
   readRule,
@@ -223,46 +223,13 @@ export function Rules({
     "\u2068" +
     text.replace(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "") +
     "\u2069";
-  // Inbox, Archive and the others are shown translated, so another folder can
-  // have the very name one is shown with. Then both say which kind they are. A
-  // name that already looks marked, or like "Don't move" or a missing folder,
-  // gets a mark of its own, so none can pass for anything else. Folders that
-  // rules can't use have no label and show as missing, as in the lists.
-  const labelsFor = (all: Folder[]) => {
-    const mark = nameKey(fill(r.customFolder, ""));
-    const taken = new Set(
-      [
-        r.noMove,
-        r.missing,
-        ...all
-          .filter((f) => f.role)
-          .flatMap((f) => [
-            folderName(f),
-            fill(r.standardFolder, folderName(f)),
-          ]),
-      ].map(nameKey),
-    );
-    const custom = new Set(
-      all.filter((f) => !f.role).map((f) => nameKey(f.displayName)),
-    );
-    return new Map(
-      ruleFolders(all).map((f) => {
-        const name = folderName(f);
-        const key = nameKey(name);
-        const label = f.role
-          ? custom.has(key)
-            ? fill(r.standardFolder, name)
-            : name
-          : taken.has(key) || key.endsWith(mark)
-            ? fill(r.customFolder, name)
-            : name;
-        return [f.id, label] as const;
-      }),
-    );
-  };
-  const labels = labelsFor(mailFolders);
+  const labelsFor = (all: Folder[], resolved: Folder[]) =>
+    folderLabels(all, resolved, lang, [r.noMove, r.missing], folderName);
+  const labels = labelsFor(mailFolders, folders);
   // A preview keeps its own folders, so its names are the ones it checked.
-  const previewLabels = preview ? labelsFor(preview.folders) : labels;
+  const previewLabels = preview
+    ? labelsFor(preview.folders, ruleFolders(preview.folders))
+    : labels;
   const nameOf = (id: string, among = labels) => among.get(id) ?? r.missing;
 
   useEffect(() => {

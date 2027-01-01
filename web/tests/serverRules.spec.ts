@@ -351,6 +351,115 @@ test("a read-only grant cannot unlock management or replay a change", async ({ p
   expect(state.writes).toHaveLength(0);
 });
 
+for (const t of [
+  {
+    language: "English", title: "Outlook Inbox rules", read: "Allow reading rules",
+    manage: "Allow managing rules", edit: "Edit", enable: "Enable", refresh: "Refresh rules",
+    move: "Move to folder", stay: "Don’t move", missing: "Unresolved folder",
+    custom: "(custom folder)", review: "Review change", confirm: "Confirm in Outlook", cancel: "Cancel",
+    conflict: "Rules or folders changed", verified: "Change verified in Outlook.",
+  },
+  {
+    language: "Arabic", title: "قواعد علبة الوارد في Outlook", read: "السماح بقراءة القواعد",
+    manage: "السماح بإدارة القواعد", edit: "تعديل", enable: "تفعيل", refresh: "تحديث القواعد",
+    move: "نقل إلى مجلد", stay: "عدم النقل", missing: "مجلد غير معروف",
+    custom: "(مجلد مخصص)", review: "مراجعة التغيير", confirm: "تأكيد التغيير في Outlook", cancel: "إلغاء",
+    conflict: "تغيّرت القواعد أو المجلدات", verified: "تم التحقق من التغيير في Outlook.",
+  },
+]) {
+  async function manageRules(page: Page) {
+    if (t.language === "Arabic") await click(page, "العربية");
+    await click(page, t.title);
+    await click(page, t.read);
+    await click(page, t.manage);
+    await expect(row(page, "Tickets").getByRole("button", { name: t.edit, exact: true })).toBeVisible();
+  }
+
+  test("automatic moves distinguish real folders from placeholders in " + t.language, async ({ page }) => {
+    const state = await setup(page);
+    const marked = t.stay + " " + t.custom;
+    const missing = t.missing + " " + t.custom;
+    state.mail.projectName = t.stay;
+    state.mail.extraFolders = {
+      Imitation: marked, Missing: t.missing, Ordinary: "مُهِمّ", Joiner: "می\u200cخواهم",
+      Blank: "\u2800", Hidden: "\u200b\u2060", Mark: "\u200b\u0654", Control: "a\u0085b",
+      First: "أرشيف قديم", Second: "ا\u200b\u0654رشيف قديم",
+      Accent: "Café", Split: "Cafe\u2060\u0301",
+    };
+    state.rules[1].actions = { moveToFolder: "f-Hidden" };
+    state.rules[2] = rule(3, "Copies", { actions: { copyToFolder: "f-Missing" } });
+    await manageRules(page);
+    await expect(row(page, "Copies").locator("dd bdi").last()).toHaveText(missing);
+    await expect(row(page, "Receipts")).toContainText(t.missing);
+    await expect(row(page, "Receipts").getByRole("button")).toHaveCount(0);
+    await action(page, "Tickets", t.edit);
+    const move = dialog(page).getByRole("combobox", { name: t.move });
+    await expect(move.locator("option")).toHaveText([
+      t.stay, "archive", marked, marked + " " + t.custom, missing, "مُهِمّ", "می\u200cخواهم",
+    ]);
+    await expect(move).toHaveValue("");
+    await move.selectOption({ label: marked });
+    await expect(move).toHaveValue("f-Projects");
+    await move.selectOption({ label: t.stay });
+    await expect(move).toHaveValue("");
+    await expect(button(page, t.review)).toBeDisabled();
+    await move.selectOption({ label: marked });
+    await click(page, t.review);
+    await expect(dialog(page).locator("dd bdi").last()).toHaveText(marked);
+    expect(state.writes).toHaveLength(0);
+    await click(page, t.confirm);
+    await expect(dialog(page).getByRole("status")).toContainText(t.verified);
+    await expect(row(page, "Tickets").locator("dd bdi").last()).toHaveText(marked);
+    expect(state.writes.map((r) => r.method())).toEqual(["PATCH"]);
+    expect(state.writes[0].postDataJSON()).toEqual({
+      actions: { markAsRead: true, stopProcessingRules: true, moveToFolder: "f-Projects" },
+    });
+  });
+
+  test("a missing Inbox target recovers by ID and a new lookalike blocks confirmation in " +
+    t.language, async ({ page }) => {
+    const state = await setup(page);
+    state.rules[1].actions = { moveToFolder: "f-Returned" };
+    const original = structuredClone(state.rules);
+    await manageRules(page);
+    const receipts = row(page, "Receipts");
+    await expect(receipts).toContainText(t.missing);
+    await expect(receipts.getByRole("button")).toHaveCount(0);
+    state.mail.extraFolders.Returned = t.stay.replace(" ", "\u2800");
+    await click(page, t.refresh);
+    await expect(receipts).toContainText(t.missing);
+    await expect(receipts.getByRole("button")).toHaveCount(0);
+    await action(page, "Tickets", t.edit);
+    await expect(dialog(page).locator("option")).toHaveText([t.stay, "archive", "Projects"]);
+    await click(page, t.cancel);
+    const marked = t.stay + " " + t.custom;
+    state.mail.extraFolders.Returned = t.stay;
+    await click(page, t.refresh);
+    await expect(receipts.locator("dd bdi").last()).toHaveText(marked);
+    await action(page, "Receipts", t.edit);
+    const move = dialog(page).getByRole("combobox", { name: t.move });
+    await expect(move).toHaveValue("f-Returned");
+    await expect(move.locator("option:checked")).toHaveText(marked);
+    await expect(move.locator('option[value=""]')).toHaveCount(0);
+    await expect(button(page, t.review)).toBeDisabled();
+    await click(page, t.cancel);
+    await action(page, "Receipts", t.enable);
+    await expect(dialog(page).locator("dd bdi").last()).toHaveText(marked);
+    state.mail.extraFolders.Twin = t.stay.replace(" ", " \u200b");
+    await click(page, t.confirm);
+    await expect(dialog(page).getByRole("status")).toContainText(t.conflict);
+    await click(page, t.refresh);
+    await expect(receipts).toContainText(t.missing);
+    await expect(receipts.getByRole("button")).toHaveCount(0);
+    await action(page, "Tickets", t.edit);
+    await expect(dialog(page).locator("option")).toHaveText([t.stay, "archive", "Projects"]);
+    expect(state.rules).toEqual(original);
+    expect(state.writes).toHaveLength(0);
+    expect(state.mail.calls.every((r) => r.method() === "GET")).toBe(true);
+    expect(state.mail.prompts).toHaveLength(3);
+  });
+}
+
 test("a missing well-known folder during confirmation blocks a move", async ({ page }) => {
   const state = await setup(page);
   await unlock(page);
