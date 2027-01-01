@@ -18,8 +18,10 @@ const folders = [
 ];
 const folder = (id: string) => ({
   id: "f-" + id,
+  parentFolderId: "f-msgfolderroot",
   displayName: id,
   childFolderCount: 0,
+  isHidden: false,
   unreadItemCount: id === "inbox" ? 1 : 0,
 });
 const recipient = (address: string, name: string) => ({
@@ -48,7 +50,12 @@ export async function outlook(page: Page, configured = true) {
     calls: [] as Request[],
     unexpected: [] as string[],
     auth: new URLSearchParams(),
+    settingsGrant: undefined as string | undefined,
+    holdConsent: false,
+    projectName: "Projects",
+    prompts: [] as URLSearchParams[],
     confirmed: true,
+    showSentCopy: false,
     failList: false,
     loseSend: false,
     failUpload: false,
@@ -70,6 +77,7 @@ export async function outlook(page: Page, configured = true) {
     draftRevision: "revision1",
     refreshError: "",
     extraRecipient: false,
+    serverRecipients: {} as Record<string, unknown>,
   };
   let active = state.account;
   await page.context().route("**/*", async (route) => {
@@ -93,6 +101,7 @@ export async function outlook(page: Page, configured = true) {
     if (url.origin === "https://login.microsoftonline.com") {
       if (path.endsWith("/authorize")) {
         state.auth = url.searchParams;
+        state.prompts.push(state.auth);
         const callback = new URL(state.auth.get("redirect_uri")!);
         const response = new URLSearchParams({
           state: state.auth.get("state")!,
@@ -103,12 +112,13 @@ export async function outlook(page: Page, configured = true) {
           callback.search = response.toString();
         else callback.hash = response.toString();
         // A real document navigation so the separate redirect bridge executes.
+        const navigate = "location.replace(" + JSON.stringify(callback.href) + ")";
         return route.fulfill({
           contentType: "text/html",
-          body:
-            "<script>location.replace(" +
-            JSON.stringify(callback.href) +
-            ")</script>",
+          body: state.holdConsent
+            ? "<button>Continue</button><script>document.querySelector('button').onclick = () => " +
+              navigate + "</script>"
+            : "<script>" + navigate + "</script>",
         });
       }
       if (path.endsWith("/token")) {
@@ -121,7 +131,12 @@ export async function outlook(page: Page, configured = true) {
             { error: state.refreshError, error_description: "synthetic" },
             400,
           );
-        active = state.account;
+        const settings = state.auth
+          .get("scope")
+          ?.split(" ")
+          .find((s) => s.startsWith("MailboxSettings."));
+        const grant = settings ? state.settingsGrant ?? settings : undefined;
+        if (!settings) active = state.account;
         const now = Math.floor(Date.now() / 1000);
         const tid = "9188040d-6c67-4c5b-b112-36a304b66dad";
         const claims = {
@@ -138,10 +153,10 @@ export async function outlook(page: Page, configured = true) {
         };
         return json({
           token_type: "Bearer",
-          scope: "Mail.ReadWrite Mail.Send",
+          scope: grant ?? "Mail.ReadWrite Mail.Send",
           expires_in: 3600,
           refresh_token: "synthetic-refresh-" + state.account,
-          access_token: "synthetic-" + state.account,
+          access_token: (grant ?? "synthetic") + "-" + state.account,
           client_info: encode({ uid: state.account, utid: tid }),
           id_token: [encode({ alg: "none" }), encode(claims), "fixture"].join(
             ".",
@@ -210,7 +225,8 @@ export async function outlook(page: Page, configured = true) {
     if (part === "/messages/draft+1=")
       return json({
         ...state.draft,
-        ccRecipients: state.extraRecipient ? [message.from] : [],
+        ...(state.extraRecipient ? { ccRecipients: [message.from] } : {}),
+        ...state.serverRecipients,
         id: "draft+1=",
         isDraft: true,
         changeKey: state.draftRevision,
@@ -218,17 +234,37 @@ export async function outlook(page: Page, configured = true) {
     const paged = url.searchParams.has("$skip");
     const continuation = (root: string) =>
       !paged || state.cycle ? root + part + "?$skip=1" : undefined;
+    const project = { ...folder("Projects"), displayName: state.projectName };
+    if (part === "/mailFolders/f-Projects") return json(project);
     if (part === "/mailFolders")
       return json({
-        value: paged ? [folder("Projects")] : folders.slice(0, -1).map(folder),
+        value: paged ? [project] : folders.slice(0, -1).map(folder),
         "@odata.nextLink": continuation(user),
       });
     if (/^\/mailFolders\/[^/]+$/.test(part))
-      return json(folder(part.split("/").pop()!));
+      return json(folder(part.split("/").pop()!.replace(/^f-/, "")));
     if (part === "/mailFolders/sentitems/messages/draft+1=")
       return state.confirmed && state.missingSent-- <= 0
         ? json({ id: state.wrongId ? "other" : "draft+1=", isDraft: false })
         : json({}, 404);
+    if (state.showSentCopy) {
+      // Include the hidden recipients even when the client didn't request them.
+      const sent = {
+        ...message,
+        id: "sent-copy",
+        parentFolderId: "f-sentitems",
+        subject: "Sent itinerary",
+        isDraft: false,
+        isRead: true,
+        hasAttachments: false,
+        from: recipient("alex@example.test", "Alex Lee"),
+        toRecipients: [recipient("friend@example.test", "Friend")],
+        bccRecipients: [recipient("hidden@example.test", "Private copy")],
+      };
+      if (part === "/mailFolders/sentitems/messages")
+        return json({ value: [sent] });
+      if (part === "/messages/sent-copy") return json(sent);
+    }
     if (part === "/messages/msg+1=") {
       expect(request.headers().prefer).toContain(
         'outlook.body-content-type="text"',

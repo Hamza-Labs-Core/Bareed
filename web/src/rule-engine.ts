@@ -457,11 +457,14 @@ async function placer(graph: Graph, file: Json, all: Folder[]) {
           )
             elsewhere.add(id);
         } catch (error) {
-          // Outlook has no such folder, or the ID isn't one of its own.
           if (!(
             error instanceof GraphError && [400, 404].includes(error.status)
           ))
             throw error;
+          // Outlook has no such folder, or the ID isn't one of its own. Names
+          // and roles decide then, but never for a well-known name: this
+          // mailbox has just said that it doesn't answer to that one.
+          if (aliasOf(id)) elsewhere.add(id);
         }
       }),
     );

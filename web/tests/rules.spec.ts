@@ -5,7 +5,8 @@ import { login, outlook } from "./outlook";
 const key = "bareed.rules.v1.alex.9188040d-6c67-4c5b-b112-36a304b66dad";
 const button = (page: Page, name: string) =>
   page.getByRole("button", { name, exact: true });
-const panel = (page: Page) => page.getByRole("dialog", { name: "Rules" });
+const panel = (page: Page) =>
+  page.getByRole("dialog", { name: "Rules", exact: true });
 const person = (address: string) => ({ emailAddress: { address } });
 interface Mail {
   id: string;
@@ -68,6 +69,7 @@ async function mailbox(page: Page, mails: Mail[], rules?: unknown) {
       displayName: name,
       parentFolderId: "root",
       unreadItemCount: 0,
+      isHidden: false,
     })),
     // Replaces the answer for one folder name or ID. A number is a status.
     special: {} as Record<string, unknown>,
@@ -1092,6 +1094,11 @@ const inboxNow = {
 for (const [name, id, role, answer] of [
   ["a well-known name with another role", "INBOX", "archive", undefined],
   ["a well-known name this mailbox lacks", "archive", "inbox", 404],
+  // The role matches a listed folder, but Outlook doesn't confirm the name.
+  ["an Inbox name Outlook doesn't find", "INBOX", "inbox", 404],
+  ["an Inbox name Outlook calls invalid", "INBOX", "inbox", 400],
+  ["an Archive name Outlook doesn't find", "Archive", "archive", 404],
+  ["an Archive name Outlook calls invalid", "Archive", "archive", 400],
   ["a well-known name without a role", "INBOX", "", undefined],
   ["another folder's well-known name", "deleteditems", "inbox", undefined],
   ["an opaque ID that answers as Inbox", "AQMkADold", "inbox", inboxNow],
@@ -1438,6 +1445,150 @@ test("import takes whole rules only, leaves them off, and export reads back", as
     ],
   });
   expect(state.writes).toEqual([]);
+});
+
+for (const status of [400, 404])
+  test(`an opaque ID answered with ${status} still falls back to its role`, async ({
+    page,
+  }) => {
+    const state = await mailbox(page, [mail("a")]);
+    state.special.AQMkADold = status;
+    await open(page);
+    await panel(page)
+      .locator('input[type="file"]')
+      .setInputFiles(imapFile("AQMkADold", { name: "Inbox", role: "inbox" }));
+    await expect(panel(page)).toContainText("Imported 2 rules.");
+    await expect(panel(page).locator(".rules-rejected")).toHaveCount(0);
+    expect(state.folderReads).toContain("AQMkADold");
+    expect(state.writes).toEqual([]);
+  });
+
+test("folder rules, automatic Inbox rules and Cc/Bcc never share permissions", async ({
+  page,
+}) => {
+  const state = await mailbox(page, [mail("a")], [rule("r")]);
+  const { prompts } = state.provider;
+  const inboxRules = "/mailFolders/inbox/messageRules";
+  // An automatic rule in Outlook, with its own in-memory copy.
+  const automatic: Record<string, unknown> = {
+    id: "auto",
+    sequence: 1,
+    displayName: "Receipts",
+    isEnabled: true,
+    isReadOnly: false,
+    hasError: false,
+    conditions: { subjectContains: ["Receipt"] },
+    actions: { markAsRead: true },
+  };
+  const automaticCalls: string[] = [];
+  await page.context().route(
+    (url) => url.pathname.includes(inboxRules),
+    async (route) => {
+      const request = route.request();
+      const write = request.method() !== "GET";
+      automaticCalls.push(request.method());
+      expect(request.headers().authorization).toBe(
+        `Bearer MailboxSettings.${write ? "ReadWrite" : "Read"}-alex`,
+      );
+      if (write) Object.assign(automatic, request.postDataJSON());
+      return route.fulfill({
+        json: request.url().endsWith("/auto")
+          ? automatic
+          : { value: [automatic] },
+        headers: { "access-control-allow-origin": "*" },
+      });
+    },
+  );
+  // Everything else, folder rules and sending included, uses the mail token.
+  const mailTokens = new Set<string | undefined>();
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    if (
+      url.origin === "https://graph.microsoft.com" &&
+      request.method() !== "OPTIONS" &&
+      !url.pathname.includes(inboxRules)
+    )
+      mailTokens.add(request.headers().authorization);
+  });
+  const stored = () => page.evaluate((k) => sessionStorage.getItem(k), key);
+  const before = await stored();
+  const runFolderRules = async (id: string) => {
+    await open(page);
+    await preview(page);
+    await apply(page, 1);
+    await expect(panel(page)).toContainText("Finished.");
+    expect(state.writes.splice(0)).toEqual([
+      `PATCH ${id} {"isRead":true}`,
+      `POST ${id} {"destinationId":"f-Projects"}`,
+    ]);
+    await button(page, "Close").click();
+  };
+
+  // Signing in and running folder rules asks for mail access only.
+  await runFolderRules("a");
+  expect(prompts).toHaveLength(1);
+  expect(prompts[0].get("scope")?.split(" ")).toEqual(
+    expect.arrayContaining(["Mail.ReadWrite", "Mail.Send"]),
+  );
+  expect(prompts[0].get("scope")).not.toContain("MailboxSettings");
+
+  // Automatic rules ask on their own, one step at a time.
+  await button(page, "Outlook Inbox rules").click();
+  const server = page.getByRole("dialog", { name: "Outlook Inbox rules" });
+  await expect(button(page, "Allow reading rules")).toBeEnabled();
+  expect(prompts).toHaveLength(1);
+  expect(automaticCalls).toEqual([]);
+  await button(page, "Allow reading rules").click();
+  await expect(server.getByRole("listitem")).toContainText("Receipts");
+  await expect(button(page, "Disable")).toHaveCount(0);
+  await button(page, "Allow managing rules").click();
+  await button(page, "Disable").click();
+  await button(page, "Confirm in Outlook").click();
+  await expect(server.getByRole("status")).toContainText(
+    "Change verified in Outlook.",
+  );
+  expect(automatic.isEnabled).toBe(false);
+  expect(prompts).toHaveLength(3);
+  for (const [i, scope] of [
+    [1, "MailboxSettings.Read"],
+    [2, "MailboxSettings.ReadWrite"],
+  ] as const) {
+    const asked = prompts[i].get("scope")!.split(" ");
+    expect(asked).toContain(scope);
+    expect(asked.filter((s) => s.startsWith("Mail."))).toEqual([]);
+  }
+  // Managing them touched neither the folder rules nor any message.
+  expect(await stored()).toBe(before);
+  expect(state.writes).toEqual([]);
+  await button(page, "Close rules").click();
+
+  // Folder rules still run with the mail token and leave the others alone.
+  const calls = automaticCalls.length;
+  state.mails.push(mail("b"));
+  await runFolderRules("b");
+
+  await button(page, "New message").click();
+  for (const [label, name] of [
+    ["To", "friend"],
+    ["Cc", "copy"],
+    ["Bcc", "hidden"],
+  ])
+    await page
+      .getByLabel(label, { exact: true })
+      .fill(name + "@example.test");
+  await page.getByLabel("Message body").fill("Travel details");
+  await button(page, "Send").click();
+  await expect(page.getByText("Confirmed in Sent")).toBeVisible();
+  expect(state.provider.draft).toMatchObject({
+    toRecipients: [person("friend@example.test")],
+    ccRecipients: [person("copy@example.test")],
+    bccRecipients: [person("hidden@example.test")],
+  });
+
+  expect(automaticCalls).toHaveLength(calls);
+  expect(prompts).toHaveLength(3);
+  expect([...mailTokens]).toEqual(["Bearer synthetic-alex"]);
+  expect(state.provider.unexpected).toEqual([]);
 });
 
 test("Arabic rules fit a phone from the editor to the result", async ({

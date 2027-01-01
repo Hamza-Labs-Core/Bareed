@@ -27,8 +27,10 @@ import {
   type Message,
 } from "./graph";
 import { Composer, recover } from "./Composer";
+import { ServerRules } from "./ServerRules";
+import { finishAbandonedConsent } from "./ruleAuth";
 import { Reader, sender, addresses, Failure } from "./Reader";
-import { Rules } from "./Rules";
+import { Rules } from "./FolderRules";
 import { hasRules, rulesKey } from "./rule-engine";
 import { ruleLabels } from "./rules-labels";
 import type { Labels } from "./labels";
@@ -178,6 +180,8 @@ export function Mailbox({
                   : [],
             )
           : "",
+        cc: "",
+        bcc: "",
         subject: source
           ? "Re: " + (source.subject ?? "").replace(/^(?:\s*re\s*:\s*)+/i, "")
           : "",
@@ -198,6 +202,7 @@ export function Mailbox({
     if (busy || (losses.length && !confirm(losses.join("\n\n")))) return;
     setBusy(true);
     try {
+      await finishAbandonedConsent(client);
       sessionStorage.removeItem(key);
       sessionStorage.removeItem(rules);
       await client.clearCache({ account });
@@ -350,6 +355,10 @@ export function Mailbox({
               retry={() => refresh((n) => n + 1)}
             />
           )}
+          <ServerRules
+            {...{ client, account, lang, graph }}
+            disabled={busy || open}
+          />
           <div className="rail-footer">
             <div className="user-avatar">{name[0]}</div>
             <div className="user-meta">

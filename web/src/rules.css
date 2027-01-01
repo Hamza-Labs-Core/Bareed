@@ -155,7 +155,7 @@ html[dir="rtl"] .rules-content select {
   font-size: 12px;
   color: var(--ink-secondary);
 }
-.rule-tools {
+.rules-dialog .rule-tools {
   display: flex;
   flex-shrink: 0;
 }
@@ -194,7 +194,7 @@ html[dir="rtl"] .rules-content select {
   .rules-list li {
     flex-wrap: wrap;
   }
-  .rule-tools {
+  .rules-dialog .rule-tools {
     width: 100%;
     justify-content: flex-end;
   }
