@@ -1509,6 +1509,168 @@ for (const [language, text] of [
     expect(state.writes).toEqual([]);
   });
 
+for (const [language, text] of [
+  [
+    "English",
+    {
+      noMove: "Don’t move",
+      missing: "(folder not found)",
+      custom: "(custom folder)",
+      rules: "Rules",
+      edit: "Edit rule",
+      cancel: "Cancel",
+      enabled: "On",
+      moveTo: "Move to",
+      runFolder: "Folder to check",
+      preview: "Preview",
+      unavailable: "A rule uses a folder that isn’t available.",
+      apply: /^Apply to/,
+      finished: "Finished.",
+    },
+  ],
+  [
+    "Arabic",
+    {
+      noMove: "عدم النقل",
+      missing: "(المجلد غير موجود)",
+      custom: "(مجلد مخصص)",
+      rules: "القواعد",
+      edit: "تعديل القاعدة",
+      cancel: "إلغاء",
+      enabled: "مفعّلة",
+      moveTo: "نقل إلى",
+      runFolder: "المجلد المراد فحصه",
+      preview: "معاينة",
+      unavailable: "تستخدم إحدى القواعد مجلدًا غير متاح.",
+      apply: /^تطبيق على/,
+      finished: "اكتمل التطبيق.",
+    },
+  ],
+] as const)
+  test(`no folder passes for a placeholder, a blank or another folder in ${language}`, async ({
+    page,
+  }) => {
+    const source = { folder: "f-Lost" };
+    const state = await mailbox(
+      page,
+      [mail("a", { parentFolderId: "f-Lost" })],
+      [
+        rule("blank", { ...source, actions: { move: "f-Hidden1" } }),
+        rule("twin", { ...source, actions: { move: "f-Alef2" } }),
+        rule("real", { ...source, actions: { move: "f-Stay" } }),
+        rule("gone", {
+          ...source,
+          enabled: false,
+          actions: { move: "f-Gone" },
+        }),
+      ],
+    );
+    const offered = {
+      // Hidden characters in the name don't get it past the reserved text.
+      "f-Stay": text.noMove.replace(" ", " \u200b"),
+      "f-Lost": text.missing,
+      "f-Arabic": "إجازة أحمد",
+      "f-Marks": "مُهِمّ",
+      "f-Joiner": "می\u200cخواهم",
+    };
+    const refused = {
+      "f-Hidden1": "\u200b",
+      "f-Hidden2": "\u3164\u2060",
+      "f-Hidden3": "\u2800",
+      "f-Space": "\u00a0",
+      "f-Mark": "\u200b\u0654",
+      // Alef with hamza, whole and with a hidden character inside.
+      "f-Alef1": "\u0623رشيف قديم",
+      "f-Alef2": "\u0627\u200b\u0654رشيف قديم",
+      "f-Accent1": "Caf\u00e9",
+      "f-Accent2": "Cafe\u2060\u0301",
+    };
+    for (const [id, displayName] of Object.entries({ ...offered, ...refused }))
+      state.folders.push({
+        id,
+        displayName,
+        parentFolderId: "root",
+        unreadItemCount: 0,
+        isHidden: false,
+      });
+    await button(page, "Refresh").click();
+    await expect(
+      page.locator(".rail").getByText(offered["f-Arabic"]),
+    ).toBeAttached();
+    if (language === "Arabic") await button(page, "العربية").click();
+    await button(page, text.rules).click();
+    const dialog = page.getByRole("dialog", { name: text.rules, exact: true });
+    const labels = {
+      ...offered,
+      "f-Stay": `${offered["f-Stay"]} ${text.custom}`,
+      "f-Lost": `${offered["f-Lost"]} ${text.custom}`,
+    };
+    const choices = async (label: string) => {
+      const options = await dialog
+        .getByLabel(label, { exact: true })
+        .locator("option")
+        .evaluateAll((list) =>
+          list.map((o) => [(o as HTMLOptionElement).value, o.textContent ?? ""]),
+        );
+      const shown = options.map(([, name]) =>
+        name.replace(/\p{Default_Ignorable_Code_Point}/gu, "").normalize(),
+      );
+      expect(new Set(shown).size).toBe(shown.length);
+      const byId = Object.fromEntries(options);
+      expect(byId).toMatchObject(labels);
+      for (const id of Object.keys(refused)) expect(byId).not.toHaveProperty(id);
+      return byId;
+    };
+    await choices(text.runFolder);
+
+    // What rules can't use reads as missing, never as blank or as its twin.
+    const summaries = dialog.locator(".rule-summary");
+    for (const i of [0, 1, 3]) {
+      await expect(summaries.nth(i)).toContainText(`\u2068${text.missing}\u2069`);
+      await expect(summaries.nth(i)).not.toContainText("رشيف");
+    }
+    await expect(summaries.nth(2)).toContainText(labels["f-Lost"]);
+    await expect(summaries.nth(2)).not.toContainText(
+      `\u2068${text.missing}\u2069`,
+    );
+    await button(page, text.edit).nth(2).click();
+    expect((await choices(text.moveTo))[""]).toBe(text.noMove);
+    await button(page, text.cancel).click();
+    await button(page, text.edit).nth(3).click();
+    expect((await choices(text.moveTo))["f-Gone"]).toBe(text.missing);
+    await button(page, text.cancel).click();
+
+    await dialog
+      .getByLabel(text.runFolder, { exact: true })
+      .selectOption("f-Lost");
+    const on = dialog.getByRole("checkbox", { name: text.enabled, exact: true });
+    for (const i of [0, 1]) {
+      await button(page, text.preview).click();
+      await expect(dialog.getByRole("alert")).toContainText(text.unavailable);
+      expect(state.scans).toBe(0);
+      await on.nth(i).click();
+      await expect(on.nth(i)).not.toBeChecked();
+    }
+    await button(page, text.preview).click();
+    await expect(dialog.locator(".rules-preview h3")).toHaveText(
+      labels["f-Lost"],
+    );
+    await expect(dialog.locator(".rules-rows li")).toContainText(text.custom);
+    const questions: string[] = [];
+    const run = dialog.getByRole("button", { name: text.apply });
+    page.once("dialog", (d) => {
+      questions.push(d.message());
+      return d.dismiss();
+    });
+    await run.click();
+    expect(questions[0]).toContain(labels["f-Lost"]);
+    expect(state.writes).toEqual([]);
+    page.once("dialog", (d) => d.accept());
+    await run.click();
+    await expect(dialog).toContainText(text.finished);
+    expect(state.writes).toEqual(['POST a {"destinationId":"f-Stay"}']);
+  });
+
 test("a large folder stops at 200 messages and says so", async ({ page }) => {
   const state = await mailbox(
     page,

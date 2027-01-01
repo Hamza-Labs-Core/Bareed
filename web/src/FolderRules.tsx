@@ -225,23 +225,28 @@ export function Rules({
     "\u2069";
   // Inbox, Archive and the others are shown translated, so another folder can
   // have the very name one is shown with. Then both say which kind they are. A
-  // name that already looks marked gets a mark of its own, so none can pass for
-  // another.
+  // name that already looks marked, or like "Don't move" or a missing folder,
+  // gets a mark of its own, so none can pass for anything else. Folders that
+  // rules can't use have no label and show as missing, as in the lists.
   const labelsFor = (all: Folder[]) => {
     const mark = nameKey(fill(r.customFolder, ""));
     const taken = new Set(
-      all
-        .filter((f) => f.role)
-        .flatMap((f) => [
-          nameKey(folderName(f)),
-          nameKey(fill(r.standardFolder, folderName(f))),
-        ]),
+      [
+        r.noMove,
+        r.missing,
+        ...all
+          .filter((f) => f.role)
+          .flatMap((f) => [
+            folderName(f),
+            fill(r.standardFolder, folderName(f)),
+          ]),
+      ].map(nameKey),
     );
     const custom = new Set(
       all.filter((f) => !f.role).map((f) => nameKey(f.displayName)),
     );
     return new Map(
-      all.map((f) => {
+      ruleFolders(all).map((f) => {
         const name = folderName(f);
         const key = nameKey(name);
         const label = f.role
