@@ -170,6 +170,9 @@ fn non_negative(u: Unit) -> Unit {
     }
 }
 
+/// Marks the identifier in a `background` attribute. Nothing loads it.
+const PICTURE_SCHEME: &str = "picture:";
+
 // The reader copy carries inert image identifiers. Only the picture worker
 // may resolve them. Never retain a CSS url() or an active background attribute.
 fn picture_id(src: &str) -> Option<String> {
@@ -1078,7 +1081,9 @@ pub(crate) fn classes(html: &str) -> Stylesheet {
 
 pub(crate) fn attribute(classes: &Stylesheet, tag: &str, name: &str, value: &str) -> Option<String> {
     let attr = match name {
-        "background" => picture_id(value)?,
+        // The sanitizer reads this attribute as an address and drops a
+        // relative one. The scheme says the identifier isn't one.
+        "background" => format!("{PICTURE_SCHEME}{}", picture_id(value)?),
         "alt" => value.chars().take(160).collect(),
         "style" => declarations(value),
         "class" => classes.matching(tag, value),
@@ -1188,7 +1193,8 @@ pub(crate) fn background(tag: &html5ever::tokenizer::Tag) -> Option<String> {
         .attrs
         .iter()
         .find(|a| &*a.name.local == "background")
-        .map(|a| a.value.as_ref());
+        // Copies stored by earlier versions have the identifier alone.
+        .map(|a| a.value.strip_prefix(PICTURE_SCHEME).unwrap_or(&a.value));
     cascade(tag, |k, v| {
         if k == "picture" {
             encoded = Some(v)
