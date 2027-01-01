@@ -90,6 +90,11 @@ html[dir="rtl"] .rules-content select {
 .rules-content select:focus-visible {
   outline: 2px solid var(--accent);
 }
+/* Keep the page's direction. Plaintext would follow each name's first letter. */
+.rules-content select,
+.rules-content option {
+  unicode-bidi: isolate;
+}
 .rules-content option {
   background: var(--bg-input);
   color: var(--ink-primary);

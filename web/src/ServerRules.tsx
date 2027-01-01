@@ -49,8 +49,9 @@ function describe(value: unknown, t: RuleLabels) {
   return t.unknownField;
 }
 
-function Summary({ rule, labels, t }: {
+function Summary({ rule, labels, direction, t }: {
   rule: Partial<Rule>; labels: ReadonlyMap<string, string>; t: RuleLabels;
+  direction: "rtl" | "ltr";
 }) {
   return (
     <dl>
@@ -69,7 +70,7 @@ function Summary({ rule, labels, t }: {
                 const label = t.fields[key as keyof typeof t.fields];
                 if (key === "moveToFolder" || key === "copyToFolder") {
                   const name = typeof v === "string" && labels.get(v);
-                  return <div key={key}>{label} <bdi>{name || t.unresolved}</bdi></div>;
+                  return <div key={key}>{label} <bdi dir={direction}>{name || t.unresolved}</bdi></div>;
                 }
                 const detail = (Array.isArray(v) ? v : [v]).map((x) => describe(x, t)).join(", ");
                 return <div key={key}>{label} {v !== true && <bdi>{detail}</bdi>}</div>;
@@ -95,6 +96,7 @@ function RulesDialog({ account, client, graph, lang, t, close }:
   const [popup, setPopup] = useState<Client>();
   const [attempt, setAttempt] = useState<AbortController>();
   const [folders, setFolders] = useState<Folder[]>([]);
+  const direction: "rtl" | "ltr" = lang === "ar" ? "rtl" : "ltr";
   // Read-only rules can also name folders outside the allowed move targets.
   const labels = folderLabels(folders, distinctFolders(folders), lang, [t.stay, t.unresolved]);
   const [reader, setReader] = useState<RuleReader>();
@@ -263,10 +265,10 @@ function RulesDialog({ account, client, graph, lang, t, close }:
             onChange={(e) => update({ subject: e.target.value })} />
         </label>
         <label>{t.move}
-          <select value={form.folder} onChange={(e) => update({ folder: e.target.value })}>
-            {!before?.folder && <option value="">{t.stay}</option>}
+          <select dir={direction} value={form.folder} onChange={(e) => update({ folder: e.target.value })}>
+            {!before?.folder && <option dir={direction} value="">{t.stay}</option>}
             {targets(folders).map((f) =>
-              <option key={f.id} dir="auto" value={f.id}>{labels.get(f.id)}</option>)}
+              <option key={f.id} dir={direction} value={f.id}>{labels.get(f.id)}</option>)}
           </select>
         </label>
         <label><input type="checkbox" checked={form.read}
@@ -293,7 +295,7 @@ function RulesDialog({ account, client, graph, lang, t, close }:
         <p>{change.kind === "create" ? t.disabledFirst : t.warning}</p>
         <h3>{t[change.kind]} · <bdi>{rule.displayName}</bdi></h3>
         {other && <p>{old?.sequence} → {other.sequence} · <bdi>{other.displayName}</bdi></p>}
-        <Summary {...{ rule, labels, t }} />
+        <Summary {...{ rule, labels, direction, t }} />
         <div className="rule-tools">
           <button className="primary" onClick={apply}>{t.confirm}</button>
           <button onClick={cancel}>{t.cancel}</button>
@@ -302,7 +304,7 @@ function RulesDialog({ account, client, graph, lang, t, close }:
     );
   }
   return (
-    <dialog className="server-rules" ref={modal} aria-labelledby="rules-title"
+    <dialog className="server-rules" dir={direction} ref={modal} aria-labelledby="rules-title"
       onCancel={(e) => { e.preventDefault(); dismiss(); }}>
       <header>
         <h2 id="rules-title" ref={heading} tabIndex={-1}>{t.title}</h2>
@@ -347,7 +349,7 @@ function RulesDialog({ account, client, graph, lang, t, close }:
                     {rule.isReadOnly === true && " · " + t.readonly}
                     {!form && " · " + t.locked}
                   </p>
-                  <Summary {...{ rule, labels, t }} />
+                  <Summary {...{ rule, labels, direction, t }} />
                   {form && controls(rule, form)}
                 </li>
               );

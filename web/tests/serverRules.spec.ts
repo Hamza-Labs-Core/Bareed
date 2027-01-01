@@ -354,6 +354,7 @@ test("a read-only grant cannot unlock management or replay a change", async ({ p
 for (const t of [
   {
     language: "English", title: "Outlook Inbox rules", read: "Allow reading rules",
+    direction: "ltr", turned: "Move", shown: "move Don’t",
     manage: "Allow managing rules", edit: "Edit", enable: "Enable", refresh: "Refresh rules",
     move: "Move to folder", stay: "Don’t move", missing: "Unresolved folder",
     custom: "(custom folder)", review: "Review change", confirm: "Confirm in Outlook", cancel: "Cancel",
@@ -361,6 +362,7 @@ for (const t of [
   },
   {
     language: "Arabic", title: "قواعد علبة الوارد في Outlook", read: "السماح بقراءة القواعد",
+    direction: "rtl", turned: "Naql", shown: "النقل عدم",
     manage: "السماح بإدارة القواعد", edit: "تعديل", enable: "تفعيل", refresh: "تحديث القواعد",
     move: "نقل إلى مجلد", stay: "عدم النقل", missing: "مجلد غير معروف",
     custom: "(مجلد مخصص)", review: "مراجعة التغيير", confirm: "تأكيد التغيير في Outlook", cancel: "إلغاء",
@@ -414,6 +416,79 @@ for (const t of [
     expect(state.writes[0].postDataJSON()).toEqual({
       actions: { markAsRead: true, stopProcessingRules: true, moveToFolder: "f-Projects" },
     });
+  });
+
+  test("Inbox destinations keep the page direction and raw preflight name in " +
+    t.language, async ({ page }) => {
+    const state = await setup(page);
+    const { direction } = t;
+    state.mail.extraFolders = {
+      Mixed1: "عمل ABC", Mixed2: "ABC عمل",
+      Move: "\u200fmove\u200f Don’t", Naql: "\u200eالنقل\u200e عدم", Report: "\u061cتقرير 2",
+      Day1: "يوم 2027-01-02", Day2: "يوم 2027-02-01",
+      Before: "2027 Work", After: "Work 2027", First: "2027 تقرير", Last: "تقرير 2027",
+    };
+    state.rules[1].actions = { moveToFolder: "f-Mixed1" };
+    state.rules[2] = rule(3, "Copies", { actions: { copyToFolder: "f-Mixed2" } });
+    state.rules[3] = rule(4, "Reordered", { actions: { moveToFolder: "f-" + t.turned } });
+    state.rules[4] = rule(5, "Dated", { actions: { moveToFolder: "f-Before" } });
+    await manageRules(page);
+    await expect(dialog(page)).toHaveAttribute("dir", direction);
+    const target = (ruleName: string) => row(page, ruleName).locator("dd bdi").last();
+    await expect(target("Dated")).toHaveText(t.missing);
+    await expect(row(page, "Dated").getByRole("button")).toHaveCount(0);
+    await expect(target("Reordered")).toHaveText(t.shown);
+    await expect(target("Reordered")).toHaveAttribute("dir", direction);
+    for (const [name, label, latinFirst] of [
+      ["Receipts", "عمل ABC", direction === "rtl"],
+      ["Copies", "ABC عمل", direction === "ltr"],
+    ] as const) {
+      const folder = target(name);
+      await expect(folder).toHaveText(label);
+      await expect(folder).toHaveAttribute("dir", direction);
+      await expect(folder).toHaveCSS("direction", direction);
+      // The two mixed-script names must be visibly different, even in read-only rules.
+      expect(await folder.evaluate((el) => {
+        const node = el.firstChild as Text;
+        const left = (word: string) => {
+          const range = document.createRange();
+          const start = node.data.indexOf(word);
+          range.setStart(node, start);
+          range.setEnd(node, start + word.length);
+          return range.getBoundingClientRect().left;
+        };
+        return left("ABC") < left("عمل");
+      })).toBe(latinFirst);
+    }
+
+    await action(page, "Tickets", t.edit);
+    const move = dialog(page).getByRole("combobox", { name: t.move });
+    await expect(move).toHaveAttribute("dir", direction);
+    await expect(move).toHaveCSS("direction", direction);
+    await expect(move).toHaveCSS("unicode-bidi", "isolate");
+    const options = move.locator("option");
+    await expect(options).toHaveText([
+      t.stay, "archive", "Projects", "عمل ABC", "ABC عمل", "move Don’t", "النقل عدم",
+      "تقرير 2", "يوم 2027-01-02", "يوم 2027-02-01",
+    ]);
+    for (const option of await options.all()) {
+      await expect(option).toHaveAttribute("dir", direction);
+      await expect(option).toHaveCSS("direction", direction);
+      await expect(option).toHaveCSS("unicode-bidi", "isolate");
+    }
+    await move.selectOption({ label: t.shown });
+    await expect(move).toHaveValue("f-" + t.turned);
+    await click(page, t.review);
+    const review = dialog(page).locator("dd bdi").last();
+    await expect(review).toHaveText(t.shown);
+    await expect(review).toHaveAttribute("dir", direction);
+    await expect(review).toHaveCSS("direction", direction);
+    // Removing the marks in Outlook changes the raw name without changing the label.
+    state.mail.extraFolders[t.turned] = t.shown;
+    await click(page, t.confirm);
+    await expect(dialog(page).getByRole("status")).toContainText(t.conflict);
+    expect(state.writes).toHaveLength(0);
+    expect(state.mail.calls.every((r) => r.method() === "GET")).toBe(true);
   });
 
   test("a missing Inbox target recovers by ID and a new lookalike blocks confirmation in " +
