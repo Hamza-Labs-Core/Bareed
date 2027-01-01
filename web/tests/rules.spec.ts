@@ -1849,6 +1849,10 @@ for (const [language, text] of [
       "f-Arabic2": ["(عمل) قديم", "( عمل ) قديم", "قديم ) عمل ("],
       "f-Both1": ["قديم (Work)", "قديم ( Work )", ") Work ( قديم"],
       "f-Both2": ["(Work) قديم", "( Work ) قديم", "قديم ) Work ("],
+      "f-Digits1": ["2027 (Work)", "2027 ( Work )", ") Work ( 2027"],
+      "f-Digits2": ["(Work) 2027", "( Work ) 2027", "2027 ) Work ("],
+      "f-Digits3": ["٢٠٢٧ (Work)", "٢٠٢٧ ( Work )", ") Work ( ٢٠٢٧"],
+      "f-Digits4": ["(Work) ٢٠٢٧", "( Work ) ٢٠٢٧", "٢٠٢٧ ) Work ("],
       "f-Square": [
         "Old [Work] (2027)",
         "Old [ Work ] ( 2027 )",
