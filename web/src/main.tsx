@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Languages } from "lucide-react";
 import { initialize, signIn, type Client } from "./auth";
+import { finishRedirect } from "./ruleAuth";
 import { labels } from "./labels";
 import { Mailbox } from "./Mailbox";
 import logo from "../../website/logo.svg";
@@ -29,7 +30,7 @@ function App() {
       const app = await initialize();
       setClient(app);
       if (app) {
-        const response = await app.handleRedirectPromise();
+        const response = await finishRedirect(app);
         if (response?.account) app.setActiveAccount(response.account);
       }
     }

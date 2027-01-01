@@ -40,6 +40,7 @@ async function setup(page: Page) {
     ],
     status: 200, writeStatus: 200, live: {} as Partial<Rule>,
     next: "", lose: false, stale: false, failRefresh: false,
+    duplicatePriority: false, returnedAddress: "",
   };
   await page.context().route((url) => url.href === endpoint ||
     url.href.startsWith(endpoint + "?") || url.href.startsWith(endpoint + "/"), async (route) => {
@@ -66,8 +67,11 @@ async function setup(page: Page) {
     if (state.failRefresh) state.status = 500;
     if (state.lose) return route.abort();
     if (state.writeStatus !== 200) return json({}, state.writeStatus);
+    const patch = method === "DELETE" ? null : req.postDataJSON();
+    if (state.returnedAddress && patch?.conditions?.fromAddresses)
+      patch.conditions.fromAddresses[0].emailAddress.address = state.returnedAddress;
     if (method === "POST") {
-      const saved = rule(11, "New", req.postDataJSON());
+      const saved = rule(11, "New", patch);
       state.rules.push(saved);
       return json(saved, 201);
     }
@@ -77,9 +81,8 @@ async function setup(page: Page) {
       return route.fulfill({ status: 204, headers });
     }
     expect(method).toBe("PATCH");
-    const patch = req.postDataJSON();
     if (!state.stale) {
-      if (patch.sequence) {
+      if (patch.sequence && !state.duplicatePriority) {
         const other = state.rules.find((r) => r.sequence === patch.sequence)!;
         other.sequence = current.sequence;
       }
@@ -157,12 +160,135 @@ test("cancelled, denied, wrong-account or insufficient grants preserve the mailb
     await click(page, "Close rules");
   }
   expect(state.calls).toHaveLength(0);
+  await expectNoBea(page);
   await page.getByText("Trip plans").click();
   await expect(page.getByText(/Travel notes/)).toBeVisible();
   await expect(page.getByText("alex@example.test").first()).toBeVisible();
   await click(page, "Recover draft");
   await expect(page.getByLabel("Message body")).toHaveValue("Unsaved local note");
   expect(state.mail.unexpected).toEqual([]);
+  await click(page, "Close");
+  page.once("dialog", (d) => d.accept());
+  await click(page, "Sign out");
+  await expect(button(page, "Sign in with Microsoft")).toBeEnabled();
+  await expectNoBea(page);
+});
+
+async function expectNoBea(page: Page) {
+  expect(await page.evaluate(() => Object.keys(sessionStorage).some((key) =>
+    key.includes("bea.") || sessionStorage.getItem(key)?.includes("bea@example.test"),
+  ))).toBe(false);
+}
+
+async function heldPopup(page: Page, state: Awaited<ReturnType<typeof setup>>) {
+  state.mail.holdConsent = true;
+  await click(page, "Outlook Inbox rules");
+  const opened = page.waitForEvent("popup");
+  await click(page, "Allow reading rules");
+  const popup = await opened;
+  await expect(button(popup, "Continue")).toBeVisible();
+  state.mail.holdConsent = false;
+  return popup;
+}
+
+test("closing a popup permits a deliberate retry without abandoning the draft", async ({ page }) => {
+  const state = await setup(page);
+  await click(page, "New message");
+  await page.getByLabel("Message body").fill("Keep me");
+  await click(page, "Close");
+  const popup = await heldPopup(page, state);
+  await popup.close();
+  await click(page, "Cancel permission request");
+  expect(state.mail.prompts).toHaveLength(2);
+  await click(page, "Allow reading rules");
+  await expect(row(page, "Tickets")).toBeVisible();
+  expect(state.mail.prompts).toHaveLength(3);
+  await click(page, "Close rules");
+  await click(page, "Recover draft");
+  await expect(page.getByLabel("Message body")).toHaveValue("Keep me");
+});
+
+test("a slow popup stays valid after one minute", async ({ page }) => {
+  await page.clock.install();
+  const state = await setup(page);
+  const popup = await heldPopup(page, state);
+  await page.clock.fastForward(65_000);
+  await click(popup, "Continue");
+  await expect(row(page, "Tickets")).toBeVisible();
+  expect(state.mail.prompts).toHaveLength(2);
+  expect(state.writes).toHaveLength(0);
+});
+
+test("a timed-out popup leaves mail usable and never prompts without a new click", async ({ page }) => {
+  await page.clock.install();
+  const state = await setup(page);
+  await heldPopup(page, state);
+  await page.clock.fastForward(310_000);
+  await expect(dialog(page).getByRole("status")).toContainText("wasn’t granted");
+  expect(state.mail.prompts).toHaveLength(2);
+  expect(state.calls).toHaveLength(0);
+  await click(page, "Close rules");
+  await page.getByText("Trip plans").click();
+  await expect(page.getByText(/Travel notes/)).toBeVisible();
+  await open(page);
+});
+
+test("reload during consent preserves mail and draft without prompting or resuming", async ({ page }) => {
+  const state = await setup(page);
+  await click(page, "New message");
+  await page.getByLabel("Message body").fill("Interrupted draft");
+  await click(page, "Close");
+  const popup = await heldPopup(page, state);
+  await page.reload();
+  await expect(page.getByText("Trip plans")).toBeVisible();
+  if (!popup.isClosed()) await popup.close();
+  await expect(dialog(page)).toHaveCount(0);
+  expect(state.calls).toHaveLength(0);
+  expect(state.mail.prompts).toHaveLength(2);
+  await click(page, "Recover draft");
+  await expect(page.getByLabel("Message body")).toHaveValue("Interrupted draft");
+  await click(page, "Close");
+  await open(page);
+});
+
+test("cancelled consent permits normal sign-in and preserves an older account cache", async ({ page }) => {
+  const state = await setup(page);
+  const popup = await heldPopup(page, state);
+  await popup.close();
+  await click(page, "Close rules");
+  state.mail.listStatus = 401;
+  await click(page, "Refresh");
+  await expect(page.getByRole("alert")).toContainText("Session expired");
+  state.mail.listStatus = 200;
+  state.mail.account = "bea";
+  await click(page, "Sign in with Microsoft");
+  await expect(page.getByText("bea@example.test")).toBeVisible();
+  state.mail.account = "alex";
+  await click(page, "Outlook Inbox rules");
+  await click(page, "Allow reading rules");
+  await expect(dialog(page).getByRole("status")).toContainText("wasn’t granted");
+  await click(page, "Close rules");
+  await click(page, "Sign out");
+  await expect(button(page, "Sign in with Microsoft")).toBeEnabled();
+  expect(await page.evaluate(() => Object.keys(sessionStorage).some((key) =>
+    key.includes("alex.") && key.includes("accesstoken"),
+  ))).toBe(true);
+  await expectNoBea(page);
+});
+
+test("signing out during an abandoned grant cannot reopen the mailbox", async ({ page }) => {
+  const state = await setup(page);
+  const popup = await heldPopup(page, state);
+  await click(page, "Close rules");
+  await click(page, "Sign out");
+  await expect(button(page, "Sign in with Microsoft")).toBeEnabled();
+  expect(popup.isClosed()).toBe(true);
+  await page.reload();
+  await expect(button(page, "Sign in with Microsoft")).toBeEnabled();
+  expect(state.calls).toHaveLength(0);
+  expect(await page.evaluate(() => Object.keys(sessionStorage).some((key) =>
+    key.includes("alex.") || key.includes("mailboxsettings"),
+  ))).toBe(false);
 });
 
 test("late popup completion after cancellation does not load rules or reopen the dialog", async ({ page }) => {
@@ -275,7 +401,7 @@ test("duplicate or malformed well-known IDs fail closed for Archive and custom m
   let deletedId = "f-junkemail";
   await page.route((url) => url.pathname.endsWith("/mailFolders/deleteditems"), (route) =>
     route.fulfill({
-      json: { id: deletedId, displayName: "Deleted", parentFolderId: "f-msgfolderroot", isHidden: false },
+      json: { id: deletedId, displayName: "deleteditems", parentFolderId: "f-msgfolderroot", isHidden: false },
       headers: { "access-control-allow-origin": "*" },
     }));
   for (const id of ["f-Projects", "f-archive"]) {
@@ -283,10 +409,87 @@ test("duplicate or malformed well-known IDs fail closed for Archive and custom m
     await page.getByLabel("Move to folder").selectOption(id);
     await click(page, "Review change");
     await confirmChange(page, "Rules or folders changed");
+    deletedId = "f-deleteditems";
     await click(page, "Refresh rules");
+    await expect(row(page, "Tickets")).toBeVisible();
     deletedId = "  malformed  ";
   }
   expect(state.writes).toHaveLength(0);
+});
+
+test("refresh replaces renamed folders and requires a new review", async ({ page }) => {
+  const state = await setup(page);
+  await unlock(page);
+  await action(page, "Tickets", "Edit");
+  await page.getByLabel("Move to folder").selectOption("f-Projects");
+  await click(page, "Review change");
+  state.mail.projectName = "Current projects";
+  await confirmChange(page, "Rules or folders changed");
+  await click(page, "Refresh rules");
+  await action(page, "Tickets", "Edit");
+  await expect(dialog(page).locator("option")).toHaveText(["Don’t move", "archive", "Current projects"]);
+  await page.getByLabel("Move to folder").selectOption("f-Projects");
+  await click(page, "Review change");
+  await expect(dialog(page)).toContainText("Current projects");
+  expect(state.writes).toHaveLength(0);
+  await confirmChange(page);
+  expect(state.writes).toHaveLength(1);
+});
+
+test("mail challenges preserve rule grants without suggesting new consent", async ({ page }) => {
+  const state = await setup(page);
+  await unlock(page);
+  await action(page, "Tickets", "Edit");
+  await page.getByLabel("Move to folder").selectOption("f-Projects");
+  await click(page, "Review change");
+  await page.route((url) => url.pathname.endsWith("/mailFolders/inbox"), (route) =>
+    route.fulfill({ status: 401, json: {}, headers: { "access-control-allow-origin": "*" } }),
+    { times: 1 });
+  await confirmChange(page, "Check your mail sign-in");
+  await expect(button(page, "Allow reading rules")).toHaveCount(0);
+  await click(page, "Refresh rules");
+  await expect(button(page, "Create rule")).toBeVisible();
+  expect(state.mail.prompts).toHaveLength(3);
+  expect(state.writes).toHaveLength(0);
+});
+
+test("duplicate sequence returned after a priority change locks editing without replay", async ({ page }) => {
+  const state = await setup(page);
+  state.duplicatePriority = true;
+  await unlock(page);
+  await action(page, "Tickets", "Move later");
+  await confirmChange(page, "unconfirmed");
+  await expect(dialog(page).getByRole("alert")).toContainText("priorities");
+  await expect(button(page, "Edit")).toHaveCount(0);
+  await click(page, "Refresh rules");
+  await expect(dialog(page).getByRole("alert")).toContainText("priorities");
+  await expect(button(page, "Create rule")).toHaveCount(0);
+  expect(state.writes).toHaveLength(1);
+});
+
+test("only ASCII sender casing may differ on readback, never on preflight", async ({ page }) => {
+  const state = await setup(page);
+  await unlock(page);
+  state.live = { conditions: { subjectContains: ["Travel"], fromAddresses: [
+    { emailAddress: { name: "Airline", address: "INFO@example.test" } },
+  ] } };
+  await action(page, "Tickets", "Disable");
+  await confirmChange(page, "Rules or folders changed");
+  expect(state.writes).toHaveLength(0);
+  state.live = {};
+  await click(page, "Refresh rules");
+  state.returnedAddress = "KATE@EXAMPLE.TEST";
+  await click(page, "Create rule");
+  await page.getByLabel("Rule name").fill("Updates");
+  await page.getByLabel("Sender email").fill("kate@example.test");
+  await click(page, "Review change");
+  await confirmChange(page);
+  state.returnedAddress = "KATE@EXAMPLE.TEST";
+  await action(page, "Tickets", "Edit");
+  await page.getByLabel("Sender email").fill("kate@example.test");
+  await click(page, "Review change");
+  await confirmChange(page, "unconfirmed");
+  expect(state.writes).toHaveLength(2);
 });
 
 test("live drift, new locks, reorder and duplicate priority block writes", async ({ page }) => {
@@ -370,7 +573,7 @@ for (const [mode, message] of [
 }
 
 test("Arabic mobile rules stay inside the viewport", async ({ page }, info) => {
-  await setup(page);
+  const state = await setup(page);
   await click(page, "العربية");
   await page.setViewportSize({ width: 360, height: 740 });
   await click(page, "القائمة");
@@ -380,4 +583,20 @@ test("Arabic mobile rules stay inside the viewport", async ({ page }, info) => {
   await expect(dialog(page)).toHaveCSS("direction", "rtl");
   expect(await dialog(page).evaluate((el) => el.scrollWidth <= el.clientWidth)).toBeTruthy();
   await page.screenshot({ path: info.outputPath("arabic-inbox-rules.png") });
+  await click(page, "السماح بإدارة القواعد");
+  await click(page, "إنشاء قاعدة");
+  await page.getByLabel("اسم القاعدة").fill("رسائل السفر");
+  await page.getByLabel("الموضوع يتضمن").fill("رحلة");
+  await page.getByLabel("نقل إلى مجلد").selectOption("f-Projects");
+  await expect(dialog(page)).toHaveCSS("direction", "rtl");
+  expect(await dialog(page).evaluate((el) => el.scrollWidth <= el.clientWidth)).toBeTruthy();
+  await page.screenshot({ path: info.outputPath("arabic-rule-editor.png") });
+  await click(page, "مراجعة التغيير");
+  await expect(button(page, "تأكيد التغيير في Outlook")).toBeVisible();
+  await expect(dialog(page)).toContainText("رحلة");
+  await expect(dialog(page)).toHaveCSS("direction", "rtl");
+  expect(await dialog(page).evaluate((el) => el.scrollWidth <= el.clientWidth)).toBeTruthy();
+  await page.screenshot({ path: info.outputPath("arabic-rule-confirmation.png") });
+  await click(page, "إلغاء");
+  expect(state.writes).toHaveLength(0);
 });

@@ -95,11 +95,20 @@ function verified(p: Plan, id: string, rules: Rule[], folders: Folder[]) {
   if (!p.expected) return true; // deletion, confirmed by the full list
   const saved = rules.find((r) => r.id === id);
   const wanted = editable(p.expected, folders);
-  return !!saved && !!wanted && saved.isEnabled === p.expected.isEnabled &&
-    equal(editable(saved, folders), wanted);
+  if (!saved || !wanted || saved.isEnabled !== p.expected.isEnabled) return false;
+  const actual = editable(saved, folders);
+  if (!actual) return false;
+  // Outlook can change address casing on readback. Never normalize
+  // non-ASCII characters, subjects, rule names or preflight snapshots.
+  const conditions = p.body?.conditions;
+  if (record(conditions) && conditions.fromAddresses &&
+      /^[\x00-\x7f]+$/.test(actual.from) && /^[\x00-\x7f]+$/.test(wanted.from) &&
+      actual.from.toLowerCase() === wanted.from.toLowerCase())
+    return equal({ ...actual, from: wanted.from }, wanted);
+  return equal(actual, wanted);
 }
 
-export type Outcome = "conflict" | "rejected" | "unknown" | "reloadFailed" | "verified";
+export type Outcome = "conflict" | "rejected" | "unknown" | "reloadFailed" | "verified" | "mailFolders";
 export interface Result {
   outcome: Outcome;
   rules?: Rule[];
@@ -146,6 +155,12 @@ export class RuleWriter extends Graph {
             return { outcome: "conflict" };
         }
       }
+    } catch (error) {
+      // These reads use the normal mail token. A mail challenge must
+      // neither revoke the rule grants nor suggest requesting them again.
+      return { outcome: conflict(error) ? "conflict" : "mailFolders" };
+    }
+    try {
       if (!equal(await reader.list(), rules) ||
           ("rule" in change && !equal(await reader.live(change.rule.id), change.rule)))
         return { outcome: "conflict" };

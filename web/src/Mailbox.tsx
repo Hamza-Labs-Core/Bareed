@@ -27,6 +27,7 @@ import {
 } from "./graph";
 import { Composer, recover } from "./Composer";
 import { ServerRules } from "./ServerRules";
+import { finishAbandonedConsent } from "./ruleAuth";
 import { Reader, sender, addresses, Failure } from "./Reader";
 import type { Labels } from "./labels";
 
@@ -188,6 +189,7 @@ export function Mailbox({
     if (busy || (draft && !confirm(t.confirmExit))) return;
     setBusy(true);
     try {
+      await finishAbandonedConsent(client);
       sessionStorage.removeItem(key);
       await client.clearCache({ account });
       location.replace("/");
@@ -327,7 +329,7 @@ export function Mailbox({
             />
           )}
           <ServerRules
-            {...{ client, account, lang, graph, folders }}
+            {...{ client, account, lang, graph }}
             disabled={busy || open}
           />
           <div className="rail-footer">

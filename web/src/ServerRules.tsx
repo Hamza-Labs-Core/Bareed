@@ -3,7 +3,7 @@ import type { AccountInfo } from "@azure/msal-browser";
 import { ListOrdered, X } from "lucide-react";
 import type { Client } from "./auth";
 import type { Folder, Graph } from "./graph";
-import { allowRules, manageScope, readScope } from "./ruleAuth";
+import { allowRules, manageScope, prepareRules, readScope } from "./ruleAuth";
 import { expired, RuleReader, RuleWriter, type Outcome } from "./ruleGraph";
 import { ruleLabels, type RuleLabels } from "./ruleLabels";
 import {
@@ -16,7 +16,6 @@ interface Props {
   account: AccountInfo;
   client: Client;
   graph: Graph;
-  folders: Folder[];
   lang: string;
   disabled: boolean;
 }
@@ -85,11 +84,14 @@ function Summary({ rule, folders, t }: {
 type Editing = { rule?: Rule; form: Form };
 type Notice = Outcome | "denied" | "expired" | "failed";
 
-function RulesDialog({ account, client, folders, graph, t, close }:
+function RulesDialog({ account, client, graph, t, close }:
   Props & { t: RuleLabels; close: () => void }) {
   const modal = useRef<HTMLDialogElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const [session] = useState(() => new AbortController());
+  const [popup, setPopup] = useState<Client>();
+  const [attempt, setAttempt] = useState<AbortController>();
+  const [folders, setFolders] = useState<Folder[]>([]);
   const [reader, setReader] = useState<RuleReader>();
   const [writer, setWriter] = useState<RuleWriter>();
   const [rules, setRules] = useState<Rule[]>();
@@ -109,6 +111,16 @@ function RulesDialog({ account, client, folders, graph, t, close }:
       el.close();
     };
   }, [session]);
+  // Initialize before the click so the popup can open in the user gesture.
+  useEffect(() => {
+    if (popup || attempt || writer) return;
+    let active = true;
+    prepareRules(client).then(
+      (app) => { if (active) setPopup(app); },
+      () => { if (active) setNotice("denied"); },
+    );
+    return () => { active = false; };
+  }, [client, popup, attempt, writer]);
   useEffect(() => {
     heading.current?.focus();
     modal.current?.scrollTo(0, 0);
@@ -128,8 +140,18 @@ function RulesDialog({ account, client, folders, graph, t, close }:
   async function load(source: RuleReader) {
     setBusy("read");
     setNotice(undefined);
+    cancel();
+    setRules(undefined);
+    setFolders([]);
     try {
-      setRules(await source.list());
+      const fresh = await source.list();
+      if (session.signal.aborted) return;
+      try {
+        setFolders(await graph.folders(true));
+        setRules(fresh);
+      } catch {
+        setNotice("mailFolders");
+      }
     } catch (error) {
       setRules(undefined);
       if (expired(error)) revoke();
@@ -139,10 +161,16 @@ function RulesDialog({ account, client, folders, graph, t, close }:
     }
   }
   async function allow(scope: typeof readScope | typeof manageScope) {
+    if (!popup || attempt) return;
+    const controller = new AbortController();
+    const signal = AbortSignal.any([controller.signal, session.signal]);
+    setAttempt(controller);
+    setPopup(undefined);
     setBusy("permission");
     setNotice(undefined);
     try {
-      const token = await allowRules(client, account, scope, session.signal);
+      const token = await allowRules(client, popup, account, scope, signal);
+      if (signal.aborted) return;
       if (scope === readScope) {
         const source = new RuleReader(token, account);
         setReader(source);
@@ -151,9 +179,12 @@ function RulesDialog({ account, client, folders, graph, t, close }:
         setWriter(new RuleWriter(token));
       }
     } catch {
-      setNotice("denied");
+      if (!signal.aborted) setNotice("denied");
     } finally {
-      setBusy(undefined);
+      if (!signal.aborted) {
+        setAttempt(undefined);
+        setBusy(undefined);
+      }
     }
   }
   async function apply() {
@@ -274,15 +305,25 @@ function RulesDialog({ account, client, folders, graph, t, close }:
       </header>
       <bdi>{account.username}</bdi>
       <p role="status">{busy ? t.busy : mode === "list" && notice && t[notice]}</p>
+      {busy === "permission" && attempt && (
+        <>
+          <p>{t.waiting}</p>
+          <button onClick={() => {
+            attempt.abort();
+            setAttempt(undefined);
+            setBusy(undefined);
+          }}>{t.cancelAccess}</button>
+        </>
+      )}
       {!busy && (review ? confirmation(review) : editing ? editor(editing) : (
         <>
           <p>{t.intro}</p>
           <p>{t.access} <bdi>{reader ? manageScope : readScope}</bdi></p>
           <div className="rule-tools">
-            {!reader ? <button className="primary" onClick={() => allow(readScope)}>{t.read}</button> :
+            {!reader ? <button className="primary" disabled={!popup} onClick={() => allow(readScope)}>{t.read}</button> :
               <button onClick={() => load(reader)}>{t.refresh}</button>}
             {rules && !ambiguous && (!writer ?
-              <button onClick={() => allow(manageScope)}>{t.manage}</button> :
+              <button disabled={!popup} onClick={() => allow(manageScope)}>{t.manage}</button> :
               <button className="primary" onClick={() => setEditing({ form: blank })}>{t.create}</button>)}
           </div>
           {ambiguous && <p role="alert">{t.ambiguous}</p>}

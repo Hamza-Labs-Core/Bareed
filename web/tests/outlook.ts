@@ -51,6 +51,8 @@ export async function outlook(page: Page, configured = true) {
     unexpected: [] as string[],
     auth: new URLSearchParams(),
     settingsGrant: undefined as string | undefined,
+    holdConsent: false,
+    projectName: "Projects",
     prompts: [] as URLSearchParams[],
     confirmed: true,
     failList: false,
@@ -108,12 +110,13 @@ export async function outlook(page: Page, configured = true) {
           callback.search = response.toString();
         else callback.hash = response.toString();
         // A real document navigation so the separate redirect bridge executes.
+        const navigate = "location.replace(" + JSON.stringify(callback.href) + ")";
         return route.fulfill({
           contentType: "text/html",
-          body:
-            "<script>location.replace(" +
-            JSON.stringify(callback.href) +
-            ")</script>",
+          body: state.holdConsent
+            ? "<button>Continue</button><script>document.querySelector('button').onclick = () => " +
+              navigate + "</script>"
+            : "<script>" + navigate + "</script>",
         });
       }
       if (path.endsWith("/token")) {
@@ -228,9 +231,11 @@ export async function outlook(page: Page, configured = true) {
     const paged = url.searchParams.has("$skip");
     const continuation = (root: string) =>
       !paged || state.cycle ? root + part + "?$skip=1" : undefined;
+    const project = { ...folder("Projects"), displayName: state.projectName };
+    if (part === "/mailFolders/f-Projects") return json(project);
     if (part === "/mailFolders")
       return json({
-        value: paged ? [folder("Projects")] : folders.slice(0, -1).map(folder),
+        value: paged ? [project] : folders.slice(0, -1).map(folder),
         "@odata.nextLink": continuation(user),
       });
     if (/^\/mailFolders\/[^/]+$/.test(part))
