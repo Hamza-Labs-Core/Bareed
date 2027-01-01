@@ -2,7 +2,7 @@ import { useRef, useState } from "react";
 import { Paperclip, Send, Trash2, X } from "lucide-react";
 import {
   GraphError,
-  recipients,
+  draftRecipients,
   validId,
   type Draft,
   type Graph,
@@ -15,12 +15,15 @@ export function recover(key: string): Draft | null {
   try {
     const data = sessionStorage.getItem(key);
     if (!data) return null;
-    const draft: Draft = JSON.parse(data);
+    const draft: Omit<Draft, "cc" | "bcc"> & { cc?: string; bcc?: string } =
+      JSON.parse(data);
     if (
       !draft ||
       typeof draft.body !== "string" ||
       typeof draft.subject !== "string" ||
       typeof draft.to !== "string" ||
+      (draft.cc !== undefined && typeof draft.cc !== "string") ||
+      (draft.bcc !== undefined && typeof draft.bcc !== "string") ||
       (draft.replyId !== undefined && !validId(draft.replyId)) ||
       (draft.pending !== undefined && !validId(draft.pending)) ||
       (draft.rejected !== undefined &&
@@ -47,7 +50,8 @@ export function recover(key: string): Draft | null {
       )
         return null;
     }
-    return draft;
+    // Drafts saved before Cc and Bcc existed had neither. Keep their locks.
+    return { ...draft, cc: draft.cc ?? "", bcc: draft.bcc ?? "" };
   } catch {
     return null;
   }
@@ -95,7 +99,7 @@ export function Composer({
 }: Props) {
   const [problem, setProblem] = useState<keyof Labels>();
   const files = useRef<HTMLInputElement>(null);
-  const recipientInput = useRef<HTMLInputElement>(null);
+  const fields = useRef<HTMLDivElement>(null);
   const editable = !draft.pending && !busy;
   function edit(changes: Partial<Draft>) {
     if (!editable) return;
@@ -142,8 +146,8 @@ export function Composer({
   async function send() {
     if (
       !editable ||
-      !recipients(draft.to) ||
-      !recipientInput.current?.checkValidity() ||
+      !draftRecipients(draft) ||
+      fields.current?.querySelector("input:invalid") ||
       !draft.body.trim()
     ) {
       setProblem("required");
@@ -213,21 +217,22 @@ export function Composer({
           <X size={16} />
         </button>
       </div>
-      <div className="compose-fields">
-        <input
-          type="email"
-          required
-          multiple
-          autoFocus={!draft.replyId}
-          ref={recipientInput}
-          className="compose-field"
-          dir="ltr"
-          aria-label={t.to}
-          placeholder={t.to}
-          value={draft.to}
-          disabled={!editable}
-          onChange={(e) => edit({ to: e.target.value })}
-        />
+      <div className="compose-fields" ref={fields}>
+        {(["to", "cc", "bcc"] as const).map((field) => (
+          <label key={field} className="compose-field compose-recipients">
+            <span>{t[field]}</span>
+            <input
+              type="email"
+              required={field === "to"}
+              multiple
+              autoFocus={field === "to" && !draft.replyId}
+              dir="ltr"
+              value={draft[field]}
+              disabled={!editable}
+              onChange={(e) => edit({ [field]: e.target.value })}
+            />
+          </label>
+        ))}
         <input
           className="compose-field"
           dir="auto"

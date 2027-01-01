@@ -427,3 +427,295 @@ test("a stalled attachment times out without losing the reader", async ({
   await expect(page.getByRole("alert")).toContainText("Download failed");
   await expect(file).toBeEnabled();
 });
+
+const cc = (page: Page) => page.getByLabel("Cc", { exact: true });
+const bcc = (page: Page) => page.getByLabel("Bcc", { exact: true });
+const people = (...names: string[]) =>
+  names.map((name) => ({ emailAddress: { address: name + "@example.test" } }));
+const posts = (provider: Awaited<ReturnType<typeof outlook>>) =>
+  provider.calls.filter((request) => request.method() === "POST");
+async function copied(page: Page) {
+  await compose(page);
+  await cc(page).fill("copy@example.test");
+  await bcc(page).fill("hidden@example.test");
+}
+// Rewrites the saved draft into what an earlier release would have stored.
+const saveLegacy = (page: Page) =>
+  page.evaluate(() => {
+    const key = Object.keys(sessionStorage).find((key) =>
+      key.startsWith("bareed.draft.v1."),
+    )!;
+    const draft = JSON.parse(sessionStorage.getItem(key)!);
+    delete draft.cc;
+    delete draft.bcc;
+    sessionStorage.setItem(key, JSON.stringify(draft));
+  });
+
+test("Cc and Bcc survive a reload and reach Outlook in their own fields", async ({
+  page,
+}, info) => {
+  const provider = await outlook(page);
+  await login(page);
+  await copied(page);
+  await cc(page).fill("copy@example.test, second@example.test");
+  await page.reload();
+  // Only the editor itself may show a hidden recipient.
+  await expect(button(page, "Recover draft")).toBeVisible();
+  await expect(page.locator("body")).not.toContainText("hidden@example.test");
+  await button(page, "Recover draft").click();
+  await expect(cc(page)).toHaveValue(
+    /^copy@example\.test, ?second@example\.test$/,
+  );
+  await expect(bcc(page)).toHaveValue("hidden@example.test");
+  await page.screenshot({ path: info.outputPath("copies.png") });
+  expect(posts(provider)).toHaveLength(0);
+  await send(page);
+  await expect(page.getByText("Confirmed in Sent")).toBeVisible();
+  await expect(page.locator("body")).not.toContainText("hidden@example.test");
+  expect(posts(provider)[0].postDataJSON()).toMatchObject({
+    toRecipients: people("friend"),
+    ccRecipients: people("copy", "second"),
+    bccRecipients: people("hidden"),
+  });
+  expect(sends(provider)).toHaveLength(1);
+});
+
+test("a reply starts without copies and sends only the ones added", async ({
+  page,
+}) => {
+  const provider = await outlook(page);
+  await login(page);
+  await page.getByText("Trip plans").click();
+  for (const copies of [false, true]) {
+    await button(page, "Reply").click();
+    await expect(to(page)).toHaveValue("family@example.test");
+    await expect(cc(page)).toHaveValue("");
+    await expect(bcc(page)).toHaveValue("");
+    if (copies) {
+      await cc(page).fill("copy@example.test");
+      await bcc(page).fill("hidden@example.test");
+    }
+    await body(page).fill("Thanks");
+    await send(page);
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    await expect(page.getByText("Confirmed in Sent")).toBeVisible();
+    const replies = posts(provider).filter((r) =>
+      r.url().endsWith("/createReply"),
+    );
+    expect(replies).toHaveLength(copies ? 2 : 1);
+    const { message } = replies.at(-1)!.postDataJSON();
+    expect(message.toRecipients).toEqual(people("family"));
+    expect(message.ccRecipients).toEqual(copies ? people("copy") : []);
+    expect(message.bccRecipients).toEqual(copies ? people("hidden") : []);
+    await page.locator(".rail").getByRole("button", { name: /Inbox/ }).click();
+    await page.getByText("Trip plans").click();
+  }
+  expect(sends(provider)).toHaveLength(2);
+});
+
+test("invalid Cc or Bcc addresses stop before Outlook without being repeated", async ({
+  page,
+}) => {
+  const provider = await outlook(page);
+  await login(page);
+  await compose(page);
+  for (const field of [cc(page), bcc(page)]) {
+    for (const invalid of ["bad", "a@b.test,", "a@b.test,,hidden@d.test"]) {
+      await field.fill(invalid);
+      await send(page);
+      await expect(page.getByRole("status")).toHaveText(
+        "Enter valid recipients and a message.",
+      );
+    }
+    await field.fill("");
+  }
+  await to(page).fill("");
+  await bcc(page).fill("hidden@example.test");
+  await send(page);
+  await expect(page.getByRole("status")).toHaveText(
+    "Enter valid recipients and a message.",
+  );
+  expect(posts(provider)).toHaveLength(0);
+});
+
+for (const [name, changed] of Object.entries({
+  "an added Cc": { ccRecipients: people("copy", "other") },
+  "an added Bcc": { bccRecipients: people("hidden", "other") },
+  "a replaced Bcc": { bccRecipients: people("other") },
+  "a dropped Cc": { ccRecipients: [] },
+  "a dropped Bcc": { bccRecipients: [] },
+  "an unreported Bcc": { bccRecipients: undefined },
+  "a Bcc exposed in Cc": {
+    ccRecipients: people("copy", "hidden"),
+    bccRecipients: [],
+  },
+  "To and Cc swapped": {
+    toRecipients: people("copy"),
+    ccRecipients: people("friend"),
+  },
+})) {
+  test(
+    name + " on the Outlook draft blocks the first send and a retry",
+    async ({ page }) => {
+      const provider = await outlook(page);
+      await login(page);
+      await copied(page);
+      provider.serverRecipients = changed;
+      await send(page);
+      const status = page.getByRole("status");
+      await expect(status).toHaveText(/Couldn’t prepare mail/);
+      await expect(status).not.toContainText("@");
+      expect(sends(provider)).toHaveLength(0);
+
+      // Reach a definite rejection, then change the draft without a new revision.
+      provider.serverRecipients = {};
+      provider.sendStatus = 400;
+      await send(page);
+      await expect(status).toHaveText(/Message not sent/);
+      const before = posts(provider).length;
+      provider.serverRecipients = changed;
+      provider.sendStatus = 202;
+      await send(page);
+      await expect(status).toHaveText(/Couldn’t prepare mail/);
+      expect(posts(provider)).toHaveLength(before);
+      expect(sends(provider)).toHaveLength(1);
+    },
+  );
+}
+
+test("a rejected send retries the same copies, and editing Bcc makes a new draft", async ({
+  page,
+}) => {
+  const provider = await outlook(page);
+  provider.sendStatus = 400;
+  await login(page);
+  await copied(page);
+  await send(page);
+  await expect(page.getByText(/Message not sent/)).toBeVisible();
+  await page.reload();
+  await button(page, "Recover draft").click();
+  await expect(bcc(page)).toHaveValue("hidden@example.test");
+  const created = () =>
+    posts(provider).filter((r) => r.url().endsWith("/me/messages"));
+  await send(page);
+  await expect.poll(() => sends(provider).length).toBe(2);
+  await expect(bcc(page)).toBeEditable();
+  expect(created()).toHaveLength(1);
+  await bcc(page).fill("");
+  await expect(page.getByText(/earlier copy/)).toBeVisible();
+  provider.sendStatus = 202;
+  await send(page);
+  await expect(page.getByText("Confirmed in Sent")).toBeVisible();
+  expect(created()).toHaveLength(2);
+  expect(created()[1].postDataJSON()).toMatchObject({
+    ccRecipients: people("copy"),
+    bccRecipients: [],
+  });
+  expect(sends(provider)).toHaveLength(3);
+});
+
+test("an uncertain send with copies stays locked after a reload", async ({
+  page,
+}) => {
+  const provider = await outlook(page);
+  provider.loseSend = true;
+  provider.confirmed = false;
+  await login(page);
+  await copied(page);
+  await send(page);
+  await expect(button(page, "Check Sent")).toBeEnabled({ timeout: 8000 });
+  await page.reload();
+  await button(page, "Recover draft").click();
+  await expect(cc(page)).toHaveValue("copy@example.test");
+  await expect(bcc(page)).toHaveValue("hidden@example.test");
+  for (const field of [to(page), cc(page), bcc(page)])
+    await expect(field).toBeDisabled();
+  await expect(button(page, "Send")).toHaveCount(0);
+  provider.confirmed = true;
+  await button(page, "Check Sent").click();
+  await expect(page.getByText("Confirmed in Sent")).toBeVisible();
+  expect(sends(provider)).toHaveLength(1);
+});
+
+test("a draft saved before Cc and Bcc existed recovers and can gain copies", async ({
+  page,
+}) => {
+  const provider = await outlook(page);
+  await login(page);
+  await compose(page);
+  await saveLegacy(page);
+  await page.reload();
+  await button(page, "Recover draft").click();
+  await expect(body(page)).toHaveValue("Travel details");
+  await expect(page.getByText("map.txt")).toBeVisible();
+  await expect(cc(page)).toHaveValue("");
+  await expect(bcc(page)).toHaveValue("");
+  await bcc(page).fill("hidden@example.test");
+  await send(page);
+  await expect(page.getByText("Confirmed in Sent")).toBeVisible();
+  expect(posts(provider)[0].postDataJSON()).toMatchObject({
+    ccRecipients: [],
+    bccRecipients: people("hidden"),
+  });
+});
+
+test("an earlier release's rejected draft retries without a second copy", async ({
+  page,
+}) => {
+  const provider = await outlook(page);
+  provider.sendStatus = 400;
+  await login(page);
+  await compose(page);
+  await send(page);
+  await expect(page.getByText(/Message not sent/)).toBeVisible();
+  await saveLegacy(page);
+  await page.reload();
+  await button(page, "Recover draft").click();
+  provider.sendStatus = 202;
+  await send(page);
+  await expect(page.getByText("Confirmed in Sent")).toBeVisible();
+  expect(
+    posts(provider).filter((r) => r.url().endsWith("/me/messages")),
+  ).toHaveLength(1);
+  expect(sends(provider)).toHaveLength(2);
+});
+
+test("an earlier release's uncertain send stays locked", async ({ page }) => {
+  const provider = await outlook(page);
+  provider.sendStatus = 503;
+  await login(page);
+  await compose(page);
+  await send(page);
+  await expect(button(page, "Check Sent")).toBeEnabled();
+  await saveLegacy(page);
+  await page.reload();
+  await button(page, "Recover draft").click();
+  await expect(body(page)).toHaveValue("Travel details");
+  await expect(bcc(page)).toBeDisabled();
+  await expect(button(page, "Send")).toHaveCount(0);
+  await button(page, "Check Sent").click();
+  await expect(page.getByText("Confirmed in Sent")).toBeVisible();
+  expect(sends(provider)).toHaveLength(1);
+});
+
+test("Arabic Cc and Bcc fields fit a phone", async ({ page }, info) => {
+  const provider = await outlook(page);
+  await login(page);
+  await page.getByText("Trip plans").click();
+  await button(page, "العربية").click();
+  await page.setViewportSize({ width: 375, height: 667 });
+  await button(page, "رد").click();
+  await page.getByLabel("نسخة", { exact: true }).fill("copy@example.test");
+  await page
+    .getByLabel("نسخة مخفية", { exact: true })
+    .fill("hidden@example.test");
+  await page.getByLabel("نص الرسالة").fill("شكرًا");
+  await page.screenshot({ path: info.outputPath("arabic-copies.png") });
+  await expect(button(page, "إرسال")).toBeInViewport();
+  await button(page, "إرسال").click();
+  await expect(page.getByText("تم التأكيد في المرسل")).toBeVisible();
+  expect(posts(provider)[0].postDataJSON().message).toMatchObject({
+    ccRecipients: people("copy"),
+    bccRecipients: people("hidden"),
+  });
+});

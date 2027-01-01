@@ -70,6 +70,7 @@ export async function outlook(page: Page, configured = true) {
     draftRevision: "revision1",
     refreshError: "",
     extraRecipient: false,
+    serverRecipients: {} as Record<string, unknown>,
   };
   let active = state.account;
   await page.context().route("**/*", async (route) => {
@@ -210,7 +211,8 @@ export async function outlook(page: Page, configured = true) {
     if (part === "/messages/draft+1=")
       return json({
         ...state.draft,
-        ccRecipients: state.extraRecipient ? [message.from] : [],
+        ...(state.extraRecipient ? { ccRecipients: [message.from] } : {}),
+        ...state.serverRecipients,
         id: "draft+1=",
         isDraft: true,
         changeKey: state.draftRevision,
