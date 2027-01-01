@@ -196,7 +196,7 @@ fn every_time_on_the_board_can_be_picked_however_many_rooms_there_are() {
     let mut v = work_view();
     let asked = looking(&mut v);
     // Which day a time is on depends on whose clock it is.
-    assert!(asked["zone"].is_string(), "{asked}");
+    assert!(asked["zone"].is_string());
     let rooms: Vec<_> = (0..40)
         .map(|n| json!({"name":format!("Oak {n}"),"address":format!("oak{n}@example.test"),"capacity":8,"building":"North"}))
         .collect();
