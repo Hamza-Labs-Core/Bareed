@@ -31,6 +31,8 @@ const en = {
   noSubject: "(No subject)",
   back: "Back",
   to: "To",
+  cc: "Cc",
+  bcc: "Bcc",
   from: "From",
   compose: "New message",
   reply: "Reply",
@@ -65,6 +67,7 @@ const en = {
   sent: "Confirmed in Sent",
   working: "Working…",
   required: "Enter valid recipients and a message.",
+  bccOverlap: "Remove the duplicate address from Bcc or from To and Cc.",
 };
 export type Labels = typeof en;
 const ar: Labels = {
@@ -99,6 +102,8 @@ const ar: Labels = {
   noSubject: "(بدون موضوع)",
   back: "رجوع",
   to: "إلى",
+  cc: "نسخة",
+  bcc: "نسخة مخفية",
   from: "من",
   compose: "رسالة جديدة",
   reply: "رد",
@@ -132,5 +137,6 @@ const ar: Labels = {
   sent: "تم التأكيد في المرسل",
   working: "جارٍ التنفيذ…",
   required: "أدخل عناوين صحيحة ونص الرسالة.",
+  bccOverlap: "احذف العنوان المكرر من «نسخة مخفية» أو من «إلى» و«نسخة».",
 };
 export const labels = { en, ar };

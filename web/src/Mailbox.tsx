@@ -171,6 +171,8 @@ export function Mailbox({
                   : [],
             )
           : "",
+        cc: "",
+        bcc: "",
         subject: source
           ? "Re: " + (source.subject ?? "").replace(/^(?:\s*re\s*:\s*)+/i, "")
           : "",

@@ -81,7 +81,7 @@ interface Prepared {
   id: string;
   changeKey: string;
 }
-export function recipients(to: string) {
+function recipients(to: string) {
   const list = to.split(",").map((address) => address.trim());
   // Use the same validation for pasted, prefilled and recovered addresses.
   for (const address of list) {
@@ -99,8 +99,31 @@ export function recipients(to: string) {
   }
   return list.map((address) => ({ emailAddress: { address } }));
 }
+const recipientFields = [
+  "toRecipients",
+  "ccRecipients",
+  "bccRecipients",
+] as const;
+type Recipients = Record<(typeof recipientFields)[number], Recipient[]>;
+const addressKey = (r: Recipient) => r.emailAddress.address.toLowerCase();
+// To is required. Blank Cc and Bcc fields are explicit empty lists.
+export function draftRecipients(
+  draft: Pick<Draft, "to" | "cc" | "bcc">,
+): Recipients | "required" | "bccOverlap" {
+  const optional = (list: string) => (list.trim() ? recipients(list) : []);
+  const toRecipients = recipients(draft.to);
+  const ccRecipients = optional(draft.cc);
+  const bccRecipients = optional(draft.bcc);
+  if (!toRecipients || !ccRecipients || !bccRecipients) return "required";
+  const visible = new Set([...toRecipients, ...ccRecipients].map(addressKey));
+  if (bccRecipients.some((r) => visible.has(addressKey(r))))
+    return "bccOverlap";
+  return { toRecipients, ccRecipients, bccRecipients };
+}
 export interface Draft {
   to: string;
+  cc: string;
+  bcc: string;
   subject: string;
   body: string;
   replyId?: string;
@@ -245,42 +268,37 @@ export class Graph {
   }
   private async inspectDraft(
     id: string,
-    recipients: Recipient[],
+    expected: Recipients,
   ): Promise<Prepared> {
     // Re-read after uploads because adding an attachment can change the revision.
-    // A reply must target exactly the addresses visible in the composer.
+    // To, Cc and Bcc must each match the composer. An address that moved to
+    // another field could expose a hidden recipient. A missing list is unknown.
     const current = await this.get<
-      Message & {
-        changeKey: string;
-        ccRecipients?: Recipient[];
-        bccRecipients?: Recipient[];
-      }
+      Message & { changeKey: string } & Partial<Recipients>
     >(
       "/messages/" +
         quote(id) +
         "?$select=id,isDraft,changeKey,toRecipients,ccRecipients,bccRecipients",
     );
     const addresses = (list: Recipient[]) =>
-      list.map((r) => r.emailAddress.address.toLowerCase()).sort();
-    const expected = addresses(recipients);
-    const actual = addresses(current.toRecipients ?? []);
+      JSON.stringify(list.map(addressKey).sort());
     if (
       current.id !== id ||
       current.isDraft !== true ||
       !validId(current.changeKey) ||
-      current.ccRecipients?.length ||
-      current.bccRecipients?.length ||
-      actual.length !== expected.length ||
-      actual.some((value, i) => value !== expected[i])
+      recipientFields.some((field) => {
+        const actual = current[field];
+        return !actual || addresses(actual) !== addresses(expected[field]);
+      })
     )
       throw new Error("Unexpected Outlook draft");
     return { id, changeKey: current.changeKey };
   }
   async prepare(draft: Draft) {
-    const toRecipients = recipients(draft.to);
-    if (!toRecipients) throw new Error("Invalid recipients");
+    const expected = draftRecipients(draft);
+    if (typeof expected === "string") throw new Error("Invalid recipients");
     if (draft.rejected && !draft.rejected.edited) {
-      const current = await this.inspectDraft(draft.rejected.id, toRecipients);
+      const current = await this.inspectDraft(draft.rejected.id, expected);
       if (current.changeKey !== draft.rejected.changeKey)
         throw new Error("Outlook draft changed");
       return current;
@@ -288,7 +306,7 @@ export class Graph {
     const message = {
       subject: draft.subject,
       body: { contentType: "Text", content: draft.body },
-      toRecipients,
+      ...expected,
     };
     const created = draft.replyId
       ? await this.request(
@@ -314,7 +332,7 @@ export class Graph {
       if (upload.status !== 201 || !validId((await upload.json()).id))
         throw new Error("Attachment unavailable");
     }
-    return this.inspectDraft(id, toRecipients);
+    return this.inspectDraft(id, expected);
   }
   async submit(id: string) {
     const response = await this.request(
