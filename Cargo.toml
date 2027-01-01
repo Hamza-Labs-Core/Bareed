@@ -95,7 +95,7 @@ hmac = "0.12"
 mail-parser = "0.11.9"
 mail-builder = "2.0.1"
 html5ever = "0.40.1"
-ammonia = "4.2.7"
+ammonia = "4.2.9"
 roxmltree = "0.21.3"
 data-encoding = "2.11.1"
 base64 = "0.22"
@@ -122,7 +122,7 @@ cfb = "0.10"
 
 [target.'cfg(unix)'.dependencies]
 notify-rust = { version = "4", default-features = false, features = ["d"] }
-keyring = {version="3.6", features=["apple-native","sync-secret-service","crypto-rust"]}
+keyring = "4.2"
 tray-icon = { version = "0.28", default-features = false }
 png = "0.17"
 libc = "0.2.191"
@@ -147,6 +147,10 @@ strip = true
 [build-dependencies]
 embed-resource = "3.0"
 slint-build = "=1.19.1"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# Produce the same records as keyring 3 without using the reader under test.
+dbus-secret-service = { version = "4.2", features = ["crypto-rust"] }
 
 [dev-dependencies]
 i-slint-backend-testing = { version = "=1.19.1", features = ["renderer-software"] }
