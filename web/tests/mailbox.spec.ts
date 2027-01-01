@@ -29,6 +29,40 @@ test("consent denied never opens the mailbox", async ({ page }) => {
   expect(provider.calls).toHaveLength(0);
 });
 
+test("a blank editor can be abandoned and Reply never reuses an unrelated draft", async ({
+  page,
+}, info) => {
+  const provider = await outlook(page);
+  await login(page);
+  const close = page.getByRole("button", { name: "Close", exact: true });
+  const reply = page.getByRole("button", { name: "Reply", exact: true });
+  const compose = page.getByRole("button", { name: "New message" });
+  await compose.click();
+  await close.click();
+  await page.getByText("Trip plans").click();
+  await reply.click();
+  await expect(page.getByLabel("To", { exact: true })).toHaveValue(
+    "family@example.test",
+  );
+  await close.click();
+  await compose.click();
+  await page.getByLabel("To", { exact: true }).fill("someone@example.test");
+  await close.click();
+  await reply.click();
+  await expect(page.getByRole("status")).toHaveText(
+    /discard your current draft/,
+  );
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await page.getByRole("button", { name: "Recover draft" }).click();
+  await expect(page.getByLabel("To", { exact: true })).toHaveValue(
+    "someone@example.test",
+  );
+  await close.click();
+  await page.getByRole("button", { name: "العربية" }).click();
+  await page.screenshot({ path: info.outputPath("arabic-desktop.png") });
+  expect(provider.calls.filter((r) => r.method() === "POST")).toHaveLength(0);
+});
+
 test("MSAL redirect, folders, paging, reading text, download, search and sign out", async ({
   page,
 }, info) => {
