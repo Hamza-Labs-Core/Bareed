@@ -271,6 +271,27 @@ export function Mailbox({
             <SquarePen />
             {t.compose}
           </button>
+          {/* Recovery must stay in place while the mailbox folders load. */}
+          {draft && !open && (
+            <div className="draft-recovery visible">
+              <div className="draft-recovery-title">
+                <span className="draft-recovery-dot" />
+                {draft.pending ? t.check : t.saved}
+              </div>
+              <div className="draft-recovery-sub" dir="auto">
+                {draft.subject || t.noSubject}
+              </div>
+              <button
+                className="draft-recovery-btn"
+                onClick={() => {
+                  setDrawer(false);
+                  setOpen(true);
+                }}
+              >
+                {t.recover}
+              </button>
+            </div>
+          )}
           <ul className="folder-list">
             {folders.map((item) => {
               const Icon = item.role ? icons[item.role] : FolderIcon;
@@ -303,26 +324,6 @@ export function Mailbox({
               login={login}
               retry={() => refresh((n) => n + 1)}
             />
-          )}
-          {draft && !open && (
-            <div className="draft-recovery visible">
-              <div className="draft-recovery-title">
-                <span className="draft-recovery-dot" />
-                {draft.pending ? t.check : t.saved}
-              </div>
-              <div className="draft-recovery-sub" dir="auto">
-                {draft.subject || t.noSubject}
-              </div>
-              <button
-                className="draft-recovery-btn"
-                onClick={() => {
-                  setDrawer(false);
-                  setOpen(true);
-                }}
-              >
-                {t.recover}
-              </button>
-            </div>
           )}
           <div className="rail-footer">
             <div className="user-avatar">{name[0]}</div>
