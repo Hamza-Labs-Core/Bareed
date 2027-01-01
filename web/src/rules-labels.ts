@@ -9,6 +9,10 @@ const en = {
     "The rules saved in this tab can’t be read, so none of them will run. Saving a rule replaces them.",
   storage:
     "Couldn’t save the rules in this tab. Nothing changed. Delete a rule or free some space.",
+  listLarge:
+    "These rules are too large to export and import again. Nothing was saved. Shorten or delete some.",
+  exportLarge:
+    "These rules are too large to import again, so no file was made. Shorten or delete some, then export.",
   noFolders:
     "Rules need your Outlook folders. Close this window and refresh the mailbox.",
   none: "No rules yet.",
@@ -123,6 +127,10 @@ const ar: RuleLabels = {
     "تعذّرت قراءة القواعد المحفوظة في علامة التبويب هذه، لذلك لن تعمل أي قاعدة منها. حفظ قاعدة جديدة يحل محلها.",
   storage:
     "تعذّر حفظ القواعد في علامة التبويب هذه. لم يتغير شيء. احذف قاعدة أو وفّر بعض المساحة.",
+  listLarge:
+    "حجم هذه القواعد أكبر من أن تُصدّر ثم تُستورد مجددًا. لم يُحفظ شيء. اختصر بعضها أو احذفه.",
+  exportLarge:
+    "حجم هذه القواعد أكبر من أن تُستورد مجددًا، لذلك لم يُنشأ أي ملف. اختصر بعضها أو احذفه ثم صدّر.",
   noFolders:
     "تحتاج القواعد إلى مجلدات Outlook. أغلق هذه النافذة وحدّث صندوق البريد.",
   none: "لا توجد قواعد بعد.",

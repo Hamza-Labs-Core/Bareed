@@ -45,7 +45,10 @@ const maxRules = 100;
 const maxConditions = 20;
 export const maxValue = 500;
 export const maxName = 300;
-export const maxFile = 256 * 1024;
+// A saved list always fits in a file that can be imported again. The difference
+// is room for the folder names an export adds.
+export const maxFile = 1024 * 1024;
+const maxRuleBytes = 512 * 1024;
 export const maxPages = 4;
 export const maxMessages = 200;
 
@@ -59,13 +62,24 @@ const only = (v: Json, keys: string[]) =>
 // invisible and bidi characters, full-width forms and letters that fold to ASCII.
 const confusable =
   /[\p{Cc}\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff\uff01-\uff5e\u3000\u2126\u212a\u212b\u017f]/u;
-// One @ between a local part and dot-separated labels. An address that Outlook
-// reports in any other form is unknown, neither a match nor a mismatch.
-const addressPattern = {
-  received:
-    /^[^\s\p{Cc}@<>(),;:"\\[\]]+@[^\s\p{Cc}@<>(),;:"\\[\].]+(?:\.[^\s\p{Cc}@<>(),;:"\\[\].]+)*$/u,
-  domain: /^[^\s\p{Cc}@<>(),;:"\\[\].]+(?:\.[^\s\p{Cc}@<>(),;:"\\[\].]+)+$/u,
-};
+// Unquoted addresses only: text between single dots, one @, then a domain whose
+// labels don't start or end with a hyphen. The editor, saved rules, imports and
+// received mail all use this. A received address in any other form is unknown,
+// neither a match nor a mismatch.
+const localPart =
+  /^[^\s\p{Cc}@<>(),;:"\\[\].]+(?:\.[^\s\p{Cc}@<>(),;:"\\[\].]+)*$/u;
+const domainName =
+  /^(?!-)[^\s\p{Cc}@<>(),;:"\\[\].]+(?<!-)(?:\.(?!-)[^\s\p{Cc}@<>(),;:"\\[\].]+(?<!-))*$/u;
+function isAddress(s: string) {
+  const at = s.indexOf("@");
+  return (
+    at > 0 &&
+    at <= 64 &&
+    s.length <= 254 &&
+    localPart.test(s.slice(0, at)) &&
+    domainName.test(s.slice(at + 1))
+  );
+}
 const trim = (s: string) =>
   s.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
 // Lookalikes stay as received, so they never compare equal to ASCII letters.
@@ -105,7 +119,9 @@ export function condition(raw: unknown): Condition | undefined {
     // An address that can never match would make an exception useless.
     if (
       confusable.test(value) ||
-      !addressPattern[op === "domain" ? "domain" : "received"].test(value)
+      !(op === "domain"
+        ? value.includes(".") && domainName.test(value)
+        : isAddress(value))
     )
       return;
   }
@@ -248,7 +264,7 @@ export function ruleFolders(folders: Folder[]) {
 }
 
 // Desktop interchange, format "bareed-rules" version 1.
-export function exportRules(rules: Rule[], folders: Folder[]) {
+function interchange(rules: Rule[], folders: Folder[]) {
   const named: [string, { name: string; role: string }][] = [];
   for (const id of new Set(
     rules.flatMap((r) => [r.folder, r.actions.move ?? r.folder]),
@@ -263,26 +279,35 @@ export function exportRules(rules: Rule[], folders: Folder[]) {
         },
       ]);
   }
-  return JSON.stringify(
-    {
-      format: "bareed-rules",
-      version: 1,
-      folders: Object.fromEntries(named),
-      templates: {},
-      rules: rules.map(({ id: _, actions: { read, flag, move }, ...rule }) => ({
-        ...rule,
-        actions: [
-          ...(read === undefined
-            ? []
-            : [{ type: read ? "mark read" : "mark unread" }]),
-          ...(flag === undefined ? [] : [{ type: flag ? "flag" : "unflag" }]),
-          ...(move === undefined ? [] : [{ type: "move", value: move }]),
-        ],
-      })),
-    },
-    null,
-    2,
-  );
+  return JSON.stringify({
+    format: "bareed-rules",
+    version: 1,
+    folders: Object.fromEntries(named),
+    templates: {},
+    rules: rules.map(({ id: _, actions: { read, flag, move }, ...rule }) => ({
+      ...rule,
+      actions: [
+        ...(read === undefined
+          ? []
+          : [{ type: read ? "mark read" : "mark unread" }]),
+        ...(flag === undefined ? [] : [{ type: flag ? "flag" : "unflag" }]),
+        ...(move === undefined ? [] : [{ type: "move", value: move }]),
+      ],
+    })),
+  });
+}
+// UTF-8 bytes as written to a file, with JSON escapes.
+const bytes = (text: string) => new TextEncoder().encode(text).length;
+const ruleBytes = (rules: Rule[]) => bytes(interchange(rules, []));
+/** Whether a list is too large to come back from its own export. */
+export const tooLarge = (rules: Rule[]) => ruleBytes(rules) > maxRuleBytes;
+/** Making an oversized list smaller is always allowed. */
+export const mayReplace = (old: Rule[], next: Rule[]) =>
+  !tooLarge(next) || ruleBytes(next) < ruleBytes(old);
+/** The file, or undefined when it couldn't be imported here again. */
+export function exportRules(rules: Rule[], folders: Folder[]) {
+  const text = interchange(rules, folders);
+  return tooLarge(rules) || bytes(text) > maxFile ? undefined : text;
 }
 function importOne(raw: unknown, named: Json, folders: Folder[]) {
   if (
@@ -411,7 +436,7 @@ function address(raw: unknown) {
   const mail = isObject(raw) ? raw.emailAddress : undefined;
   return isObject(mail) &&
     typeof mail.address === "string" &&
-    addressPattern.received.test(mail.address)
+    isAddress(mail.address)
     ? mail.address
     : undefined;
 }

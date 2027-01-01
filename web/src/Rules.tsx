@@ -17,6 +17,7 @@ import {
   fields,
   importRules,
   loadRules,
+  mayReplace,
   maxFile,
   maxName,
   maxValue,
@@ -188,7 +189,12 @@ export function Rules({
       : undefined;
   });
   const [problem, setProblem] = useState<
-    "storage" | "invalid" | "importBad" | "importFull"
+    | "storage"
+    | "invalid"
+    | "importBad"
+    | "importFull"
+    | "listLarge"
+    | "exportLarge"
   >();
   const [imported, setImported] = useState<{
     count: number;
@@ -242,6 +248,10 @@ export function Rules({
     if (working) return false;
     forget();
     setImported(undefined);
+    if (!mayReplace(rules, next)) {
+      setProblem("listLarge");
+      return false;
+    }
     if (!saveRules(storageKey, next)) {
       setProblem("storage");
       return false;
@@ -299,10 +309,15 @@ export function Rules({
       setImported({ count: found.rules.length, rejected: found.rejected });
   }
   function save() {
+    const text = exportRules(rules, mailFolders);
+    if (text === undefined) {
+      setProblem("exportLarge");
+      return;
+    }
     const a = document.createElement("a");
     a.download = "bareed-rules.json";
     a.href = URL.createObjectURL(
-      new Blob([exportRules(rules, mailFolders)], { type: "application/json" }),
+      new Blob([text], { type: "application/json" }),
     );
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 60000);
@@ -326,7 +341,8 @@ export function Rules({
     }
   }
   async function apply() {
-    if (working || outcomes || !preview?.items.length) return;
+    if (working || outcomes || !folders.length || !preview?.items.length)
+      return;
     if (
       !confirm(
         fill(
@@ -714,91 +730,93 @@ export function Rules({
                 {failure === "expired" && signInAgain}
               </p>
             )}
-            {preview && (
-              <section className="rules-preview" aria-label={r.preview}>
-                <h3>
-                  <bdi>{folderName(preview.source)}</bdi>
-                </h3>
-                <p>
-                  {fill(r.scanned, preview.scanned)}{" "}
-                  {preview.truncated ? r.truncated : r.complete}{" "}
-                  <strong>{fill(r.wouldChange, preview.items.length)}</strong>
-                </p>
-                <p className="rules-note">
-                  {fill(r.summary, preview.none, preview.noop, preview.drafts)}
-                </p>
-                {!!preview.incomplete && (
-                  <p>{fill(r.incomplete, preview.incomplete)}</p>
-                )}
-                {!!preview.conflict && (
-                  <p>{fill(r.conflict, preview.conflict)}</p>
-                )}
-                {working === "run" ? (
-                  <div className="rules-buttons">
-                    <span role="status">
-                      {stopAsked ? r.stopping : r.running}
-                    </span>
-                    <button
-                      className="top-chip"
-                      disabled={stopAsked}
-                      onClick={() => {
-                        stopping.current = true;
-                        setStopAsked(true);
-                      }}
-                    >
-                      {r.stopRun}
-                    </button>
-                  </div>
-                ) : outcomes ? (
-                  <div role="status" className="rules-result">
-                    <p>
-                      {stop ? r[stop] : r.finished}{" "}
-                      {stop === "expired" && signInAgain}
-                    </p>
-                    <ul>
-                      {outcomeOrder.map((kind) => {
-                        const n = outcomes.filter((o) => o === kind).length;
-                        return (
-                          !!n && (
-                            <li key={kind}>
-                              {r[kind]}: {count(n)}
-                            </li>
-                          )
-                        );
-                      })}
-                    </ul>
-                  </div>
-                ) : (
-                  !!preview.items.length && (
-                    <>
-                      <p>{r.warning}</p>
-                      <button className="send-btn" onClick={apply}>
-                        {fill(r.apply, preview.items.length)}
-                      </button>
-                    </>
-                  )
-                )}
-                <ul className="rules-rows">
-                  {preview.items.map(({ mail, change, rules: names }, i) => (
-                    <li key={mail.id}>
-                      <span dir="auto">{mail.subject || t.noSubject}</span>
-                      <bdi className="rules-note">{mail.from ?? "—"}</bdi>
-                      <span>{describe(change, preview.targets).join(" · ")}</span>
-                      <span className="rules-note">
-                        {names.map((name, n) => (
-                          <span key={n}>
-                            {n > 0 && " · "}
-                            <bdi>{name}</bdi>
-                          </span>
-                        ))}
-                      </span>
-                      {outcomes && <strong>{r[outcomes[i]]}</strong>}
-                    </li>
-                  ))}
-                </ul>
-              </section>
-            )}
           </>
+        )}
+        {/* What a run did stays readable whatever the folder list says now. */}
+        {preview && (
+          <section className="rules-preview" aria-label={r.preview}>
+            <h3>
+              <bdi>{folderName(preview.source)}</bdi>
+            </h3>
+            <p>
+              {fill(r.scanned, preview.scanned)}{" "}
+              {preview.truncated ? r.truncated : r.complete}{" "}
+              <strong>{fill(r.wouldChange, preview.items.length)}</strong>
+            </p>
+            <p className="rules-note">
+              {fill(r.summary, preview.none, preview.noop, preview.drafts)}
+            </p>
+            {!!preview.incomplete && (
+              <p>{fill(r.incomplete, preview.incomplete)}</p>
+            )}
+            {!!preview.conflict && (
+              <p>{fill(r.conflict, preview.conflict)}</p>
+            )}
+            {working === "run" ? (
+              <div className="rules-buttons">
+                <span role="status">
+                  {stopAsked ? r.stopping : r.running}
+                </span>
+                <button
+                  className="top-chip"
+                  disabled={stopAsked}
+                  onClick={() => {
+                    stopping.current = true;
+                    setStopAsked(true);
+                  }}
+                >
+                  {r.stopRun}
+                </button>
+              </div>
+            ) : outcomes ? (
+              <div role="status" className="rules-result">
+                <p>
+                  {stop ? r[stop] : r.finished}{" "}
+                  {stop === "expired" && signInAgain}
+                </p>
+                <ul>
+                  {outcomeOrder.map((kind) => {
+                    const n = outcomes.filter((o) => o === kind).length;
+                    return (
+                      !!n && (
+                        <li key={kind}>
+                          {r[kind]}: {count(n)}
+                        </li>
+                      )
+                    );
+                  })}
+                </ul>
+              </div>
+            ) : (
+              !!folders.length &&
+              !!preview.items.length && (
+                <>
+                  <p>{r.warning}</p>
+                  <button className="send-btn" onClick={apply}>
+                    {fill(r.apply, preview.items.length)}
+                  </button>
+                </>
+              )
+            )}
+            <ul className="rules-rows">
+              {preview.items.map(({ mail, change, rules: names }, i) => (
+                <li key={mail.id}>
+                  <span dir="auto">{mail.subject || t.noSubject}</span>
+                  <bdi className="rules-note">{mail.from ?? "—"}</bdi>
+                  <span>{describe(change, preview.targets).join(" · ")}</span>
+                  <span className="rules-note">
+                    {names.map((name, n) => (
+                      <span key={n}>
+                        {n > 0 && " · "}
+                        <bdi>{name}</bdi>
+                      </span>
+                    ))}
+                  </span>
+                  {outcomes && <strong>{r[outcomes[i]]}</strong>}
+                </li>
+              ))}
+            </ul>
+          </section>
         )}
       </div>
     </dialog>

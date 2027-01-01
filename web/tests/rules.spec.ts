@@ -625,6 +625,13 @@ const badAddresses = [
   "bill@kite..test",
   "bill @kite.test",
   "kite.test",
+  ".bill@kite.test",
+  "bill..smith@kite.test",
+  "bill.@kite.test",
+  "bill@.kite.test",
+  "bill@kite.test.",
+  "bill@-kite.test",
+  "b".repeat(65) + "@kite.test",
 ];
 const invoices = [{ field: "subject", op: "contains", value: "invoice" }];
 for (const field of ["sender", "to"])
@@ -646,6 +653,10 @@ for (const field of ["sender", "to"])
             ? [
                 mail("mixed1", sent("bill@kite.test", "bad@@kite.test")),
                 mail("mixed2", sent("sam@example.test", "@kite.test")),
+                mail(
+                  "mixed3",
+                  sent("sam@example.test", "bill..smith@example.test"),
+                ),
               ]
             : []),
           mail("inside", sent("bill@kite.test")),
@@ -660,7 +671,7 @@ for (const field of ["sender", "to"])
       await open(page);
       await preview(page);
       await expect(panel(page)).toContainText(
-        `${field === "to" ? 9 : 7} messages are left alone because Outlook`,
+        `${badAddresses.length + (field === "to" ? 3 : 0)} messages are left alone because Outlook`,
       );
       await expect(panel(page)).toContainText("1 not matched");
       await expect(rows(page)).toHaveCount(1);
@@ -669,6 +680,177 @@ for (const field of ["sender", "to"])
       );
       expect(state.writes).toEqual([]);
     });
+
+test("the editor and saved rules refuse malformed addresses", async ({
+  page,
+}) => {
+  await mailbox(page, [mail("a")]);
+  const stored = () => page.evaluate((k) => sessionStorage.getItem(k), key);
+  await open(page);
+  await button(page, "New rule").click();
+  await panel(page).getByLabel("Rule name").fill("Kite");
+  await panel(page).getByLabel("Flag").selectOption({ label: "Flag" });
+  for (const bad of badAddresses) {
+    await panel(page).getByLabel("Value").fill(bad);
+    await button(page, "Save rule").click();
+    await expect(panel(page).getByRole("alert")).toContainText("full address");
+  }
+  expect(await stored()).toBeNull();
+  await panel(page).getByLabel("Value").fill("bill.smith@kite.test");
+  await button(page, "Save rule").click();
+  await expect(panel(page).getByRole("checkbox")).toBeChecked();
+  const saved = (await stored())!;
+  expect(saved).toContain("bill.smith@kite.test");
+  await button(page, "Close").click();
+  await page.evaluate(
+    ([k, v]) => sessionStorage.setItem(k, v),
+    [key, saved.replace("bill.smith", "bill..smith")] as const,
+  );
+  await open(page);
+  await expect(panel(page).getByRole("alert")).toContainText("can’t be read");
+  await expect(panel(page).getByRole("checkbox")).toHaveCount(0);
+});
+
+for (const [name, answer, results, writes] of [
+  ["finished", {}, ["Applied: 2"], 4],
+  [
+    "partial",
+    { move: { status: 403 } },
+    ["Partly applied, not moved: 1", "Not attempted: 1"],
+    2,
+  ],
+  [
+    "uncertain",
+    { move: { status: 503 } },
+    ["Read state or flag changed, move uncertain: 1", "Not attempted: 1"],
+    2,
+  ],
+] as const)
+  test(`a ${name} result outlives a folder list that goes wrong`, async ({
+    page,
+  }) => {
+    const state = await mailbox(page, [mail("a"), mail("b")], [rule("r")]);
+    Object.assign(state, answer);
+    // After the first mark, Deleted Items comes back without an ID.
+    state.written = () => {
+      state.special.deleteditems = { displayName: "deleteditems" };
+    };
+    await open(page);
+    await preview(page);
+    await apply(page, 2);
+    // The refresh after the run has arrived once this shows.
+    await expect(panel(page).getByRole("alert")).toContainText(
+      "Rules need your Outlook folders",
+    );
+    await expect(panel(page).locator(".rules-result li")).toHaveText([
+      ...results,
+    ]);
+    await expect(rows(page)).toHaveCount(2);
+    await expect(rows(page).first()).toContainText("Projects");
+    await expect(
+      panel(page).getByRole("heading", { name: "Inbox" }),
+    ).toBeVisible();
+    await expect(button(page, "Preview")).toHaveCount(0);
+    await expect(page.getByRole("button", { name: /^Apply to/ })).toHaveCount(
+      0,
+    );
+    expect(state.writes).toHaveLength(writes);
+  });
+
+// Every rule carries several long conditions, as a real limit would.
+const long = (values: string[]) =>
+  Array.from({ length: 100 }, (_, i) =>
+    rule("r" + i, {
+      enabled: false,
+      conditions: values.map((value) => ({
+        field: "subject",
+        op: "contains",
+        value,
+      })),
+    }),
+  );
+async function download(page: Page) {
+  const saving = page.waitForEvent("download");
+  await button(page, "Export").click();
+  return (await saving).path();
+}
+
+test("a large export comes back byte for byte after its rules are gone", async ({
+  page,
+}) => {
+  await mailbox(
+    page,
+    [],
+    long([
+      ..."abcde".split("").map((c) => c.repeat(500)),
+      // Two to six bytes a character once written.
+      'é漢🙂"\\\n\u0001'.repeat(20) + "end",
+    ]),
+  );
+  await open(page);
+  const path = await download(page);
+  const first = await readFile(path);
+  expect(first.length).toBeGreaterThan(256 * 1024);
+  await button(page, "Close").click();
+  await page.evaluate((k) => sessionStorage.removeItem(k), key);
+  await open(page);
+  await expect(panel(page).getByRole("checkbox")).toHaveCount(0);
+  await panel(page).locator('input[type="file"]').setInputFiles({
+    name: "rules.json",
+    mimeType: "application/json",
+    buffer: first,
+  });
+  await expect(panel(page)).toContainText("Imported 100 rules.");
+  await expect(panel(page).locator(".rules-rejected")).toHaveCount(0);
+  expect((await readFile(await download(page))).equals(first)).toBe(true);
+});
+
+test("a list too large to restore is never saved or exported", async ({
+  page,
+}) => {
+  // 200,000 characters, but 600,000 bytes.
+  const rules = long(Array(4).fill("漢".repeat(500)));
+  await mailbox(page, [], rules);
+  await open(page);
+  await button(page, "Export").click();
+  await expect(panel(page).getByRole("alert")).toContainText(
+    "no file was made",
+  );
+  await panel(page).getByRole("checkbox").first().click();
+  // Turning one on makes the list a byte smaller. Turning it off again doesn't.
+  await expect(panel(page).getByRole("checkbox").first()).toBeChecked();
+  await panel(page).getByRole("checkbox").first().click();
+  await expect(panel(page).getByRole("alert")).toContainText(
+    "Nothing was saved",
+  );
+  await expect(panel(page).getByRole("checkbox").first()).toBeChecked();
+  await button(page, "Close").click();
+
+  // The same rules from a file are refused whole.
+  await page.evaluate((k) => sessionStorage.removeItem(k), key);
+  await open(page);
+  const upload = (buffer: Buffer) =>
+    panel(page)
+      .locator('input[type="file"]')
+      .setInputFiles({ name: "r.json", mimeType: "application/json", buffer });
+  const file = {
+    format: "bareed-rules",
+    version: 1,
+    rules: rules.map(({ id: _, ...rest }) => ({
+      ...rest,
+      actions: [{ type: "mark read" }],
+    })),
+  };
+  await upload(Buffer.from(JSON.stringify(file)));
+  await expect(panel(page).getByRole("alert")).toContainText(
+    "Nothing was imported",
+  );
+  await upload(Buffer.alloc(1024 * 1024 + 1, " "));
+  await expect(panel(page).getByRole("alert")).toContainText("isn’t a Bareed");
+  expect(
+    await page.evaluate((k) => sessionStorage.getItem(k), key),
+  ).toBeNull();
+});
 
 for (const [name, answer] of [
   ["no ID", { displayName: "deleteditems", parentFolderId: "root" }],
@@ -790,6 +972,11 @@ test("import takes whole rules only, leaves them off, and export reads back", as
       actions: [{ type: "mark read" }, { type: "forward", value: "x@y.test" }],
     }),
     desktop("Future", { unknown: true }),
+    desktop("Dots", {
+      exceptions: [
+        { field: "sender", op: "equals", value: "bill..smith@kite.test" },
+      ],
+    }),
   ]);
   await expect(panel(page)).toContainText("Imported 1 rules.");
   await expect(panel(page).locator(".rules-rejected li")).toHaveText([
@@ -798,6 +985,7 @@ test("import takes whole rules only, leaves them off, and export reads back", as
     "Deletes",
     "Forwards",
     "Future",
+    "Dots",
   ]);
   await expect(panel(page).getByRole("checkbox")).not.toBeChecked();
   const saving = page.waitForEvent("download");
