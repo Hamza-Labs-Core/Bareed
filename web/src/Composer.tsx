@@ -1,6 +1,12 @@
 import { useRef, useState } from "react";
 import { Paperclip, Send, Trash2, X } from "lucide-react";
-import { GraphError, validId, type Draft, type Graph } from "./graph";
+import {
+  GraphError,
+  recipients,
+  validId,
+  type Draft,
+  type Graph,
+} from "./graph";
 import type { Labels } from "./labels";
 
 const fileLimit = 2 * 1024 * 1024;
@@ -17,6 +23,13 @@ export function recover(key: string): Draft | null {
       typeof draft.to !== "string" ||
       (draft.replyId !== undefined && !validId(draft.replyId)) ||
       (draft.pending !== undefined && !validId(draft.pending)) ||
+      (draft.rejected !== undefined &&
+        (draft.pending !== undefined ||
+          !draft.rejected ||
+          !validId(draft.rejected.id) ||
+          !validId(draft.rejected.changeKey) ||
+          (draft.rejected.edited !== undefined &&
+            typeof draft.rejected.edited !== "boolean"))) ||
       !Array.isArray(draft.files)
     )
       return null;
@@ -82,11 +95,13 @@ export function Composer({
 }: Props) {
   const [problem, setProblem] = useState<keyof Labels>();
   const files = useRef<HTMLInputElement>(null);
-  const recipients = useRef<HTMLInputElement>(null);
+  const recipientInput = useRef<HTMLInputElement>(null);
   const editable = !draft.pending && !busy;
   function edit(changes: Partial<Draft>) {
     if (!editable) return;
-    setProblem(save({ ...draft, ...changes }) ? undefined : "storage");
+    const rejected = draft.rejected && { ...draft.rejected, edited: true };
+    if (!save({ ...draft, ...changes, rejected })) setProblem("storage");
+    else if (problem !== "expired") setProblem(undefined);
   }
   async function attach(chosen: File[]) {
     if (
@@ -107,10 +122,10 @@ export function Composer({
       setBusy(false);
     }
   }
-  async function check(id: string) {
+  async function check(id: string, poll = false) {
     setBusy(true);
     try {
-      if (await graph.confirmed(id)) {
+      if (await graph.confirmed(id, poll)) {
         save(null);
         sent();
       } else setProblem("pending");
@@ -127,7 +142,8 @@ export function Composer({
   async function send() {
     if (
       !editable ||
-      !recipients.current?.reportValidity() ||
+      !recipients(draft.to) ||
+      !recipientInput.current?.checkValidity() ||
       !draft.body.trim()
     ) {
       setProblem("required");
@@ -139,27 +155,31 @@ export function Composer({
     }
     setBusy(true);
     setProblem(undefined);
-    let pending = false;
+    let prepared: Draft["rejected"];
     try {
-      const id = await graph.prepare(draft);
+      prepared = await graph.prepare(draft);
+      const { id } = prepared;
       // Persist the lock *before* handing the message to Graph. A reload or
       // lost response can then only check Sent, never submit the draft again.
-      if (!save({ ...draft, pending: id })) {
+      if (!save({ ...draft, rejected: undefined, pending: id })) {
         save(draft);
         setProblem("storage");
         return;
       }
-      pending = true;
       await graph.submit(id);
-      await check(id);
+      await check(id, true);
     } catch (error) {
-      setProblem(
-        error instanceof GraphError && error.status === 401
-          ? "expired"
-          : pending
-            ? "pending"
-            : "prepareError",
-      );
+      const status = error instanceof GraphError ? error.status : undefined;
+      // Status 0 is local token acquisition failure, before fetch. A lost
+      // response, timeout or server error must keep the persisted send lock.
+      if (prepared && (status === 0 || status === 400 || status === 401)) {
+        save({ ...draft, rejected: prepared });
+        setProblem(status === 401 ? "expired" : "rejected");
+      } else {
+        setProblem(
+          status === 401 ? "expired" : prepared ? "pending" : "prepareError",
+        );
+      }
     } finally {
       setBusy(false);
     }
@@ -167,7 +187,14 @@ export function Composer({
   const title = draft.replyId ? t.reply : t.compose;
   const status = !stored
     ? "storage"
-    : (problem ?? (draft.pending ? "pending" : undefined));
+    : (problem ??
+      (draft.pending
+        ? "pending"
+        : draft.rejected?.edited
+          ? "newCopy"
+          : draft.rejected
+            ? "rejected"
+            : undefined));
   return (
     <section role="dialog" aria-label={title} className="compose-sheet open">
       <div className="compose-header">
@@ -192,7 +219,7 @@ export function Composer({
           required
           multiple
           autoFocus={!draft.replyId}
-          ref={recipients}
+          ref={recipientInput}
           className="compose-field"
           dir="ltr"
           aria-label={t.to}
@@ -277,7 +304,11 @@ export function Composer({
           }}
         />
         {problem === "expired" ? (
-          <button className="send-btn" onClick={login}>
+          <button
+            className="send-btn"
+            disabled={busy || !stored}
+            onClick={login}
+          >
             {t.signIn}
           </button>
         ) : draft.pending ? (

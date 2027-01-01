@@ -160,14 +160,15 @@ export function Reader({ id, graph, lang, t, login, back, reply }: Props) {
             ) : downloadError ? (
               <span role="alert">{t.downloadError}</span>
             ) : null}
-            {!message.isDraft && message.from && (
-              <div className="reply-actions">
-                <button className="send-btn" onClick={() => reply(message)}>
-                  <Reply />
-                  {t.reply}
-                </button>
-              </div>
-            )}
+            {!message.isDraft &&
+              (!!message.replyTo?.length || !!message.from) && (
+                <div className="reply-actions">
+                  <button className="send-btn" onClick={() => reply(message)}>
+                    <Reply />
+                    {t.reply}
+                  </button>
+                </div>
+              )}
           </>
         ) : !error ? (
           <p role="status">{t.loading}</p>

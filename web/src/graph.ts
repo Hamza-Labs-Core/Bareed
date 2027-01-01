@@ -77,6 +77,28 @@ export interface Page<T> {
   value: T[];
   "@odata.nextLink"?: string;
 }
+interface Prepared {
+  id: string;
+  changeKey: string;
+}
+export function recipients(to: string) {
+  const list = to.split(",").map((address) => address.trim());
+  // Use the same validation for pasted, prefilled and recovered addresses.
+  for (const address of list) {
+    const [local, domain] = address.split("@");
+    if (
+      !/^[^\s@,]+@[^\s@,]+\.[^\s@,]+$/.test(address) ||
+      local.length > 64 ||
+      address.length > 254 ||
+      local.startsWith(".") ||
+      local.endsWith(".") ||
+      local.includes("..") ||
+      domain.split(".").some((label) => !label || label.length > 63)
+    )
+      return null;
+  }
+  return list.map((address) => ({ emailAddress: { address } }));
+}
 export interface Draft {
   to: string;
   subject: string;
@@ -89,6 +111,7 @@ export interface Draft {
     size: number;
   }[];
   pending?: string;
+  rejected?: Prepared & { edited?: boolean };
 }
 const roles = [
   "inbox",
@@ -220,13 +243,52 @@ export class Graph {
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 60000);
   }
+  private async inspectDraft(
+    id: string,
+    recipients: Recipient[],
+  ): Promise<Prepared> {
+    // Re-read after uploads because adding an attachment can change the revision.
+    // A reply must target exactly the addresses visible in the composer.
+    const current = await this.get<
+      Message & {
+        changeKey: string;
+        ccRecipients?: Recipient[];
+        bccRecipients?: Recipient[];
+      }
+    >(
+      "/messages/" +
+        quote(id) +
+        "?$select=id,isDraft,changeKey,toRecipients,ccRecipients,bccRecipients",
+    );
+    const addresses = (list: Recipient[]) =>
+      list.map((r) => r.emailAddress.address.toLowerCase()).sort();
+    const expected = addresses(recipients);
+    const actual = addresses(current.toRecipients ?? []);
+    if (
+      current.id !== id ||
+      current.isDraft !== true ||
+      !validId(current.changeKey) ||
+      current.ccRecipients?.length ||
+      current.bccRecipients?.length ||
+      actual.length !== expected.length ||
+      actual.some((value, i) => value !== expected[i])
+    )
+      throw new Error("Unexpected Outlook draft");
+    return { id, changeKey: current.changeKey };
+  }
   async prepare(draft: Draft) {
+    const toRecipients = recipients(draft.to);
+    if (!toRecipients) throw new Error("Invalid recipients");
+    if (draft.rejected && !draft.rejected.edited) {
+      const current = await this.inspectDraft(draft.rejected.id, toRecipients);
+      if (current.changeKey !== draft.rejected.changeKey)
+        throw new Error("Outlook draft changed");
+      return current;
+    }
     const message = {
       subject: draft.subject,
       body: { contentType: "Text", content: draft.body },
-      toRecipients: draft.to
-        .split(",")
-        .map((address) => ({ emailAddress: { address: address.trim() } })),
+      toRecipients,
     };
     const created = draft.replyId
       ? await this.request(
@@ -236,16 +298,23 @@ export class Graph {
         )
       : await this.request("/messages", "POST", message);
     const { id, isDraft } = await created.json();
-    if (!id || isDraft !== true) throw new Error("Draft unavailable");
+    if (created.status !== 201 || !validId(id) || isDraft !== true)
+      throw new Error("Draft unavailable");
     for (const { name, contentType, contentBytes } of draft.files) {
-      await this.request("/messages/" + quote(id) + "/attachments", "POST", {
-        "@odata.type": "#microsoft.graph.fileAttachment",
-        name,
-        contentType,
-        contentBytes,
-      });
+      const upload = await this.request(
+        "/messages/" + quote(id) + "/attachments",
+        "POST",
+        {
+          "@odata.type": "#microsoft.graph.fileAttachment",
+          name,
+          contentType,
+          contentBytes,
+        },
+      );
+      if (upload.status !== 201 || !validId((await upload.json()).id))
+        throw new Error("Attachment unavailable");
     }
-    return id as string;
+    return this.inspectDraft(id, toRecipients);
   }
   async submit(id: string) {
     const response = await this.request(
@@ -254,10 +323,20 @@ export class Graph {
     );
     if (response.status !== 202) throw new GraphError(response.status);
   }
-  async confirmed(id: string) {
-    const sent = await this.get<Message>(
-      "/mailFolders/sentitems/messages/" + quote(id) + "?$select=id,isDraft",
-    );
-    return sent.id === id && sent.isDraft === false;
+  async confirmed(id: string, poll = false) {
+    for (const delay of poll ? [0, 300, 700, 1500] : [0]) {
+      if (delay) await wait(delay);
+      try {
+        const sent = await this.get<Message>(
+          "/mailFolders/sentitems/messages/" +
+            quote(id) +
+            "?$select=id,isDraft",
+        );
+        return sent.id === id && sent.isDraft === false;
+      } catch (error) {
+        if (!(error instanceof GraphError && error.status === 404)) throw error;
+      }
+    }
+    return false;
   }
 }

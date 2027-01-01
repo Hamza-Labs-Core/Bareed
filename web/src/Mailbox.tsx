@@ -163,9 +163,17 @@ export function Mailbox({
       // Prefilled Reply-To and subject alone are not user edits.
       const initial = {
         to: source
-          ? addresses(source.replyTo?.length ? source.replyTo : [source.from!])
+          ? addresses(
+              source.replyTo?.length
+                ? source.replyTo
+                : source.from
+                  ? [source.from]
+                  : [],
+            )
           : "",
-        subject: source ? "Re: " + (source.subject ?? "") : "",
+        subject: source
+          ? "Re: " + (source.subject ?? "").replace(/^(?:\s*re\s*:\s*)+/i, "")
+          : "",
         body: "",
         files: [],
         replyId: source?.id,

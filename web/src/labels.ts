@@ -55,6 +55,8 @@ const en = {
   limit: "Choose up to 2 MiB of files in total.",
   unsupported: "Unavailable attachment",
   downloadError: "Download failed.",
+  rejected: "Message not sent. Check Outlook Drafts before retrying.",
+  newCopy: "Sending these edits will leave the earlier copy in Outlook Drafts.",
   prepareError:
     "Couldn’t prepare mail. Check Outlook Drafts before trying again.",
   pending:
@@ -120,6 +122,8 @@ const ar: Labels = {
   limit: "اختر ملفات لا يتجاوز إجمالي حجمها ٢ ميبيبايت.",
   unsupported: "المرفق غير متاح",
   downloadError: "تعذّر التنزيل.",
+  rejected: "لم تُرسل الرسالة. تحقّق من مسودات Outlook قبل إعادة المحاولة.",
+  newCopy: "عند إرسال هذه التعديلات ستبقى النسخة السابقة في مسودات Outlook.",
   prepareError:
     "تعذّر تجهيز الرسالة. تحقق من مسودات Outlook قبل إعادة المحاولة.",
   pending:
