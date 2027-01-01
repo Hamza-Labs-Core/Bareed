@@ -1,4 +1,4 @@
-import { test, expect, type Page, type Request } from "@playwright/test";
+import { test, expect, type Locator, type Page, type Request } from "@playwright/test";
 import type { Rule } from "../src/rules";
 import { login, outlook } from "./outlook";
 
@@ -7,6 +7,21 @@ const read = "MailboxSettings.Read";
 const manage = "MailboxSettings.ReadWrite";
 const button = (page: Page, name: string) => page.getByRole("button", { name, exact: true });
 const dialog = (page: Page) => page.getByRole("dialog");
+const numbered = (name: string) => name.replace(/\p{N}+/gu, "\u200e$&\u200e");
+// Read the rendered positions, since different text can look identical.
+const visualOrder = (label: Locator) => label.evaluate((el) => {
+  const node = el.firstChild as Text;
+  return [...node.data.matchAll(/\p{L}+|\p{N}+/gu)]
+    .map(({ 0: part, index }) => {
+      const range = document.createRange();
+      range.setStart(node, index);
+      range.setEnd(node, index + part.length);
+      return { part, left: range.getBoundingClientRect().left };
+    })
+    .sort((a, b) => a.left - b.left)
+    .map(({ part }) => part)
+    .join(" ");
+});
 const row = (page: Page, name: string) =>
   dialog(page).getByRole("listitem").filter({ hasText: name });
 const click = (page: Page, name: string) => button(page, name).click();
@@ -355,6 +370,7 @@ for (const t of [
   {
     language: "English", title: "Outlook Inbox rules", read: "Allow reading rules",
     direction: "ltr", turned: "Move", shown: "move Don’t",
+    standard: "(standard folder)",
     manage: "Allow managing rules", edit: "Edit", enable: "Enable", refresh: "Refresh rules",
     move: "Move to folder", stay: "Don’t move", missing: "Unresolved folder",
     custom: "(custom folder)", review: "Review change", confirm: "Confirm in Outlook", cancel: "Cancel",
@@ -363,6 +379,7 @@ for (const t of [
   {
     language: "Arabic", title: "قواعد علبة الوارد في Outlook", read: "السماح بقراءة القواعد",
     direction: "rtl", turned: "Naql", shown: "النقل عدم",
+    standard: "(مجلد أساسي)",
     manage: "السماح بإدارة القواعد", edit: "تعديل", enable: "تفعيل", refresh: "تحديث القواعد",
     move: "نقل إلى مجلد", stay: "عدم النقل", missing: "مجلد غير معروف",
     custom: "(مجلد مخصص)", review: "مراجعة التغيير", confirm: "تأكيد التغيير في Outlook", cancel: "إلغاء",
@@ -422,21 +439,22 @@ for (const t of [
     t.language, async ({ page }) => {
     const state = await setup(page);
     const { direction } = t;
+    state.mail.archiveName = t.stay;
+    const archive = t.stay + " " + t.standard;
     state.mail.extraFolders = {
       Mixed1: "عمل ABC", Mixed2: "ABC عمل",
       Move: "\u200fmove\u200f Don’t", Naql: "\u200eالنقل\u200e عدم", Report: "\u061cتقرير 2",
-      Day1: "يوم 2027-01-02", Day2: "يوم 2027-02-01",
+      Imitation: archive,
       Before: "2027 Work", After: "Work 2027", First: "2027 تقرير", Last: "تقرير 2027",
     };
     state.rules[1].actions = { moveToFolder: "f-Mixed1" };
     state.rules[2] = rule(3, "Copies", { actions: { copyToFolder: "f-Mixed2" } });
     state.rules[3] = rule(4, "Reordered", { actions: { moveToFolder: "f-" + t.turned } });
-    state.rules[4] = rule(5, "Dated", { actions: { moveToFolder: "f-Before" } });
+    state.rules[4] = rule(5, "Filed", { actions: { moveToFolder: "f-archive" } });
     await manageRules(page);
     await expect(dialog(page)).toHaveAttribute("dir", direction);
     const target = (ruleName: string) => row(page, ruleName).locator("dd bdi").last();
-    await expect(target("Dated")).toHaveText(t.missing);
-    await expect(row(page, "Dated").getByRole("button")).toHaveCount(0);
+    await expect(target("Filed")).toHaveText(archive);
     await expect(target("Reordered")).toHaveText(t.shown);
     await expect(target("Reordered")).toHaveAttribute("dir", direction);
     for (const [name, label, latinFirst] of [
@@ -447,18 +465,7 @@ for (const t of [
       await expect(folder).toHaveText(label);
       await expect(folder).toHaveAttribute("dir", direction);
       await expect(folder).toHaveCSS("direction", direction);
-      // The two mixed-script names must be visibly different, even in read-only rules.
-      expect(await folder.evaluate((el) => {
-        const node = el.firstChild as Text;
-        const left = (word: string) => {
-          const range = document.createRange();
-          const start = node.data.indexOf(word);
-          range.setStart(node, start);
-          range.setEnd(node, start + word.length);
-          return range.getBoundingClientRect().left;
-        };
-        return left("ABC") < left("عمل");
-      })).toBe(latinFirst);
+      expect(await visualOrder(folder)).toBe(latinFirst ? "ABC عمل" : "عمل ABC");
     }
 
     await action(page, "Tickets", t.edit);
@@ -468,14 +475,17 @@ for (const t of [
     await expect(move).toHaveCSS("unicode-bidi", "isolate");
     const options = move.locator("option");
     await expect(options).toHaveText([
-      t.stay, "archive", "Projects", "عمل ABC", "ABC عمل", "move Don’t", "النقل عدم",
-      "تقرير 2", "يوم 2027-01-02", "يوم 2027-02-01",
+      t.stay, archive, "Projects", "عمل ABC", "ABC عمل", "move Don’t", "النقل عدم",
+      numbered("تقرير 2"), archive + " " + t.custom,
+      ...["2027 Work", "Work 2027", "2027 تقرير", "تقرير 2027"].map(numbered),
     ]);
     for (const option of await options.all()) {
       await expect(option).toHaveAttribute("dir", direction);
       await expect(option).toHaveCSS("direction", direction);
       await expect(option).toHaveCSS("unicode-bidi", "isolate");
     }
+    await move.selectOption({ label: archive });
+    await expect(move).toHaveValue("f-archive");
     await move.selectOption({ label: t.shown });
     await expect(move).toHaveValue("f-" + t.turned);
     await click(page, t.review);
@@ -488,6 +498,66 @@ for (const t of [
     await click(page, t.confirm);
     await expect(dialog(page).getByRole("status")).toContainText(t.conflict);
     expect(state.writes).toHaveLength(0);
+    expect(state.mail.calls.every((r) => r.method() === "GET")).toBe(true);
+  });
+
+  test("numbered Inbox destinations stay distinct and only the confirmed ID is written in " +
+    t.language, async ({ page }) => {
+    const state = await setup(page);
+    // Raw name and expected left-to-right positions on English and Arabic pages.
+    const names = {
+      Split: ["1عمل2", "1 عمل 2", "2 عمل 1"],
+      Joined: ["12عمل", "12 عمل", "عمل 12"],
+      Early: ["2027-01-02 Work", "2027 01 02 Work", "2027 01 02 Work"],
+      Late: ["Work 2027-02-01", "Work 2027 02 01", "Work 2027 02 01"],
+      Indic: ["يوم ٢٠٢٧-٠١-٠٢", "يوم ٢٠٢٧ ٠١ ٠٢", "٢٠٢٧ ٠١ ٠٢ يوم"],
+    } as const;
+    const entries = Object.entries(names);
+    state.mail.extraFolders = Object.fromEntries(entries.map(([id, [raw]]) => [id, raw]));
+    state.rules = [state.rules[0], ...entries.map(([id], i) =>
+      rule(i + 2, "Target " + id, { actions: { moveToFolder: "f-" + id } }))];
+    await manageRules(page);
+    const checkLabel = async (label: Locator, [raw, ltr, rtl]: readonly string[]) => {
+      await expect(label).toHaveText(numbered(raw));
+      await expect(label).toHaveAttribute("dir", t.direction);
+      expect(await visualOrder(label)).toBe(t.direction === "ltr" ? ltr : rtl);
+    };
+    for (const [id, expected] of entries)
+      await checkLabel(row(page, "Target " + id).locator("dd bdi").last(), expected);
+
+    await action(page, "Tickets", t.edit);
+    const move = dialog(page).getByRole("combobox", { name: t.move });
+    for (const [id, [raw]] of entries) {
+      await move.selectOption({ label: numbered(raw) });
+      await expect(move).toHaveValue("f-" + id);
+    }
+    await move.selectOption("f-Split");
+    await click(page, t.review);
+    const review = dialog(page).locator("dd bdi").last();
+    await checkLabel(review, names.Split);
+    // A true duplicate appears after review. Both copies must become unavailable.
+    state.mail.extraFolders.Twin = "1\u200fعمل2";
+    await click(page, t.confirm);
+    await expect(dialog(page).getByRole("status")).toContainText(t.conflict);
+    await click(page, t.refresh);
+    await expect(row(page, "Target Split")).toContainText(t.missing);
+    await expect(row(page, "Target Split").getByRole("button")).toHaveCount(0);
+    await action(page, "Tickets", t.edit);
+    await expect(move.locator("option")).toHaveText([
+      t.stay, "archive", "Projects", numbered(names.Joined[0]), numbered(names.Early[0]),
+      numbered(names.Late[0]), numbered(names.Indic[0]),
+    ]);
+    await move.selectOption({ label: numbered(names.Late[0]) });
+    await click(page, t.review);
+    await checkLabel(review, names.Late);
+    expect(state.writes).toHaveLength(0);
+    await click(page, t.confirm);
+    await expect(dialog(page).getByRole("status")).toContainText(t.verified);
+    await checkLabel(row(page, "Tickets").locator("dd bdi").last(), names.Late);
+    expect(state.writes.map((r) => r.method())).toEqual(["PATCH"]);
+    expect(state.writes[0].postDataJSON()).toEqual({
+      actions: { markAsRead: true, stopProcessingRules: true, moveToFolder: "f-Late" },
+    });
     expect(state.mail.calls.every((r) => r.method() === "GET")).toBe(true);
   });
 

@@ -16,14 +16,6 @@ const folders = [
   "outbox",
   "Projects",
 ];
-const folder = (id: string) => ({
-  id: "f-" + id,
-  parentFolderId: "f-msgfolderroot",
-  displayName: id,
-  childFolderCount: 0,
-  isHidden: false,
-  unreadItemCount: id === "inbox" ? 1 : 0,
-});
 const recipient = (address: string, name: string) => ({
   emailAddress: { name, address },
 });
@@ -53,6 +45,7 @@ export async function outlook(page: Page, configured = true) {
     settingsGrant: undefined as string | undefined,
     holdConsent: false,
     projectName: "Projects",
+    archiveName: "archive",
     extraFolders: {} as Record<string, string>,
     prompts: [] as URLSearchParams[],
     confirmed: true,
@@ -80,6 +73,14 @@ export async function outlook(page: Page, configured = true) {
     extraRecipient: false,
     serverRecipients: {} as Record<string, unknown>,
   };
+  const folder = (id: string) => ({
+    id: "f-" + id,
+    parentFolderId: "f-msgfolderroot",
+    displayName: id === "archive" ? state.archiveName : id,
+    childFolderCount: 0,
+    isHidden: false,
+    unreadItemCount: id === "inbox" ? 1 : 0,
+  });
   let active = state.account;
   await page.context().route("**/*", async (route) => {
     const request = route.request(),
