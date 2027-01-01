@@ -2,6 +2,8 @@
 
 [Website](https://bareed.hamzalabs.dev) | [Desktop releases](https://github.com/Hamza-Labs-Core/Bareed/releases)
 
+The separate [Bareed web mailbox](web/README.md) supports personal and family Outlook accounts. It has its own build and browser tests. The public website still serves the desktop downloads.
+
 ## Install and update
 
 Run Bareed Setup for your platform, choose **Install**, then **Launch Bareed**. On Linux and macOS extract the setup archive first. Windows starts from the Start menu, Linux from the applications menu, and macOS from the Applications folder in your home directory. No administrator access is required. Existing portable users can close the old copy and install using the same OS account. The default mail profile is shared.
