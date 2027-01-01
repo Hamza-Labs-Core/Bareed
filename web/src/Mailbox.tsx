@@ -18,7 +18,13 @@ import {
   X,
 } from "lucide-react";
 import { mailbox, type Client } from "./auth";
-import { type Draft, type Folder, type Message } from "./graph";
+import {
+  normalizeSearch,
+  type Cursor,
+  type Draft,
+  type Folder,
+  type Message,
+} from "./graph";
 import { Composer, recover } from "./Composer";
 import { Reader, sender, addresses, Failure } from "./Reader";
 import type { Labels } from "./labels";
@@ -67,14 +73,15 @@ export function Mailbox({
   const [version, refresh] = useState(0);
   const [id, select] = useState("");
   const [rows, setRows] = useState<Message[]>([]);
-  const [next, setNext] = useState<string>();
-  const [cursor, setCursor] = useState<string>();
+  const [next, setNext] = useState<Cursor>();
+  const [cursor, setCursor] = useState<Cursor>();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<unknown>();
   const [retry, setRetry] = useState(0);
   const folderName = (item: Folder) =>
     item.role ? t[item.role] : item.displayName;
   const current = folders.find((f) => f.id === folder || f.role === folder);
+  const sentFolderId = folders.find((f) => f.role === "sentitems")?.id;
   const name = account.name || account.username;
   useEffect(() => {
     if (!toast) return;
@@ -112,7 +119,7 @@ export function Mailbox({
               )
             : page.value,
         );
-        setNext(page["@odata.nextLink"]);
+        setNext(page.next);
       })
       .catch((e) => {
         if (active) setError(e);
@@ -199,7 +206,7 @@ export function Mailbox({
           className="search-wrap"
           onSubmit={(e) => {
             e.preventDefault();
-            navigate(folder, input.trim());
+            navigate(folder, normalizeSearch(input));
           }}
         >
           <Search className="search-icon" />
@@ -343,7 +350,10 @@ export function Mailbox({
                     <span className="row-sender">
                       {!m.isRead && <span className="unread-dot" />}
                       <bdi className="row-sender-text">
-                        {folder === "sentitems" || m.isDraft
+                        {m.isDraft ||
+                        (search
+                          ? sentFolderId && m.parentFolderId === sentFolderId
+                          : folder === "sentitems")
                           ? addresses(m.toRecipients) || t.noSubject
                           : sender(m)}
                       </bdi>

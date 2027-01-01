@@ -1,14 +1,55 @@
 // Browser counterpart of src/provider/graph.rs. Keep the immutable ID from
 // creation through handover, including on every paged request and Sent lookup.
-const root = "https://graph.microsoft.com/v1.0/me";
-const quote = encodeURIComponent;
+const origin = "https://graph.microsoft.com";
+const root = origin + "/v1.0/me";
+const quote = (id: string) => {
+  if (!validId(id)) throw new Error("Invalid mailbox identifier");
+  return encodeURIComponent(id);
+};
+export function validId(id: unknown): id is string {
+  return typeof id === "string" && !!id.trim() && id !== "." && id !== "..";
+}
+export function normalizeSearch(input: string) {
+  return input.replace(/["\\\s]+/g, " ").trim();
+}
+
+const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+function retryDelay(response: Response) {
+  if (![429, 503, 504].includes(response.status)) return null;
+  const header = response.headers.get("Retry-After");
+  if (!header) return response.status === 429 ? 1000 : null;
+  const ms = /^\d+$/.test(header)
+    ? Number(header) * 1000
+    : Date.parse(header) - Date.now();
+  // A longer throttle belongs to a later user attempt. Never retry early.
+  return Number.isFinite(ms) && ms <= 5000 ? Math.max(0, ms) : null;
+}
+
+export interface Cursor {
+  url: string;
+  seen: ReadonlySet<string>;
+}
+function graphUrl(path: string) {
+  const url = new URL(path);
+  // Graph can expand /me into either spelling of the user resource.
+  if (
+    url.origin !== origin ||
+    url.username ||
+    url.password ||
+    url.hash ||
+    !/^\/v1\.0\/(?:me|users\/[^/]+|users\('[^'/]+'\))\//i.test(url.pathname)
+  )
+    throw new Error("Invalid Graph URL");
+  return url;
+}
 const fields =
-  "id,subject,from,toRecipients,bodyPreview,receivedDateTime,isRead,hasAttachments,isDraft";
+  "id,parentFolderId,subject,from,toRecipients,bodyPreview,receivedDateTime,isRead,hasAttachments,isDraft";
 export interface Recipient {
   emailAddress: { address: string; name?: string };
 }
 export interface Message {
   id: string;
+  parentFolderId?: string;
   subject?: string;
   from?: Recipient;
   toRecipients?: Recipient[];
@@ -69,36 +110,57 @@ export class GraphError extends Error {
 export class Graph {
   constructor(private readonly token: () => Promise<string>) {}
   private async request(path: string, method = "GET", body?: unknown) {
-    const url = new URL(path.startsWith("/") ? root + path : path);
-    // Never forward authorization outside the signed-in mailbox, even on redirects.
-    if (!url.href.startsWith(root + "/")) throw new Error("Invalid Graph URL");
-    const response = await fetch(url, {
-      method,
-      cache: "no-store",
-      redirect: "error",
-      referrerPolicy: "no-referrer",
-      credentials: "omit",
-      signal: AbortSignal.timeout(30000),
-      headers: {
-        Authorization: "Bearer " + (await this.token()),
-        Prefer: 'IdType="ImmutableId", outlook.body-content-type="text"',
-        ...(body === undefined ? {} : { "Content-Type": "application/json" }),
-      },
-      body: JSON.stringify(body),
-    });
+    const url = graphUrl(path.startsWith("/") ? root + path : path);
+    const token = await this.token();
+    const sendRequest = () =>
+      fetch(url, {
+        method,
+        cache: "no-store",
+        redirect: "error",
+        referrerPolicy: "no-referrer",
+        credentials: "omit",
+        signal: AbortSignal.timeout(30000),
+        headers: {
+          Authorization: "Bearer " + token,
+          Prefer: 'IdType="ImmutableId", outlook.body-content-type="text"',
+          ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+        },
+        body: JSON.stringify(body),
+      });
+    let response = await sendRequest();
+    const delay = method === "GET" ? retryDelay(response) : null;
+    if (delay !== null) {
+      await response.body?.cancel();
+      await wait(delay);
+      response = await sendRequest();
+    }
     if (!response.ok) throw new GraphError(response.status);
     return response;
   }
   private async get<T>(path: string): Promise<T> {
     return (await this.request(path)).json();
   }
+  private async page<T>(path: string, cursor?: Cursor) {
+    // Preserve the opaque query and keep history local to this traversal.
+    // Copy it so retrying a failed page doesn't count as a cycle.
+    const url = graphUrl(cursor ? cursor.url : root + path);
+    const seen = new Set(cursor?.seen);
+    if (seen.has(url.href) || seen.size >= 1000)
+      throw new Error("Invalid Graph pagination");
+    seen.add(url.href);
+    const page = await this.get<Page<T>>(url.href);
+    const next = page["@odata.nextLink"];
+    if (next && seen.has(next)) throw new Error("Repeated Graph page");
+    return { value: page.value, next: next ? { url: next, seen } : undefined };
+  }
   private async all<T>(path: string) {
     const items: T[] = [];
-    while (path) {
-      const page = await this.get<Page<T>>(path);
+    let cursor: Cursor | undefined;
+    do {
+      const page = await this.page<T>(path, cursor);
       items.push(...page.value);
-      path = page["@odata.nextLink"] ?? "";
-    }
+      cursor = page.next;
+    } while (cursor);
     return items;
   }
   async folders() {
@@ -122,17 +184,19 @@ export class Graph {
       all.filter((item) => !named.some((f) => f.id === item.id)),
     );
   }
-  messages(folder: string, search: string, next?: string) {
+  messages(folder: string, search: string, cursor?: Cursor) {
     const query = new URLSearchParams({ $select: fields, $top: "30" });
-    if (search) query.set("$search", '"' + search.replace(/["\\]/g, " ") + '"');
+    if (search) query.set("$search", '"' + search + '"');
     else query.set("$orderby", "receivedDateTime desc");
     const base = search ? "" : "/mailFolders/" + quote(folder);
-    return this.get<Page<Message>>(next ?? base + "/messages?" + query);
+    return this.page<Message>(base + "/messages?" + query, cursor);
   }
-  read(id: string) {
-    return this.get<Message>(
+  async read(id: string) {
+    const message = await this.get<Message>(
       "/messages/" + quote(id) + "?$select=" + fields + ",body,replyTo",
     );
+    if (message.id !== id) throw new Error("Unexpected message");
+    return message;
   }
   attachments(id: string) {
     return this.all<Attachment>(

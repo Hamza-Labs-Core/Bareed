@@ -49,7 +49,8 @@ export function Reader({ id, graph, lang, t, login, back, reply }: Props) {
   const [message, setMessage] = useState<Message>();
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [error, setError] = useState<unknown>();
-  const [failed, setFailed] = useState(false);
+  const [downloadError, setDownloadError] = useState<unknown>();
+  const [downloading, setDownloading] = useState(false);
   const [version, refresh] = useState(0);
   useEffect(() => {
     let active = true;
@@ -119,10 +120,17 @@ export function Reader({ id, graph, lang, t, login, back, reply }: Props) {
                     <button
                       key={file.id}
                       className="attachment-card"
-                      disabled={!supported}
-                      onClick={() => {
-                        setFailed(false);
-                        graph.download(id, file).catch(() => setFailed(true));
+                      disabled={!supported || downloading}
+                      onClick={async () => {
+                        setDownloading(true);
+                        setDownloadError(undefined);
+                        try {
+                          await graph.download(id, file);
+                        } catch (error) {
+                          setDownloadError(error);
+                        } finally {
+                          setDownloading(false);
+                        }
                       }}
                     >
                       <span className="attachment-icon">
@@ -141,7 +149,17 @@ export function Reader({ id, graph, lang, t, login, back, reply }: Props) {
                 })}
               </div>
             )}
-            {failed && <span role="alert">{t.downloadError}</span>}
+            {downloadError instanceof GraphError &&
+            downloadError.status === 401 ? (
+              <div role="alert">
+                {t.expired}{" "}
+                <button className="top-chip" onClick={login}>
+                  {t.signIn}
+                </button>
+              </div>
+            ) : downloadError ? (
+              <span role="alert">{t.downloadError}</span>
+            ) : null}
             {!message.isDraft && message.from && (
               <div className="reply-actions">
                 <button className="send-btn" onClick={() => reply(message)}>
