@@ -254,12 +254,18 @@ export function Rules({
       ruleFolders(all).map((f) => {
         // The name's own direction marks could still reorder its words. And a
         // number takes its side from the words around it, so "1" and "2" could
-        // meet and read as "12". Marks around each number hold it in place, in
-        // both languages. Only the shown name changes. Checks and exports use
-        // the name as Outlook gave it.
+        // meet and read as "12". A pair of brackets takes its side from the text
+        // before it, so "(Work) Old" could read as "Old (Work)". Marks hold each
+        // number left to right and each bracket in the page's direction. Only
+        // the shown name changes. Checks and exports use the name as Outlook
+        // gave it.
         const name = folderName(f)
           .replace(/[\u061c\u200e\u200f]/g, "")
-          .replace(/\p{N}[\p{N}\p{M}]*/gu, "\u200e$&\u200e");
+          .replace(/\p{N}[\p{N}\p{M}]*/gu, "\u200e$&\u200e")
+          .replace(
+            /[\p{Ps}\p{Pe}]\p{M}*/gu,
+            direction === "rtl" ? "\u200f$&\u200f" : "\u200e$&\u200e",
+          );
         const key = nameKey(name);
         const label = f.role
           ? custom.has(key)

@@ -527,9 +527,14 @@ test("two tabs never apply rules at once and a run always frees the account", as
   expect(state.provider.unexpected).toEqual([]);
 });
 
-// Folder rules hold each number in a shown folder name in place.
-const numbered = (name: string) =>
-  name.replace(/\p{N}+/gu, "\u200e$&\u200e");
+// Folder rules hold each number and bracket in a shown folder name in place.
+const held = (name: string, language: "English" | "Arabic") =>
+  name
+    .replace(/\p{N}+/gu, "\u200e$&\u200e")
+    .replace(
+      /[()[\]]/g,
+      language === "Arabic" ? "\u200f$&\u200f" : "\u200e$&\u200e",
+    );
 
 type State = Awaited<ReturnType<typeof mailbox>>;
 const change = (id: string, to: Record<string, string>) => (state: State) => {
@@ -1474,8 +1479,8 @@ for (const [language, text] of [
     const expected = {
       "f-archive": `${archive} ${standard}`,
       "f-Custom": `${archive} ${custom}`,
-      "f-Fake1": `${archive} ${standard} ${custom}`,
-      "f-Fake2": `${archive} ${custom} ${custom}`,
+      "f-Fake1": `${held(`${archive} ${standard}`, language)} ${custom}`,
+      "f-Fake2": `${held(`${archive} ${custom}`, language)} ${custom}`,
     };
     const choices = async (label: string) => {
       // Not exact: the options are part of the label's text.
@@ -1617,9 +1622,9 @@ for (const [language, text] of [
     const labels = {
       ...offered,
       // Its own direction marks are not shown.
-      "f-Directed": numbered("تقرير 2"),
+      "f-Directed": held("تقرير 2", language),
       "f-Stay": `${offered["f-Stay"]} ${text.custom}`,
-      "f-Lost": `${offered["f-Lost"]} ${text.custom}`,
+      "f-Lost": `${held(offered["f-Lost"], language)} ${text.custom}`,
     };
     const choices = async (label: string) => {
       // Not exact: the options are part of the label's text.
@@ -1820,7 +1825,8 @@ for (const [language, text] of [
     page,
   }) => {
     const { direction } = text;
-    // Name, then its words and numbers from left to right on each page.
+    // Name, then its words, numbers and brackets from left to right on each
+    // page. A bracket in right-to-left text is drawn mirrored.
     const numbers = {
       "f-Split": ["1عمل2", "1 عمل 2", "2 عمل 1"],
       "f-Joined": ["12عمل", "12 عمل", "عمل 12"],
@@ -1837,6 +1843,17 @@ for (const [language, text] of [
       "f-Indic1": ["يوم ٢٠٢٧-٠١-٠٢", "يوم ٢٠٢٧ ٠١ ٠٢", "٢٠٢٧ ٠١ ٠٢ يوم"],
       "f-Indic2": ["١عمل٢", "١ عمل ٢", "٢ عمل ١"],
       "f-Indic3": ["١٢عمل", "١٢ عمل", "عمل ١٢"],
+      "f-Latin1": ["Old (Work)", "Old ( Work )", ") Work ( Old"],
+      "f-Latin2": ["(Work) Old", "( Work ) Old", "Old ) Work ("],
+      "f-Arabic1": ["قديم (عمل)", "قديم ( عمل )", ") عمل ( قديم"],
+      "f-Arabic2": ["(عمل) قديم", "( عمل ) قديم", "قديم ) عمل ("],
+      "f-Both1": ["قديم (Work)", "قديم ( Work )", ") Work ( قديم"],
+      "f-Both2": ["(Work) قديم", "( Work ) قديم", "قديم ) Work ("],
+      "f-Square": [
+        "Old [Work] (2027)",
+        "Old [ Work ] ( 2027 )",
+        ") 2027 ( ] Work [ Old",
+      ],
     } as const;
     const shown = (name: string) => text.isolate + name + "\u2069";
     const state = await mailbox(
@@ -1861,7 +1878,7 @@ for (const [language, text] of [
       "f-Move": "move Don’t",
       "f-Naql": "النقل عدم",
       ...Object.fromEntries(
-        Object.entries(numbers).map(([id, [name]]) => [id, numbered(name)]),
+        Object.entries(numbers).map(([id, [name]]) => [id, held(name, language)]),
       ),
     };
     const names = {
@@ -1937,13 +1954,13 @@ for (const [language, text] of [
       await expect(
         dialog.locator(".rule-summary span > bdi").nth(at),
       ).toHaveAttribute("dir", direction);
-    // The same for every word and number, after the first two rules.
+    // The same for every word, number and bracket, after the first two rules.
     const drawn = await dialog
       .locator(".rule-summary span > bdi")
       .evaluateAll((list) =>
         list.slice(2).map((el) => {
           const node = el.firstChild as Text;
-          return [...node.data.matchAll(/\p{L}+|\p{N}+/gu)]
+          return [...node.data.matchAll(/\p{L}+|\p{N}+|[()[\]]/gu)]
             .map(({ 0: part, index }) => {
               const range = document.createRange();
               range.setStart(node, index);
@@ -2100,7 +2117,7 @@ for (const [language, text] of [
     await boxes.nth(1).click();
     await expect(boxes.nth(1)).toBeChecked();
 
-    const shown = (name: string) => text.isolate + numbered(name) + "\u2069";
+    const shown = (name: string) => text.isolate + held(name, language) + "\u2069";
     await button(page, text.preview).click();
     await expect(dialog.locator(".rules-rows li")).toContainText(
       shown(names["f-Date2"]),
