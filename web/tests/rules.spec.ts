@@ -40,6 +40,16 @@ const rule = (id: string, change: Record<string, unknown> = {}) => ({
   ...change,
 });
 
+const roles = [
+  "inbox",
+  "drafts",
+  "sentitems",
+  "archive",
+  "junkemail",
+  "deleteditems",
+  "outbox",
+];
+
 // A small mailbox in front of the shared fixture. Only requests that rules make
 // are answered here. Everything else falls back to outlook().
 async function mailbox(page: Page, mails: Mail[], rules?: unknown) {
@@ -47,11 +57,21 @@ async function mailbox(page: Page, mails: Mail[], rules?: unknown) {
   const state = {
     provider,
     mails,
+    folders: [...roles, "Projects", "Clients"].map((name) => ({
+      id: "f-" + name,
+      displayName: name,
+      parentFolderId: "root",
+      unreadItemCount: 0,
+    })),
+    // Replaces the answer for one well-known folder name.
+    special: {} as Record<string, unknown>,
     scans: 0,
     pageSize: 50,
     writes: [] as string[],
     patch: {} as { status?: number; change?: Record<string, unknown> },
     move: {} as { status?: number; change?: Record<string, unknown> },
+    // Runs after each successful write, before Outlook's answer leaves.
+    written: () => {},
     gate: Promise.resolve(),
     // Writes are recorded on arrival, then wait here for their answer.
     hold(): () => void {
@@ -75,16 +95,26 @@ async function mailbox(page: Page, mails: Mail[], rules?: unknown) {
           headers: { "access-control-allow-origin": "*" },
         });
       const wanted = url.searchParams.get("$select")?.includes("changeKey");
-      if (part === "/mailFolders/f-inbox/messages" && wanted) {
+      if (part === "/mailFolders") return reply({ value: state.folders });
+      const name = /^\/mailFolders\/([^/]+)$/.exec(part)?.[1];
+      if (name) {
+        const id = roles.includes(name) ? "f-" + name : name;
+        const answer =
+          state.special[name] ?? state.folders.find((f) => f.id === id);
+        return answer ? reply(answer) : reply({}, 404);
+      }
+      const scanned = /^\/mailFolders\/(f-[^/]+)\/messages$/.exec(part)?.[1];
+      if (scanned && wanted) {
         expect(request.method()).toBe("GET");
         expect(request.headers().prefer).toContain('IdType="ImmutableId"');
         state.scans++;
         const start = Number(url.searchParams.get("$skiptoken") ?? 0);
         const end = start + state.pageSize;
         url.searchParams.set("$skiptoken", String(end));
+        const inside = state.mails.filter((m) => m.parentFolderId === scanned);
         return reply({
-          value: state.mails.slice(start, end),
-          ...(end < state.mails.length ? { "@odata.nextLink": url.href } : {}),
+          value: inside.slice(start, end),
+          ...(end < inside.length ? { "@odata.nextLink": url.href } : {}),
         });
       }
       const [, id, move] =
@@ -108,6 +138,7 @@ async function mailbox(page: Page, mails: Mail[], rules?: unknown) {
         move ? { parentFolderId: body.destinationId } : body,
         { changeKey: found.changeKey + "+" },
       );
+      state.written();
       return reply({ ...found, ...answer.change }, move ? 201 : 200);
     });
   await enter(page, rules);
@@ -479,6 +510,194 @@ test("two tabs never apply rules at once and a run always frees the account", as
   ]);
   expect(state.provider.unexpected).toEqual([]);
 });
+
+type State = Awaited<ReturnType<typeof mailbox>>;
+const change = (id: string, to: Record<string, string>) => (state: State) => {
+  Object.assign(state.folders.find((f) => f.id === id)!, to);
+};
+for (const [name, act] of [
+  ["deleted", change("f-Projects", { parentFolderId: "f-deleteditems" })],
+  ["put in another folder", change("f-Projects", { parentFolderId: "f-x" })],
+  ["renamed", change("f-Projects", { displayName: "Personal" })],
+  [
+    "removed for good",
+    (state: State) => {
+      state.folders = state.folders.filter((f) => f.id !== "f-Projects");
+    },
+  ],
+] as const) {
+  test(`a destination ${name} between two messages gets no more mail`, async ({
+    page,
+  }) => {
+    const state = await mailbox(page, [mail("a"), mail("b")], [rule("r")]);
+    state.written = () => {
+      if (state.writes.length === 2) act(state);
+    };
+    await open(page);
+    await preview(page);
+    await apply(page, 2);
+    await expect(panel(page)).toContainText("something changed in Outlook");
+    await expect(panel(page).locator(".rules-result li")).toHaveText([
+      "Applied: 1",
+      "Not attempted: 1",
+    ]);
+    expect(state.writes).toHaveLength(2);
+    expect(state.mails[1]).toEqual(mail("b"));
+  });
+  test(`a destination ${name} after the mark leaves the message in place`, async ({
+    page,
+  }) => {
+    const state = await mailbox(page, [mail("a"), mail("b")], [rule("r")]);
+    state.written = () => act(state);
+    await open(page);
+    await preview(page);
+    await apply(page, 2);
+    await expect(panel(page)).toContainText("something changed in Outlook");
+    await expect(panel(page).locator(".rules-result li")).toHaveText([
+      "Partly applied, not moved: 1",
+      "Not attempted: 1",
+    ]);
+    expect(state.writes).toEqual(['PATCH a {"isRead":true}']);
+    expect(state.mails[0].parentFolderId).toBe("f-inbox");
+    expect(state.mails[1]).toEqual(mail("b"));
+  });
+}
+
+test("preview names come from Outlook, and a renamed folder ends the run", async ({
+  page,
+}) => {
+  const here = { parentFolderId: "f-Clients" };
+  const state = await mailbox(
+    page,
+    [mail("a", here), mail("b", here)],
+    [rule("r", { folder: "f-Clients", actions: { move: "f-Projects" } })],
+  );
+  // Bareed still holds the old names when the preview starts.
+  change("f-Clients", { displayName: "Customers" })(state);
+  change("f-Projects", { displayName: "Personal" })(state);
+  await open(page);
+  await expect(panel(page)).toContainText("Projects");
+  const choose = () =>
+    panel(page).getByLabel("Folder to check").selectOption("f-Clients");
+  await choose();
+  await preview(page);
+  await expect(
+    panel(page).getByRole("heading", { name: "Customers" }),
+  ).toBeVisible();
+  await expect(rows(page).first()).toContainText("Personal");
+  await expect(panel(page)).not.toContainText("Projects");
+  await expect(panel(page)).not.toContainText("Clients");
+  let question = "";
+  page.once("dialog", (dialog) => {
+    question = dialog.message();
+    return dialog.dismiss();
+  });
+  await button(page, "Apply to 2 messages").click();
+  expect(question).toContain("Customers");
+  expect(question).not.toContain("Clients");
+
+  // Renamed again after the preview: nothing starts.
+  change("f-Projects", { displayName: "Other" })(state);
+  await apply(page, 2);
+  await expect(panel(page)).toContainText("something changed in Outlook");
+  await expect(panel(page)).toContainText("Not attempted: 2");
+  await expect(rows(page).first()).toContainText("Personal");
+  expect(state.writes).toEqual([]);
+
+  // The source renamed between two messages.
+  await choose();
+  await preview(page);
+  await expect(rows(page).first()).toContainText("Other");
+  state.written = () => change("f-Clients", { displayName: "Gone" })(state);
+  await apply(page, 2);
+  await expect(panel(page).locator(".rules-result li")).toHaveText([
+    "Applied: 1",
+    "Not attempted: 1",
+  ]);
+  expect(state.writes).toEqual(['POST a {"destinationId":"f-Projects"}']);
+});
+
+const badAddresses = [
+  " ",
+  "@kite.test",
+  "bad@@kite.test",
+  "bill@",
+  "bill@kite..test",
+  "bill @kite.test",
+  "kite.test",
+];
+const invoices = [{ field: "subject", op: "contains", value: "invoice" }];
+for (const field of ["sender", "to"])
+  for (const use of ["condition", "exception"])
+    test(`malformed addresses leave a ${field} ${use} undecided`, async ({
+      page,
+    }) => {
+      const check = { field, op: "domain", value: "kite.test" };
+      const sent = (...list: string[]) =>
+        field === "sender"
+          ? { from: person(list[0]) }
+          : { toRecipients: list.map(person) };
+      const state = await mailbox(
+        page,
+        [
+          ...badAddresses.map((bad, i) => mail("bad" + i, sent(bad))),
+          // A good recipient doesn't vouch for a malformed one beside it.
+          ...(field === "to"
+            ? [
+                mail("mixed1", sent("bill@kite.test", "bad@@kite.test")),
+                mail("mixed2", sent("sam@example.test", "@kite.test")),
+              ]
+            : []),
+          mail("inside", sent("bill@kite.test")),
+          mail("outside", sent("sam@example.test")),
+        ],
+        [
+          use === "condition"
+            ? rule("r", { conditions: [check] })
+            : rule("r", { conditions: invoices, exceptions: [check] }),
+        ],
+      );
+      await open(page);
+      await preview(page);
+      await expect(panel(page)).toContainText(
+        `${field === "to" ? 9 : 7} messages are left alone because Outlook`,
+      );
+      await expect(panel(page)).toContainText("1 not matched");
+      await expect(rows(page)).toHaveCount(1);
+      await expect(rows(page)).toContainText(
+        use === "condition" ? "Invoice inside" : "Invoice outside",
+      );
+      expect(state.writes).toEqual([]);
+    });
+
+for (const [name, answer] of [
+  ["no ID", { displayName: "deleteditems", parentFolderId: "root" }],
+  [
+    "the ID of another special folder",
+    { id: "f-outbox", displayName: "deleteditems", parentFolderId: "root" },
+  ],
+] as const)
+  test(`Deleted Items with ${name} turns rules off`, async ({ page }) => {
+    const state = await mailbox(page, [mail("a")], [rule("r")]);
+    await open(page);
+    // It goes wrong after the mailbox loaded: the preview must notice.
+    state.special.deleteditems = answer;
+    await preview(page);
+    const alert = panel(page).getByRole("alert");
+    await expect(alert).toContainText("Rules need your Outlook folders");
+    await expect(rows(page)).toHaveCount(0);
+    await expect(panel(page).getByRole("combobox")).toHaveCount(0);
+    expect(state.scans).toBe(0);
+    // And from the start, when the mailbox loads that way.
+    await button(page, "Close").click();
+    await page.reload();
+    await expect(page.getByText("Trip plans").first()).toBeVisible();
+    await expect(page.locator(".rail").getByText("Projects")).toBeAttached();
+    await open(page);
+    await expect(alert).toContainText("Rules need your Outlook folders");
+    await expect(panel(page).getByRole("combobox")).toHaveCount(0);
+    expect(state.writes).toEqual([]);
+  });
 
 test("a large folder stops at 200 messages and says so", async ({ page }) => {
   const state = await mailbox(

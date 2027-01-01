@@ -75,8 +75,10 @@ export interface Folder {
   displayName: string;
   unreadItemCount: number;
   role?: Role;
+  parentFolderId?: string;
   "@odata.type"?: string;
 }
+const folderSelect = "?$select=id,displayName,unreadItemCount,parentFolderId";
 export interface Page<T> {
   value: T[];
   "@odata.nextLink"?: string;
@@ -191,11 +193,10 @@ export class Graph {
     return items;
   }
   async folders() {
-    const select = "?$select=id,displayName,unreadItemCount";
     const named: Folder[] = [];
     for (const role of roles) {
       try {
-        const folder = await this.get<Folder>("/mailFolders/" + role + select);
+        const folder = await this.get<Folder>("/mailFolders/" + role + folderSelect);
         named.push({ ...folder, role });
       } catch (error) {
         if (!(
@@ -206,7 +207,7 @@ export class Graph {
           throw error;
       }
     }
-    const all = await this.all<Folder>("/mailFolders" + select);
+    const all = await this.all<Folder>("/mailFolders" + folderSelect);
     return named.concat(
       all.filter((item) => !named.some((f) => f.id === item.id)),
     );
@@ -228,6 +229,10 @@ export class Graph {
       "/mailFolders/" + quote(folder) + "/messages?" + query,
       cursor,
     );
+  }
+  /** One folder by its ID or well-known name. */
+  folder(name: string) {
+    return this.get<unknown>("/mailFolders/" + quote(name) + folderSelect);
   }
   inspect(id: string) {
     return this.get<unknown>(

@@ -469,7 +469,8 @@ export function Mailbox({
       )}
       {rulesOpen && (
         <Rules
-          {...{ graph, t, lang, login, folders, setBusy, folderName }}
+          {...{ graph, t, lang, login, folders, folderName }}
+          {...{ setBusy, setFolders }}
           r={ruleText}
           storageKey={rules}
           lockName={"bareed.rules." + account.homeAccountId}

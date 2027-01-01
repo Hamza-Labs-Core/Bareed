@@ -59,6 +59,13 @@ const only = (v: Json, keys: string[]) =>
 // invisible and bidi characters, full-width forms and letters that fold to ASCII.
 const confusable =
   /[\p{Cc}\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff\uff01-\uff5e\u3000\u2126\u212a\u212b\u017f]/u;
+// One @ between a local part and dot-separated labels. An address that Outlook
+// reports in any other form is unknown, neither a match nor a mismatch.
+const addressPattern = {
+  received:
+    /^[^\s\p{Cc}@<>(),;:"\\[\]]+@[^\s\p{Cc}@<>(),;:"\\[\].]+(?:\.[^\s\p{Cc}@<>(),;:"\\[\].]+)*$/u,
+  domain: /^[^\s\p{Cc}@<>(),;:"\\[\].]+(?:\.[^\s\p{Cc}@<>(),;:"\\[\].]+)+$/u,
+};
 const trim = (s: string) =>
   s.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
 // Lookalikes stay as received, so they never compare equal to ASCII letters.
@@ -70,14 +77,9 @@ const foldText = (s: string) =>
     c === "\u0131" ? c : c.toLowerCase().toUpperCase().toLowerCase(),
   ).join("");
 function inDomain(address: string, domain: string) {
-  const received = trim(address);
-  const at = received.lastIndexOf("@");
-  const actual = trim(received.slice(at + 1));
+  const actual = address.slice(address.indexOf("@") + 1);
   return (
-    at >= 0 &&
-    !!actual &&
-    !confusable.test(actual) &&
-    foldAddress(actual) === foldAddress(domain)
+    !confusable.test(actual) && foldAddress(actual) === foldAddress(domain)
   );
 }
 
@@ -103,9 +105,7 @@ export function condition(raw: unknown): Condition | undefined {
     // An address that can never match would make an exception useless.
     if (
       confusable.test(value) ||
-      !(op === "domain" ? /^[^\s@]+\.[^\s@]+$/ : /^[^\s@]+@[^\s@]+$/).test(
-        value,
-      )
+      !addressPattern[op === "domain" ? "domain" : "received"].test(value)
     )
       return;
   }
@@ -213,9 +213,9 @@ export function saveRules(key: string, rules: Rule[]) {
 }
 
 /**
- * The folders a rule may act in or move to. Deleted, Junk, Drafts, Sent and
- * Outbox are excluded. If Outlook didn't identify all five, an unnamed one could
- * look like an ordinary folder, so none is offered.
+ * The top-level folders a rule may act in or move to. Deleted, Junk, Drafts,
+ * Sent and Outbox are excluded. If Outlook didn't identify each of them, one
+ * could look like an ordinary folder, so none is offered.
  */
 export function ruleFolders(folders: Folder[]) {
   const excluded = [
@@ -225,11 +225,23 @@ export function ruleFolders(folders: Folder[]) {
     "sentitems",
     "outbox",
   ];
-  if (!excluded.every((role) => folders.some((f) => f.role === role)))
+  const special = folders.filter((f) => f.role);
+  const root = special.find((f) => f.role === "inbox")?.parentFolderId;
+  if (
+    !validId(root) ||
+    !excluded.every((role) => special.some((f) => f.role === role)) ||
+    !special.every((f) => validId(f.id)) ||
+    new Set(special.map((f) => f.id)).size !== special.length
+  )
     return [];
   return folders.filter(
     (f) =>
       validId(f.id) &&
+      typeof f.displayName === "string" &&
+      // Everything beside Inbox is top-level. Deleted folders keep their ID
+      // but sit inside Deleted Items.
+      f.parentFolderId === root &&
+      folders.filter((other) => other.id === f.id).length === 1 &&
       f["@odata.type"] !== "#microsoft.graph.mailSearchFolder" &&
       (!f.role || f.role === "inbox" || f.role === "archive"),
   );
@@ -397,7 +409,9 @@ export interface Mail {
 }
 function address(raw: unknown) {
   const mail = isObject(raw) ? raw.emailAddress : undefined;
-  return isObject(mail) && typeof mail.address === "string" && mail.address
+  return isObject(mail) &&
+    typeof mail.address === "string" &&
+    addressPattern.received.test(mail.address)
     ? mail.address
     : undefined;
 }
@@ -535,10 +549,14 @@ export async function previewRules(
   graph: Graph,
   rules: Rule[],
   folder: string,
+  found: (folders: Folder[]) => void,
 ): Promise<Preview> {
   const active = rules.filter((r) => r.enabled && r.folder === folder);
   if (!active.length) throw new RuleError("noRules");
-  const folders = ruleFolders(await graph.folders());
+  const all = await graph.folders();
+  // The caller's list may be older than the names this preview is about.
+  found(all);
+  const folders = ruleFolders(all);
   const source = folders.find((f) => f.id === folder);
   const wanted = new Set(active.flatMap((r) => r.actions.move ?? []));
   const targets = folders.filter((f) => wanted.has(f.id));
@@ -558,9 +576,9 @@ export async function previewRules(
   const seen = new Set<string>();
   let cursor: Cursor | undefined;
   for (let page = 0; page < maxPages; page++) {
-    const found = await graph.scan(folder, cursor);
-    if (!Array.isArray(found.value)) throw new Error("Unexpected mail page");
-    for (const raw of found.value) {
+    const batch = await graph.scan(folder, cursor);
+    if (!Array.isArray(batch.value)) throw new Error("Unexpected mail page");
+    for (const raw of batch.value) {
       const mail = readMail(raw);
       // New mail can push a message onto the next page as well.
       if (mail && seen.has(mail.id)) continue;
@@ -583,7 +601,7 @@ export async function previewRules(
         else result[decision.kind]++;
       }
     }
-    cursor = found.next;
+    cursor = batch.next;
     if (!cursor || result.truncated) break;
   }
   if (cursor) result.truncated = true;
@@ -621,6 +639,32 @@ const refused = (error: unknown) =>
   (error.status === 0 ||
     (error.status >= 400 && error.status < 500 && error.status !== 408));
 
+const missing = (error: unknown) =>
+  error instanceof GraphError && error.status === 404;
+/**
+ * Whether folders are still what the preview named: same ID, name, place and,
+ * for Inbox and Archive, role. One small read each, never a full listing.
+ */
+async function unchanged(graph: Graph, folders: Folder[]) {
+  const held = await Promise.all(
+    folders.map(async (f) => {
+      try {
+        const now = await graph.folder(f.role ?? f.id);
+        return (
+          isObject(now) &&
+          now.id === f.id &&
+          now.displayName === f.displayName &&
+          now.parentFolderId === f.parentFolderId
+        );
+      } catch (error) {
+        if (missing(error)) return false;
+        throw error;
+      }
+    }),
+  );
+  return held.every(Boolean);
+}
+
 const spent = new WeakSet<Preview>();
 /**
  * Applies one preview once, a message at a time. Mutations are never retried.
@@ -656,6 +700,7 @@ export function runRules(
                 (n) =>
                   n.id === f.id &&
                   n.role === f.role &&
+                  n.parentFolderId === f.parentFolderId &&
                   n.displayName === f.displayName,
               ),
           )
@@ -666,12 +711,23 @@ export function runRules(
       }
       for (const [i, { mail, change }] of preview.items.entries()) {
         if (stopped()) return "user";
+        const places = [
+          preview.source,
+          ...preview.targets.filter((f) => f.id === change.move),
+        ];
         let current: Mail | undefined;
         try {
-          current = readMail(await graph.inspect(mail.id));
+          // At most three reads, together, right before the first write.
+          const [raw, held] = await Promise.all([
+            graph.inspect(mail.id).catch((error) => {
+              if (!missing(error)) throw error;
+            }),
+            unchanged(graph, places),
+          ]);
+          if (!held) return "changed";
+          current = readMail(raw);
         } catch (error) {
-          if (!(error instanceof GraphError && error.status === 404))
-            return stopFor(error);
+          return stopFor(error);
         }
         if (!current || signature(current) !== signature(mail)) {
           set(i, "skipped");
@@ -723,6 +779,18 @@ export function runRules(
           ) {
             set(i, "partial");
             return "changed";
+          }
+          if (change.move) {
+            // The mark took time. Look at both folders again before the move.
+            try {
+              if (!(await unchanged(graph, places))) {
+                set(i, "partial");
+                return "changed";
+              }
+            } catch (error) {
+              set(i, "partial");
+              return stopFor(error);
+            }
           }
         }
         if (change.move) {

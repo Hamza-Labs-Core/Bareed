@@ -151,6 +151,7 @@ interface Props {
   current?: string;
   source?: Message;
   setBusy: (busy: boolean) => void;
+  setFolders: (folders: Folder[]) => void;
   close: () => void;
   refresh: () => void;
 }
@@ -167,6 +168,7 @@ export function Rules({
   current,
   source,
   setBusy,
+  setFolders,
   close,
   refresh,
 }: Props) {
@@ -213,8 +215,9 @@ export function Rules({
     "\u2068" +
     text.replace(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "") +
     "\u2069";
-  const nameOf = (id: string) => {
-    const known = mailFolders.find((f) => f.id === id);
+  // A preview passes its own folders, so its names are the ones it checked.
+  const nameOf = (id: string, among = mailFolders) => {
+    const known = among.find((f) => f.id === id);
     return known ? folderName(known) : r.missing;
   };
 
@@ -309,7 +312,7 @@ export function Rules({
     forget();
     setWorking("preview");
     try {
-      setPreview(await previewRules(graph, rules, folder));
+      setPreview(await previewRules(graph, rules, folder, setFolders));
     } catch (error) {
       setFailure(
         error instanceof RuleError
@@ -329,7 +332,7 @@ export function Rules({
         fill(
           r.confirmRun,
           preview.items.length,
-          isolate(nameOf(preview.source.id)),
+          isolate(folderName(preview.source)),
         ) +
           "\n\n" +
           r.warning,
@@ -358,11 +361,14 @@ export function Rules({
       refresh();
     }
   }
-  const describe = ({ read, flag, move }: Rule["actions"]) =>
+  const describe = (
+    { read, flag, move }: Rule["actions"],
+    among?: Folder[],
+  ) =>
     [
       read === undefined ? "" : read ? r.markRead : r.markUnread,
       flag === undefined ? "" : flag ? r.flag : r.unflag,
-      move === undefined ? "" : fill(r.moveAction, isolate(nameOf(move))),
+      move === undefined ? "" : fill(r.moveAction, isolate(nameOf(move, among))),
     ].filter(Boolean);
   const folderOptions = folders.map((f) => (
     <option key={f.id} value={f.id}>
@@ -710,6 +716,9 @@ export function Rules({
             )}
             {preview && (
               <section className="rules-preview" aria-label={r.preview}>
+                <h3>
+                  <bdi>{folderName(preview.source)}</bdi>
+                </h3>
                 <p>
                   {fill(r.scanned, preview.scanned)}{" "}
                   {preview.truncated ? r.truncated : r.complete}{" "}
@@ -774,7 +783,7 @@ export function Rules({
                     <li key={mail.id}>
                       <span dir="auto">{mail.subject || t.noSubject}</span>
                       <bdi className="rules-note">{mail.from ?? "—"}</bdi>
-                      <span>{describe(change).join(" · ")}</span>
+                      <span>{describe(change, preview.targets).join(" · ")}</span>
                       <span className="rules-note">
                         {names.map((name, n) => (
                           <span key={n}>
