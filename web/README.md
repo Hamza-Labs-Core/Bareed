@@ -10,11 +10,11 @@ Use Node 24 and npm from this directory in a full checkout. The Web mailbox work
 npm ci
 npm audit --omit=dev
 npm run build
-npx playwright install --with-deps chromium
-npm test
+npx playwright install --with-deps chromium firefox webkit
+npm test -- --browser=all
 ```
 
-CI verifies that the built configuration contains only an empty client ID, the redirect bridge references a bundled script, and the distribution contains the license notices. The test runner serves the production build on `http://localhost:4173`. Leave the committed [config.json](public/config.json) empty for this run. The unconfigured test checks that build as shipped. Other tests intercept the configuration request to supply a synthetic client ID. Playwright routes the Microsoft identity pages, token exchange and Graph calls inside each browser context. It blocks unexpected external requests and service workers. The real MSAL client and redirect bridge run in Chromium. No cloud account, credentials or registration are required. Test code stays outside the Vite entries.
+CI verifies that the built configuration contains only an empty client ID, the redirect bridge references a bundled script, and the distribution contains the license notices. The test runner serves the production build on `http://localhost:4173`. Leave the committed [config.json](public/config.json) empty for this run. The unconfigured test checks that build as shipped. Other tests intercept the configuration request to supply a synthetic client ID. Playwright routes the Microsoft identity pages, token exchange and Graph calls inside each browser context. It blocks unexpected external requests and service workers. The real MSAL client and redirect bridge run in Chromium, Firefox and WebKit. No cloud account, credentials or registration are required. Test code stays outside the Vite entries.
 
 CI saves screenshots of synthetic mail as the **synthetic-mailbox** artifact. The tests cover consent denial, opening and paging Inbox, custom folders, search, text rendering, downloads, recoverable errors, mobile navigation in both directions, composing and replying, attachment upload, reload recovery, failed uploads, quota limits, uncertain submission and sign-out. These checks cannot verify a tenant's registration, actual Outlook behavior or delivery.
 
@@ -41,4 +41,4 @@ This repository does not publish the mailbox. Do not point the existing website 
 - The language preference uses local storage. MSAL and the account-scoped draft use session storage. Drafts and file bytes are unencrypted in the tab and subject to browser quotas and tab restoration. Closing a tab or clearing site data can lose recovery and pending confirmation data. **Sign out** clears only the active account’s MSAL cache and local draft. If you signed in as a different person after a session expired, the previous account’s cache and draft remain in the tab. Sign-out leaves Microsoft’s own login session and other tabs alone. Use a private browser profile on a shared device.
 - One active account, one local draft per account, top-level folders, plain text, To and Reply only. Existing Outlook Drafts are readable. Editing server drafts, nested folders, rich text, inline images, offline mailbox sync, shared or organizational accounts and desktop-only tools remain outside this version.
 - Outgoing attachments total at most 2 MiB before encoding. Incoming file attachments are offered up to 25 MiB each by declared size. Item and reference attachments and larger upload sessions are unsupported. Mailbox policy can impose further limits.
-- Before public release, validate the registered redirect and consent, token renewal, Outlook search, reply threading, file operations and eventual Sent visibility with a separately authorized test account. Other browser engines still need testing.
+- Before public release, validate the registered redirect and consent, token renewal, Outlook search, reply threading, file operations and eventual Sent visibility with a separately authorized test account in each supported browser.

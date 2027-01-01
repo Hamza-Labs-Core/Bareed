@@ -9,7 +9,7 @@ permissions:
 jobs:
   mailbox:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: web
@@ -38,8 +38,9 @@ jobs:
             assert.ok(notices.includes(name + "\n"), "Missing notice for " + name);
           }
           NODE
-      - run: npx playwright install --with-deps chromium
-      - run: npm test
+      - run: npx playwright install --with-deps chromium firefox webkit
+      - name: Exercise the same mailbox build in Chromium, Firefox and WebKit
+        run: npm test -- --browser=all
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
