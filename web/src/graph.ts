@@ -119,7 +119,7 @@ export interface Draft {
   pending?: string;
   rejected?: Prepared & { edited?: boolean };
 }
-const roles = [
+export const roles = [
   "inbox",
   "sentitems",
   "drafts",

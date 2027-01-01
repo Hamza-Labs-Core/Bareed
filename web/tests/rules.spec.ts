@@ -109,7 +109,9 @@ async function mailbox(page: Page, mails: Mail[], rules?: unknown) {
       const name = /^\/mailFolders\/([^/]+)$/.exec(part)?.[1];
       if (name) {
         state.folderReads.push(name);
-        const id = roles.includes(name) ? "f-" + name : name;
+        // Well-known names work in any case.
+        const role = name.toLowerCase();
+        const id = roles.includes(role) ? "f-" + role : name;
         const answer =
           state.special[name] ?? state.folders.find((f) => f.id === id);
         if (typeof answer === "number") return reply({}, answer);
@@ -1014,6 +1016,194 @@ for (const [name, act, result] of [
     expect(await stored()).toBeNull();
     expect(state.writes).toEqual([]);
   });
+
+// As src/server_rules/to_local/interchange.rs writes an IMAP account's rules:
+// folder IDs are the server's own folder names.
+const imapFile = (
+  inbox: string,
+  record: Record<string, unknown> = { name: inbox, role: "inbox" },
+) => ({
+  name: "r.json",
+  mimeType: "application/json",
+  buffer: Buffer.from(
+    JSON.stringify({
+      folders: {
+        Archive: { name: "Archive", role: "archive" },
+        Projects: { name: "Projects", role: "" },
+        [inbox]: record,
+      },
+      format: "bareed-rules",
+      rules: [
+        ["Invoices", "Archive"],
+        ["Plans", "Projects"],
+      ].map(([name, target]) => ({
+        actions: [{ type: "mark read" }, { type: "move", value: target }],
+        conditions: [
+          { field: "sender", op: "domain", value: "kite.test" },
+          { field: "subject", op: "contains", value: name },
+        ],
+        enabled: true,
+        exceptions: [{ field: "attachments", op: "equals", value: "yes" }],
+        folder: inbox,
+        mode: "all",
+        name,
+        stop: true,
+      })),
+      templates: {},
+      version: 1,
+    }),
+  ),
+});
+
+test("desktop IMAP rules find Inbox and Archive by their names and roles", async ({
+  page,
+}) => {
+  const state = await mailbox(page, [mail("a")]);
+  await open(page);
+  const names = ["INBOX", "inbox", "Inbox"];
+  for (const [i, inbox] of names.entries()) {
+    await panel(page)
+      .locator('input[type="file"]')
+      .setInputFiles(imapFile(inbox));
+    await expect(panel(page).getByRole("checkbox")).toHaveCount(2 * (i + 1));
+    await expect(panel(page)).toContainText("Imported 2 rules.");
+    await expect(panel(page).locator(".rules-rejected")).toHaveCount(0);
+  }
+  const saved = JSON.parse(
+    (await page.evaluate((k) => sessionStorage.getItem(k), key))!,
+  );
+  expect(
+    saved.map((r: Rule) => [r.name, r.enabled, r.folder, r.actions]),
+  ).toEqual(
+    names.flatMap(() => [
+      ["Invoices", false, "f-inbox", { read: true, move: "f-archive" }],
+      ["Plans", false, "f-inbox", { read: true, move: "f-Projects" }],
+    ]),
+  );
+  expect(state.folderReads).toContain("INBOX");
+  expect(state.writes).toEqual([]);
+});
+
+const inboxNow = {
+  id: "f-inbox",
+  displayName: "inbox",
+  parentFolderId: "root",
+};
+for (const [name, id, role, answer] of [
+  ["a well-known name with another role", "INBOX", "archive", undefined],
+  ["a well-known name this mailbox lacks", "archive", "inbox", 404],
+  ["a well-known name without a role", "INBOX", "", undefined],
+  ["another folder's well-known name", "deleteditems", "inbox", undefined],
+  ["an opaque ID that answers as Inbox", "AQMkADold", "inbox", inboxNow],
+  [
+    "an Inbox answer without an ID",
+    "INBOX",
+    "inbox",
+    { ...inboxNow, id: undefined },
+  ],
+  [
+    "an Inbox answer with an unknown ID",
+    "INBOX",
+    "inbox",
+    { ...inboxNow, id: "f-other" },
+  ],
+  [
+    "an Inbox answer that only repeats the name",
+    "INBOX",
+    "inbox",
+    { ...inboxNow, id: "INBOX" },
+  ],
+  [
+    "an Inbox answer with another folder name",
+    "INBOX",
+    "inbox",
+    { ...inboxNow, displayName: "Projects" },
+  ],
+  [
+    "an Inbox answer from another place",
+    "INBOX",
+    "inbox",
+    { ...inboxNow, parentFolderId: "f-deleteditems" },
+  ],
+] as const)
+  test(`import refuses ${name}`, async ({ page }) => {
+    const state = await mailbox(page, [mail("a")]);
+    if (answer) state.special[id] = answer;
+    await open(page);
+    await panel(page)
+      .locator('input[type="file"]')
+      .setInputFiles(imapFile(id, { name: id, role }));
+    await expect(panel(page).locator(".rules-rejected li")).toHaveText([
+      "Invoices",
+      "Plans",
+    ]);
+    expect(
+      await page.evaluate((k) => sessionStorage.getItem(k), key),
+    ).toBeNull();
+    expect(state.writes).toEqual([]);
+  });
+
+test("100 rules with 200 different folders restore into another mailbox", async ({
+  page,
+}) => {
+  // As long as Outlook's own IDs.
+  const idOf = (box: string, kind: string, i: number) =>
+    `f-${box}-${kind}-${i}-`.padEnd(150, "x");
+  const boxed = (box: string) =>
+    Array.from({ length: 100 }, (_, i) =>
+      ["source", "target"].map((kind) => ({
+        id: idOf(box, kind, i),
+        displayName: `${kind} ${i} مجلد`,
+        parentFolderId: "root",
+        unreadItemCount: 0,
+      })),
+    ).flat();
+  const rules = Array.from({ length: 100 }, (_, i) =>
+    rule("r" + i, {
+      folder: idOf("old", "source", i),
+      actions: { move: idOf("old", "target", i) },
+    }),
+  );
+  const state = await mailbox(page, [], rules);
+  const standard = state.folders;
+  state.folders = [...standard, ...boxed("old")];
+  await button(page, "Refresh").click();
+  await expect(
+    page.locator(".rail").getByText("target 99 مجلد"),
+  ).toBeAttached();
+  await open(page);
+  const buffer = await readFile(await download(page));
+  expect(Object.keys(JSON.parse(buffer.toString("utf8")).folders)).toHaveLength(
+    200,
+  );
+  await button(page, "Close").click();
+  await page.evaluate((k) => sessionStorage.removeItem(k), key);
+
+  state.folders = [...standard, ...boxed("new")];
+  state.folderReads = [];
+  await open(page);
+  await panel(page)
+    .locator('input[type="file"]')
+    .setInputFiles({ name: "r.json", mimeType: "application/json", buffer });
+  // 200 small reads, a few at a time.
+  await expect(panel(page)).toContainText("Imported 100 rules.", {
+    timeout: 20000,
+  });
+  await expect(panel(page).locator(".rules-rejected")).toHaveCount(0);
+  const reads = state.folderReads.filter((name) => name.startsWith("f-old-"));
+  expect(reads).toHaveLength(200);
+  expect(new Set(reads).size).toBe(200);
+  const saved = JSON.parse(
+    (await page.evaluate((k) => sessionStorage.getItem(k), key))!,
+  );
+  expect(saved.map((r: Rule) => [r.folder, r.actions])).toEqual(
+    rules.map((_, i) => [
+      idOf("new", "source", i),
+      { move: idOf("new", "target", i) },
+    ]),
+  );
+  expect(state.writes).toEqual([]);
+});
 
 test("a list too large to restore is never saved or exported", async ({
   page,

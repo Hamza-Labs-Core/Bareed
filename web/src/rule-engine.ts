@@ -2,6 +2,7 @@
 // actions offered here. Anything unreadable or ambiguous is left alone.
 import {
   GraphError,
+  roles,
   validId,
   type Cursor,
   type Folder,
@@ -273,6 +274,13 @@ export function ruleFolders(folders: Folder[]) {
   );
 }
 
+/** Whether an answer about one folder is exactly the folder already known. */
+const isSame = (now: unknown, folder: Folder) =>
+  isObject(now) &&
+  now.id === folder.id &&
+  now.displayName === folder.displayName &&
+  now.parentFolderId === folder.parentFolderId;
+
 // Desktop interchange, format "bareed-rules" version 1.
 function interchange(rules: Rule[], folders: Folder[]) {
   const named: [string, { name: string; role: string }][] = [];
@@ -421,14 +429,33 @@ async function placer(graph: Graph, file: Json, all: Folder[]) {
       record(id) !== undefined &&
       !all.some((folder) => folder.id === id),
   );
+  // Desktop IMAP accounts use names as IDs, and Outlook answers to some of those
+  // names: INBOX is its Inbox. That is no folder ID. Accept it only for the role
+  // the file gives it, and only if the answer is the listed folder of that role.
+  const aliasOf = (id: string) =>
+    roles.find((role) => role === id.toLowerCase());
+  const consistent = (id: string) => {
+    const known = record(id);
+    const role = aliasOf(id);
+    return !role || (isObject(known) && known.role === role);
+  };
+  const isAlias = (id: string, now: unknown) => {
+    const role = aliasOf(id);
+    const listed = role && eligible.find((f) => f.role === role);
+    return !!listed && isSame(now, listed);
+  };
   // The listing holds top-level folders. One with this ID may sit deeper now.
   const elsewhere = new Set<string>();
   for (let i = 0; i < unlisted.length; i += 3)
     await Promise.all(
       unlisted.slice(i, i + 3).map(async (id) => {
         try {
-          if (id.length <= maxFolderId) await graph.folder(id);
-          elsewhere.add(id);
+          if (
+            id.length > maxFolderId ||
+            !consistent(id) ||
+            !isAlias(id, await graph.folder(id))
+          )
+            elsewhere.add(id);
         } catch (error) {
           // Outlook has no such folder, or the ID isn't one of its own.
           if (!(
@@ -767,13 +794,7 @@ async function unchanged(graph: Graph, folders: Folder[]) {
   const held = await Promise.all(
     folders.map(async (f) => {
       try {
-        const now = await graph.folder(f.role ?? f.id);
-        return (
-          isObject(now) &&
-          now.id === f.id &&
-          now.displayName === f.displayName &&
-          now.parentFolderId === f.parentFolderId
-        );
+        return isSame(await graph.folder(f.role ?? f.id), f);
       } catch (error) {
         if (missing(error)) return false;
         throw error;
