@@ -3,8 +3,7 @@ import { expect, type Page, type Request } from "@playwright/test";
 const clientId = "11111111-1111-4111-8111-111111111111";
 const authority = "https://login.microsoftonline.com/consumers";
 const graph = "https://graph.microsoft.com/v1.0/me";
-const user = "https://graph.microsoft.com/v1.0/users('alex')";
-const slashUser = "https://graph.microsoft.com/v1.0/users/alex";
+const users = "https://graph.microsoft.com/v1.0/users";
 const encode = (value: unknown) =>
   Buffer.from(JSON.stringify(value)).toString("base64url");
 const folders = [
@@ -70,7 +69,9 @@ export async function outlook(page: Page, configured = true) {
     draft: {} as Record<string, unknown>,
     draftRevision: "revision1",
     refreshError: "",
+    extraRecipient: false,
   };
+  let active = state.account;
   await page.context().route("**/*", async (route) => {
     const request = route.request(),
       url = new URL(request.url()),
@@ -120,6 +121,7 @@ export async function outlook(page: Page, configured = true) {
             { error: state.refreshError, error_description: "synthetic" },
             400,
           );
+        active = state.account;
         const now = Math.floor(Date.now() / 1000);
         const tid = "9188040d-6c67-4c5b-b112-36a304b66dad";
         const claims = {
@@ -168,13 +170,13 @@ export async function outlook(page: Page, configured = true) {
         });
       return unexpected();
     }
+    const user = users + "('" + active + "')";
+    const slashUser = users + "/" + active;
     const base = [graph, user, slashUser].find((root) =>
       url.href.startsWith(root + "/"),
     );
     if (!base) return unexpected();
-    expect(request.headers().authorization).toBe(
-      "Bearer synthetic-" + state.account,
-    );
+    expect(request.headers().authorization).toBe("Bearer synthetic-" + active);
     expect(request.headers().prefer).toContain('IdType="ImmutableId"');
     state.calls.push(request);
     const part = decodeURIComponent(path.slice(new URL(base).pathname.length));
@@ -198,13 +200,17 @@ export async function outlook(page: Page, configured = true) {
           : json(state.uploadWithoutId ? {} : { id: "uploaded" }, 201);
       if (part === "/messages/draft+1=/send") {
         if (state.loseSend) return route.abort();
-        return route.fulfill({ status: state.sendStatus });
+        return route.fulfill({
+          status: state.sendStatus,
+          headers: { "access-control-allow-origin": "*" },
+        });
       }
       return unexpected();
     }
     if (part === "/messages/draft+1=")
       return json({
         ...state.draft,
+        ccRecipients: state.extraRecipient ? [message.from] : [],
         id: "draft+1=",
         isDraft: true,
         changeKey: state.draftRevision,
@@ -248,13 +254,18 @@ export async function outlook(page: Page, configured = true) {
           : [],
       });
     if (part === "/messages/msg+1=/attachments/file/$value")
-      return route.fulfill({ status: state.downloadStatus, body: "plan" });
+      return route.fulfill({
+        status: state.downloadStatus,
+        body: "plan",
+        headers: { "access-control-allow-origin": "*" },
+      });
     if (part.endsWith("/messages")) {
       if (state.listStatus !== 200) return json({}, state.listStatus);
       if (state.throttle-- > 0)
         return route.fulfill({
           status: 429,
           headers: {
+            "Access-Control-Allow-Origin": "*",
             "Retry-After": state.retryAfter,
             "Access-Control-Expose-Headers": "Retry-After",
           },

@@ -29,6 +29,7 @@ test("cyclic continuations stop in folders, attachments and the message list", a
   await login(page);
   await expect(page.locator(".rail").getByRole("alert")).toBeVisible();
   await button(page, "Load more").click();
+  await expect(page.locator(".list-pane").getByRole("alert")).toBeVisible();
   await expect(button(page, "Load more")).toHaveCount(0);
   await page.getByText("Trip plans").first().click();
   await expect(page.locator(".reading-pane").getByRole("alert")).toBeVisible();
@@ -148,7 +149,7 @@ test("a rejected draft changed in Outlook is never submitted blindly", async ({
   await expect(body(page)).toBeEditable();
   provider.draftRevision = "revision2";
   await send(page);
-  await expect(page.getByText(/check Outlook Drafts/i)).toBeVisible();
+  await expect(page.getByText(/Couldn’t prepare mail/)).toBeVisible();
   expect(sends(provider)).toHaveLength(1);
 });
 
@@ -198,6 +199,39 @@ test("reply falls back to From, avoids repeated prefixes and validates each addr
       emailAddress: { address: name + "@example.test" },
     })),
   });
+});
+
+test("an unexpected recipient on the Outlook reply blocks submission", async ({
+  page,
+}) => {
+  const provider = await outlook(page);
+  provider.extraRecipient = true;
+  await login(page);
+  await page.getByText("Trip plans").click();
+  await button(page, "Reply").click();
+  await body(page).fill("Private reply");
+  await send(page);
+  await expect(page.getByText(/check Outlook Drafts/i)).toBeVisible();
+  expect(sends(provider)).toHaveLength(0);
+});
+
+test("editing a rejected copy prepares new content and keeps the earlier Outlook draft", async ({
+  page,
+}) => {
+  const provider = await outlook(page);
+  provider.sendStatus = 400;
+  await login(page);
+  await compose(page);
+  await send(page);
+  await expect(page.getByText(/Message not sent/i)).toBeVisible();
+  await body(page).fill("Updated plans");
+  await expect(page.getByText(/earlier copy/i)).toBeVisible();
+  provider.sendStatus = 202;
+  await send(page);
+  await expect(page.getByText("Confirmed in Sent")).toBeVisible();
+  expect(provider.draft.body).toMatchObject({ content: "Updated plans" });
+  expect(provider.calls.some((r) => r.method() === "DELETE")).toBe(false);
+  expect(sends(provider)).toHaveLength(2);
 });
 
 test("an upload without an attachment ID cannot lead to submission", async ({
