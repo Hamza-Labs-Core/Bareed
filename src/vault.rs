@@ -291,8 +291,24 @@ fn legacy_vault_is_rewrapped_once_without_changing_the_key() {
 #[test]
 #[ignore = "requires system keyring"]
 fn opens_existing_keyring_three_mailbox_without_changing_its_key() {
-    use dbus_secret_service::{EncryptionType, SecretService};
+    use dbus_secret_service::{Collection, EncryptionType, SecretService};
     use std::collections::HashMap;
+
+    // Only the randomly named test mailbox belongs to this fixture. Clean up
+    // even if reopening it produced a duplicate or an assertion failed.
+    struct Mailbox<'a> {
+        collection: Collection<'a>,
+        attributes: HashMap<&'a str, &'a str>,
+    }
+    impl Drop for Mailbox<'_> {
+        fn drop(&mut self) {
+            if let Ok(items) = self.collection.search_items(self.attributes.clone()) {
+                for item in items {
+                    let _ = item.delete();
+                }
+            }
+        }
+    }
 
     let dir = tempfile::tempdir().unwrap();
     let id = uuid::Uuid::new_v4().to_string();
@@ -302,29 +318,35 @@ fn opens_existing_keyring_three_mailbox_without_changing_its_key() {
     fs::write(&path, &id).unwrap();
     let service = SecretService::connect(EncryptionType::Dh).unwrap();
     let collection = service.get_default_collection().unwrap();
-    let item = collection
+    let mailbox = Mailbox {
+        collection,
+        attributes: HashMap::from([
+            ("service", "dev.hamzalabs.bareed"),
+            ("username", id.as_str()),
+        ]),
+    };
+    let mut legacy = mailbox.attributes.clone();
+    legacy.insert("target", "default");
+    legacy.insert("application", "rust-keyring");
+    let item = mailbox
+        .collection
         .create_item(
             "Bareed compatibility test",
-            HashMap::from([
-                ("service", "dev.hamzalabs.bareed"),
-                ("username", id.as_str()),
-                ("target", "default"),
-                ("application", "rust-keyring"),
-            ]),
+            legacy,
             key.as_bytes(),
             false,
             "text/plain",
         )
         .unwrap();
-    let reopened = open(dir.path());
-    let unchanged = item.get_secret().unwrap() == key.as_bytes();
-    item.delete().unwrap();
-    assert!(unchanged);
+    let reopened = open(dir.path()).unwrap();
+    let matches = mailbox
+        .collection
+        .search_items(mailbox.attributes.clone())
+        .unwrap();
+    assert_eq!(matches.len(), 1);
+    assert!(item.get_secret().unwrap() == key.as_bytes());
     assert_eq!(fs::read_to_string(path).unwrap(), id);
-    assert_eq!(
-        reopened.unwrap().decrypt(&ciphertext).unwrap(),
-        b"existing mailbox"
-    );
+    assert_eq!(reopened.decrypt(&ciphertext).unwrap(), b"existing mailbox");
 }
 
 #[test]
