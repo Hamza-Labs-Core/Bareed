@@ -281,7 +281,18 @@ test("cancelled consent permits normal sign-in and preserves an older account ca
 
 test("a pending cancelled token cannot clear a new mail redirect", async ({ page }) => {
   const state = await setup(page);
+  const cc = page.getByLabel("Cc", { exact: true });
+  const bcc = page.getByLabel("Bcc", { exact: true });
+  async function recoverDraft() {
+    await expect(page.locator("body")).not.toContainText("hidden@example.test");
+    await click(page, "Recover draft");
+    await expect(cc).toHaveValue("copy@example.test");
+    await expect(bcc).toHaveValue("hidden@example.test");
+    await expect(page.getByLabel("Message body")).toHaveValue("Across sign-in");
+  }
   await click(page, "New message");
+  await cc.fill("copy@example.test");
+  await bcc.fill("hidden@example.test");
   await page.getByLabel("Message body").fill("Across sign-in");
   await click(page, "Close");
 
@@ -329,10 +340,11 @@ test("a pending cancelled token cannot clear a new mail redirect", async ({ page
     expect(state.mail.prompts).toHaveLength(3);
     expect(state.mail.auth.get("scope")).not.toContain("MailboxSettings");
     expect(state.calls).toHaveLength(0);
-    await click(page, "Recover draft");
-    await expect(page.getByLabel("Message body")).toHaveValue("Across sign-in");
+    await recoverDraft();
     await page.reload();
     await expect(page.getByText("Trip plans")).toBeVisible();
+    await recoverDraft();
+    expect(state.mail.calls.some((request) => request.method() !== "GET")).toBe(false);
     expect(state.mail.prompts).toHaveLength(3);
     expect(state.calls).toHaveLength(0);
     expect(events).toEqual(["exchange", "cancelled", "reloaded", "authorize", "released"]);
