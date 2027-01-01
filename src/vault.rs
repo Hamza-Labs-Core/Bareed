@@ -287,6 +287,46 @@ fn legacy_vault_is_rewrapped_once_without_changing_the_key() {
     assert_eq!(fs::read(&path).unwrap(), b"bad key");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires system keyring"]
+fn opens_existing_keyring_three_mailbox_without_changing_its_key() {
+    use dbus_secret_service::{EncryptionType, SecretService};
+    use std::collections::HashMap;
+
+    let dir = tempfile::tempdir().unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    let key = Zeroizing::new(Fernet::generate_key());
+    let ciphertext = Fernet::new(&key).unwrap().encrypt(b"existing mailbox");
+    let path = dir.path().join("vault");
+    fs::write(&path, &id).unwrap();
+    let service = SecretService::connect(EncryptionType::Dh).unwrap();
+    let collection = service.get_default_collection().unwrap();
+    let item = collection
+        .create_item(
+            "Bareed compatibility test",
+            HashMap::from([
+                ("service", "dev.hamzalabs.bareed"),
+                ("username", id.as_str()),
+                ("target", "default"),
+                ("application", "rust-keyring"),
+            ]),
+            key.as_bytes(),
+            false,
+            "text/plain",
+        )
+        .unwrap();
+    let reopened = open(dir.path());
+    let unchanged = item.get_secret().unwrap() == key.as_bytes();
+    item.delete().unwrap();
+    assert!(unchanged);
+    assert_eq!(fs::read_to_string(path).unwrap(), id);
+    assert_eq!(
+        reopened.unwrap().decrypt(&ciphertext).unwrap(),
+        b"existing mailbox"
+    );
+}
+
 #[test]
 #[cfg_attr(unix, ignore = "requires system keyring")]
 fn interrupted_creation_and_concurrent_open_share_a_key() {

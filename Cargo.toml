@@ -148,6 +148,10 @@ strip = true
 embed-resource = "3.0"
 slint-build = "=1.19.1"
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# Produce the same records as keyring 3 without using the reader under test.
+dbus-secret-service = { version = "4.2", features = ["crypto-rust"] }
+
 [dev-dependencies]
 i-slint-backend-testing = { version = "=1.19.1", features = ["renderer-software"] }
 # A stand-in for the menus the system draws (compose_pane::tests::recipients).
