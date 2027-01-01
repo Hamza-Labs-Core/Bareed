@@ -1,17 +1,16 @@
 import { test, expect, type Locator, type Page, type Request } from "@playwright/test";
 import type { Rule } from "../src/rules";
-import { login, outlook } from "./outlook";
+import { held, login, outlook } from "./outlook";
 
 const endpoint = "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messageRules";
 const read = "MailboxSettings.Read";
 const manage = "MailboxSettings.ReadWrite";
 const button = (page: Page, name: string) => page.getByRole("button", { name, exact: true });
 const dialog = (page: Page) => page.getByRole("dialog");
-const numbered = (name: string) => name.replace(/\p{N}+/gu, "\u200e$&\u200e");
 // Read the rendered positions, since different text can look identical.
 const visualOrder = (label: Locator) => label.evaluate((el) => {
   const node = el.firstChild as Text;
-  return [...node.data.matchAll(/\p{L}+|\p{N}+/gu)]
+  return [...node.data.matchAll(/\p{L}+|\p{N}+|[()[\]]/gu)]
     .map(({ 0: part, index }) => {
       const range = document.createRange();
       range.setStart(node, index);
@@ -385,7 +384,8 @@ for (const t of [
     custom: "(مجلد مخصص)", review: "مراجعة التغيير", confirm: "تأكيد التغيير في Outlook", cancel: "إلغاء",
     conflict: "تغيّرت القواعد أو المجلدات", verified: "تم التحقق من التغيير في Outlook.",
   },
-]) {
+] as const) {
+  const shownName = (name: string) => held(name, t.language);
   async function manageRules(page: Page) {
     if (t.language === "Arabic") await click(page, "العربية");
     await click(page, t.title);
@@ -414,7 +414,7 @@ for (const t of [
     await action(page, "Tickets", t.edit);
     const move = dialog(page).getByRole("combobox", { name: t.move });
     await expect(move.locator("option")).toHaveText([
-      t.stay, "archive", marked, marked + " " + t.custom, missing, "مُهِمّ", "می\u200cخواهم",
+      t.stay, "archive", marked, shownName(marked) + " " + t.custom, missing, "مُهِمّ", "می\u200cخواهم",
     ]);
     await expect(move).toHaveValue("");
     await move.selectOption({ label: marked });
@@ -476,8 +476,8 @@ for (const t of [
     const options = move.locator("option");
     await expect(options).toHaveText([
       t.stay, archive, "Projects", "عمل ABC", "ABC عمل", "move Don’t", "النقل عدم",
-      numbered("تقرير 2"), archive + " " + t.custom,
-      ...["2027 Work", "Work 2027", "2027 تقرير", "تقرير 2027"].map(numbered),
+      shownName("تقرير 2"), shownName(archive) + " " + t.custom,
+      ...["2027 Work", "Work 2027", "2027 تقرير", "تقرير 2027"].map(shownName),
     ]);
     for (const option of await options.all()) {
       await expect(option).toHaveAttribute("dir", direction);
@@ -501,7 +501,7 @@ for (const t of [
     expect(state.mail.calls.every((r) => r.method() === "GET")).toBe(true);
   });
 
-  test("numbered Inbox destinations stay distinct and only the confirmed ID is written in " +
+  test("numbers and brackets stay distinct and only the confirmed Inbox target is written in " +
     t.language, async ({ page }) => {
     const state = await setup(page);
     // Raw name and expected left-to-right positions on English and Arabic pages.
@@ -511,6 +511,15 @@ for (const t of [
       Early: ["2027-01-02 Work", "2027 01 02 Work", "2027 01 02 Work"],
       Late: ["Work 2027-02-01", "Work 2027 02 01", "Work 2027 02 01"],
       Indic: ["يوم ٢٠٢٧-٠١-٠٢", "يوم ٢٠٢٧ ٠١ ٠٢", "٢٠٢٧ ٠١ ٠٢ يوم"],
+      LatinFirst: ["Old (Work)", "Old ( Work )", ") Work ( Old"],
+      LatinLast: ["(Work) Old", "( Work ) Old", "Old ) Work ("],
+      ArabicFirst: ["قديم (عمل)", "قديم ( عمل )", ") عمل ( قديم"],
+      ArabicLast: ["(عمل) قديم", "( عمل ) قديم", "قديم ) عمل ("],
+      MixedFirst: ["قديم (Work)", "قديم ( Work )", ") Work ( قديم"],
+      MixedLast: ["(Work) قديم", "( Work ) قديم", "قديم ) Work ("],
+      YearFirst: ["٢٠٢٧ (Work)", "٢٠٢٧ ( Work )", ") Work ( ٢٠٢٧"],
+      YearLast: ["(Work) ٢٠٢٧", "( Work ) ٢٠٢٧", "٢٠٢٧ ) Work ("],
+      Square: ["Old [Work] (2027)", "Old [ Work ] ( 2027 )", ") 2027 ( ] Work [ Old"],
     } as const;
     const entries = Object.entries(names);
     state.mail.extraFolders = Object.fromEntries(entries.map(([id, [raw]]) => [id, raw]));
@@ -518,7 +527,7 @@ for (const t of [
       rule(i + 2, "Target " + id, { actions: { moveToFolder: "f-" + id } }))];
     await manageRules(page);
     const checkLabel = async (label: Locator, [raw, ltr, rtl]: readonly string[]) => {
-      await expect(label).toHaveText(numbered(raw));
+      await expect(label).toHaveText(shownName(raw));
       await expect(label).toHaveAttribute("dir", t.direction);
       expect(await visualOrder(label)).toBe(t.direction === "ltr" ? ltr : rtl);
     };
@@ -528,12 +537,18 @@ for (const t of [
     await action(page, "Tickets", t.edit);
     const move = dialog(page).getByRole("combobox", { name: t.move });
     for (const [id, [raw]] of entries) {
-      await move.selectOption({ label: numbered(raw) });
+      await move.selectOption({ label: shownName(raw) });
       await expect(move).toHaveValue("f-" + id);
     }
-    await move.selectOption("f-Split");
+    await move.selectOption("f-MixedLast");
     await click(page, t.review);
     const review = dialog(page).locator("dd bdi").last();
+    await checkLabel(review, names.MixedLast);
+    await click(page, t.cancel);
+    expect(state.writes).toHaveLength(0);
+    await action(page, "Tickets", t.edit);
+    await move.selectOption("f-Split");
+    await click(page, t.review);
     await checkLabel(review, names.Split);
     // A true duplicate appears after review. Both copies must become unavailable.
     state.mail.extraFolders.Twin = "1\u200fعمل2";
@@ -544,10 +559,10 @@ for (const t of [
     await expect(row(page, "Target Split").getByRole("button")).toHaveCount(0);
     await action(page, "Tickets", t.edit);
     await expect(move.locator("option")).toHaveText([
-      t.stay, "archive", "Projects", numbered(names.Joined[0]), numbered(names.Early[0]),
-      numbered(names.Late[0]), numbered(names.Indic[0]),
+      t.stay, "archive", "Projects",
+      ...entries.filter(([id]) => id !== "Split").map(([, [raw]]) => shownName(raw)),
     ]);
-    await move.selectOption({ label: numbered(names.Late[0]) });
+    await move.selectOption({ label: shownName(names.Late[0]) });
     await click(page, t.review);
     await checkLabel(review, names.Late);
     expect(state.writes).toHaveLength(0);

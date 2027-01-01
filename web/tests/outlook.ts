@@ -35,6 +35,15 @@ const message = {
   },
 };
 
+// Folder rules hold each number and bracket in a shown folder name in place.
+export const held = (name: string, language: "English" | "Arabic") =>
+  name
+    .replace(/\p{N}+/gu, "\u200e$&\u200e")
+    .replace(
+      /[()[\]]/g,
+      language === "Arabic" ? "\u200f$&\u200f" : "\u200e$&\u200e",
+    );
+
 // Route at the context boundary, including identity redirects. No request to a
 // non-local origin is ever continued. The browser runs the real production bundle.
 export async function outlook(page: Page, configured = true) {

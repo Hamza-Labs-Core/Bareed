@@ -50,17 +50,22 @@ export function folderLabels(
   folderName: (f: Folder) => string = (f) => f.displayName,
 ) {
   const r = lang === "ar" ? ruleLabels.ar : ruleLabels.en;
+  const direction = lang === "ar" ? "rtl" : "ltr";
   const marks = [r.standardFolder, r.customFolder].map((s) => nameKey(s.replace("{0}", "")));
   const reserved = new Set(placeholders.map(nameKey));
   const standard = new Set(all.filter((f) => f.role).map((f) => nameKey(folderName(f))));
   const custom = new Set(all.filter((f) => !f.role).map((f) => nameKey(folderName(f))));
   return new Map(resolved.map((f) => {
-    // Remove the name's own direction marks, then hold each number in place
-    // so separate digits can't meet across a word. Checks and exports keep
-    // the raw Outlook name.
+    // Hold numbers left to right so separate digits can't meet across a word.
+    // Brackets follow the page direction so "(Work) Old" and "Old (Work)"
+    // stay distinct. Checks and exports keep the raw Outlook name.
     const name = folderName(f)
       .replace(/[\u061c\u200e\u200f]/g, "")
-      .replace(/\p{N}[\p{N}\p{M}]*/gu, "\u200e$&\u200e");
+      .replace(/\p{N}[\p{N}\p{M}]*/gu, "\u200e$&\u200e")
+      .replace(
+        /[\p{Ps}\p{Pe}]\p{M}*/gu,
+        direction === "rtl" ? "\u200f$&\u200f" : "\u200e$&\u200e",
+      );
     const key = nameKey(name);
     const mark = reserved.has(key) || marks.some((suffix) => key.endsWith(suffix)) ||
       (f.role ? custom : standard).has(key);
