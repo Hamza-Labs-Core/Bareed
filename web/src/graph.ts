@@ -154,6 +154,25 @@ export const roles = [
   "outbox",
 ] as const;
 export type Role = (typeof roles)[number];
+// Graph takes these names, in any case, where it takes a folder ID. So none of
+// them is ever an ID. The list is in Microsoft's mailFolder reference.
+const wellKnown: readonly string[] = [
+  ...roles,
+  "clutter",
+  "conflicts",
+  "conversationhistory",
+  "localfailures",
+  "msgfolderroot",
+  "recoverableitemsdeletions",
+  "scheduled",
+  "searchfolders",
+  "serverfailures",
+  "syncissues",
+];
+export function wellKnownName(id: string) {
+  const name = id.toLowerCase();
+  return wellKnown.includes(name) ? name : undefined;
+}
 
 export class GraphError extends Error {
   constructor(readonly status: number) {

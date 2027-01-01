@@ -2,8 +2,8 @@
 // actions offered here. Anything unreadable or ambiguous is left alone.
 import {
   GraphError,
-  roles,
   validId,
+  wellKnownName,
   type Cursor,
   type Folder,
   type Graph,
@@ -432,15 +432,13 @@ async function placer(graph: Graph, file: Json, all: Folder[]) {
   // Desktop IMAP accounts use names as IDs, and Outlook answers to some of those
   // names: INBOX is its Inbox. That is no folder ID. Accept it only for the role
   // the file gives it, and only if the answer is the listed folder of that role.
-  const aliasOf = (id: string) =>
-    roles.find((role) => role === id.toLowerCase());
   const consistent = (id: string) => {
     const known = record(id);
-    const role = aliasOf(id);
+    const role = wellKnownName(id);
     return !role || (isObject(known) && known.role === role);
   };
   const isAlias = (id: string, now: unknown) => {
-    const role = aliasOf(id);
+    const role = wellKnownName(id);
     const listed = role && eligible.find((f) => f.role === role);
     return !!listed && isSame(now, listed);
   };
@@ -464,7 +462,7 @@ async function placer(graph: Graph, file: Json, all: Folder[]) {
           // Outlook has no such folder, or the ID isn't one of its own. Names
           // and roles decide then, but never for a well-known name: this
           // mailbox has just said that it doesn't answer to that one.
-          if (aliasOf(id)) elsewhere.add(id);
+          if (wellKnownName(id)) elsewhere.add(id);
         }
       }),
     );

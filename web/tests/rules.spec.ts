@@ -996,6 +996,7 @@ for (const [name, act, result] of [
       displayName: "Projects",
       parentFolderId: "root",
       unreadItemCount: 0,
+      isHidden: false,
     });
     await open(page);
     await panel(page)
@@ -1099,6 +1100,13 @@ for (const [name, id, role, answer] of [
   ["an Inbox name Outlook calls invalid", "INBOX", "inbox", 400],
   ["an Archive name Outlook doesn't find", "Archive", "archive", 404],
   ["an Archive name Outlook calls invalid", "Archive", "archive", 400],
+  // Names with no role here can't borrow the one in the file.
+  ["a missing root with Inbox's role", "msgfolderroot", "inbox", 404],
+  ["an invalid root with Inbox's role", "msgfolderroot", "inbox", 400],
+  ["a missing root with Archive's role", "MsgFolderRoot", "archive", 404],
+  ["an invalid root with Archive's role", "MsgFolderRoot", "archive", 400],
+  ["a missing Clutter with Inbox's role", "Clutter", "inbox", 404],
+  ["an invalid Clutter with Inbox's role", "Clutter", "inbox", 400],
   ["a well-known name without a role", "INBOX", "", undefined],
   ["another folder's well-known name", "deleteditems", "inbox", undefined],
   ["an opaque ID that answers as Inbox", "AQMkADold", "inbox", inboxNow],
@@ -1163,6 +1171,7 @@ test("100 rules with 200 different folders restore into another mailbox", async 
         displayName: `${kind} ${i} مجلد`,
         parentFolderId: "root",
         unreadItemCount: 0,
+        isHidden: false,
       })),
     ).flat();
   const rules = Array.from({ length: 100 }, (_, i) =>

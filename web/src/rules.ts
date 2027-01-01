@@ -1,4 +1,4 @@
-import { recipients, roles, validId, type Folder } from "./graph";
+import { recipients, roles, validId, wellKnownName, type Folder } from "./graph";
 
 export type Fields = Record<string, unknown>;
 export interface Rule {
@@ -61,7 +61,7 @@ export function destination(folders: Folder[], id: unknown) {
 }
 function folderId(id: unknown): id is string {
   return validId(id) && /^[A-Za-z0-9_+/-]+={0,2}$/.test(id) &&
-    ![...roles, "msgfolderroot"].some((alias) => alias === id.toLowerCase());
+    !wellKnownName(id);
 }
 
 export function normalFolder(f: Folder) {
