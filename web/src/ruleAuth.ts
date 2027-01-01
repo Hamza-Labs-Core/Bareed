@@ -30,7 +30,14 @@ export async function prepareRules(client: Client) {
 // MSAL shares its temporary interaction marker even with memory caches.
 // Only a popup that actually acquired that marker can authorize recovery.
 const pending = new WeakMap<Client, { popup: Client; signal: AbortSignal }>();
+// A retry can replace the current owner while an older token exchange
+// still has MSAL cleanup to run. Keep track until each promise settles.
+const cancelled = new WeakMap<Client, Set<string>>();
 const popupMarker = "bareed.rules.popup";
+
+export function hasUnsettledConsent(client: Client) {
+  return !!cancelled.get(client)?.size;
+}
 
 function missingRedirect(error: unknown) {
   return error instanceof Error && "errorCode" in error &&
@@ -104,7 +111,12 @@ export async function allowRules(
   // the tab's quota, fail here rather than throwing from an MSAL event.
   sessionStorage.setItem(popupMarker, "1");
   let win: Window | undefined;
-  const close = () => win?.close();
+  const close = () => {
+    const attempts = cancelled.get(client) ?? new Set<string>();
+    attempts.add(correlationId);
+    cancelled.set(client, attempts);
+    win?.close();
+  };
   const callback = popup.addEventCallback((event) => {
     if (event.correlationId !== correlationId) return;
     if (event.eventType === EventType.ACQUIRE_TOKEN_START)
@@ -123,6 +135,7 @@ export async function allowRules(
     if (response.state !== state || Date.now() >= expires) throw denied;
     checked(response);
   } finally {
+    cancelled.get(client)?.delete(correlationId);
     if (pending.get(client)?.popup === popup) pending.delete(client);
     if (!pending.has(client)) sessionStorage.removeItem(popupMarker);
     if (callback) popup.removeEventCallback(callback);

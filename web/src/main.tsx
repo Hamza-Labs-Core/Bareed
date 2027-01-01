@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Languages } from "lucide-react";
-import { initialize, signIn, type Client } from "./auth";
+import { initialize, signIn, takeMailSignIn, type Client } from "./auth";
 import { finishRedirect } from "./ruleAuth";
 import { labels } from "./labels";
 import { Mailbox } from "./Mailbox";
@@ -27,11 +27,15 @@ function App() {
   }, [lang]);
   useEffect(() => {
     async function start() {
+      const mailSignIn = takeMailSignIn();
       const app = await initialize();
       setClient(app);
       if (app) {
         const response = await finishRedirect(app);
         if (response?.account) app.setActiveAccount(response.account);
+        else if (!response && app.getActiveAccount() &&
+          mailSignIn === app.getConfiguration().auth.clientId)
+          await signIn(app);
       }
     }
     start()

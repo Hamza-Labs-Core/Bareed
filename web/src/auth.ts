@@ -5,7 +5,7 @@ import {
   type AccountInfo,
 } from "@azure/msal-browser";
 import { Graph, GraphError } from "./graph";
-import { finishAbandonedConsent } from "./ruleAuth";
+import { finishAbandonedConsent, hasUnsettledConsent } from "./ruleAuth";
 
 const scopes = ["Mail.ReadWrite", "Mail.Send"];
 
@@ -34,8 +34,31 @@ export async function initialize() {
   return app;
 }
 export type Client = PublicClientApplication;
+
+// Consume before initializing MSAL. Neither back/forward navigation nor
+// another reload should repeat a user's request to sign in to mail.
+export function takeMailSignIn(): string | undefined {
+  const state = history.state;
+  if (typeof state?.bareedMailSignIn !== "string") return;
+  history.replaceState(state.previous, "");
+  const [navigation] = performance.getEntriesByType("navigation");
+  if ((navigation as PerformanceNavigationTiming)?.type === "reload")
+    return state.bareedMailSignIn;
+}
+
 export async function signIn(app: Client) {
   await finishAbandonedConsent(app);
+  // MSAL's popup finally clears the interaction marker by client ID, even
+  // after cancellation. Start the user's mail redirect in a fresh document
+  // so cleanup cannot reach it, even if the old exchange never returns.
+  if (hasUnsettledConsent(app)) {
+    history.replaceState({
+      bareedMailSignIn: app.getConfiguration().auth.clientId,
+      previous: history.state,
+    }, "");
+    location.reload();
+    return;
+  }
   // A cancelled account selection must not silently reopen the previous mailbox.
   const previous = app.getActiveAccount();
   app.setActiveAccount(null);

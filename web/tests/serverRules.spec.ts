@@ -276,6 +276,63 @@ test("cancelled consent permits normal sign-in and preserves an older account ca
   await expectNoBea(page);
 });
 
+test("a pending cancelled token cannot clear a new mail redirect", async ({ page }) => {
+  const state = await setup(page);
+  await click(page, "New message");
+  await page.getByLabel("Message body").fill("Across sign-in");
+  await click(page, "Close");
+
+  // Hold the first exchange after the popup has returned its code. Mail
+  // sign-in must reach /authorize even if this exchange never completes.
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const exchanging = new Promise<void>((resolve) => {
+    state.mail.beforeSettingsResponse = () => {
+      resolve();
+      return held;
+    };
+  });
+  await click(page, "Outlook Inbox rules");
+  await click(page, "Allow reading rules");
+  await exchanging;
+  await click(page, "Cancel permission request");
+  await click(page, "Close rules");
+  state.mail.listStatus = 401;
+  await click(page, "Refresh");
+  await expect(page.getByRole("alert")).toContainText("Session expired");
+  state.mail.listStatus = 200;
+
+  // Release the old request only after MSAL has reserved the new interaction
+  // and before the identity provider can return. The old document must
+  // already be gone, regardless of whether the browser drops its response.
+  let replaced = false;
+  page.on("response", (response) => {
+    if (response.url() === "http://localhost:4173/config.json") replaced = true;
+  });
+  let isolated = false;
+  await page.route((url) => url.pathname.endsWith("/authorize"), async (route) => {
+    isolated = replaced;
+    release();
+    await route.fallback();
+  }, { times: 1 });
+  try {
+    await click(page, "Sign in with Microsoft");
+    await expect(page.getByText("Trip plans")).toBeVisible({ timeout: 12000 });
+    expect(isolated).toBe(true);
+    expect(state.mail.prompts).toHaveLength(3);
+    expect(state.mail.auth.get("scope")).not.toContain("MailboxSettings");
+    expect(state.calls).toHaveLength(0);
+    await click(page, "Recover draft");
+    await expect(page.getByLabel("Message body")).toHaveValue("Across sign-in");
+    await page.reload();
+    await expect(page.getByText("Trip plans")).toBeVisible();
+    expect(state.mail.prompts).toHaveLength(3);
+    expect(state.mail.unexpected).toEqual([]);
+  } finally {
+    release();
+  }
+});
+
 test("signing out during an abandoned grant cannot reopen the mailbox", async ({ page }) => {
   const state = await setup(page);
   const popup = await heldPopup(page, state);

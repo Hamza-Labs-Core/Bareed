@@ -51,6 +51,7 @@ export async function outlook(page: Page, configured = true) {
     unexpected: [] as string[],
     auth: new URLSearchParams(),
     settingsGrant: undefined as string | undefined,
+    beforeSettingsResponse: undefined as (() => Promise<void>) | undefined,
     holdConsent: false,
     projectName: "Projects",
     prompts: [] as URLSearchParams[],
@@ -151,7 +152,7 @@ export async function outlook(page: Page, configured = true) {
           name: state.account === "alex" ? "Alex Lee" : "Bea Lee",
           preferred_username: state.account + "@example.test",
         };
-        return json({
+        const response = {
           token_type: "Bearer",
           scope: grant ?? "Mail.ReadWrite Mail.Send",
           expires_in: 3600,
@@ -161,7 +162,9 @@ export async function outlook(page: Page, configured = true) {
           id_token: [encode({ alg: "none" }), encode(claims), "fixture"].join(
             ".",
           ),
-        });
+        };
+        if (settings) await state.beforeSettingsResponse?.();
+        return json(response);
       }
       if (path.endsWith("openid-configuration"))
         return json({
