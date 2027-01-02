@@ -415,6 +415,9 @@ function importOne(raw: unknown, place: (id: unknown) => string | undefined) {
     stop: raw.stop ?? false,
   });
 }
+// Desktop mounted shared-mailbox folder IDs (`src/store/mailboxes.rs`) belong
+// to another mailbox and must never fall back to this mailbox's folders.
+const mountedId = (id: string) => id.startsWith("v1:shared:");
 /**
  * Finds the folder a file means, or none. An ID this mailbox knows is that
  * folder only while its path and role are as exported. Names and roles stand in
@@ -442,6 +445,7 @@ async function placer(graph: Graph, file: Json, all: Folder[]) {
   const unlisted = [...new Set(wanted)].filter(
     (id): id is string =>
       validId(id) &&
+      !mountedId(id) &&
       record(id) !== undefined &&
       !all.some((folder) => folder.id === id),
   );
@@ -484,7 +488,7 @@ async function placer(graph: Graph, file: Json, all: Folder[]) {
       }),
     );
   return (id: unknown) => {
-    if (!validId(id) || elsewhere.has(id)) return;
+    if (!validId(id) || mountedId(id) || elsewhere.has(id)) return;
     const known = record(id);
     const same = all.find((f) => f.id === id);
     if (known === undefined)

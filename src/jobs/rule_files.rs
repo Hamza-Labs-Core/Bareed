@@ -147,8 +147,8 @@ pub(crate) fn export(
         let imap = config["provider"] == "imap";
         interchange::to_sieve(&rules, &folders, &templates, imap, outlook)
     } else {
-        let file = interchange::to_json(&rules, &folders, &templates, outlook);
-        (serde_json::to_string_pretty(&file)?, vec![])
+        let (file, left) = interchange::export_json(&rules, &folders, &templates, outlook);
+        (serde_json::to_string_pretty(&file)?, left)
     };
     tracing::info!(
         event = "rules.export",

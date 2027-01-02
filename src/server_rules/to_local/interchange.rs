@@ -177,8 +177,49 @@ fn valid_top_role(role: &str) -> bool {
     )
 }
 
+fn is_own_id(id: &str) -> bool {
+    crate::store::mailboxes::split(id).is_none()
+}
+
 fn is_own_folder(f: &Folder) -> bool {
-    crate::store::mailboxes::split(&f.id).is_none()
+    is_own_id(&f.id)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TreeCheck<'a> {
+    /// Unique folder row, and every reachable ancestor ID is unique and acyclic.
+    Unique(&'a Folder),
+    /// No folder row has this ID.
+    Missing,
+    /// The leaf ID or an ancestor ID appears more than once (or cycles).
+    DuplicateOrCycle,
+}
+
+fn check_outlook_tree<'a>(folders: &'a [Folder], id: &str) -> TreeCheck<'a> {
+    let mut iter = folders.iter().filter(|f| f.id == id);
+    let Some(leaf) = iter.next() else {
+        return TreeCheck::Missing;
+    };
+    if iter.next().is_some() {
+        return TreeCheck::DuplicateOrCycle;
+    }
+    let mut seen = vec![leaf.id.as_str()];
+    let mut cur = leaf;
+    while let Some(pid) = cur.parent_id.as_deref().filter(|p| !p.is_empty()) {
+        if seen.contains(&pid) {
+            return TreeCheck::DuplicateOrCycle;
+        }
+        let mut parents = folders.iter().filter(|p| p.id == pid);
+        let Some(parent) = parents.next() else {
+            break;
+        };
+        if parents.next().is_some() {
+            return TreeCheck::DuplicateOrCycle;
+        }
+        seen.push(parent.id.as_str());
+        cur = parent;
+    }
+    TreeCheck::Unique(leaf)
 }
 
 /// Exact segment lineage for an Outlook folder from its stored tree metadata
@@ -186,6 +227,9 @@ fn is_own_folder(f: &Folder) -> bool {
 /// Returns `None` when tree metadata is missing, orphaned, cyclic, duplicated,
 /// or inconsistent with `name`.
 fn outlook_identity(folders: &[Folder], folder: &Folder) -> Option<OutlookIdentity> {
+    if !matches!(check_outlook_tree(folders, &folder.id), TreeCheck::Unique(_)) {
+        return None;
+    }
     let mut chain = vec![folder];
     loop {
         let cur = *chain.last()?;
@@ -239,40 +283,92 @@ fn folder_record(folders: &[Folder], f: &Folder, outlook: bool) -> Value {
 /// exact `path` segments and `topRole` metadata for Outlook folders whose path
 /// or name could otherwise be ambiguous), and reply templates (`templates`, by
 /// ID) whole.
-pub fn to_json(rules: &[Value], folders: &[Folder], templates: &Value, outlook: bool) -> Value {
+///
+/// Mounted shared-mailbox IDs (`v1:shared:...`) never emit portable `folders`
+/// metadata so they can only match a unique exact qualified ID on re-import and
+/// never silently fall back to personal folders on desktop or web. Outlook
+/// rules referencing contradictory duplicate folder IDs (leaf or ancestor) are
+/// skipped explicitly and reported in the returned `left` list.
+pub fn export_json(
+    rules: &[Value],
+    folders: &[Folder],
+    templates: &Value,
+    outlook: bool,
+) -> (Value, Vec<(String, Vec<Value>)>) {
     let mut named = json!({});
     let mut replies = json!({});
     let mut out = vec![];
+    let mut left = vec![];
     for rule in rules {
         let mut rule = crate::rules::migrate_sweep_rule(rule);
+        let display_name = crate::store::display_rule_name(&rule);
         if let Some(o) = rule.as_object_mut() {
             for key in OWN {
                 o.remove(key);
             }
         }
-        let mut ids = vec![val(&rule, "/folder")];
+        let mut ids = vec![];
+        let scope = val(&rule, "/folder");
+        if !matches!(scope.as_str(), "" | "*") {
+            ids.push(scope);
+        }
         for a in rule["actions"].as_array().into_iter().flatten() {
             let value = val(a, "/value");
-            match a["type"].as_str() {
-                Some("move" | "copy") => ids.push(value),
-                Some("reply") if templates[&value].is_object() => {
-                    let t = &templates[&value];
-                    replies[&value] =
-                        json!({"name":t["name"],"subject":t["subject"],"body":t["body"]});
+            if matches!(a["type"].as_str(), Some("move" | "copy")) && !value.is_empty() {
+                ids.push(value);
+            }
+        }
+        if outlook {
+            let mut gaps = vec![];
+            for id in &ids {
+                if matches!(check_outlook_tree(folders, id), TreeCheck::DuplicateOrCycle) {
+                    let label = folders
+                        .iter()
+                        .find(|f| f.id == *id && !f.name.is_empty())
+                        .map_or(id.as_str(), |f| f.name.as_str());
+                    let g = gap("folder_ambiguous", "", "", label);
+                    if !gaps.contains(&g) {
+                        gaps.push(g);
+                    }
                 }
-                _ => {}
+            }
+            if !gaps.is_empty() {
+                left.push((display_name, gaps));
+                continue;
+            }
+        }
+        for a in rule["actions"].as_array().into_iter().flatten() {
+            let value = val(a, "/value");
+            if a["type"].as_str() == Some("reply") && templates[&value].is_object() {
+                let t = &templates[&value];
+                replies[&value] =
+                    json!({"name":t["name"],"subject":t["subject"],"body":t["body"]});
             }
         }
         for id in ids {
-            if !id.is_empty() {
-                if let Some(f) = folders.iter().find(|f| f.id == id) {
-                    named[&id] = folder_record(folders, f, outlook);
+            // Never emit portable role/name/path metadata for mounted shared
+            // mailbox references: they must only match an exact qualified ID.
+            if !is_own_id(&id) {
+                continue;
+            }
+            if outlook {
+                if let TreeCheck::Unique(f) = check_outlook_tree(folders, &id) {
+                    named[&id] = folder_record(folders, f, true);
                 }
+            } else if let Some(f) = folders.iter().find(|f| f.id == id) {
+                named[&id] = folder_record(folders, f, false);
             }
         }
         out.push(rule);
     }
-    json!({"format":FORMAT,"version":1,"folders":named,"templates":replies,"rules":out})
+    (
+        json!({"format":FORMAT,"version":1,"folders":named,"templates":replies,"rules":out}),
+        left,
+    )
+}
+
+pub fn to_json(rules: &[Value], folders: &[Folder], templates: &Value, outlook: bool) -> Value {
+    export_json(rules, folders, templates, outlook).0
 }
 
 enum Placed<'a> {
@@ -285,6 +381,11 @@ enum Placed<'a> {
 fn place<'a>(named: &Value, id: &str, cx: &'a Context) -> Placed<'a> {
     if cx.outlook {
         return place_outlook(named, id, cx);
+    }
+    // Mounted shared-mailbox IDs belong to Outlook mounts only and must never
+    // fall back to personal folders on another provider.
+    if !is_own_id(id) {
+        return Placed::Missing;
     }
     let known = &named[id];
     let (name, role) = (val(known, "/name"), val(known, "/role"));
@@ -304,11 +405,10 @@ fn place_outlook<'a>(named: &Value, id: &str, cx: &'a Context) -> Placed<'a> {
     if id.is_empty() {
         return Placed::Missing;
     }
-    let mut same_iter = cx.folders.iter().filter(|f| f.id == id);
-    let same = match (same_iter.next(), same_iter.next()) {
-        (Some(_), Some(_)) => return Placed::Ambiguous,
-        (first, None) => first,
-        (None, Some(_)) => unreachable!(),
+    let same = match check_outlook_tree(cx.folders, id) {
+        TreeCheck::DuplicateOrCycle => return Placed::Ambiguous,
+        TreeCheck::Unique(f) => Some(f),
+        TreeCheck::Missing => None,
     };
     let known = named.as_object().and_then(|o| o.get(id));
     let Some(known) = known else {
@@ -379,13 +479,21 @@ fn place_outlook<'a>(named: &Value, id: &str, cx: &'a Context) -> Placed<'a> {
             Placed::Ambiguous
         };
     }
+    // Mounted shared-mailbox references can only ever match their unique exact
+    // qualified ID above; never fall back to personal folders by role or name.
+    if !is_own_id(id) {
+        return Placed::Missing;
+    }
     if !role.is_empty() {
         let mut matches = cx
             .folders
             .iter()
             .filter(|f| is_own_folder(*f) && f.role == role);
         return match (matches.next(), matches.next()) {
-            (Some(f), None) => Placed::Found(f),
+            (Some(f), None) => match check_outlook_tree(cx.folders, &f.id) {
+                TreeCheck::Unique(u) => Placed::Found(u),
+                _ => Placed::Ambiguous,
+            },
             (Some(_), Some(_)) => Placed::Ambiguous,
             (None, _) => Placed::Missing,
         };
@@ -398,16 +506,39 @@ fn place_outlook<'a>(named: &Value, id: &str, cx: &'a Context) -> Placed<'a> {
     if parts.is_none() && reads_as_path(name) {
         return Placed::Ambiguous;
     }
-    let mut matches = cx.folders.iter().filter(|f| {
-        is_own_folder(*f)
-            && f.role.is_empty()
-            && fits(*f)
-            && (parts.is_some() || f.parent_id.as_deref().is_none_or(str::is_empty))
-    });
-    match (matches.next(), matches.next()) {
-        (Some(f), None) => Placed::Found(f),
-        (Some(_), Some(_)) => Placed::Ambiguous,
-        (None, _) => Placed::Missing,
+    let mut found: Option<&Folder> = None;
+    let mut saw_duplicate = false;
+    for f in cx
+        .folders
+        .iter()
+        .filter(|f| is_own_folder(*f) && f.role.is_empty())
+    {
+        if f.name != name {
+            continue;
+        }
+        if parts.is_none() && !f.parent_id.as_deref().is_none_or(str::is_empty) {
+            continue;
+        }
+        if matches!(
+            check_outlook_tree(cx.folders, &f.id),
+            TreeCheck::DuplicateOrCycle
+        ) {
+            saw_duplicate = true;
+            continue;
+        }
+        if !fits(f) {
+            continue;
+        }
+        if found.is_some() {
+            return Placed::Ambiguous;
+        }
+        found = Some(f);
+    }
+    match found {
+        Some(f) if !saw_duplicate => Placed::Found(f),
+        Some(_) => Placed::Ambiguous,
+        None if saw_duplicate => Placed::Ambiguous,
+        None => Placed::Missing,
     }
 }
 
@@ -541,6 +672,9 @@ fn one(written: &Value, file: &Value, cx: &Context) -> Brought {
                 _ => {
                     let label = folder_label(&file["folders"], &value);
                     push_gap(&mut gaps, gap("folder", "", "", &label));
+                    if cx.outlook || !is_own_id(&value) {
+                        refused = true;
+                    }
                     continue;
                 }
             },
@@ -572,7 +706,7 @@ fn one(written: &Value, file: &Value, cx: &Context) -> Brought {
             Placed::Missing => {
                 let label = folder_label(&file["folders"], &folder);
                 push_gap(&mut gaps, gap("folder", "", "", &label));
-                if cx.outlook {
+                if cx.outlook || !is_own_id(&folder) {
                     refused = true;
                 } else {
                     rule["folder"] = json!("");
@@ -682,6 +816,7 @@ fn commands(
     rule: &Value,
     folders: &[Folder],
     imap: bool,
+    outlook: bool,
     needs: &mut std::collections::BTreeSet<&'static str>,
     gaps: &mut Vec<Value>,
 ) -> Vec<String> {
@@ -699,19 +834,40 @@ fn commands(
             "flag" => flag("addflag", "Flagged"),
             "unflag" => flag("removeflag", "Flagged"),
             "move" if a["purgeAfterMove"] == true => files.push("discard;".to_owned()),
-            "move" | "copy" => match folders.iter().find(|f| f.id == value) {
-                Some(f) => {
-                    let path = quote(if imap { &f.id } else { &f.name });
-                    needs.insert("fileinto");
-                    if kind == "copy" {
-                        needs.insert("copy");
-                        marks.push(format!("fileinto :copy {path};"));
-                    } else {
-                        files.push(format!("fileinto {path};"));
+            "move" | "copy" => {
+                let resolved = if outlook {
+                    match check_outlook_tree(folders, &value) {
+                        TreeCheck::Unique(f) => Some(f),
+                        TreeCheck::DuplicateOrCycle => {
+                            let label = folders
+                                .iter()
+                                .find(|f| f.id == value && !f.name.is_empty())
+                                .map_or(value.as_str(), |f| f.name.as_str());
+                            gaps.push(gap("folder_ambiguous", "", "", label));
+                            continue;
+                        }
+                        TreeCheck::Missing => None,
                     }
+                } else {
+                    folders.iter().find(|f| f.id == value)
+                };
+                match resolved {
+                    Some(f) if !is_own_folder(f) => {
+                        gaps.push(gap("scope", "", "", ""));
+                    }
+                    Some(f) => {
+                        let path = quote(if imap { &f.id } else { &f.name });
+                        needs.insert("fileinto");
+                        if kind == "copy" {
+                            needs.insert("copy");
+                            marks.push(format!("fileinto :copy {path};"));
+                        } else {
+                            files.push(format!("fileinto {path};"));
+                        }
+                    }
+                    None => gaps.push(gap("folder", "", "", "")),
                 }
-                None => gaps.push(gap("folder", "", "", "")),
-            },
+            }
             "redirect" => {
                 needs.insert("copy");
                 for to in value.split([',', ';']).filter(|s| !s.trim().is_empty()) {
@@ -747,9 +903,22 @@ pub fn to_sieve(
             gaps.push(gap("off", "", "", ""));
         }
         let scope = crate::rules::rule_folder_scope(&rule);
-        let inbox = folders.iter().any(|f| f.id == scope && f.role == "inbox");
-        if !(scope.is_empty() || inbox) {
-            gaps.push(gap("scope", "", "", ""));
+        if outlook
+            && !matches!(scope.as_str(), "" | "*")
+            && matches!(check_outlook_tree(folders, &scope), TreeCheck::DuplicateOrCycle)
+        {
+            let label = folders
+                .iter()
+                .find(|f| f.id == scope && !f.name.is_empty())
+                .map_or(scope.as_str(), |f| f.name.as_str());
+            gaps.push(gap("folder_ambiguous", "", "", label));
+        } else {
+            let inbox = folders
+                .iter()
+                .any(|f| is_own_folder(f) && f.id == scope && f.role == "inbox");
+            if !(scope.is_empty() || inbox) {
+                gaps.push(gap("scope", "", "", ""));
+            }
         }
         let mut wanted = needs.clone();
         let mut tests = |part: &str| -> Vec<String> {
@@ -763,7 +932,7 @@ pub fn to_sieve(
             out
         };
         let (mut when, unless) = (tests("conditions"), tests("exceptions"));
-        let then = commands(&rule, folders, imap, &mut wanted, &mut gaps);
+        let then = commands(&rule, folders, imap, outlook, &mut wanted, &mut gaps);
         // Nothing runs of a rule that a script can say only in part.
         let whole = gaps.is_empty() && !when.is_empty() && !then.is_empty();
         if whole {

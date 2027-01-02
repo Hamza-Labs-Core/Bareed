@@ -3299,6 +3299,96 @@ test("damaged parts and another kind of top folder are refused", async ({
   expect(state.writes).toEqual([]);
 });
 
+test("mounted desktop shared-mailbox folder refs never retarget personal folders", async ({
+  page,
+}) => {
+  const state = await nestedMailbox(
+    page,
+    [
+      sub("f-SalesProj", "root", "Sales / Projects"),
+      sub("f-Team", "root", "Team"),
+      sub("f-Team27", "f-Team", "2027"),
+    ],
+    [],
+  );
+  await open(page);
+  await panel(page)
+    .locator('input[type="file"]')
+    .setInputFiles({
+      name: "shared.json",
+      mimeType: "application/json",
+      buffer: Buffer.from(
+        JSON.stringify({
+          format: "bareed-rules",
+          version: 1,
+          folders: {
+            "old-in": { name: "Inbox", role: "inbox" },
+            "v1:shared:m1:inbox": { name: "Sales / Inbox", role: "inbox" },
+            "v1:shared:m1:proj": {
+              name: "Sales / Projects",
+              role: "",
+              path: ["Sales / Projects"],
+              topRole: "",
+            },
+            "v1:shared:m1:nested": {
+              name: "Team / 2027",
+              role: "",
+              path: ["Team", "2027"],
+              topRole: "",
+            },
+            "old-team": { name: "Team", role: "" },
+          },
+          templates: {},
+          rules: [
+            {
+              name: "Mounted scope",
+              folder: "v1:shared:m1:inbox",
+              conditions: [{ field: "subject", op: "contains", value: "a" }],
+              actions: [{ type: "mark read" }],
+            },
+            {
+              name: "Mounted move literal",
+              folder: "old-in",
+              conditions: [{ field: "subject", op: "contains", value: "b" }],
+              actions: [{ type: "move", value: "v1:shared:m1:proj" }],
+            },
+            {
+              name: "Mounted move nested",
+              folder: "old-in",
+              conditions: [{ field: "subject", op: "contains", value: "c" }],
+              actions: [{ type: "move", value: "v1:shared:m1:nested" }],
+            },
+            {
+              name: "Mounted omitted metadata",
+              folder: "v1:shared:m1:omitted",
+              conditions: [{ field: "subject", op: "contains", value: "d" }],
+              actions: [{ type: "mark read" }],
+            },
+            {
+              name: "Personal rule",
+              folder: "old-in",
+              conditions: [{ field: "subject", op: "contains", value: "e" }],
+              actions: [{ type: "move", value: "old-team" }],
+            },
+          ],
+        }),
+      ),
+    });
+  await expect(panel(page).locator(".rules-rejected li")).toHaveText([
+    "Mounted scope",
+    "Mounted move literal",
+    "Mounted move nested",
+    "Mounted omitted metadata",
+  ]);
+  const saved = JSON.parse(
+    (await page.evaluate((k) => sessionStorage.getItem(k), key))!,
+  );
+  expect(
+    saved.map((r: Rule) => [r.name, r.enabled, r.folder, r.actions]),
+  ).toEqual([["Personal rule", false, "f-inbox", { move: "f-Team" }]]);
+  expect(state.writes).toEqual([]);
+});
+
 const ordinaryType = { "@odata.type": "#microsoft.graph.mailFolder" };
 const archiveNow = (change: object = {}) => ({
   ...sub("f-archive", "root", "archive"),

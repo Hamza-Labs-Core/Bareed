@@ -1,5 +1,7 @@
 //! Rules read from files and written to them.
-use super::super::interchange::{self, from_json, read, to_json, to_sieve, Brought, Kind};
+use super::super::interchange::{
+    self, export_json, from_json, read, to_json, to_sieve, Brought, Kind,
+};
 use super::*;
 
 fn with<T>(folders: &[Folder], imap: bool, f: impl FnOnce(&Context) -> T) -> T {
@@ -792,7 +794,6 @@ fn web_v1_outlook_fixture_imports_into_desktop_without_substitution() {
 
 #[test]
 fn outlook_ambiguous_legacy_and_damaged_imports_are_refused_with_readable_info() {
-    let _lang = ScopedLang::new(Lang::En);
     let legacy_file = json!({
         "format": "bareed-rules",
         "version": 1,
@@ -888,7 +889,10 @@ fn outlook_ambiguous_legacy_and_damaged_imports_are_refused_with_readable_info()
     assert_eq!(skipped.len(), 4);
     assert_eq!(skipped[0]["label"], "Legacy move with mark");
     assert_eq!(skipped[0]["gaps"][0]["t"], "folder_ambiguous");
-    let en_reason = gap_text(&skipped[0]["gaps"][0], &|k| k.to_owned());
+    let en_reason = {
+        let _en = ScopedLang::new(Lang::En);
+        gap_text(&skipped[0]["gaps"][0], &|k| k.to_owned())
+    };
     assert_eq!(
         en_reason,
         "The folder Clients / 2027 couldn't be matched unambiguously on this account"
@@ -1097,4 +1101,486 @@ fn outlook_simple_legacy_transfers_and_other_providers_are_preserved() {
     assert_eq!(brought[0].rule["actions"][0]["value"], "other-slash");
     assert!(brought[1].gaps.is_empty());
     assert_eq!(brought[1].rule["actions"][0]["value"], "other-dot");
+}
+
+#[test]
+fn outlook_mounted_shared_mailbox_refs_never_retarget_personal_folders() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(tmp.path()).unwrap();
+    store
+        .save_config(
+            "out",
+            &json!({
+                "id": "out",
+                "email": "me@outlook.test",
+                "provider": "outlook",
+                "folders": [
+                    {"id": "p-inbox", "name": "Inbox", "role": "inbox", "parentFolderId": ""},
+                    {"id": "p-sales-proj", "name": "Sales / Projects", "role": "", "parentFolderId": ""},
+                    {"id": "p-ship", "name": "Shipping", "role": "", "parentFolderId": ""},
+                    {"id": "v1:shared:m1:inbox", "name": "Sales / Inbox", "role": "inbox", "parentFolderId": "", "mailbox": "m1"},
+                    {"id": "v1:shared:m1:proj", "name": "Sales / Projects", "role": "", "parentFolderId": "", "mailbox": "m1"},
+                ]
+            }),
+        )
+        .unwrap();
+    store
+        .save_item(
+            "out",
+            "Rules",
+            json!({
+                "name": "Mounted scope",
+                "enabled": true,
+                "folder": "v1:shared:m1:inbox",
+                "mode": "all",
+                "stop": false,
+                "conditions": [{"field": "subject", "op": "contains", "value": "sales"}],
+                "exceptions": [],
+                "actions": [{"type": "mark read"}],
+            }),
+        )
+        .unwrap();
+    store
+        .save_item(
+            "out",
+            "Rules",
+            json!({
+                "name": "Mounted move",
+                "enabled": true,
+                "folder": "v1:shared:m1:inbox",
+                "mode": "all",
+                "stop": false,
+                "conditions": [{"field": "subject", "op": "contains", "value": "proj"}],
+                "exceptions": [],
+                "actions": [{"type": "mark read"}, {"type": "move", "value": "v1:shared:m1:proj"}],
+            }),
+        )
+        .unwrap();
+    store
+        .save_item("out", "Rules", move_rule("Personal", "p-inbox", "p-ship"))
+        .unwrap();
+
+    // 1. Export omits portable role/name/path metadata for mounted shared-mailbox IDs.
+    let (text, left) = crate::jobs::export_rules(&store, "out", false)
+        .unwrap()
+        .unwrap();
+    assert!(left.is_empty(), "{left:?}");
+    let exported: Value = serde_json::from_str(&text).unwrap();
+    assert!(exported["folders"].get("v1:shared:m1:inbox").is_none());
+    assert!(exported["folders"].get("v1:shared:m1:proj").is_none());
+    assert_eq!(
+        exported["folders"]["p-inbox"],
+        json!({"name": "Inbox", "role": "inbox"})
+    );
+    assert_eq!(
+        exported["folders"]["p-ship"],
+        json!({"name": "Shipping", "role": ""})
+    );
+
+    // Sieve export never writes mounted shared-mailbox rules into plain Sieve code.
+    let (sieve_text, sieve_left) = crate::jobs::export_rules(&store, "out", true)
+        .unwrap()
+        .unwrap();
+    assert!(!code(&sieve_text).contains("Sales / Projects"), "{sieve_text}");
+    assert_eq!(sieve_left.len(), 2, "{sieve_left:?}");
+
+    // 2. Re-import on the same account WITH mount m1 matches unique exact qualified IDs.
+    let same_folders = super::super::folders(&store.config("out").unwrap());
+    let brought = with_outlook(&same_folders, |cx| from_json(&exported, cx)).unwrap();
+    let by_name = |n: &str| brought.iter().find(|b| b.name == n).unwrap();
+    assert!(by_name("Mounted scope").gaps.is_empty());
+    assert_eq!(by_name("Mounted scope").rule["folder"], "v1:shared:m1:inbox");
+    assert!(by_name("Mounted move").gaps.is_empty());
+    assert_eq!(
+        by_name("Mounted move").rule["actions"][1]["value"],
+        "v1:shared:m1:proj"
+    );
+    assert!(by_name("Personal").gaps.is_empty());
+
+    // 3. Import WITHOUT mount m1 (even with personal Inbox and literal "Sales / Projects")
+    // refuses both mounted rules whole and imports only Personal.
+    store
+        .save_config(
+            "nomount",
+            &json!({
+                "id": "nomount",
+                "email": "me@outlook.test",
+                "provider": "outlook",
+                "folders": [
+                    {"id": "p-inbox", "name": "Inbox", "role": "inbox", "parentFolderId": ""},
+                    {"id": "p-sales-proj", "name": "Sales / Projects", "role": "", "parentFolderId": ""},
+                    {"id": "p-ship", "name": "Shipping", "role": "", "parentFolderId": ""},
+                ]
+            }),
+        )
+        .unwrap();
+    let report =
+        crate::jobs::import_rules(&store, "nomount", text.as_bytes(), chrono::Utc::now()).unwrap();
+    assert_eq!(report["added"], 1, "{report}");
+    assert_eq!(report["left"].as_array().unwrap().len(), 2, "{report}");
+    let saved = store.rules("nomount").unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0]["name"], "Personal");
+
+    // 4. Previously exported file that DID carry role/path metadata for v1:shared:*
+    // must still require the exact unique qualified ID and never retarget personal folders
+    // on Outlook or IMAP.
+    let legacy_mounted = json!({
+        "format": "bareed-rules",
+        "version": 1,
+        "folders": {
+            "v1:shared:m1:inbox": {"name": "Sales / Inbox", "role": "inbox"},
+            "v1:shared:m1:proj": {
+                "name": "Sales / Projects",
+                "role": "",
+                "path": ["Sales / Projects"],
+                "topRole": ""
+            },
+        },
+        "templates": {},
+        "rules": [
+            {
+                "name": "Legacy mounted scope",
+                "enabled": true,
+                "folder": "v1:shared:m1:inbox",
+                "mode": "all",
+                "stop": false,
+                "conditions": [{"field": "subject", "op": "contains", "value": "x"}],
+                "exceptions": [],
+                "actions": [{"type": "mark read"}],
+            },
+            {
+                "name": "Legacy mounted move",
+                "enabled": true,
+                "folder": "v1:shared:m1:inbox",
+                "mode": "all",
+                "stop": false,
+                "conditions": [{"field": "subject", "op": "contains", "value": "y"}],
+                "exceptions": [],
+                "actions": [{"type": "mark read"}, {"type": "move", "value": "v1:shared:m1:proj"}],
+            },
+        ]
+    });
+    // With mount m1 present: matches exact unique qualified IDs.
+    let brought = with_outlook(&same_folders, |cx| from_json(&legacy_mounted, cx)).unwrap();
+    assert!(brought[0].gaps.is_empty());
+    assert_eq!(brought[0].rule["folder"], "v1:shared:m1:inbox");
+    assert!(brought[1].gaps.is_empty());
+    assert_eq!(brought[1].rule["actions"][1]["value"], "v1:shared:m1:proj");
+
+    // Without mount m1 on Outlook: both refused whole (never personal Inbox or "Sales / Projects").
+    let nomount_folders = super::super::folders(&store.config("nomount").unwrap());
+    let brought = with_outlook(&nomount_folders, |cx| from_json(&legacy_mounted, cx)).unwrap();
+    assert!(brought[0].rule.is_null());
+    assert!(brought[1].rule.is_null());
+
+    // On IMAP: also refused whole (never personal INBOX or "Sales / Projects").
+    let imap_folders = vec![
+        Folder {
+            id: "INBOX".into(),
+            name: "Inbox".into(),
+            role: "inbox".into(),
+            parent_id: None,
+        },
+        Folder {
+            id: "Sales / Projects".into(),
+            name: "Sales / Projects".into(),
+            role: "".into(),
+            parent_id: None,
+        },
+    ];
+    let brought = with(&imap_folders, true, |cx| from_json(&legacy_mounted, cx)).unwrap();
+    assert!(brought[0].rule.is_null());
+    assert!(brought[1].rule.is_null());
+}
+
+#[test]
+fn outlook_mixed_action_rules_are_refused_whole_for_any_unresolved_folder() {
+    let mixed_file = json!({
+        "format": "bareed-rules",
+        "version": 1,
+        "folders": {
+            "w-in": {"name": "Inbox", "role": "inbox"},
+            "w-nested": {"name": "Clients / 2027", "role": "", "path": ["Clients", "2027"], "topRole": ""},
+            "w-flat": {"name": "Clients / 2027", "role": "", "path": ["Clients / 2027"], "topRole": ""},
+            "w-legacy-tree": {"name": "Legacy / Tree", "role": "", "path": ["Legacy", "Tree"], "topRole": ""},
+            "w-gone": {"name": "Nowhere", "role": ""},
+        },
+        "templates": {},
+        "rules": [
+            {
+                "name": "Mark and move nested",
+                "enabled": true,
+                "folder": "w-in",
+                "mode": "all",
+                "stop": false,
+                "conditions": [{"field": "subject", "op": "contains", "value": "a"}],
+                "exceptions": [],
+                "actions": [{"type": "mark read"}, {"type": "flag"}, {"type": "move", "value": "w-nested"}],
+            },
+            {
+                "name": "Mark and copy pre-tree",
+                "enabled": true,
+                "folder": "w-in",
+                "mode": "all",
+                "stop": false,
+                "conditions": [{"field": "subject", "op": "contains", "value": "b"}],
+                "exceptions": [],
+                "actions": [{"type": "mark read"}, {"type": "copy", "value": "w-legacy-tree"}],
+            },
+            {
+                "name": "Mark and move gone",
+                "enabled": true,
+                "folder": "w-in",
+                "mode": "all",
+                "stop": false,
+                "conditions": [{"field": "subject", "op": "contains", "value": "c"}],
+                "exceptions": [],
+                "actions": [{"type": "mark read"}, {"type": "move", "value": "w-gone"}],
+            },
+            {
+                "name": "Mark and move flat",
+                "enabled": true,
+                "folder": "w-in",
+                "mode": "all",
+                "stop": false,
+                "conditions": [{"field": "subject", "op": "contains", "value": "d"}],
+                "exceptions": [],
+                "actions": [{"type": "mark read"}, {"type": "move", "value": "w-flat"}],
+            },
+        ]
+    });
+
+    // Outlook mailbox with literal "Clients / 2027" and pre-tree "Legacy / Tree" (no parentFolderId):
+    // only "Mark and move flat" resolves; all three unresolved mixed-action rules are refused whole.
+    let tmp = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(tmp.path()).unwrap();
+    store
+        .save_config(
+            "out",
+            &json!({
+                "id": "out",
+                "email": "me@outlook.test",
+                "provider": "outlook",
+                "folders": [
+                    {"id": "d-in", "name": "Inbox", "role": "inbox", "parentFolderId": ""},
+                    {"id": "d-flat", "name": "Clients / 2027", "role": "", "parentFolderId": ""},
+                    {"id": "d-pretree", "name": "Legacy / Tree", "role": ""},
+                ]
+            }),
+        )
+        .unwrap();
+    let bytes = serde_json::to_vec(&mixed_file).unwrap();
+    let report = crate::jobs::import_rules(&store, "out", &bytes, chrono::Utc::now()).unwrap();
+    assert_eq!(report["added"], 1, "{report}");
+    let saved = store.rules("out").unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0]["name"], "Mark and move flat");
+    assert_eq!(saved[0]["actions"][1]["value"], "d-flat");
+
+    let left = report["left"].as_array().unwrap();
+    assert_eq!(left.len(), 3, "{left:?}");
+    let names: Vec<&str> = left.iter().map(|e| e["label"].as_str().unwrap()).collect();
+    assert_eq!(
+        names,
+        [
+            "Mark and move nested",
+            "Mark and copy pre-tree",
+            "Mark and move gone"
+        ]
+    );
+    let en = {
+        let _en = ScopedLang::new(Lang::En);
+        gap_text(&left[0]["gaps"][0], &|k| k.to_owned())
+    };
+    assert_eq!(en, "The folder Clients / 2027 wasn't found on this account");
+    {
+        let _ar = ScopedLang::new(Lang::Ar);
+        let ar = gap_text(&left[0]["gaps"][0], &|k| k.to_owned());
+        assert!(ar.contains("Clients / 2027"), "{ar}");
+        assert_ne!(ar, en);
+    }
+
+    // Non-Outlook (IMAP) still preserves existing partial import for missing move alongside mark read.
+    let imap_folders = vec![Folder {
+        id: "INBOX".into(),
+        name: "Inbox".into(),
+        role: "inbox".into(),
+        parent_id: None,
+    }];
+    let brought = with(&imap_folders, true, |cx| from_json(&mixed_file, cx)).unwrap();
+    assert!(brought[2].rule.is_object());
+    assert_eq!(brought[2].rule["actions"], json!([{"type": "mark read"}]));
+    assert_eq!(brought[2].gaps[0]["t"], "folder");
+}
+
+#[test]
+fn outlook_contradictory_duplicate_ids_are_rejected_on_import_and_export() {
+    // 1. Contradictory duplicate leaf ID `x` (nested vs literal) + duplicate ancestor ID `f-clients`
+    // + duplicate role ID `d-inbox`.
+    let dup_leaf_folders = vec![
+        outlook_folder("d-in", "Inbox", "inbox", ""),
+        outlook_folder("d-ship", "Shipping", "", ""),
+        outlook_folder("d-clients", "Clients", "", ""),
+        outlook_folder("x", "Clients / 2027", "", "d-clients"),
+        outlook_folder("x", "Clients / 2027", "", ""),
+    ];
+    let nested_absent_id = json!({
+        "format": "bareed-rules",
+        "version": 1,
+        "folders": {
+            "old-in": {"name": "Inbox", "role": "inbox"},
+            "old-x": {"name": "Clients / 2027", "role": "", "path": ["Clients", "2027"], "topRole": ""},
+        },
+        "templates": {},
+        "rules": [{
+            "name": "Mixed to dup leaf",
+            "enabled": true,
+            "folder": "old-in",
+            "mode": "all",
+            "stop": false,
+            "conditions": [{"field": "subject", "op": "contains", "value": "dup"}],
+            "exceptions": [],
+            "actions": [{"type": "mark read"}, {"type": "move", "value": "old-x"}],
+        }]
+    });
+    let brought = with_outlook(&dup_leaf_folders, |cx| from_json(&nested_absent_id, cx)).unwrap();
+    assert!(brought[0].rule.is_null(), "contradictory duplicate leaf ID must be rejected");
+    assert_eq!(brought[0].gaps[0]["t"], "folder_ambiguous");
+
+    // Matching source ID `x` is also rejected.
+    let nested_same_id = json!({
+        "format": "bareed-rules",
+        "version": 1,
+        "folders": {
+            "d-in": {"name": "Inbox", "role": "inbox"},
+            "x": {"name": "Clients / 2027", "role": "", "path": ["Clients", "2027"], "topRole": ""},
+        },
+        "templates": {},
+        "rules": [move_rule("Same dup leaf", "d-in", "x")]
+    });
+    let brought = with_outlook(&dup_leaf_folders, |cx| from_json(&nested_same_id, cx)).unwrap();
+    assert!(brought[0].rule.is_null());
+    assert_eq!(brought[0].gaps[0]["t"], "folder_ambiguous");
+
+    // Export skips rule referencing duplicate leaf ID `x` explicitly while exporting clean rules.
+    let (exported, left) = export_json(
+        &[
+            move_rule("Dup leaf", "d-in", "x"),
+            move_rule("Good", "d-in", "d-ship"),
+        ],
+        &dup_leaf_folders,
+        &json!({}),
+        true,
+    );
+    assert_eq!(exported["rules"].as_array().unwrap().len(), 1);
+    assert_eq!(exported["rules"][0]["name"], "Good");
+    assert!(exported["folders"].get("x").is_none());
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].0, "Dup leaf");
+    assert_eq!(left[0].1[0]["t"], "folder_ambiguous");
+
+    // 2. Duplicate ancestor ID (`d-clients` appears twice, unique leaf `d-c27`).
+    let dup_ancestor_folders = vec![
+        outlook_folder("d-in", "Inbox", "inbox", ""),
+        outlook_folder("d-ship", "Shipping", "", ""),
+        outlook_folder("d-clients", "Clients", "", ""),
+        outlook_folder("d-clients", "Other", "", ""),
+        outlook_folder("d-c27", "Clients / 2027", "", "d-clients"),
+    ];
+    let brought = with_outlook(&dup_ancestor_folders, |cx| {
+        from_json(&nested_absent_id, cx)
+    })
+    .unwrap();
+    assert!(brought[0].rule.is_null(), "duplicate ancestor ID must be rejected on import");
+    assert_eq!(brought[0].gaps[0]["t"], "folder_ambiguous");
+
+    let same_child_file = json!({
+        "format": "bareed-rules",
+        "version": 1,
+        "folders": {
+            "d-in": {"name": "Inbox", "role": "inbox"},
+            "d-c27": {"name": "Clients / 2027", "role": "", "path": ["Clients", "2027"], "topRole": ""},
+        },
+        "templates": {},
+        "rules": [move_rule("Same child dup ancestor", "d-in", "d-c27")]
+    });
+    let brought =
+        with_outlook(&dup_ancestor_folders, |cx| from_json(&same_child_file, cx)).unwrap();
+    assert!(brought[0].rule.is_null());
+    assert_eq!(brought[0].gaps[0]["t"], "folder_ambiguous");
+
+    // Export through jobs::export_rules skips duplicate-ancestor rule explicitly.
+    let tmp = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(tmp.path()).unwrap();
+    store
+        .save_config(
+            "dup",
+            &json!({
+                "id": "dup",
+                "email": "me@outlook.test",
+                "provider": "outlook",
+                "folders": [
+                    {"id": "d-in", "name": "Inbox", "role": "inbox", "parentFolderId": ""},
+                    {"id": "d-ship", "name": "Shipping", "role": "", "parentFolderId": ""},
+                    {"id": "d-clients", "name": "Clients", "role": "", "parentFolderId": ""},
+                    {"id": "d-clients", "name": "Other", "role": "", "parentFolderId": ""},
+                    {"id": "d-c27", "name": "Clients / 2027", "role": "", "parentFolderId": "d-clients"},
+                ]
+            }),
+        )
+        .unwrap();
+    store
+        .save_item("dup", "Rules", move_rule("Dup ancestor", "d-in", "d-c27"))
+        .unwrap();
+    store
+        .save_item("dup", "Rules", move_rule("Good", "d-in", "d-ship"))
+        .unwrap();
+    let (json_text, export_left) = crate::jobs::export_rules(&store, "dup", false)
+        .unwrap()
+        .unwrap();
+    let parsed: Value = serde_json::from_str(&json_text).unwrap();
+    assert_eq!(parsed["rules"].as_array().unwrap().len(), 1);
+    assert_eq!(parsed["rules"][0]["name"], "Good");
+    assert!(parsed["folders"].get("d-c27").is_none());
+    assert_eq!(export_left.len(), 1);
+    assert_eq!(export_left[0]["label"], "Dup ancestor");
+    assert_eq!(export_left[0]["gaps"][0]["t"], "folder_ambiguous");
+
+    // Sieve export also omits duplicate-ancestor rule from both script and embedded JSON.
+    let (sieve_text, sieve_left) = crate::jobs::export_rules(&store, "dup", true)
+        .unwrap()
+        .unwrap();
+    assert!(sieve_left.iter().any(|e| e["label"] == "Dup ancestor"));
+    assert!(!code(&sieve_text).contains("Clients / 2027"));
+
+    // 3. Contradictory duplicate role ID (one row role=inbox, another row same ID role="").
+    let dup_role_folders = vec![
+        outlook_folder("d-in", "Inbox", "inbox", ""),
+        outlook_folder("d-in", "NotInbox", "", ""),
+        outlook_folder("d-ship", "Shipping", "", ""),
+    ];
+    let role_file = json!({
+        "format": "bareed-rules",
+        "version": 1,
+        "folders": {
+            "old-in": {"name": "Inbox", "role": "inbox"},
+            "old-ship": {"name": "Shipping", "role": ""},
+        },
+        "templates": {},
+        "rules": [move_rule("Role dup", "old-in", "old-ship")]
+    });
+    let brought = with_outlook(&dup_role_folders, |cx| from_json(&role_file, cx)).unwrap();
+    assert!(brought[0].rule.is_null());
+    assert_eq!(brought[0].gaps[0]["t"], "folder_ambiguous");
+
+    let (role_exported, role_left) = export_json(
+        &[move_rule("Role dup export", "d-in", "d-ship")],
+        &dup_role_folders,
+        &json!({}),
+        true,
+    );
+    assert!(role_exported["rules"].as_array().unwrap().is_empty());
+    assert_eq!(role_left.len(), 1);
+    assert_eq!(role_left[0].1[0]["t"], "folder_ambiguous");
 }
