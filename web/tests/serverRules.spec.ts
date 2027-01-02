@@ -946,3 +946,183 @@ test("Arabic mobile rules stay inside the viewport", async ({ page }, info) => {
   await click(page, "إلغاء");
   expect(state.writes).toHaveLength(0);
 });
+
+const nestedPath = (language: "English" | "Arabic", ...names: string[]) => {
+  const mark = language === "Arabic" ? "\u200f" : "\u200e";
+  return names.map((n) => held(n, language)).join(`${mark} \u203a ${mark}`);
+};
+const nestedYears = () => ({
+  P27: { parent: "Projects", name: "2027" },
+  A27: { parent: "archive", name: "2027" },
+  Trips: { parent: "P27", name: "Trips" },
+  In: { parent: "inbox", name: "Family" },
+  Gone: { parent: "deleteditems", name: "Gone" },
+});
+
+for (const t of [
+  {
+    language: "English", title: "Outlook Inbox rules", read: "Allow reading rules",
+    manage: "Allow managing rules", edit: "Edit", move: "Move to folder", review: "Review change",
+    confirm: "Confirm in Outlook", verified: "Change verified in Outlook.", stay: "Don’t move",
+  },
+  {
+    language: "Arabic", title: "قواعد علبة الوارد في Outlook", read: "السماح بقراءة القواعد",
+    manage: "السماح بإدارة القواعد", edit: "تعديل", move: "نقل إلى مجلد", review: "مراجعة التغيير",
+    confirm: "تأكيد التغيير في Outlook", verified: "تم التحقق من التغيير في Outlook.", stay: "عدم النقل",
+  },
+] as const)
+  test("an Inbox rule moves to the nested folder whose path was confirmed in " + t.language, async ({ page }) => {
+    const state = await setup(page);
+    state.mail.nested = nestedYears();
+    state.mail.childPageSize = 1;
+    if (t.language === "Arabic") await click(page, "العربية");
+    await click(page, t.title);
+    await click(page, t.read);
+    await click(page, t.manage);
+    await action(page, "Tickets", t.edit);
+    const move = dialog(page).getByRole("combobox", { name: t.move });
+    const at = (...names: string[]) => nestedPath(t.language, ...names);
+    await expect(move.locator("option")).toHaveText([
+      t.stay, "archive", "Projects", at("inbox", "Family"), at("archive", "2027"),
+      at("Projects", "2027"), at("Projects", "2027", "Trips"),
+    ]);
+    await move.selectOption({ label: at("Projects", "2027", "Trips") });
+    await click(page, t.review);
+    const target = dialog(page).locator("dd bdi").last();
+    await expect(target).toHaveText(at("Projects", "2027", "Trips"));
+    // The path runs in the page's direction.
+    expect(await visualOrder(target)).toBe(
+      t.language === "English" ? "Projects 2027 Trips" : "Trips 2027 Projects");
+    expect(state.writes).toHaveLength(0);
+    const before = state.mail.calls.length;
+    await click(page, t.confirm);
+    await expect(dialog(page).getByRole("status")).toContainText(t.verified);
+    expect(state.writes.map((r) => r.method())).toEqual(["PATCH"]);
+    expect(state.writes[0].postDataJSON()).toEqual({
+      actions: { markAsRead: true, stopProcessingRules: true, moveToFolder: "f-Trips" },
+    });
+    // Confirmation opens the folders on this path and no others.
+    const opened = state.mail.calls.slice(before).map((r) => new URL(r.url()).pathname)
+      .filter((p) => p.endsWith("/childFolders"));
+    expect(opened.map((p) => p.split("/").at(-2))).toEqual(["f-Projects", "f-P27"]);
+    expect(state.mail.calls.every((r) => r.method() === "GET")).toBe(true);
+    expect(state.mail.calls.some((r) => r.url().includes("f-deleteditems/childFolders"))).toBe(false);
+    expect(state.mail.unexpected).toEqual([]);
+  });
+
+for (const [name, change] of [
+  ["a renamed parent", (mail: Nested) => { mail.nested.P27.name = "2026"; }],
+  ["a moved parent", (mail: Nested) => { mail.nested.P27.parent = "archive"; }],
+  ["a deleted parent", (mail: Nested) => { mail.nested.P27.parent = "deleteditems"; }],
+  ["a renamed top-level folder", (mail: Nested) => { mail.projectName = "Plans"; }],
+  ["a new lookalike beside the parent", (mail: Nested) => {
+    mail.nested.Twin = { parent: "Projects", name: "2027\u200b" };
+  }],
+  ["a hidden destination", (mail: Nested) => { mail.nested.Trips.isHidden = true; }],
+] as [string, (mail: Nested) => void][])
+  test(name + " after review blocks a nested Inbox destination", async ({ page }) => {
+    const state = await setup(page);
+    state.mail.nested = nestedYears();
+    await unlock(page);
+    await action(page, "Tickets", "Edit");
+    await page.getByLabel("Move to folder").selectOption("f-Trips");
+    await click(page, "Review change");
+    change(state.mail);
+    await confirmChange(page, "Rules or folders changed");
+    expect(state.writes).toHaveLength(0);
+  });
+type Nested = Awaited<ReturnType<typeof outlook>>;
+
+test("a stale nested listing cannot conceal a moved parent", async ({ page }) => {
+  const state = await setup(page);
+  state.mail.nested = nestedYears();
+  await unlock(page);
+  await action(page, "Tickets", "Edit");
+  await page.getByLabel("Move to folder").selectOption("f-Trips");
+  await click(page, "Review change");
+  await page.context().route(folderRequest("f-P27"), (route) => route.fulfill({
+    json: { id: "f-P27", displayName: "2027", parentFolderId: "f-deleteditems", isHidden: false },
+    headers: { "access-control-allow-origin": "*" },
+  }));
+  await confirmChange(page, "Rules or folders changed");
+  expect(state.writes).toHaveLength(0);
+});
+
+test("unreadable nested folders lock Inbox rules, short lists lock their moves", async ({ page }) => {
+  const state = await setup(page);
+  state.mail.nested = nestedYears();
+  state.rules[1].actions = { moveToFolder: "f-Trips" };
+  await unlock(page);
+  await action(page, "Receipts", "Enable");
+  await expect(dialog(page).locator("dd bdi").last())
+    .toHaveText(nestedPath("English", "Projects", "2027", "Trips"));
+  state.mail.childAnswers.P27 = 500;
+  await confirmChange(page, "Couldn’t verify mail folders");
+  await click(page, "Refresh rules");
+  await expect(dialog(page).getByRole("status")).toContainText("Couldn’t verify mail folders");
+  await expect(dialog(page).getByRole("listitem")).toHaveCount(0);
+  state.mail.childAnswers.P27 = { value: [] };
+  await click(page, "Refresh rules");
+  await expect(row(page, "Receipts")).toContainText("Unresolved folder");
+  await expect(row(page, "Receipts").getByRole("button")).toHaveCount(0);
+  await expect(dialog(page)).toContainText("Some nested folders couldn’t be listed");
+  state.mail.childAnswers = {};
+  await click(page, "Refresh rules");
+  await expect(row(page, "Receipts").getByRole("button", { name: "Enable" })).toBeVisible();
+  expect(state.writes).toHaveLength(0);
+});
+
+test("a destination's own folders can't block an Inbox rule", async ({ page }) => {
+  const state = await setup(page);
+  state.mail.nested = nestedYears();
+  await unlock(page);
+  for (const [from, to] of [["Tickets", "Projects"], ["Receipts", "P27"]] as const) {
+    await action(page, from, "Edit");
+    await page.getByLabel("Move to folder").selectOption("f-" + to);
+    await click(page, "Review change");
+    state.mail.childAnswers = { [to]: 500 };
+    await confirmChange(page);
+  }
+  expect(state.writes.map((r) => r.postDataJSON().actions.moveToFolder))
+    .toEqual(["f-Projects", "f-P27"]);
+});
+
+test("a search folder with an ordinary ID blocks a nested Inbox destination", async ({ page }) => {
+  const state = await setup(page);
+  state.mail.nested = nestedYears();
+  await unlock(page);
+  await action(page, "Tickets", "Edit");
+  await page.getByLabel("Move to folder").selectOption("f-P27");
+  await click(page, "Review change");
+  const child = (id: string, displayName: string, more = {}) =>
+    ({ id, displayName, parentFolderId: "f-Projects", isHidden: false, childFolderCount: 0, ...more });
+  state.mail.childAnswers.Projects = { value: [child("f-P27", "2027"),
+    child("f-archive", "archive", { "@odata.type": "#microsoft.graph.mailSearchFolder" })] };
+  await confirmChange(page, "Couldn’t verify mail folders");
+  expect(state.writes).toHaveLength(0);
+});
+
+const typed = (kind: string) => ({ "@odata.type": "#microsoft.graph." + kind });
+for (const [name, lookup, listing, allowed] of [
+  ["a search folder only in the list", {}, typed("mailSearchFolder"), false],
+  ["a search folder only by its name", typed("mailSearchFolder"), {}, false],
+  ["typed as ordinary only in the list", {}, typed("mailFolder"), true],
+  ["typed as ordinary only by its name", typed("mailFolder"), {}, true],
+] as const)
+  for (const to of ["archive", "A27"])
+    test(`Archive that is ${name} ${allowed ? "allows" : "blocks"} an Inbox move to ${to}`, async ({ page }) => {
+      const state = await setup(page);
+      state.mail.nested = nestedYears();
+      await unlock(page);
+      await action(page, "Tickets", "Edit");
+      await page.getByLabel("Move to folder").selectOption("f-" + to);
+      await click(page, "Review change");
+      await page.context().route(folderRequest("archive"), (route) => route.fulfill({
+        json: { id: "f-archive", displayName: "archive", parentFolderId: "f-msgfolderroot",
+          isHidden: false, childFolderCount: 1, ...lookup },
+        headers: { "access-control-allow-origin": "*" },
+      }));
+      state.mail.listed.archive = listing;
+      await confirmChange(page, allowed ? undefined : "Rules or folders changed");
+      expect(state.writes).toHaveLength(allowed ? 1 : 0);
+    });

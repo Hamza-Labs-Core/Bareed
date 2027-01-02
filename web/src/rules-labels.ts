@@ -11,10 +11,17 @@ const en = {
     "Couldn’t save the rules in this tab. Nothing changed. Delete a rule or free some space.",
   listLarge:
     "These rules are too large to export and import again. Nothing was saved. Shorten or delete some.",
+  exportFolders:
+    "Outlook lists two folders with the same ID, and a rule uses one of them. Its name isn’t certain, so no file was made. Choose another folder in that rule, or refresh the mailbox, then export.",
   exportLarge:
     "These rules are too large to import again, so no file was made. Shorten or delete some, then export.",
   noFolders:
     "Rules need your Outlook folders. Close this window and refresh the mailbox.",
+  loadingFolders: "Checking nested folders…",
+  foldersFailed:
+    "Couldn’t check your nested Outlook folders. Rules stay off until that works.",
+  unlisted:
+    "Some nested folders couldn’t be listed, so they aren’t offered. Rules that use them don’t run.",
   none: "No rules yet.",
   add: "New rule",
   edit: "Edit rule",
@@ -133,10 +140,17 @@ const ar: RuleLabels = {
     "تعذّر حفظ القواعد في علامة التبويب هذه. لم يتغير شيء. احذف قاعدة أو وفّر بعض المساحة.",
   listLarge:
     "حجم هذه القواعد أكبر من أن تُصدّر ثم تُستورد مجددًا. لم يُحفظ شيء. اختصر بعضها أو احذفه.",
+  exportFolders:
+    "يعرض Outlook مجلدين بالمعرّف نفسه، وتستخدم إحدى القواعد أحدهما. لا يمكن تأكيد اسمه، لذلك لم يُنشأ أي ملف. اختر مجلدًا آخر لهذه القاعدة أو حدّث صندوق البريد، ثم صدّر.",
   exportLarge:
     "حجم هذه القواعد أكبر من أن تُستورد مجددًا، لذلك لم يُنشأ أي ملف. اختصر بعضها أو احذفه ثم صدّر.",
   noFolders:
     "تحتاج القواعد إلى مجلدات Outlook. أغلق هذه النافذة وحدّث صندوق البريد.",
+  loadingFolders: "جارٍ التحقق من المجلدات الفرعية…",
+  foldersFailed:
+    "تعذّر التحقق من مجلدات Outlook الفرعية. لن تعمل القواعد حتى ينجح ذلك.",
+  unlisted:
+    "تعذّر عرض بعض المجلدات الفرعية، لذلك لا يمكن اختيارها. لا تعمل القواعد التي تستخدمها.",
   none: "لا توجد قواعد بعد.",
   add: "قاعدة جديدة",
   edit: "تعديل القاعدة",

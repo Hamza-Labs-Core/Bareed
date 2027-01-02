@@ -13,7 +13,19 @@ export function normalizeSearch(input: string) {
   return input.replace(/["\\\s]+/g, " ").trim();
 }
 
-const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+const wait = (ms: number, signal?: AbortSignal) =>
+  new Promise<void>((resolve, reject) => {
+    signal?.throwIfAborted();
+    const stop = () => {
+      clearTimeout(timer);
+      reject(signal?.reason);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", stop);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", stop, { once: true });
+  });
 function retryDelay(response: Response) {
   if (![429, 503, 504].includes(response.status)) return null;
   const header = response.headers.get("Retry-After");
@@ -25,6 +37,13 @@ function retryDelay(response: Response) {
   return Number.isFinite(ms) && ms <= 5000 ? Math.max(0, ms) : null;
 }
 
+/** For a caller that limits what it sends, automatic retries included. */
+export interface Attempts {
+  // Runs right before each request leaves. Nothing is sent if it throws.
+  before: () => void;
+  // Ends the wait before a retry. A request on its way still gets its answer.
+  signal: AbortSignal;
+}
 export interface Cursor {
   url: string;
   seen: ReadonlySet<string>;
@@ -77,10 +96,15 @@ export interface Folder {
   unreadItemCount: number;
   role?: Role;
   isHidden?: boolean;
+  childFolderCount?: number;
+  // Set by Bareed on nested folders: the folder whose listing held this one.
+  listedIn?: string;
+  // Set by Bareed when Outlook described a well-known folder in two ways.
+  unclear?: boolean;
   "@odata.type"?: string;
 }
 const folderSelect =
-  "?$select=id,displayName,parentFolderId,unreadItemCount,isHidden";
+  "?$select=id,displayName,parentFolderId,unreadItemCount,isHidden,childFolderCount";
 export interface Page<T> {
   value: T[];
   "@odata.nextLink"?: string;
@@ -184,6 +208,17 @@ export function isFolderId(id: unknown): id is string {
   );
 }
 
+// Graph leaves the type out where a folder is an ordinary one.
+const folderType = (f: Folder) =>
+  f["@odata.type"] ?? "#microsoft.graph.mailFolder";
+/** Whether two answers describe one folder in the same way. */
+export const sameFolder = (a: Folder, b: Folder) =>
+  a.id === b.id &&
+  a.displayName === b.displayName &&
+  a.parentFolderId === b.parentFolderId &&
+  a.isHidden === b.isHidden &&
+  folderType(a) === folderType(b);
+
 export class GraphError extends Error {
   constructor(readonly status: number) {
     super("Graph request failed");
@@ -192,11 +227,17 @@ export class GraphError extends Error {
 
 export class Graph {
   constructor(private readonly token: () => Promise<string>) {}
-  protected async request(path: string, method = "GET", body?: unknown) {
+  protected async request(
+    path: string,
+    method = "GET",
+    body?: unknown,
+    attempts?: Attempts,
+  ) {
     const url = graphUrl(path.startsWith("/") ? root + path : path);
     const token = await this.token();
-    const sendRequest = () =>
-      fetch(url, {
+    const sendRequest = () => {
+      attempts?.before();
+      return fetch(url, {
         method,
         cache: "no-store",
         redirect: "error",
@@ -210,20 +251,21 @@ export class Graph {
         },
         body: JSON.stringify(body),
       });
+    };
     let response = await sendRequest();
     const delay = method === "GET" ? retryDelay(response) : null;
     if (delay !== null) {
       await response.body?.cancel();
-      await wait(delay);
+      await wait(delay, attempts?.signal);
       response = await sendRequest();
     }
     if (!response.ok) throw new GraphError(response.status);
     return response;
   }
-  private async get<T>(path: string): Promise<T> {
-    return (await this.request(path)).json();
+  private async get<T>(path: string, attempts?: Attempts): Promise<T> {
+    return (await this.request(path, "GET", undefined, attempts)).json();
   }
-  private async page<T>(path: string, cursor?: Cursor) {
+  private async page<T>(path: string, cursor?: Cursor, attempts?: Attempts) {
     // Preserve the opaque query and keep history local to this traversal.
     // Copy it so retrying a failed page doesn't count as a cycle.
     const url = graphUrl(cursor ? cursor.url : root + path);
@@ -231,7 +273,7 @@ export class Graph {
     if (seen.has(url.href) || seen.size >= 1000)
       throw new Error("Invalid Graph pagination");
     seen.add(url.href);
-    const page = await this.get<Page<T>>(url.href);
+    const page = await this.get<Page<T>>(url.href, attempts);
     const next = page["@odata.nextLink"];
     if (next && seen.has(next)) throw new Error("Repeated Graph page");
     return { value: page.value, next: next ? { url: next, seen } : undefined };
@@ -267,18 +309,28 @@ export class Graph {
       }
     }
     const all = await this.all<Folder>("/mailFolders" + folderSelect);
-    // The normal sidebar merges well-known lookups with root pages. Do
-    // not hide duplicate or conflicting identities from a rules preflight.
+    // The sidebar merges well-known lookups with root pages. Rules must not
+    // lose a duplicate or conflicting identity that way, so mark it.
+    for (const f of named) {
+      const listed = all.filter((item) => item.id === f.id);
+      if (listed.length > 1 || listed.some((item) => !sameFolder(item, f)))
+        f.unclear = true;
+    }
     if (requireUniqueListing && (
       new Set(all.map((f) => f.id)).size !== all.length ||
-      named.some((f) => {
-        const listed = all.find((item) => item.id === f.id);
-        return listed && (listed.displayName !== f.displayName ||
-          listed.parentFolderId !== f.parentFolderId || listed.isHidden !== f.isHidden);
-      })
+      named.some((f) => f.unclear)
     )) return [];
     return named.concat(
       all.filter((item) => !named.some((f) => f.id === item.id)),
+    );
+  }
+  /** One page of the folders directly inside another, hidden ones included. */
+  childFolders(id: string, cursor?: Cursor, attempts?: Attempts) {
+    return this.page<unknown>(
+      "/mailFolders/" + quote(id) + "/childFolders" + folderSelect +
+        "&$top=100&includeHiddenFolders=true",
+      cursor,
+      attempts,
     );
   }
   messages(folder: string, search: string, cursor?: Cursor) {

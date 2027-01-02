@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { AccountInfo } from "@azure/msal-browser";
 import {
   Archive,
@@ -62,7 +62,12 @@ export function Mailbox({
   login,
   logo,
 }: Props) {
-  const graph = useMemo(() => mailbox(client, account), [client, account]);
+  // MSAL describes the same account with a new object each time it is asked. A
+  // new language, for one, must not load the mailbox again.
+  const graph = useMemo(
+    () => mailbox(client, account),
+    [client, account.homeAccountId],
+  );
   const key = "bareed.draft.v1." + account.homeAccountId;
   const [draft, setDraft] = useState(() => recover(key));
   const [initialDraft, setInitialDraft] = useState<Draft>();
@@ -97,21 +102,29 @@ export function Mailbox({
     const timer = setTimeout(() => setToast(undefined), 5000);
     return () => clearTimeout(timer);
   }, [toast]);
+  // Counts the lists asked for or taken over, so only the newest one is kept.
+  const listing = useRef(0);
   useEffect(() => {
-    let active = true;
+    const mine = ++listing.current;
     setFolderError(undefined);
     graph
       .folders()
       .then((items) => {
-        if (active) setFolders(items);
+        if (mine === listing.current) setFolders(items);
       })
       .catch((e) => {
-        if (active) setFolderError(e);
+        if (mine === listing.current) setFolderError(e);
       });
     return () => {
-      active = false;
+      listing.current++;
     };
   }, [graph, version]);
+  // Rules just read these. A refresh that began earlier must not replace them.
+  function adoptFolders(items: Folder[]) {
+    listing.current++;
+    setFolderError(undefined);
+    setFolders(items);
+  }
   useEffect(() => {
     let active = true;
     setLoading(true);
@@ -479,7 +492,8 @@ export function Mailbox({
       {rulesOpen && (
         <Rules
           {...{ graph, t, lang, login, folders, folderName }}
-          {...{ setBusy, setFolders }}
+          {...{ setBusy, folderError }}
+          setFolders={adoptFolders}
           r={ruleText}
           storageKey={rules}
           lockName={"bareed.rules." + account.homeAccountId}

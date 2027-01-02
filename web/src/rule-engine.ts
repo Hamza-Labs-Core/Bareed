@@ -2,14 +2,20 @@
 // actions offered here. Anything unreadable or ambiguous is left alone.
 import {
   GraphError,
-  isFolderId,
   validId,
   wellKnownName,
   type Cursor,
   type Folder,
   type Graph,
 } from "./graph";
-import { distinctFolders } from "./ruleFolders";
+import {
+  containersOf,
+  lineage,
+  normalFolder,
+  placedFolders,
+  placesOf,
+  withNested,
+} from "./ruleFolders";
 
 export const fields = ["sender", "to", "subject", "attachments"] as const;
 const addressOps = ["equals", "domain"] as const;
@@ -242,63 +248,68 @@ export function saveRules(key: string, rules: Rule[]) {
 }
 
 /**
- * The top-level folders a rule may act in or move to. Deleted, Junk, Drafts,
- * Sent and Outbox are excluded. If Outlook didn't identify each of them, one
- * could look like an ordinary folder, so none is offered. Folders whose names
- * look the same can't be told apart, so neither is offered. Nor is one whose
- * name shows nothing, or only marks without a letter to sit on, or has a control
- * character or Braille blank. Arabic may use direction marks, joiners and vowels.
+ * The folders a rule may act in or move to, top-level or nested. Deleted, Junk,
+ * Drafts, Sent and Outbox are excluded, with everything inside them. If Outlook
+ * didn't identify each of them, one could look like an ordinary folder, so none
+ * is offered. Folders whose names or paths look the same can't be told apart, so
+ * neither is offered. Nor is one whose name shows nothing, or only marks without
+ * a letter to sit on, or has a control character or Braille blank, or anything
+ * inside such a folder. Arabic may use direction marks, joiners and vowels.
  */
-export function ruleFolders(folders: Folder[]) {
-  const excluded = [
-    "deleteditems",
-    "junkemail",
-    "drafts",
-    "sentitems",
-    "outbox",
-  ];
-  const special = folders.filter((f) => f.role);
-  const root = special.find((f) => f.role === "inbox")?.parentFolderId;
-  if (
-    !isFolderId(root) ||
-    !excluded.every((role) => special.some((f) => f.role === role)) ||
-    !special.every((f) => isFolderId(f.id) && f.id !== root) ||
-    new Set(special.map((f) => f.id)).size !== special.length
-  )
-    return [];
-  return distinctFolders(folders).filter(
-    (f) =>
-      f.id !== root &&
-      // Everything beside Inbox is top-level. Deleted folders keep their ID
-      // but sit inside Deleted Items.
-      f.parentFolderId === root &&
-      f["@odata.type"] !== "#microsoft.graph.mailSearchFolder" &&
-      (!f.role || f.role === "inbox" || f.role === "archive"),
-  );
-}
+export const ruleFolders = placedFolders;
 
-/** Whether an answer about one folder is exactly the folder already known. */
+/**
+ * Whether an answer about one folder is exactly the folder already known, and
+ * still one that rules may use: visible, and not a search folder.
+ */
 const isSame = (now: unknown, folder: Folder) =>
   isObject(now) &&
+  normalFolder(now as unknown as Folder) &&
   now.id === folder.id &&
   now.displayName === folder.displayName &&
   now.parentFolderId === folder.parentFolderId;
 
+/**
+ * A folder as a file records it. The desktop names a nested Outlook folder by
+ * its path, joined with " / ". A top-level name can hold the same text, so such
+ * records also carry the parts, and the role of the folder at the top. The
+ * desktop ignores both.
+ */
+interface FileFolder {
+  name: string;
+  role: string;
+  path?: string[];
+  topRole?: string;
+}
+// IMAP accounts on the desktop join paths with "/" or, under INBOX, with ".".
+const readsAsPath = (name: string) => /\/|^inbox\./i.test(name);
+function fileFolders(folders: Folder[]) {
+  const line = lineage(folders);
+  const roleOf = (f: Folder) =>
+    f.role === "inbox" || f.role === "archive" ? f.role : "";
+  return (f: Folder): FileFolder => {
+    const above = line(f);
+    const path = above.map((p) => p.displayName);
+    const name = path.join(" / ");
+    return {
+      name,
+      role: roleOf(f),
+      ...(path.length > 1 || readsAsPath(name)
+        ? { path, topRole: above.length ? roleOf(above[0]) : "" }
+        : {}),
+    };
+  };
+}
 // Desktop interchange, format "bareed-rules" version 1.
 function interchange(rules: Rule[], folders: Folder[]) {
-  const named: [string, { name: string; role: string }][] = [];
+  const named: [string, FileFolder][] = [];
+  const inFile = fileFolders(folders);
   for (const id of new Set(
     rules.flatMap((r) => [r.folder, r.actions.move ?? r.folder]),
   )) {
     const f = folders.find((f) => f.id === id);
     if (f)
-      named.push([
-        id,
-        {
-          name: f.displayName,
-          role: f.role === "inbox" || f.role === "archive" ? f.role : "",
-        },
-      ]);
+      named.push([id, inFile(f)]);
   }
   return JSON.stringify({
     format: "bareed-rules",
@@ -346,10 +357,25 @@ export function mayReplace(old: Rule[], next: Rule[]) {
     off(old) === off(next) && next.every((r, i) => !r.enabled || old[i].enabled)
   );
 }
-/** The file, or undefined when it couldn't be imported here again. */
-export function exportRules(rules: Rule[], folders: Folder[]) {
+/**
+ * The file, or why there is none: it couldn't be imported here again, or a rule
+ * uses a folder whose ID, or that of a folder above it, is listed twice. Either
+ * name could be wrong, and an import elsewhere goes by name.
+ */
+export function exportRules(
+  rules: Rule[],
+  folders: Folder[],
+): { text?: string; problem?: "exportLarge" | "exportFolders" } {
+  const used = rules.flatMap((r) => [r.folder, r.actions.move ?? r.folder]);
+  const places = placesOf(folders, used);
+  const ids = new Set([...used, ...places.map((f) => f.id)]);
+  const listed = folders.filter((f) => ids.has(f.id));
+  if (new Set(listed.map((f) => f.id)).size !== listed.length)
+    return { problem: "exportFolders" };
   const text = interchange(rules, folders);
-  return tooLarge(rules) || bytes(text) > maxFile ? undefined : text;
+  return tooLarge(rules) || bytes(text) > maxFile
+    ? { problem: "exportLarge" }
+    : { text };
 }
 function importOne(raw: unknown, place: (id: unknown) => string | undefined) {
   if (
@@ -406,12 +432,14 @@ function importOne(raw: unknown, place: (id: unknown) => string | undefined) {
 }
 /**
  * Finds the folder a file means, or none. An ID this mailbox knows is that
- * folder only while its name and role are as exported. Names and roles stand in
- * for an ID only when the mailbox has no folder with it.
+ * folder only while its path and role are as exported. Names and roles stand in
+ * for an ID only when the mailbox has no folder with it, and a name that could
+ * be either a path or one folder's own name never does without its parts.
  */
 async function placer(graph: Graph, file: Json, all: Folder[]) {
   const named = (file.folders ?? {}) as Json;
   const eligible = ruleFolders(all);
+  const inFile = fileFolders(all);
   const record = (id: string) =>
     Object.hasOwn(named, id) ? named[id] : undefined;
   // A usable rule has one folder and at most three actions: read, flag, move.
@@ -445,7 +473,8 @@ async function placer(graph: Graph, file: Json, all: Folder[]) {
     const listed = role && eligible.find((f) => f.role === role);
     return !!listed && isSame(now, listed);
   };
-  // The listing holds top-level folders. One with this ID may sit deeper now.
+  // The listing skips excluded folders and has limits. One with this ID may
+  // still be somewhere in there.
   const elsewhere = new Set<string>();
   for (let i = 0; i < unlisted.length; i += 3)
     await Promise.all(
@@ -481,19 +510,39 @@ async function placer(graph: Graph, file: Json, all: Folder[]) {
       typeof (known.role ?? "") !== "string"
     )
       return;
+    const { path, topRole } = known;
+    const parts = path !== undefined || topRole !== undefined;
+    if (
+      parts &&
+      (!Array.isArray(path) ||
+        !path.every((p) => typeof p === "string") ||
+        path.join(" / ") !== known.name ||
+        (topRole !== "" && topRole !== "inbox" && topRole !== "archive") ||
+        (known.role && (path.length !== 1 || topRole !== known.role)))
+    )
+      return;
+    const fits = (f: Folder) => {
+      const here = inFile(f);
+      return (
+        here.name === known.name &&
+        (!parts ||
+          (JSON.stringify(here.path ?? [here.name]) === JSON.stringify(path) &&
+            (here.topRole ?? here.role) === topRole))
+      );
+    };
     // Inbox and Archive have the same role names on the desktop.
     const role = known.role || "";
     if (same)
       return eligible.includes(same) &&
-        same.displayName === known.name &&
+        fits(same) &&
         (same.role ?? "") === role
         ? id
         : undefined;
     if (role) return eligible.find((f) => f.role === role)?.id;
+    // Without its parts, this could be another folder that only reads the same.
+    if (!parts && readsAsPath(known.name)) return;
     // Two folders with one name leave the target unknown.
-    const matches = eligible.filter(
-      (f) => !f.role && f.displayName === known.name,
-    );
+    const matches = eligible.filter((f) => !f.role && fits(f));
     return matches.length === 1 ? matches[0].id : undefined;
   };
 }
@@ -522,7 +571,7 @@ export async function importRules(
     file.rules.length > maxRules
   )
     return null;
-  const all = await graph.folders();
+  const all = await withNested(graph, await graph.folders());
   found(all);
   const place = await placer(graph, file, all);
   const rules: Rule[] = [];
@@ -704,7 +753,7 @@ export async function previewRules(
 ): Promise<Preview> {
   const active = rules.filter((r) => r.enabled && r.folder === folder);
   if (!active.length) throw new RuleError("noRules");
-  const all = await graph.folders();
+  const all = await withNested(graph, await graph.folders());
   // The caller's list may be older than the names this preview is about.
   found(all);
   const folders = ruleFolders(all);
@@ -795,20 +844,24 @@ const missing = (error: unknown) =>
   error instanceof GraphError && error.status === 404;
 /**
  * Whether folders are still what the preview named: same ID, name, place and,
- * for Inbox and Archive, role. One small read each, never a full listing.
+ * for Inbox and Archive, role. One small read each, three at a time, never a
+ * full listing.
  */
 async function unchanged(graph: Graph, folders: Folder[]) {
-  const held = await Promise.all(
-    folders.map(async (f) => {
-      try {
-        return isSame(await graph.folder(f.role ?? f.id), f);
-      } catch (error) {
-        if (missing(error)) return false;
-        throw error;
-      }
-    }),
-  );
-  return held.every(Boolean);
+  for (let i = 0; i < folders.length; i += 3) {
+    const held = await Promise.all(
+      folders.slice(i, i + 3).map(async (f) => {
+        try {
+          return isSame(await graph.folder(f.role ?? f.id), f);
+        } catch (error) {
+          if (missing(error)) return false;
+          throw error;
+        }
+      }),
+    );
+    if (!held.every(Boolean)) return false;
+  }
+  return true;
 }
 
 const spent = new WeakSet<Preview>();
@@ -838,9 +891,23 @@ export function runRules(
     async (lock): Promise<Stop | undefined> => {
       if (!lock) return "busy";
       try {
-        const now = ruleFolders(await graph.folders());
+        const places = placesOf(
+          preview.folders,
+          [preview.source, ...preview.targets].map((f) => f.id),
+        );
+        // Only the folders above those are opened again.
+        const now = ruleFolders(
+          await withNested(
+            graph,
+            await graph.folders(),
+            containersOf(
+              preview.folders,
+              [preview.source, ...preview.targets].map((f) => f.id),
+            ),
+          ),
+        );
         if (
-          [preview.source, ...preview.targets].some(
+          places.some(
             (f) =>
               !now.some(
                 (n) =>
@@ -861,8 +928,14 @@ export function runRules(
           preview.source,
           ...preview.targets.filter((f) => f.id === change.move),
         ];
+        // What holds a nested folder can be deleted, moved or renamed too.
+        const above = placesOf(
+          preview.folders,
+          places.map((f) => f.id),
+        ).filter((f) => !places.some((place) => place.id === f.id));
         let current: Mail | undefined;
         try {
+          if (!(await unchanged(graph, above))) return "changed";
           // At most three reads, together, right before the first write.
           const [raw, held] = await Promise.all([
             graph.inspect(mail.id).catch((error) => {
@@ -927,9 +1000,9 @@ export function runRules(
             return "changed";
           }
           if (change.move) {
-            // The mark took time. Look at both folders again before the move.
+            // The mark took time. Look at the folders again before the move.
             try {
-              if (!(await unchanged(graph, places))) {
+              if (!(await unchanged(graph, [...above, ...places]))) {
                 set(i, "partial");
                 return "changed";
               }

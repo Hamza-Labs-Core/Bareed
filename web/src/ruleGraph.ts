@@ -1,7 +1,8 @@
 import type { AccountInfo } from "@azure/msal-browser";
 import { Graph, GraphError, validId, type Folder } from "./graph";
+import { containersOf, normalFolder, placesOf, withNested } from "./ruleFolders";
 import {
-  editable, equal, fields, neighbor, normalFolder, ordered, parseRule, record, validForm,
+  editable, equal, fields, neighbor, ordered, parseRule, record, validForm,
   type Change, type Fields, type Rule,
 } from "./rules";
 
@@ -138,20 +139,26 @@ export class RuleWriter extends Graph {
           neighbor(rules, change.rule, change.kind).actions?.moveToFolder,
       ].filter(validId);
       if (destinations.length) {
-        const fresh = await mail.folders(true);
+        // A nested destination also depends on every folder above it. Open only
+        // those again, never the destination itself, then check each one.
+        const places = placesOf(folders, destinations);
+        const fresh = await withNested(mail, await mail.folders(true),
+          containersOf(folders, destinations));
         if (!plan(rules, fresh, change)) return { outcome: "conflict" };
         // An immutable ID survives moving the folder under Deleted Items.
         // Check its current parent independently of the paged root listing.
         const root = await mail.ruleFolder("msgfolderroot");
-        for (const id of new Set(destinations)) {
-          const f = fresh.find((f) => f.id === id);
-          const old = folders.find((f) => f.id === id);
-          if (!old || !f || old.displayName !== f.displayName || old.role !== f.role ||
-              old.parentFolderId !== root.id || f.parentFolderId !== root.id)
+        if (destinations.some((id) => !places.some((f) => f.id === id)))
+          return { outcome: "conflict" };
+        for (const old of places) {
+          const f = fresh.find((f) => f.id === old.id);
+          if (!f || old.displayName !== f.displayName || old.role !== f.role ||
+              old.listedIn !== f.listedIn || old.parentFolderId !== f.parentFolderId ||
+              old.parentFolderId !== (old.listedIn ?? root.id))
             return { outcome: "conflict" };
-          const live = await mail.ruleFolder(id);
-          if (!normalFolder(live) || live.id !== id || live.displayName !== old.displayName ||
-              live.parentFolderId !== root.id)
+          const live = await mail.ruleFolder(old.id);
+          if (!normalFolder(live) || live.id !== old.id || live.displayName !== old.displayName ||
+              live.parentFolderId !== old.parentFolderId)
             return { outcome: "conflict" };
         }
       }

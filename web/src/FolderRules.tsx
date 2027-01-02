@@ -10,7 +10,12 @@ import {
   X,
 } from "lucide-react";
 import { GraphError, type Folder, type Graph, type Message } from "./graph";
-import { folderLabels } from "./ruleFolders";
+import {
+  folderLabels,
+  hasUnlisted,
+  sameListing,
+  withNested,
+} from "./ruleFolders";
 import type { Labels } from "./labels";
 import type { RuleLabels } from "./rules-labels";
 import {
@@ -154,6 +159,8 @@ interface Props {
   source?: Message;
   setBusy: (busy: boolean) => void;
   setFolders: (folders: Folder[]) => void;
+  // Why the sidebar's list couldn't be read, if it couldn't.
+  folderError: unknown;
   close: () => void;
   refresh: () => void;
 }
@@ -171,10 +178,21 @@ export function Rules({
   source,
   setBusy,
   setFolders,
+  folderError,
   close,
   refresh,
 }: Props) {
-  const folders = ruleFolders(mailFolders);
+  // The sidebar's list is top-level. Rules also need what is inside those.
+  const [tree, setTree] = useState<Folder[]>();
+  const [treeError, setTreeError] = useState<unknown>();
+  const [attempt, retry] = useState(0);
+  const walked = useRef<Folder[] | undefined>(undefined);
+  const walking = useRef<
+    | { graph: Graph; top: Folder[]; stop: AbortController; done: Promise<void> }
+    | undefined
+  >(undefined);
+  const allFolders = tree ?? mailFolders;
+  const folders = ruleFolders(allFolders);
   const usable = (id?: string) => folders.find((f) => f.id === id)?.id;
   const firstFolder = usable(current) ?? folders[0]?.id ?? "";
   const dialog = useRef<HTMLDialogElement>(null);
@@ -186,7 +204,7 @@ export function Rules({
   const [editing, setEditing] = useState<Rule | undefined>(() => {
     const from = source?.from?.emailAddress.address;
     return from
-      ? draftRule(usable(source?.parentFolderId) ?? firstFolder, from)
+      ? draftRule(source?.parentFolderId ?? firstFolder, from)
       : undefined;
   });
   const [problem, setProblem] = useState<
@@ -197,6 +215,7 @@ export function Rules({
     | "importFailed"
     | "listLarge"
     | "exportLarge"
+    | "exportFolders"
   >();
   const [imported, setImported] = useState<{
     count: number;
@@ -230,7 +249,7 @@ export function Rules({
     (direction === "rtl" ? "\u2067" : "\u2066") + label + "\u2069";
   const labelsFor = (all: Folder[], resolved: Folder[]) =>
     folderLabels(all, resolved, lang, [r.noMove, r.missing], folderName);
-  const labels = labelsFor(mailFolders, folders);
+  const labels = labelsFor(allFolders, folders);
   // A preview keeps its own folders, so its names are the ones it checked.
   const previewLabels = preview
     ? labelsFor(preview.folders, ruleFolders(preview.folders))
@@ -240,6 +259,82 @@ export function Rules({
   useEffect(() => {
     if (!dialog.current?.open) dialog.current?.showModal();
   }, []);
+  const [loading, setLoading] = useState(true);
+  useEffect(() => {
+    // A preview or import has just read all of these itself.
+    if (walked.current === mailFolders) return;
+    const old = walking.current;
+    // A mailbox refresh can end while these are being read. If it says the
+    // same, don't read them all again.
+    if (
+      old?.graph === graph &&
+      !old.stop.signal.aborted &&
+      sameListing(old.top, mailFolders)
+    ) {
+      old.top = mailFolders;
+      return;
+    }
+    old?.stop.abort();
+    const stop = new AbortController();
+    const walk = { graph, top: mailFolders, stop, done: Promise.resolve() };
+    walking.current = walk;
+    setLoading(true);
+    setTreeError(undefined);
+    // Requests already on the way count towards the same limit. Let them end.
+    walk.done = (old?.done ?? Promise.resolve())
+      .then(() => withNested(graph, mailFolders, undefined, stop.signal))
+      .then((all) => {
+        if (stop.signal.aborted) return;
+        walking.current = undefined;
+        walked.current = walk.top;
+        setTree(all);
+        // A message outside the offered folders starts a rule for the first.
+        const offered = ruleFolders(all);
+        if (!tree?.length && offered.length)
+          setEditing(
+            (rule) =>
+              rule && {
+                ...rule,
+                folder:
+                  offered.find((f) => f.id === rule.folder)?.id ??
+                  offered[0].id,
+              },
+          );
+        setLoading(false);
+      })
+      .catch((error) => {
+        if (stop.signal.aborted) return;
+        walking.current = undefined;
+        setTreeError(error);
+        setLoading(false);
+      });
+  }, [graph, mailFolders, attempt]);
+  useEffect(
+    () => () => {
+      walking.current?.stop.abort();
+      walking.current = undefined;
+    },
+    [],
+  );
+  function remember(all: Folder[]) {
+    const top = all.filter((f) => !f.listedIn);
+    // These are newer than what any walk still on its way will find. It stays
+    // in `walking`, so that the next one waits for its last requests.
+    walking.current?.stop.abort();
+    setLoading(false);
+    setTreeError(undefined);
+    walked.current = top;
+    setTree(all);
+    setFolders(top);
+  }
+  // A run ends with a mailbox refresh, and its list is read below again. Stay
+  // locked until then. Unlocking in between could swallow a click.
+  const [refreshing, setRefreshing] = useState(false);
+  useEffect(() => setRefreshing(false), [mailFolders]);
+  useEffect(() => {
+    if (folderError) setRefreshing(false);
+  }, [folderError]);
+  const blocked = loading || refreshing || !!treeError;
   useEffect(() => {
     if (working !== "run") return;
     const warn = (e: BeforeUnloadEvent) => e.preventDefault();
@@ -312,7 +407,7 @@ export function Rules({
       file.size <= maxFile ? await file.text().catch(() => "") : "";
     let found: Awaited<ReturnType<typeof importRules>>;
     try {
-      found = await importRules(graph, text, setFolders);
+      found = await importRules(graph, text, remember);
     } catch {
       setProblem("importFailed");
       return;
@@ -326,11 +421,9 @@ export function Rules({
       setImported({ count: found.rules.length, rejected: found.rejected });
   }
   function save() {
-    const text = exportRules(rules, mailFolders);
-    if (text === undefined) {
-      setProblem("exportLarge");
-      return;
-    }
+    const { text, problem } = exportRules(rules, allFolders);
+    setProblem(problem);
+    if (text === undefined) return;
     const a = document.createElement("a");
     a.download = "bareed-rules.json";
     a.href = URL.createObjectURL(
@@ -344,7 +437,7 @@ export function Rules({
     forget();
     setWorking("preview");
     try {
-      setPreview(await previewRules(graph, rules, folder, setFolders));
+      setPreview(await previewRules(graph, rules, folder, remember));
     } catch (error) {
       setFailure(
         error instanceof RuleError
@@ -358,7 +451,7 @@ export function Rules({
     }
   }
   async function apply() {
-    if (working || outcomes || !folders.length || !preview?.items.length)
+    if (working || blocked || outcomes || !folders.length || !preview?.items.length)
       return;
     if (
       !confirm(
@@ -391,6 +484,7 @@ export function Rules({
     } finally {
       setWorking(undefined);
       setBusy(false);
+      setRefreshing(true);
       refresh();
     }
   }
@@ -450,7 +544,28 @@ export function Rules({
       <div className="rules-content">
         <p className="rules-note">{r.about}</p>
         {damaged && <p role="alert">{r.damaged}</p>}
-        {!folders.length ? (
+        {!loading && !!treeError && (
+          <p role="alert">
+            {treeError instanceof GraphError && treeError.status === 401 ? (
+              <>
+                {t.expired} {signInAgain}
+              </>
+            ) : (
+              <>
+                {r.foldersFailed}{" "}
+                <button className="top-chip" onClick={() => retry((n) => n + 1)}>
+                  {t.retry}
+                </button>
+              </>
+            )}
+          </p>
+        )}
+        {!blocked && hasUnlisted(allFolders) && (
+          <p className="rules-note">{r.unlisted}</p>
+        )}
+        {!tree ? (
+          loading && <p role="status">{r.loadingFolders}</p>
+        ) : !folders.length ? (
           <p role="alert">{r.noFolders}</p>
         ) : editing ? (
           <form
@@ -599,7 +714,7 @@ export function Rules({
         ) : (
           <>
             {/* Nothing that decides a run may change during one. */}
-            <fieldset disabled={!!working}>
+            <fieldset disabled={!!working || blocked}>
               {!rules.length && <p className="rules-note">{r.none}</p>}
               <ol className="rules-list">
                 {rules.map((rule, i) => (
@@ -815,7 +930,11 @@ export function Rules({
               !!preview.items.length && (
                 <>
                   <p>{r.warning}</p>
-                  <button className="send-btn" onClick={apply}>
+                  <button
+                    className="send-btn"
+                    disabled={blocked}
+                    onClick={apply}
+                  >
                     {fill(r.apply, preview.items.length)}
                   </button>
                 </>

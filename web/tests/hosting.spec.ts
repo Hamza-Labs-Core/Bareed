@@ -1,5 +1,9 @@
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { test, expect } from "@playwright/test";
+
+// The files that Wrangler serves, as in playwright.config.ts.
+const dist = join(process.env.BAREED_WEB_PACKAGE ?? ".", "dist");
 
 test("Wrangler serves the checked mailbox, bridge and config in place", async ({
   request,
@@ -13,7 +17,7 @@ test("Wrangler serves the checked mailbox, bridge and config in place", async ({
   ]) {
     const response = await request.get(path, { maxRedirects: 0 });
     expect(response.status(), path).toBe(200);
-    expect(await response.body(), path).toEqual(readFileSync("dist/" + file));
+    expect(await response.body(), path).toEqual(readFileSync(join(dist, file)));
     const headers = response.headers();
     expect(headers["cache-control"], path).toBe("no-store");
     if (file === "config.json") {
