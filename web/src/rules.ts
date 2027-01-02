@@ -1,4 +1,5 @@
 import { isFolderId, recipients, roles, validId, type Folder } from "./graph";
+import { distinctFolders, text } from "./ruleFolders";
 
 export type Fields = Record<string, unknown>;
 export interface Rule {
@@ -50,22 +51,12 @@ export function ordered(rules: Rule[]) {
       (!i || rules[i - 1].sequence < r.sequence));
 }
 
-export function destination(folders: Folder[], id: unknown) {
-  if (!validId(id)) return;
-  const matches = folders.filter((f) => f.id === id);
-  const folder = matches[0];
-  if (matches.length !== 1 || !text(folder.displayName)) return;
-  const name = folder.displayName.normalize("NFKC").toLowerCase();
-  if (!folders.some((f) => f !== folder && typeof f.displayName === "string" &&
-      f.displayName.trim().normalize("NFKC").toLowerCase() === name)) return folder;
-}
-
 export function normalFolder(f: Folder) {
   return isFolderId(f.id) && f.isHidden === false &&
     (f["@odata.type"] === undefined || f["@odata.type"] === "#microsoft.graph.mailFolder");
 }
 
-function eligible(folders: Folder[], f: Folder) {
+export function targets(folders: Folder[]) {
   // A missing or aliased well-known lookup could make Deleted Items look
   // custom. Require a distinct, unambiguous mapping including Archive.
   const special = folders.filter((item) => item.role !== undefined);
@@ -73,18 +64,12 @@ function eligible(folders: Folder[], f: Folder) {
   if (!isFolderId(root) || special.length !== roles.length ||
       !roles.every((role) => special.some((item) => item.role === role)) ||
       !special.every((item) => isFolderId(item.id) && item.id !== root &&
-        folders.filter((other) => other.id === item.id).length === 1)) return false;
-  return (f.role === "archive" || f.role === undefined) &&
-    f.id !== root && f.parentFolderId === root && normalFolder(f) &&
-    destination(folders, f.id) === f;
-}
-export function targets(folders: Folder[]) {
-  return folders.filter((f) => eligible(folders, f));
+        folders.filter((other) => other.id === item.id).length === 1)) return [];
+  return distinctFolders(folders).filter((f) =>
+    (f.role === "archive" || f.role === undefined) &&
+    f.id !== root && f.parentFolderId === root && normalFolder(f));
 }
 
-export const text = (s: unknown): s is string =>
-  typeof s === "string" && !!s.trim() && s.trim() === s &&
-  !/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/u.test(s);
 function only(value: Fields, keys: string[]) {
   return Object.keys(value).every((key) => keys.includes(key));
 }
@@ -95,7 +80,7 @@ export function validForm(form: Form, folders: Folder[]) {
     (!form.from || (text(form.from) && recipients(form.from)?.length === 1)) &&
     (!form.subject || (text(form.subject) && form.subject.length <= 255)) &&
     !!(form.read || form.folder) &&
-    (!form.folder || folders.some((f) => f.id === form.folder && eligible(folders, f)));
+    (!form.folder || targets(folders).some((f) => f.id === form.folder));
 }
 
 // A closed schema. Even an unknown false/empty property is not writable.

@@ -90,6 +90,11 @@
   display: block;
   margin-block: 14px;
 }
+/* Plaintext would let each folder's first letter override the dialog direction. */
+.server-rules select,
+.server-rules option {
+  unicode-bidi: isolate;
+}
 .server-rules input:not([type="checkbox"]),
 .server-rules select {
   display: block;

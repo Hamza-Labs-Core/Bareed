@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { expect, type Page } from "@playwright/test";
-import { login, outlook, test } from "./outlook";
+import { held, login, outlook, test } from "./outlook";
 
 const key = "bareed.rules.v1.alex.9188040d-6c67-4c5b-b112-36a304b66dad";
 const button = (page: Page, name: string) =>
@@ -526,15 +526,6 @@ test("two tabs never apply rules at once and a run always frees the account", as
   ]);
   expect(state.provider.unexpected).toEqual([]);
 });
-
-// Folder rules hold each number and bracket in a shown folder name in place.
-const held = (name: string, language: "English" | "Arabic") =>
-  name
-    .replace(/\p{N}+/gu, "\u200e$&\u200e")
-    .replace(
-      /[()[\]]/g,
-      language === "Arabic" ? "\u200f$&\u200f" : "\u200e$&\u200e",
-    );
 
 type State = Awaited<ReturnType<typeof mailbox>>;
 const change = (id: string, to: Record<string, string>) => (state: State) => {

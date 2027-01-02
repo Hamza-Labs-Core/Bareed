@@ -9,7 +9,7 @@ import {
   type Folder,
   type Graph,
 } from "./graph";
-import { text as isPlain } from "./rules";
+import { distinctFolders } from "./ruleFolders";
 
 export const fields = ["sender", "to", "subject", "attachments"] as const;
 const addressOps = ["equals", "domain"] as const;
@@ -242,23 +242,6 @@ export function saveRules(key: string, rules: Rule[]) {
 }
 
 /**
- * What a folder name looks like: no case, width, spacing, apostrophe style or
- * hidden characters. One of those can keep a letter and its mark apart, so the
- * name is composed again without them. The Braille blank looks like a space.
- */
-export const nameKey = (name: unknown) =>
-  typeof name === "string"
-    ? name
-        .normalize("NFKC")
-        .replace(/[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}]/gu, "")
-        .replace(/[\u2018\u2019\u02bc\u2032]/g, "'")
-        .toLowerCase()
-        .normalize("NFKC")
-        .replace(/[\s\u2800]+/g, " ")
-        .trim()
-    : "";
-
-/**
  * The top-level folders a rule may act in or move to. Deleted, Junk, Drafts,
  * Sent and Outbox are excluded. If Outlook didn't identify each of them, one
  * could look like an ordinary folder, so none is offered. Folders whose names
@@ -283,25 +266,12 @@ export function ruleFolders(folders: Folder[]) {
     new Set(special.map((f) => f.id)).size !== special.length
   )
     return [];
-  const tally = (list: string[]) => {
-    const counts = new Map<string, number>();
-    for (const item of list) counts.set(item, (counts.get(item) ?? 0) + 1);
-    return counts;
-  };
-  const ids = tally(folders.map((f) => f.id));
-  const names = tally(folders.map((f) => nameKey(f.displayName)));
-  return folders.filter(
+  return distinctFolders(folders).filter(
     (f) =>
-      isFolderId(f.id) &&
       f.id !== root &&
-      isPlain(f.displayName) &&
-      !/[\u0080-\u009f\u2800]/.test(f.displayName) &&
-      /[^\p{M}\s]/u.test(nameKey(f.displayName)) &&
-      names.get(nameKey(f.displayName)) === 1 &&
       // Everything beside Inbox is top-level. Deleted folders keep their ID
       // but sit inside Deleted Items.
       f.parentFolderId === root &&
-      ids.get(f.id) === 1 &&
       f["@odata.type"] !== "#microsoft.graph.mailSearchFolder" &&
       (!f.role || f.role === "inbox" || f.role === "archive"),
   );

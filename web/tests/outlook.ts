@@ -36,14 +36,6 @@ const folders = [
   "outbox",
   "Projects",
 ];
-const folder = (id: string) => ({
-  id: "f-" + id,
-  parentFolderId: "f-msgfolderroot",
-  displayName: id,
-  childFolderCount: 0,
-  isHidden: false,
-  unreadItemCount: id === "inbox" ? 1 : 0,
-});
 const recipient = (address: string, name: string) => ({
   emailAddress: { name, address },
 });
@@ -63,6 +55,15 @@ const message = {
   },
 };
 
+// Folder rules hold each number and bracket in a shown folder name in place.
+export const held = (name: string, language: "English" | "Arabic") =>
+  name
+    .replace(/\p{N}+/gu, "\u200e$&\u200e")
+    .replace(
+      /[()[\]]/g,
+      language === "Arabic" ? "\u200f$&\u200f" : "\u200e$&\u200e",
+    );
+
 // Route at the context boundary, including identity redirects. No request to a
 // non-local origin is ever continued. The browser runs the real production bundle.
 export async function outlook(page: Page, configured = true) {
@@ -76,6 +77,8 @@ export async function outlook(page: Page, configured = true) {
     beforeFolderList: undefined as Promise<void> | undefined,
     holdConsent: false,
     projectName: "Projects",
+    archiveName: "archive",
+    extraFolders: {} as Record<string, string>,
     prompts: [] as URLSearchParams[],
     confirmed: true,
     showSentCopy: false,
@@ -102,6 +105,14 @@ export async function outlook(page: Page, configured = true) {
     extraRecipient: false,
     serverRecipients: {} as Record<string, unknown>,
   };
+  const folder = (id: string) => ({
+    id: "f-" + id,
+    parentFolderId: "f-msgfolderroot",
+    displayName: id === "archive" ? state.archiveName : id,
+    childFolderCount: 0,
+    isHidden: false,
+    unreadItemCount: id === "inbox" ? 1 : 0,
+  });
   let active = state.account;
   await page.context().route("**/*", async (route) => {
     const request = route.request(),
@@ -264,10 +275,14 @@ export async function outlook(page: Page, configured = true) {
       !paged || state.cycle ? root + part + "?$skip=1" : undefined;
     const project = { ...folder("Projects"), displayName: state.projectName };
     if (part === "/mailFolders/f-Projects") return json(project);
+    const extras = Object.entries(state.extraFolders).map(([id, displayName]) =>
+      ({ ...folder(id), displayName }));
+    const extra = extras.find((f) => part === "/mailFolders/" + f.id);
+    if (extra) return json(extra);
     if (part === "/mailFolders") {
       if (!paged && state.beforeFolderList) await state.beforeFolderList;
       return json({
-        value: paged ? [project] : folders.slice(0, -1).map(folder),
+        value: paged ? [project, ...extras] : folders.slice(0, -1).map(folder),
         "@odata.nextLink": continuation(user),
       });
     }
