@@ -721,7 +721,28 @@ pub fn from_json(file: &Value, cx: &Context) -> crate::Result<Vec<Brought>> {
     if rules.len() > MAX_RULES {
         return Err(tr("This file is too large.").into());
     }
-    Ok(rules.iter().map(|r| one(r, file, cx)).collect())
+    let mut out = Vec::with_capacity(rules.len());
+    let mut lost_stop = false;
+    for r in rules {
+        let wanted_stop = r["enabled"] == true && r["stop"] == true;
+        let mut brought = one(r, file, cx);
+        if lost_stop && brought.rule.is_object() && brought.rule["enabled"] == true {
+            let g = gap("stopped", "", "", "");
+            if !brought.gaps.contains(&g) {
+                brought.gaps.push(g);
+            }
+            brought.rule["enabled"] = json!(false);
+        }
+        if wanted_stop
+            && (brought.rule.is_null()
+                || !brought.gaps.is_empty()
+                || brought.rule["enabled"] != true)
+        {
+            lost_stop = true;
+        }
+        out.push(brought);
+    }
+    Ok(out)
 }
 /// How a condition or action is called in what was left out.
 fn named(key: &str) -> &str {

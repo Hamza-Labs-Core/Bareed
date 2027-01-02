@@ -161,13 +161,16 @@ fn move_action_for(config: &Value, destination: &str) -> Value {
 
 fn resolve_sweep_plan(config: &Value, spec: &Value) -> Result<SweepPlan> {
     let raw_folder = val(spec, "/folder");
+    if !raw_folder.is_empty() && raw_folder.trim().is_empty() {
+        return Err(crate::i18n::tr("Choose a sender and a different destination.").into());
+    }
     if raw_folder != "*" && raw_folder.trim() == "*" {
         return Err(crate::i18n::tr(
             "A folder literally named * can't be used as a rule scope because * means All folders. Choose another folder or All folders.",
         )
         .into());
     }
-    let folder_scope = raw_folder.trim().to_owned();
+    let folder_scope = raw_folder;
     if folder_scope == "*" && spec["allFolders"] != true && physical_id(config, "*") {
         return Err(crate::i18n::tr(
             "A folder literally named * can't be used as a rule scope because * means All folders. Choose another folder or All folders.",

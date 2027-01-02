@@ -205,19 +205,30 @@ fn choose_raw(label: &str, options: &[&str]) -> Field {
 /// `field.value` edits in tests.
 fn canonical_field_value(f: &Field) -> String {
     use slint::Model;
-    let val = f.value.trim();
+    let raw_val = f.value.as_str();
+    let val = raw_val.trim();
     if f.choice_keys.row_count() > 0 && f.choice_keys.row_count() == f.choices.row_count() {
-        let vk = f.value_key.trim();
-        if !vk.is_empty() {
+        let raw_vk = f.value_key.as_str();
+        if !raw_vk.is_empty() {
             for idx in 0..f.choice_keys.row_count() {
                 if f.choice_keys
                     .row_data(idx)
-                    .is_some_and(|k| k.as_str() == vk)
+                    .is_some_and(|k| k.as_str() == raw_vk)
                     && f.choices
                         .row_data(idx)
-                        .is_some_and(|label| label.as_str() == val)
+                        .is_some_and(|label| label.as_str() == raw_val || label.as_str() == val)
                 {
-                    return vk.to_owned();
+                    return raw_vk.to_owned();
+                }
+            }
+        }
+        for idx in 0..f.choices.row_count() {
+            if f.choices
+                .row_data(idx)
+                .is_some_and(|label| label.as_str() == raw_val)
+            {
+                if let Some(canon) = f.choice_keys.row_data(idx) {
+                    return canon.to_string();
                 }
             }
         }
@@ -8863,11 +8874,13 @@ impl Workspace {
     fn rule_editor_scope_choice(&self) -> Option<RuleScopeChoice> {
         use slint::Model;
         let f = self.fields.iter().find(|f| f.key == "Apply to")?;
-        let vk = f.value_key.trim();
+        let vk = f.value_key.as_str();
         if !vk.is_empty() {
             // A non-empty picker key must never silently fall back to matching
-            // a different scope by display label. Reject unknown or unlisted
-            // keys so stale/invalid state fails closed.
+            // a different scope by display label, nor trim leading/trailing
+            // whitespace off real IMAP folder IDs (e.g. `"Projects "` vs
+            // `"Projects"`). Reject unknown or unlisted keys so stale/invalid
+            // state fails closed.
             let decoded = RuleScopeChoice::decode(vk)?;
             if f.choice_keys.row_count() > 0
                 && f.choice_keys.row_count() == f.choices.row_count()
@@ -8880,13 +8893,13 @@ impl Workspace {
             }
             return Some(decoded);
         }
-        let val = f.value.trim();
+        let raw_val = f.value.as_str();
         if f.choice_keys.row_count() > 0 && f.choice_keys.row_count() == f.choices.row_count() {
             let mut matched: Option<String> = None;
             for idx in 0..f.choices.row_count() {
                 if f.choices
                     .row_data(idx)
-                    .is_some_and(|label| label.as_str() == val)
+                    .is_some_and(|label| label.as_str() == raw_val)
                 {
                     let key = f.choice_keys.row_data(idx)?.to_string();
                     if matched.is_some() {
@@ -8897,7 +8910,28 @@ impl Workspace {
             }
             return matched.as_deref().and_then(RuleScopeChoice::decode);
         }
-        RuleScopeChoice::decode(val)
+        RuleScopeChoice::decode(raw_val)
+    }
+    /// True when `choice` names a specific folder that is no longer present as
+    /// a physical folder on the active account (for example after an account
+    /// refresh while the editor is open) and was not already the edited rule's
+    /// unchanged saved scope.
+    fn rule_editor_scope_missing_from_account(
+        &self,
+        choice: &RuleScopeChoice,
+        edited: Option<&ShownRule>,
+    ) -> bool {
+        let RuleScopeChoice::Folder(id) = choice else {
+            return false;
+        };
+        if edited.is_some_and(|s| s.scope == *choice) {
+            return false;
+        }
+        !self
+            .current()
+            .folders
+            .iter()
+            .any(|f| f.0 == *id && crate::store::physical_folder(&f.2, f.3))
     }
     fn rule_keep_pairs() -> Vec<(String, String)> {
         vec![
@@ -9175,6 +9209,8 @@ impl Workspace {
             ui.set_rule_pattern_help(crate::rules::pattern_help(&match_field, &match_op).into());
         }
         if ui.get_form() == "Edit rule" || ui.get_form() == "New rule" {
+            let edited_shown = (ui.get_form() == "Edit rule")
+                .then(|| ShownRule::of(&crate::rules::migrate_sweep_rule(&self.selected)));
             match self.rule_editor_scope_choice() {
                 Some(RuleScopeChoice::Folder(ref id))
                     if crate::rules::is_unrepresentable_folder_scope_id(id) =>
@@ -9182,6 +9218,20 @@ impl Workspace {
                     notes.push(
                         crate::i18n::tr(
                             "A folder literally named * can't be used as a rule scope because * means All folders. Choose another folder or All folders.",
+                        )
+                        .to_owned(),
+                    );
+                }
+                Some(ref choice)
+                    if ui.get_form() == "New rule"
+                        && self.rule_editor_scope_missing_from_account(
+                            choice,
+                            edited_shown.as_ref(),
+                        ) =>
+                {
+                    notes.push(
+                        crate::i18n::tr(
+                            "This rule has an invalid folder setting and won't run. Choose a valid folder in Apply to before previewing or saving.",
                         )
                         .to_owned(),
                     );
@@ -9202,10 +9252,14 @@ impl Workspace {
         }
         if ui.get_form() == "Edit rule" {
             let norm = crate::rules::migrate_sweep_rule(&self.selected);
-            let scope_invalid_now = matches!(
-                self.rule_editor_scope_choice(),
-                Some(RuleScopeChoice::Invalid) | None
-            ) && self.fields.iter().any(|f| f.key == "Apply to");
+            let edited_shown = ShownRule::of(&norm);
+            let scope_invalid_now = self.fields.iter().any(|f| f.key == "Apply to")
+                && match self.rule_editor_scope_choice() {
+                    Some(RuleScopeChoice::Invalid) | None => true,
+                    Some(ref choice) => {
+                        self.rule_editor_scope_missing_from_account(choice, Some(&edited_shown))
+                    }
+                };
             if crate::rules::has_malformed_folder_spec(&self.selected) {
                 if !self.selected["sweep"].is_null() {
                     notes.push(
@@ -9282,11 +9336,17 @@ impl Workspace {
         let has_apply_to = self.fields.iter().any(|f| f.key == "Apply to");
         let current_scope = if has_apply_to {
             // Read `"Apply to"` strictly via `rule_editor_scope_choice` so a
-            // stale/unknown/unrepresentable picker key NEVER silently falls
-            // back to a display label (e.g. "All folders") during rebuilds.
+            // stale/unknown/unrepresentable/disappeared picker key NEVER
+            // silently falls back to a display label or Inbox/All folders
+            // during rebuilds.
             match self.rule_editor_scope_choice() {
                 Some(RuleScopeChoice::Folder(ref id))
                     if crate::rules::is_unrepresentable_folder_scope_id(id) =>
+                {
+                    RuleScopeChoice::Invalid
+                }
+                Some(ref choice)
+                    if self.rule_editor_scope_missing_from_account(choice, edited.as_ref()) =>
                 {
                     RuleScopeChoice::Invalid
                 }
@@ -9400,7 +9460,7 @@ impl Workspace {
             }
         }
         let mut scope_pairs = self.rule_editor_scope_pairs();
-        let keep_invalid_choice = current_scope == RuleScopeChoice::Invalid
+        let mut keep_invalid_choice = current_scope == RuleScopeChoice::Invalid
             || edited
                 .as_ref()
                 .is_some_and(|s| s.scope == RuleScopeChoice::Invalid);
@@ -9426,6 +9486,17 @@ impl Workspace {
                 }
                 RuleScopeChoice::All | RuleScopeChoice::Folder(_) => {}
             }
+        }
+        // If a previously selected folder is no longer in the refreshed
+        // account folder list (or `Any` is no longer allowed and there is no
+        // Inbox to narrow into), preserve `Invalid` rather than substituting
+        // Inbox or All folders.
+        if has_apply_to
+            && !scope_pairs.iter().any(|(id, _)| *id == saved_folder)
+            && (matches!(current_scope, RuleScopeChoice::Folder(_))
+                || (current_scope == RuleScopeChoice::Any && self.role("inbox").is_none()))
+        {
+            keep_invalid_choice = true;
         }
         if keep_invalid_choice {
             scope_pairs.insert(
@@ -12528,9 +12599,14 @@ impl Workspace {
                     )
                     .into());
                 }
+                let edited_shown = (form == "Edit rule")
+                    .then(|| ShownRule::of(&crate::rules::migrate_sweep_rule(&self.selected)));
                 let Some(scope_choice) = self
                     .rule_editor_scope_choice()
                     .filter(|c| *c != RuleScopeChoice::Invalid)
+                    .filter(|c| {
+                        !self.rule_editor_scope_missing_from_account(c, edited_shown.as_ref())
+                    })
                 else {
                     return Err(crate::i18n::tr(
                         "Choose a valid folder in Apply to before previewing or saving this rule.",
@@ -48312,5 +48388,293 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
             )
             .unwrap();
         assert_eq!(ok_all["count"], 1, "{ok_all}");
+    }
+
+    #[test]
+    fn refreshed_missing_folder_preserves_invalid_and_padded_imap_ids_stay_distinct() {
+        let tmp = tempfile::tempdir().unwrap();
+        let now = 1_800_000_000_000_000i64;
+        {
+            let seed = Store::open(tmp.path()).unwrap();
+            seed.save_config(
+                "a",
+                &json!({
+                    "id": "a",
+                    "email": "me@imap.test",
+                    "provider": "imap",
+                    "folders": [
+                        {"id": "INBOX", "name": "INBOX", "role": "inbox"},
+                        {"id": "Archive", "name": "Archive", "role": "archive"},
+                        {"id": "Trash", "name": "Trash", "role": "trash"},
+                        {"id": "Projects", "name": "Projects", "role": ""},
+                        {"id": "Projects ", "name": "Projects ", "role": ""},
+                    ]
+                }),
+            )
+            .unwrap();
+            seed.ingest(
+                "a",
+                "m-proj",
+                json!({
+                    "folder": "Projects",
+                    "subject": "target",
+                    "from": {"emailAddress": {"name": "S", "address": "s@example.test"}},
+                    "receivedDateTime": "2026-12-01T10:00:00Z",
+                }),
+                &[],
+            )
+            .unwrap();
+            seed.ingest(
+                "a",
+                "m-proj-pad",
+                json!({
+                    "folder": "Projects ",
+                    "subject": "target",
+                    "from": {"emailAddress": {"name": "S", "address": "s@example.test"}},
+                    "receivedDateTime": "2026-12-01T10:00:00Z",
+                }),
+                &[],
+            )
+            .unwrap();
+            for rule in [
+                json!({
+                    "id": "r-inbox",
+                    "name": "Inbox rule",
+                    "enabled": true,
+                    "folder": "INBOX",
+                    "mode": "all",
+                    "conditions": [{"field": "subject", "op": "contains", "value": "i"}],
+                    "exceptions": [],
+                    "actions": [{"type": "mark read"}],
+                }),
+                json!({
+                    "id": "r-proj",
+                    "name": "Projects rule",
+                    "enabled": true,
+                    "folder": "Projects",
+                    "mode": "all",
+                    "conditions": [{"field": "subject", "op": "contains", "value": "p"}],
+                    "exceptions": [],
+                    "actions": [{"type": "mark read"}],
+                }),
+            ] {
+                seed.save_item("a", "Rules", rule).unwrap();
+            }
+        }
+
+        let store = Store::open(tmp.path()).unwrap();
+        let account = store.accounts().unwrap().remove(0);
+        let ui = Desktop::new().unwrap();
+        ui.on_highlight_sieve(|s| crate::server_rules::highlight(&s));
+        crate::pictures::mail::wire(&ui);
+        install_ribbon_menus(&ui);
+        let mut w = Workspace::new(Reader::manual(), vec![account]).unwrap();
+        w.refresh(&ui).unwrap();
+        let mut v = View {
+            _tmp: tmp,
+            picture_job: None,
+            store,
+            ui,
+            w,
+        };
+        v.run(Lane::List);
+        v.run(Lane::Detail);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+
+        let field_idx = |v: &View, key: &str| -> usize {
+            v.w.fields
+                .iter()
+                .position(|f| f.key == key)
+                .unwrap_or_else(|| panic!("missing field {key}"))
+        };
+
+        // 1. Padded ordinary IMAP ID `"Projects "` stays distinct from `"Projects"` across
+        // Apply to picker, rebuilds, destination picker, preview/save, runtime, migration, and Sweep.
+        v.w.pick(rule_index(&v, "@rules/"), &v.ui).unwrap();
+        v.command("New").unwrap();
+        v.w.edit_field(0, "Padded purge".into(), &v.ui);
+        v.w.edit_field(3, "target".into(), &v.ui);
+        let apply_i = field_idx(&v, "Apply to");
+        v.w.edit_field(
+            apply_i,
+            RuleScopeChoice::folder_key("Projects ").into(),
+            &v.ui,
+        );
+        assert_eq!(
+            v.w.rule_editor_scope_choice(),
+            Some(RuleScopeChoice::Folder("Projects ".into()))
+        );
+        v.w.edit_field(4, "permanently delete".into(), &v.ui);
+        assert_eq!(
+            v.w.rule_editor_scope_choice(),
+            Some(RuleScopeChoice::Folder("Projects ".into()))
+        );
+        let keep_i = field_idx(&v, "What to keep");
+        v.w.edit_field(keep_i, "older-than".into(), &v.ui);
+        assert_eq!(
+            v.w.rule_editor_scope_choice(),
+            Some(RuleScopeChoice::Folder("Projects ".into()))
+        );
+        let keep_i = field_idx(&v, "What to keep");
+        v.w.edit_field(keep_i, "all".into(), &v.ui);
+        let confirm_i = field_idx(&v, "Confirm deletion by this rule");
+        v.w.edit_field(confirm_i, "Yes".into(), &v.ui);
+        let pad_prev = v.w.submit("Test rule", &v.ui).unwrap().unwrap();
+        assert_eq!(pad_prev["body"]["folder"], "Projects ");
+        let pad_save = v.w.submit("Save", &v.ui).unwrap().unwrap();
+        assert_eq!(pad_save["body"]["folder"], "Projects ");
+        v.w.close_form(&v.ui);
+
+        // Destination folder picker also preserves `"Projects "` distinctly from `"Projects"`.
+        v.w.pick(rule_index(&v, "@rules/"), &v.ui).unwrap();
+        v.command("New").unwrap();
+        v.w.edit_field(0, "Move to padded".into(), &v.ui);
+        v.w.edit_field(3, "target".into(), &v.ui);
+        v.w.edit_field(4, "move".into(), &v.ui);
+        v.w.edit_field(5, "Projects ".into(), &v.ui);
+        let move_save = v.w.submit("Save", &v.ui).unwrap().unwrap();
+        assert_eq!(move_save["body"]["actions"][0]["value"], "Projects ");
+        v.w.close_form(&v.ui);
+
+        // Runtime evaluation, legacy sweep migration, and Sweep keep `"Projects "` and `"Projects"`
+        // strictly separate.
+        let cfg = v.store.config("a").unwrap();
+        let pad_rule = &pad_save["body"];
+        assert_eq!(crate::rules::rule_folder_scope(pad_rule), "Projects ");
+        assert!(!crate::rules::applies_in(&cfg, pad_rule, "Projects"));
+        assert!(crate::rules::applies_in(&cfg, pad_rule, "Projects "));
+        let matched = v
+            .store
+            .rule_matches("a", pad_rule, None, None, None, None, now)
+            .unwrap();
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].id, "m-proj-pad");
+
+        let legacy_pad_sweep = json!({
+            "enabled": true,
+            "sweep": {
+                "sender": "s@example.test",
+                "folder": "Projects ",
+                "scope": "All messages",
+                "destination": "Archive",
+            }
+        });
+        let migrated_pad = crate::rules::migrate_sweep_rule(&legacy_pad_sweep);
+        assert_eq!(migrated_pad["folder"], "Projects ");
+        let sweep_pad = v
+            .store
+            .preview_sweep(
+                "a",
+                &json!({
+                    "folder": "Projects ",
+                    "destination": "Archive",
+                    "sender": "s@example.test",
+                    "scope": "All messages",
+                }),
+                now,
+            )
+            .unwrap();
+        assert_eq!(sweep_pad["count"], 1, "{sweep_pad}");
+        assert_eq!(sweep_pad["ids"], json!(["m-proj-pad"]));
+
+        // 2. Refresh removing `"Projects"` while New rule is open must NEVER redirect a purge
+        // rule to Inbox or All folders on direct submit or across Action / What to keep / Reply
+        // template rebuilds — including when a new folder replaces it under a different ID.
+        v.w.pick(rule_index(&v, "@rules/"), &v.ui).unwrap();
+        v.command("New").unwrap();
+        v.w.edit_field(0, "Refresh purge".into(), &v.ui);
+        v.w.edit_field(3, "target".into(), &v.ui);
+        let apply_i = field_idx(&v, "Apply to");
+        v.w.edit_field(
+            apply_i,
+            RuleScopeChoice::folder_key("Projects").into(),
+            &v.ui,
+        );
+        // Simulate account refresh removing `"Projects"` (and adding a replacement ID with same name).
+        let saved_folders = v.w.accounts[0].folders.clone();
+        v.w.accounts[0].folders.retain(|f| f.0 != "Projects");
+        v.w.accounts[0]
+            .folders
+            .push(("Projects-v2".into(), "Projects".into(), "".into(), false));
+
+        // Direct submit before any rebuild must fail closed.
+        assert!(v.w.submit("Test rule", &v.ui).is_err());
+        assert!(v.w.submit("Save", &v.ui).is_err());
+
+        // Switching Action to permanently delete triggers rebuild -> must preserve Invalid,
+        // never fall back to Inbox or All folders, even when confirmation is set to Yes.
+        v.w.edit_field(4, "permanently delete".into(), &v.ui);
+        assert_eq!(v.w.rule_editor_scope_choice(), Some(RuleScopeChoice::Invalid));
+        assert!(!v.ui.get_form_message().is_empty());
+        let confirm_i = field_idx(&v, "Confirm deletion by this rule");
+        v.w.edit_field(confirm_i, "Yes".into(), &v.ui);
+        assert!(v.w.submit("Test rule", &v.ui).is_err());
+        assert!(v.w.submit("Save", &v.ui).is_err());
+
+        // Switching What to keep and Reply template also preserves Invalid.
+        let keep_i = field_idx(&v, "What to keep");
+        v.w.edit_field(keep_i, "older-than".into(), &v.ui);
+        assert_eq!(v.w.rule_editor_scope_choice(), Some(RuleScopeChoice::Invalid));
+        assert!(v.w.submit("Save", &v.ui).is_err());
+        v.w.edit_field(4, "reply".into(), &v.ui);
+        assert_eq!(v.w.rule_editor_scope_choice(), Some(RuleScopeChoice::Invalid));
+        v.w.edit_field(5, "__new__".into(), &v.ui);
+        assert_eq!(v.w.rule_editor_scope_choice(), Some(RuleScopeChoice::Invalid));
+        assert!(v.w.submit("Save", &v.ui).is_err());
+
+        // Explicit valid selection repairs the rule cleanly (with deletion confirmation).
+        v.w.edit_field(4, "permanently delete".into(), &v.ui);
+        let keep_i = field_idx(&v, "What to keep");
+        v.w.edit_field(keep_i, "all".into(), &v.ui);
+        let apply_i = field_idx(&v, "Apply to");
+        v.w.edit_field(
+            apply_i,
+            RuleScopeChoice::folder_key("Projects-v2").into(),
+            &v.ui,
+        );
+        let confirm_i = field_idx(&v, "Confirm deletion by this rule");
+        v.w.edit_field(confirm_i, "No".into(), &v.ui);
+        assert!(v.w.submit("Save", &v.ui).is_err());
+        v.w.edit_field(confirm_i, "Yes".into(), &v.ui);
+        let repaired = v.w.submit("Save", &v.ui).unwrap().unwrap();
+        assert_eq!(repaired["body"]["folder"], "Projects-v2");
+        assert_eq!(repaired["body"]["actions"][0]["purgeAfterMove"], true);
+        v.w.close_form(&v.ui);
+
+        // 3. Edit rule: selecting `"Projects"` on an Inbox rule, then refresh removing `"Projects"`,
+        // preserves Invalid on rebuild; an existing rule already scoped to `"Projects"` keeps
+        // `"Projects"` (missing label) instead of substituting Inbox or All folders.
+        v.w.accounts[0].folders = saved_folders.clone();
+        let inbox_idx = rule_index(&v, "r-inbox");
+        v.w.pick(inbox_idx, &v.ui).unwrap();
+        v.run(Lane::Detail);
+        v.command("Edit").unwrap();
+        let apply_i = field_idx(&v, "Apply to");
+        v.w.edit_field(
+            apply_i,
+            RuleScopeChoice::folder_key("Projects").into(),
+            &v.ui,
+        );
+        v.w.accounts[0].folders.retain(|f| f.0 != "Projects");
+        v.w.edit_field(4, "permanently delete".into(), &v.ui);
+        assert_eq!(v.w.rule_editor_scope_choice(), Some(RuleScopeChoice::Invalid));
+        assert!(v.w.submit("Test rule", &v.ui).is_err());
+        assert!(v.w.submit("Save", &v.ui).is_err());
+        v.w.submit("Cancel", &v.ui).unwrap();
+
+        v.w.accounts[0].folders = saved_folders;
+        let proj_idx = rule_index(&v, "r-proj");
+        v.w.pick(proj_idx, &v.ui).unwrap();
+        v.run(Lane::Detail);
+        v.command("Edit").unwrap();
+        v.w.accounts[0].folders.retain(|f| f.0 != "Projects");
+        v.w.edit_field(4, "permanently delete".into(), &v.ui);
+        assert_eq!(
+            v.w.rule_editor_scope_choice(),
+            Some(RuleScopeChoice::Folder("Projects".into())),
+            "unchanged missing folder on Edit must stay Projects, never redirect to Inbox or All folders"
+        );
+        v.w.submit("Cancel", &v.ui).unwrap();
     }
 }

@@ -844,12 +844,19 @@ pub fn older_than_days(rule: &Value) -> Option<u64> {
 
 /// Optional folder scope of a local rule (`""` = any folder / incoming,
 /// `"*"` = every physical folder, otherwise a specific folder ID).
+/// Preserves exact untrimmed folder IDs (e.g. IMAP `"Projects "` vs
+/// `"Projects"`); whitespace-only and padded wildcard values are rejected by
+/// [`has_malformed_scope`].
 pub fn rule_folder_scope(rule: &Value) -> String {
-    let f = rule["folder"].as_str().unwrap_or("").trim();
-    if !f.is_empty() {
-        return f.to_owned();
+    if let Some(f) = rule["folder"].as_str() {
+        if !f.is_empty() {
+            return f.to_owned();
+        }
     }
-    rule["sweep"]["folder"].as_str().unwrap_or("").trim().to_owned()
+    rule["sweep"]["folder"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned()
 }
 
 /// True if this rule needs folder-level sweep evaluation after sync (legacy
@@ -934,10 +941,9 @@ pub fn migrate_sweep_rule(rule: &Value) -> Value {
                 .map(|s| fold_address_raw(crate::junk::RawSender::new(s).as_raw()))
         })
         .unwrap_or_default();
-    let folder = sweep["folder"].as_str().unwrap_or("").trim().to_owned();
+    let folder = sweep["folder"].as_str().unwrap_or("").to_owned();
     let dest = sweep["destination"]
         .as_str()
-        .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .or_else(|| {

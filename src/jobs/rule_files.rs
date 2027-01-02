@@ -57,8 +57,16 @@ pub(crate) fn import(s: &Store, account: &str, bytes: &[u8], now: DateTime<Utc>)
     let (mut added, mut off, mut already, mut skipped) = (0usize, 0usize, 0usize, 0usize);
     let (mut left, mut last) = (vec![], String::new());
     let total = brought.len();
-    for one in brought {
+    let mut lost_stop = false;
+    for mut one in brought {
         let mut rule = one.rule;
+        if lost_stop && rule.is_object() && rule["enabled"] == true {
+            let g = to_local::gap("stopped", "", "", "");
+            if !one.gaps.contains(&g) {
+                one.gaps.push(g);
+            }
+            rule["enabled"] = json!(false);
+        }
         if !one.gaps.is_empty() {
             left.push(json!({"label":one.name,"gaps":one.gaps}));
         }
@@ -69,17 +77,31 @@ pub(crate) fn import(s: &Store, account: &str, bytes: &[u8], now: DateTime<Utc>)
         if val(&rule, "/name").is_empty() {
             rule["name"] = json!(crate::i18n::tr("Rule from a file"));
         }
+        let wanted_active_stop = rule["enabled"] == true && rule["stop"] == true;
         if existing.iter().any(|e| same(e, &rule)) {
             already += 1;
+            if wanted_active_stop
+                && !existing
+                    .iter()
+                    .any(|e| same(e, &rule) && e["enabled"] == true)
+            {
+                lost_stop = true;
+            }
             continue;
         }
         let kept = rule.clone();
         if let Err(e) = validate_and_prepare_rule(s, account, &mut rule, now) {
             left.push(json!({"label":one.name,"problem":e.to_string()}));
+            if wanted_active_stop {
+                lost_stop = true;
+            }
             continue;
         }
         if !one.gaps.is_empty() || needs_a_look(&rule) {
             rule["enabled"] = json!(false);
+        }
+        if wanted_active_stop && rule["enabled"] != true {
+            lost_stop = true;
         }
         if !one.gaps.is_empty() {
             rule["source"] = json!({"file":kind.name(),"gaps":one.gaps});

@@ -1681,14 +1681,14 @@ fn outlook_plain_and_edited_sieve_fail_closed_on_ambiguous_or_missing_folders() 
         assert_ne!(ar, en);
     }
 
-    // Safe simple-name and unique localized role imports still succeed cleanly.
+    // Safe simple-name and unique localized role imports still succeed cleanly
+    // when non-overlapping (mutually exclusive `if`/`elsif` chain).
     let safe_sieve = concat!(
         "require [\"fileinto\", \"imap4flags\"];\r\n",
         "if header :contains \"subject\" \"ship\" {\r\n",
         "  addflag \"\\\\Seen\";\r\n",
         "  fileinto \"Shipping\";\r\n",
-        "}\r\n",
-        "if header :contains \"subject\" \"old\" {\r\n",
+        "} elsif header :contains \"subject\" \"old\" {\r\n",
         "  fileinto \"Archive\";\r\n",
         "}\r\n",
     );
@@ -2778,9 +2778,16 @@ fn saved_store_reopen_preserves_malformed_legacy_sweeps_and_blocks_execution_and
     let imp = crate::jobs::import_rules(&store, "out2", &import_payload, chrono::Utc::now())
         .unwrap();
     assert_eq!(imp["added"], 2, "{imp}");
-    assert_eq!(imp["left"].as_array().unwrap().len(), 4, "{imp}");
+    // Because earlier enabled `stop: true` rules (`raw_bad_num`, `raw_bad_ord`) were refused,
+    // subsequent valid rules are conservatively imported disabled with a `stopped` gap.
+    assert_eq!(imp["off"], 2, "{imp}");
+    assert_eq!(imp["left"].as_array().unwrap().len(), 6, "{imp}");
     let out2_rules = store.rules("out2").unwrap();
     assert_eq!(out2_rules.len(), 2, "{out2_rules:?}");
+    assert!(out2_rules.iter().all(|r| r["enabled"] == false));
+    assert!(out2_rules
+        .iter()
+        .all(|r| r["source"]["gaps"][0]["t"] == "stopped"));
 }
 
 #[test]
@@ -3262,4 +3269,305 @@ fn outlook_cross_block_and_nested_keep_respects_reachability_and_stop() {
     let (sieve_pad, pad_left) = to_sieve(&[raw_padded_sweep], &folders, &json!({}), false, true);
     assert!(!code(&sieve_pad).contains("fileinto"), "{sieve_pad}");
     assert_eq!(pad_left.len(), 1);
+}
+
+#[test]
+fn rejected_earlier_stopping_json_rule_disables_later_rules_while_positive_controls_stay_enabled() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(tmp.path()).unwrap();
+    store
+        .save_config(
+            "out",
+            &json!({
+                "id": "out",
+                "email": "me@outlook.test",
+                "provider": "outlook",
+                "folders": [
+                    {"id": "d-in", "name": "Inbox", "role": "inbox", "parentFolderId": ""},
+                    // Same Archive ID under a changed display name -> refuses Rule 1.
+                    {"id": "d-arch", "name": "Old Archive", "role": "archive", "parentFolderId": ""},
+                    {"id": "d-ship", "name": "Shipping", "role": "", "parentFolderId": ""},
+                    {"id": "d-trash", "name": "Deleted Items", "role": "trash", "parentFolderId": ""},
+                ]
+            }),
+        )
+        .unwrap();
+
+    // 1. Exact reviewer case: Rule 1 moves VIP mail to Archive (`stop: true`, `enabled: true`)
+    // and is refused because Archive's display name changed on the same ID; Rule 2 moves matching
+    // subjects to Shipping (`enabled: true`). Rule 2 MUST be disabled with a `stopped` gap so VIP
+    // messages do not silently move to Shipping.
+    let ordered_file = json!({
+        "format": "bareed-rules",
+        "version": 1,
+        "folders": {
+            "d-in": {"name": "Inbox", "role": "inbox"},
+            "d-arch": {"name": "Archive", "role": "archive"},
+            "d-ship": {"name": "Shipping", "role": ""},
+        },
+        "templates": {},
+        "rules": [
+            {
+                "name": "VIP to Archive",
+                "enabled": true,
+                "folder": "d-in",
+                "mode": "all",
+                "stop": true,
+                "conditions": [{"field": "sender", "op": "equals", "value": "vip@example.test"}],
+                "exceptions": [],
+                "actions": [{"type": "move", "value": "d-arch"}],
+            },
+            {
+                "name": "Subject x to Shipping",
+                "enabled": true,
+                "folder": "d-in",
+                "mode": "all",
+                "stop": false,
+                "conditions": [{"field": "subject", "op": "contains", "value": "x"}],
+                "exceptions": [],
+                "actions": [{"type": "move", "value": "d-ship"}],
+            },
+        ]
+    });
+    let bytes = serde_json::to_vec(&ordered_file).unwrap();
+    let rep = crate::jobs::import_rules(&store, "out", &bytes, chrono::Utc::now()).unwrap();
+    assert_eq!(rep["added"], 1, "{rep}");
+    assert_eq!(rep["off"], 1, "{rep}");
+    let left = rep["left"].as_array().unwrap();
+    assert_eq!(left.len(), 2, "{left:?}");
+    assert_eq!(left[0]["label"], "VIP to Archive");
+    assert_eq!(left[0]["gaps"][0]["t"], "folder_ambiguous");
+    assert_eq!(left[1]["label"], "Subject x to Shipping");
+    assert_eq!(left[1]["gaps"][0]["t"], "stopped");
+    let saved = store.rules("out").unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0]["name"], "Subject x to Shipping");
+    assert_eq!(saved[0]["enabled"], false);
+    assert_eq!(saved[0]["source"]["gaps"][0]["t"], "stopped");
+
+    // 2. When Rule 1 (`enabled: true, stop: true`) passes `from_json` cleanly but is turned off
+    // by `needs_a_look` (e.g. `purgeAfterMove: true`), Rule 2 is also disabled with `stopped`.
+    store
+        .save_config(
+            "out-purge",
+            &json!({
+                "id": "out-purge",
+                "email": "me@outlook.test",
+                "provider": "outlook",
+                "folders": [
+                    {"id": "d-in", "name": "Inbox", "role": "inbox", "parentFolderId": ""},
+                    {"id": "d-ship", "name": "Shipping", "role": "", "parentFolderId": ""},
+                    {"id": "d-trash", "name": "Deleted Items", "role": "trash", "parentFolderId": ""},
+                ]
+            }),
+        )
+        .unwrap();
+    let purge_stop_file = serde_json::to_vec(&json!({
+        "format": "bareed-rules",
+        "version": 1,
+        "folders": {
+            "d-in": {"name": "Inbox", "role": "inbox"},
+            "d-ship": {"name": "Shipping", "role": ""},
+            "d-trash": {"name": "Deleted Items", "role": "trash"},
+        },
+        "templates": {},
+        "rules": [
+            {
+                "name": "Purge VIP",
+                "enabled": true,
+                "folder": "d-in",
+                "mode": "all",
+                "stop": true,
+                "conditions": [{"field": "sender", "op": "equals", "value": "vip@example.test"}],
+                "exceptions": [],
+                "actions": [{"type": "move", "value": "d-trash", "purgeAfterMove": true}],
+            },
+            {
+                "name": "After purge",
+                "enabled": true,
+                "folder": "d-in",
+                "mode": "all",
+                "stop": false,
+                "conditions": [{"field": "subject", "op": "contains", "value": "x"}],
+                "exceptions": [],
+                "actions": [{"type": "move", "value": "d-ship"}],
+            },
+        ]
+    }))
+    .unwrap();
+    let purge_rep =
+        crate::jobs::import_rules(&store, "out-purge", &purge_stop_file, chrono::Utc::now())
+            .unwrap();
+    assert_eq!(purge_rep["added"], 2, "{purge_rep}");
+    assert_eq!(purge_rep["off"], 2, "{purge_rep}");
+    let purge_saved = store.rules("out-purge").unwrap();
+    assert_eq!(purge_saved[0]["enabled"], false);
+    assert_eq!(purge_saved[1]["enabled"], false);
+    assert_eq!(purge_saved[1]["source"]["gaps"][0]["t"], "stopped");
+
+    // 3. Positive controls:
+    // - Earlier refused rule with `stop: false` does NOT disable Rule 2.
+    // - Earlier refused rule with `enabled: false, stop: true` does NOT disable Rule 2.
+    // - Earlier valid enabled `stop: true` rule that imports cleanly does NOT disable Rule 2.
+    let folders = vec![
+        outlook_folder("d-in", "Inbox", "inbox", ""),
+        outlook_folder("d-arch", "Old Archive", "archive", ""),
+        outlook_folder("d-ship", "Shipping", "", ""),
+    ];
+    for (label, r1_enabled, r1_stop, r1_dest) in [
+        ("refused non-stop", true, false, "d-arch"),
+        ("refused disabled stop", false, true, "d-arch"),
+        ("valid active stop", true, true, "d-ship"),
+    ] {
+        let f = json!({
+            "format": "bareed-rules",
+            "version": 1,
+            "folders": {
+                "d-in": {"name": "Inbox", "role": "inbox"},
+                "d-arch": {"name": "Archive", "role": "archive"},
+                "d-ship": {"name": "Shipping", "role": ""},
+            },
+            "templates": {},
+            "rules": [
+                {
+                    "name": "First",
+                    "enabled": r1_enabled,
+                    "folder": "d-in",
+                    "mode": "all",
+                    "stop": r1_stop,
+                    "conditions": [{"field": "sender", "op": "equals", "value": "vip@example.test"}],
+                    "exceptions": [],
+                    "actions": [{"type": "move", "value": r1_dest}],
+                },
+                {
+                    "name": "Second",
+                    "enabled": true,
+                    "folder": "d-in",
+                    "mode": "all",
+                    "stop": false,
+                    "conditions": [{"field": "subject", "op": "contains", "value": "x"}],
+                    "exceptions": [],
+                    "actions": [{"type": "move", "value": "d-ship"}],
+                },
+            ]
+        });
+        let res = with_outlook(&folders, |cx| from_json(&f, cx)).unwrap();
+        assert!(res[1].gaps.is_empty(), "{label}: {:?}", res[1]);
+        assert_eq!(res[1].rule["enabled"], true, "{label}: {:?}", res[1]);
+    }
+}
+
+#[test]
+fn outlook_independent_overlapping_plain_fileinto_is_refused_while_disjoint_and_imap_preserved() {
+    let folders = vec![
+        outlook_folder("d-in", "Inbox", "inbox", ""),
+        outlook_folder("d-arch", "Archive", "archive", ""),
+        outlook_folder("d-ship", "Shipping", "", ""),
+    ];
+    let run_outlook = |script: &str| {
+        with_outlook(&folders, |cx| {
+            read(script.as_bytes(), "me@outlook.test", cx)
+        })
+        .unwrap()
+        .1
+    };
+
+    // 1. Exact reviewer case: independent `fileinto "INBOX"` + `fileinto "Shipping"` without
+    // `stop;` or disjointness can overlap on a VIP message with subject `"x"` and lose the INBOX
+    // delivery if imported as sequential enabled moves -> both moves MUST be refused on Outlook.
+    let inbox_and_ship = concat!(
+        "require [\"fileinto\"];\r\n",
+        "if address :is \"from\" \"vip@example.test\" { fileinto \"INBOX\"; }\r\n",
+        "if header :contains \"subject\" \"x\" { fileinto \"Shipping\"; }\r\n",
+    );
+    let res = run_outlook(inbox_and_ship);
+    assert_eq!(res.len(), 2, "{res:?}");
+    assert!(res[0].rule.is_null(), "INBOX move must be refused: {:?}", res[0]);
+    assert!(res[1].rule.is_null(), "Shipping move must be refused: {:?}", res[1]);
+
+    // Overlapping non-Inbox plain `fileinto` blocks without `stop;` are also refused.
+    let two_contains = concat!(
+        "require [\"fileinto\"];\r\n",
+        "if header :contains \"subject\" \"ship\" { fileinto \"Shipping\"; }\r\n",
+        "if header :contains \"subject\" \"old\" { fileinto \"Archive\"; }\r\n",
+    );
+    let res2 = run_outlook(two_contains);
+    assert!(res2[0].rule.is_null(), "{:?}", res2[0]);
+    assert!(res2[1].rule.is_null(), "{:?}", res2[1]);
+
+    // 2. Positive controls on Outlook: representable and provably disjoint scripts stay enabled.
+    let positive_cases = [
+        // Exact `stop;` on first block excludes VIP from second block.
+        concat!(
+            "require [\"fileinto\"];\r\n",
+            "if address :is \"from\" \"vip@example.test\" { fileinto \"INBOX\"; stop; }\r\n",
+            "if header :contains \"subject\" \"x\" { fileinto \"Shipping\"; }\r\n",
+        ),
+        // Mutually exclusive `if` / `elsif` chain.
+        concat!(
+            "require [\"fileinto\"];\r\n",
+            "if address :is \"from\" \"vip@example.test\" { fileinto \"INBOX\"; }\r\n",
+            "elsif header :contains \"subject\" \"x\" { fileinto \"Shipping\"; }\r\n",
+        ),
+        // Provably disjoint via explicit `not(...)`.
+        concat!(
+            "require [\"fileinto\"];\r\n",
+            "if address :is \"from\" \"vip@example.test\" { fileinto \"INBOX\"; }\r\n",
+            "if allof(not address :is \"from\" \"vip@example.test\", header :contains \"subject\" \"x\") { fileinto \"Shipping\"; }\r\n",
+        ),
+        // Provably disjoint exact `Subject` `:is` values.
+        concat!(
+            "require [\"fileinto\"];\r\n",
+            "if header :is \"subject\" \"ship\" { fileinto \"Shipping\"; }\r\n",
+            "if header :is \"subject\" \"old\" { fileinto \"Archive\"; }\r\n",
+        ),
+        // Non-delivery `addflag` block followed by plain `fileinto` block.
+        concat!(
+            "require [\"fileinto\", \"imap4flags\"];\r\n",
+            "if address :is \"from\" \"vip@example.test\" { addflag \"\\\\Seen\"; }\r\n",
+            "if header :contains \"subject\" \"x\" { fileinto \"Shipping\"; }\r\n",
+        ),
+    ];
+    for script in positive_cases {
+        let out = run_outlook(script);
+        assert_eq!(out.len(), 2, "{script} => {out:?}");
+        assert!(
+            out.iter().all(|b| b.gaps.is_empty() && b.rule["enabled"] == true),
+            "representable/disjoint case must stay enabled: {script} => {out:?}"
+        );
+    }
+
+    // 3. Genuine IMAP behavior for independent `fileinto "INBOX"` + `fileinto "Shipping"` stays
+    // preserved.
+    let imap_folders = vec![
+        Folder { id: "INBOX".into(), name: "INBOX".into(), role: "inbox".into(), parent_id: None },
+        Folder { id: "Shipping".into(), name: "Shipping".into(), role: "".into(), parent_id: None },
+    ];
+    let imap_res = with(&imap_folders, true, |cx| {
+        read(inbox_and_ship.as_bytes(), "me@imap.test", cx)
+    })
+    .unwrap()
+    .1;
+    assert_eq!(imap_res.len(), 2);
+    assert_eq!(imap_res[0].rule["actions"][0]["value"], "INBOX");
+    assert_eq!(imap_res[1].rule["actions"][0]["value"], "Shipping");
+
+    // 4. Padded ordinary IMAP folder IDs (`"Projects "` vs `"Projects"`) round-trip through
+    // JSON export/import without collapsing into each other.
+    let padded_imap = vec![
+        Folder { id: "INBOX".into(), name: "INBOX".into(), role: "inbox".into(), parent_id: None },
+        Folder { id: "Projects".into(), name: "Projects".into(), role: "".into(), parent_id: None },
+        Folder { id: "Projects ".into(), name: "Projects ".into(), role: "".into(), parent_id: None },
+    ];
+    let (exported, left) = export_json(
+        &[move_rule("Padded scope", "Projects ", "Projects ")],
+        &padded_imap,
+        &json!({}),
+        false,
+    );
+    assert!(left.is_empty(), "{left:?}");
+    let imported = with(&padded_imap, true, |cx| from_json(&exported, cx)).unwrap();
+    assert!(imported[0].gaps.is_empty(), "{:?}", imported[0]);
+    assert_eq!(imported[0].rule["folder"], "Projects ");
+    assert_eq!(imported[0].rule["actions"][0]["value"], "Projects ");
 }
