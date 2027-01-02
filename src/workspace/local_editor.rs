@@ -241,7 +241,7 @@ impl Workspace {
         Ok(json!({"field":kind,"op":test,"value":value}))
     }
 
-    pub(super) fn local_action(&self, kind: &str, value: &str) -> Result<Vec<Value>> {
+    pub(super) fn local_action(&self, kind: &str, value: &str, scope: &str) -> Result<Vec<Value>> {
         if kind == "copy"
             && !matches!(
                 self.current().provider.as_str(),
@@ -265,11 +265,14 @@ impl Workspace {
                     move_action(self.current(), value)
                 }
             }
-            "archive" => archive_action(self.current(), &self.role("inbox").unwrap_or_default())?
-                .ok_or(crate::i18n::tr("This mailbox has no Archive folder."))?,
+            "archive" => archive_action(
+                self.current(),
+                &self.role_for_scope(scope, "inbox").unwrap_or_default(),
+            )?
+            .ok_or(crate::i18n::tr("This mailbox has no Archive folder."))?,
             "delete" | "permanently delete" => {
                 let trash = self
-                    .role("trash")
+                    .role_for_scope(scope, "trash")
                     .ok_or(crate::i18n::tr("This mailbox has no Trash folder."))?;
                 let mut a = move_action(self.current(), &trash);
                 if kind == "permanently delete" {
@@ -297,6 +300,7 @@ impl Workspace {
         shown: &ShownRule,
         changes: &mut Vec<(Option<usize>, Option<Value>)>,
         first: Option<Vec<Value>>,
+        scope: &str,
         test: bool,
         ui: &Desktop,
     ) -> Result<()> {
@@ -337,7 +341,7 @@ impl Workspace {
                     {
                         continue;
                     }
-                    self.local_action(&kind, &next)?
+                    self.local_action(&kind, &next, scope)?
                 } else {
                     let value = self.form_value(i + 2);
                     if old["field"] == kind && old["op"] == next && val(old, "/value") == value {
@@ -379,13 +383,39 @@ impl Workspace {
                 rule[group] = Value::Array(rows);
             }
         }
+        let repaired_from_malformed = crate::rules::has_malformed_folder_spec(&shown.rule);
+        let prior_scope = crate::rules::rule_folder_scope(&shown.rule);
+        let implicit_inbox_missing = crate::rules::needs_sweep_pass(&shown.rule)
+            && prior_scope.is_empty()
+            && self.role("inbox").is_none();
+        let prior_effective_scope =
+            if prior_scope.is_empty() && crate::rules::needs_sweep_pass(&shown.rule) {
+                self.role("inbox").unwrap_or_default()
+            } else {
+                prior_scope
+            };
+        let subfolders_expanded = shown.rule.is_object()
+            && !matches!(scope, "" | "*")
+            && ui.get_rule_include_subfolders()
+            && shown.rule["includeSubfolders"] != true;
+        let scope_changed = shown.rule.is_object()
+            && (implicit_inbox_missing || prior_effective_scope != scope || subfolders_expanded);
         let actions = &rule["actions"];
-        if !test && (*actions != shown.rule["actions"] || ui.get_rule_run_now()) {
+        if !test
+            && (*actions != shown.rule["actions"]
+                || ui.get_rule_run_now()
+                || repaired_from_malformed
+                || scope_changed)
+        {
+            let scope_trash = self.role_for_scope(scope, "trash");
             if actions.as_array().into_iter().flatten().any(|a| {
                 a["type"] == "move"
                     && (a["purgeAfterMove"] == true
-                        || (*actions != shown.rule["actions"]
-                            && self.role("trash").is_some_and(|t| a["value"] == t)))
+                        || ((*actions != shown.rule["actions"]
+                            || repaired_from_malformed
+                            || scope_changed)
+                            && (a["value"].as_str().is_some_and(|v| self.is_trash_folder(v))
+                                || scope_trash.as_deref().is_some_and(|t| a["value"] == t))))
             }) && self.rule_field_value(CONFIRM) != "Yes"
             {
                 return Err(crate::i18n::tr("Confirm deletion by this rule").into());

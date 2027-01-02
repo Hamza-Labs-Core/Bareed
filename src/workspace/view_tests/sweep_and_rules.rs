@@ -288,6 +288,14 @@ fn edit_sweep_rule_and_enhanced_local_rule_editor_features() {
     assert_eq!(v.ui.get_rule_preview_summary().as_str(), "This rule matches 2 messages now.");
     assert_eq!(v.ui.get_rule_preview_items().row_count(), 2);
 
+    // Expanding a Trash-moving rule to include subfolders requires explicit deletion confirmation.
+    assert!(
+        v.w.submit("Save", &v.ui).is_err(),
+        "expanding a Trash-moving rule to subfolders must require deletion confirmation"
+    );
+    let confirm_i = idx_of(&v.w, "Confirm deletion by this rule");
+    v.w.edit_field(confirm_i, "Yes".into(), &v.ui);
+
     // Save + Run now saves the migrated rule with stop=true and includeSubfolders=true and executes it.
     let save_req = v.w.submit("Save", &v.ui).unwrap().unwrap();
     assert_eq!(save_req["op"], "rule");

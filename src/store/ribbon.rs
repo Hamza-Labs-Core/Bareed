@@ -160,7 +160,23 @@ fn move_action_for(config: &Value, destination: &str) -> Value {
 }
 
 fn resolve_sweep_plan(config: &Value, spec: &Value) -> Result<SweepPlan> {
-    let folder_scope = val(spec, "/folder").trim().to_owned();
+    let raw_folder = val(spec, "/folder");
+    if !raw_folder.is_empty() && raw_folder.trim().is_empty() {
+        return Err(crate::i18n::tr("Choose a sender and a different destination.").into());
+    }
+    if raw_folder != "*" && raw_folder.trim() == "*" {
+        return Err(crate::i18n::tr(
+            "A folder literally named * can't be used as a rule scope because * means All folders. Choose another folder or All folders.",
+        )
+        .into());
+    }
+    let folder_scope = raw_folder;
+    if folder_scope == "*" && spec["allFolders"] != true && physical_id(config, "*") {
+        return Err(crate::i18n::tr(
+            "A folder literally named * can't be used as a rule scope because * means All folders. Choose another folder or All folders.",
+        )
+        .into());
+    }
     let match_domain = spec["matchDomain"] == true;
     let raw_sender_str = val(spec, "/sender");
     let raw_sender = crate::junk::RawSender::new(&raw_sender_str);
@@ -426,6 +442,9 @@ impl Store {
     /// other folder there it would lose that label. A folder inside Trash or
     /// Deleted Items is never one.
     pub(crate) fn rule_folders(config: &Value, rule: &Value, folder: Option<&str>, subfolders: Option<bool>) -> Vec<String> {
+        if crate::rules::has_malformed_folder_spec(rule) {
+            return vec![];
+        }
         let scope = folder.map(str::to_owned).unwrap_or_else(|| crate::rules::rule_folder_scope(rule));
         let destination = crate::rules::move_destination(rule).unwrap_or("");
         let (scope, subfolders) = if scope == "*" && is_archive_all_folder(config, destination) {
@@ -635,6 +654,9 @@ impl Store {
         mut before: impl FnMut(&Tx) -> Result<Before>,
         edits: &mut Vec<UndoEdit>,
     ) -> Result<(usize, Vec<String>)> {
+        if crate::rules::has_malformed_folder_spec(rule) {
+            return Ok((0, vec![]));
+        }
         let acts = self.acts(account, config, rule)?;
         let remembers = crate::rules::needs_sweep_pass(rule);
         let folders: HashSet<String> = pick.folders.iter().cloned().collect();
@@ -794,6 +816,9 @@ impl Store {
         only: Option<HashSet<String>>,
         now: i64,
     ) -> Result<Vec<Found>> {
+        if crate::rules::has_malformed_folder_spec(rule) {
+            return Ok(vec![]);
+        }
         let config = self.config(account)?;
         let rule = crate::rules::migrate_sweep_rule(rule);
         let pick = Pick { folders: Self::rule_folders(&config, &rule, folder, subfolders), read, only, ..Default::default() };
@@ -872,6 +897,9 @@ impl Store {
         only: Option<HashSet<String>>,
         now: i64,
     ) -> Result<(usize, Vec<String>)> {
+        if crate::rules::has_malformed_folder_spec(rule) {
+            return Ok((0, vec![]));
+        }
         self.check_destination(account, rule)?;
         let config = self.config(account)?;
         let rule = crate::rules::migrate_sweep_rule(rule);
@@ -1036,7 +1064,11 @@ impl Store {
     pub fn run_sweeps(&self, account: &str, now: i64) -> Result<()> {
         let touches = self.rule_touches(account)?;
         let rules = self.rules(account)?;
-        if !rules.iter().any(|r| r["enabled"] == true && crate::rules::needs_sweep_pass(r)) {
+        if !rules.iter().any(|r| {
+            r["enabled"] == true
+                && !crate::rules::has_malformed_folder_spec(r)
+                && crate::rules::needs_sweep_pass(r)
+        }) {
             return self.forget_touches(&touches);
         }
         let config = self.config(account)?;
@@ -1101,7 +1133,10 @@ impl Store {
             }
         }
         for (i, stored) in rules.iter().enumerate() {
-            if stored["enabled"] != true || !crate::rules::needs_sweep_pass(stored) {
+            if stored["enabled"] != true
+                || crate::rules::has_malformed_folder_spec(stored)
+                || !crate::rules::needs_sweep_pass(stored)
+            {
                 continue;
             }
             let rule = crate::rules::migrate_sweep_rule(stored);

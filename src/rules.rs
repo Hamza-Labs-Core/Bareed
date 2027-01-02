@@ -365,6 +365,9 @@ pub fn scope_folders(config: &Value, scope: &str, include_subfolders: bool) -> V
 /// unless it goes over old mail by itself (`needs_sweep_pass`): that one
 /// stays in the inbox.
 pub fn applies_in(config: &Value, rule: &Value, folder: &str) -> bool {
+    if has_malformed_folder_spec(rule) {
+        return false;
+    }
     if folder.is_empty() {
         return true;
     }
@@ -385,6 +388,9 @@ pub fn format_rule_folder_scope(
     rule: &Value,
     folders: &[(String, String, String, bool)],
 ) -> String {
+    if has_malformed_folder_spec(rule) {
+        return crate::i18n::tr("Invalid folder").to_owned();
+    }
     let scope = rule_folder_scope(rule);
     if scope == "*" {
         return crate::i18n::tr("All folders").to_owned();
@@ -564,6 +570,21 @@ pub fn address_matches_domain(address: &str, domain: &str) -> bool {
     !a.is_empty() && a == d
 }
 
+fn address_matches_domain_ascii(address: &str, domain: &str) -> bool {
+    let target = domain.trim().trim_start_matches('@');
+    if target.is_empty() {
+        return false;
+    }
+    let Some((_, addr_domain)) = address.trim().rsplit_once('@') else {
+        return false;
+    };
+    let raw_domain = addr_domain.trim();
+    if raw_domain.is_empty() || raw_domain.chars().any(crate::avatar::is_confusable_email_char) {
+        return false;
+    }
+    raw_domain.to_ascii_lowercase() == target.to_ascii_lowercase()
+}
+
 /// One condition or exception, with its text read and its pattern compiled
 /// once for all the mail it is checked against.
 struct Cond {
@@ -571,6 +592,10 @@ struct Cond {
     raw_pattern: String,
     pattern: String,
     addr_pattern: String,
+    /// When `true` (set on Sieve `i;ascii-casemap` imports whose pattern would
+    /// otherwise broaden under full Unicode / SpecialCasing folding), fold only
+    /// ASCII `A-Z` to `a-z` per RFC 4790 §9.2.1.
+    ascii_case: bool,
     re: Option<regex::Regex>,
 }
 
@@ -592,14 +617,24 @@ impl Cond {
         }
         let c = &condition;
         let raw_pattern = c["value"].as_str().unwrap_or("").trim().to_owned();
-        let pattern: String = raw_pattern.case_fold().collect();
-        let addr_pattern = fold_address_raw(&raw_pattern);
+        let ascii_case = c["asciiCase"] == true;
+        let pattern: String = if ascii_case {
+            raw_pattern.to_ascii_lowercase()
+        } else {
+            raw_pattern.case_fold().collect()
+        };
+        let addr_pattern = if ascii_case {
+            raw_pattern.to_ascii_lowercase()
+        } else {
+            fold_address_raw(&raw_pattern)
+        };
         let re = (c["op"] == "regex").then(|| validate_regex(&raw_pattern).ok()).flatten();
         Cond {
             c: condition,
             raw_pattern,
             pattern,
             addr_pattern,
+            ascii_case,
             re,
         }
     }
@@ -611,14 +646,24 @@ impl Cond {
             if pattern.is_empty() {
                 return false;
             }
-            let s: String = s.case_fold().collect();
+            let s: String = if self.ascii_case {
+                s.to_ascii_lowercase()
+            } else {
+                s.case_fold().collect()
+            };
             match c["op"].as_str() {
                 Some("wildcard") => glob(pattern, &s),
                 Some("equals") => s == *pattern,
                 Some("starts with") => s.starts_with(pattern.as_str()),
                 Some("ends with") => s.ends_with(pattern.as_str()),
                 Some("contains") => s.contains(pattern.as_str()),
-                Some("domain") => address_matches_domain(&s, pattern),
+                Some("domain") => {
+                    if self.ascii_case {
+                        address_matches_domain_ascii(&s, pattern)
+                    } else {
+                        address_matches_domain(&s, pattern)
+                    }
+                }
                 Some("regex") => self.re.as_ref().is_some_and(|re| re.is_match(&s)),
                 _ => false,
             }
@@ -634,14 +679,24 @@ impl Cond {
             if trust_granting && raw_addr.chars().any(crate::avatar::is_confusable_email_char) {
                 return false;
             }
-            let folded = fold_address_raw(raw_addr);
+            let folded = if self.ascii_case {
+                raw_addr.to_ascii_lowercase()
+            } else {
+                fold_address_raw(raw_addr)
+            };
             match c["op"].as_str() {
                 Some("wildcard") => glob(&self.addr_pattern, &folded),
                 Some("equals") => folded == self.addr_pattern,
                 Some("starts with") => folded.starts_with(self.addr_pattern.as_str()),
                 Some("ends with") => folded.ends_with(self.addr_pattern.as_str()),
                 Some("contains") => folded.contains(self.addr_pattern.as_str()),
-                Some("domain") => address_matches_domain(raw_addr, &self.raw_pattern),
+                Some("domain") => {
+                    if self.ascii_case {
+                        address_matches_domain_ascii(raw_addr, &self.raw_pattern)
+                    } else {
+                        address_matches_domain(raw_addr, &self.raw_pattern)
+                    }
+                }
                 Some("regex") => self.re.as_ref().is_some_and(|re| {
                     // Prevent Rust regex Unicode case-folding from folding confusables (e.g.
                     // U+212A Kelvin -> 'k', U+017F long s -> 's') into ASCII pattern letters.
@@ -838,12 +893,19 @@ pub fn older_than_days(rule: &Value) -> Option<u64> {
 
 /// Optional folder scope of a local rule (`""` = any folder / incoming,
 /// `"*"` = every physical folder, otherwise a specific folder ID).
+/// Preserves exact untrimmed folder IDs (e.g. IMAP `"Projects "` vs
+/// `"Projects"`); whitespace-only and padded wildcard values are rejected by
+/// [`has_malformed_scope`].
 pub fn rule_folder_scope(rule: &Value) -> String {
-    let f = rule["folder"].as_str().unwrap_or("").trim();
-    if !f.is_empty() {
-        return f.to_owned();
+    if let Some(f) = rule["folder"].as_str() {
+        if !f.is_empty() {
+            return f.to_owned();
+        }
     }
-    rule["sweep"]["folder"].as_str().unwrap_or("").trim().to_owned()
+    rule["sweep"]["folder"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned()
 }
 
 /// True if this rule needs folder-level sweep evaluation after sync (legacy
@@ -860,12 +922,58 @@ pub fn is_legacy_sweep_rule(rule: &Value) -> bool {
     rule["sweep"].is_object()
 }
 
+fn is_malformed_folder_field(v: Option<&Value>) -> bool {
+    match v {
+        None | Some(Value::Null) => false,
+        Some(Value::String(s)) => {
+            (!s.is_empty() && s.trim().is_empty()) || (s != "*" && s.trim() == "*")
+        }
+        Some(_) => true,
+    }
+}
+
+/// True when a rule carries an explicitly malformed folder scope — a non-string,
+/// non-null value or a whitespace-only string — in top-level `folder` or legacy
+/// `sweep.folder` (or a non-object, non-null `sweep`). Absent, `null`, `""`,
+/// and `"*"` remain valid.
+pub fn has_malformed_scope(rule: &Value) -> bool {
+    if is_malformed_folder_field(rule.get("folder")) {
+        return true;
+    }
+    match rule.get("sweep") {
+        None | Some(Value::Null) => false,
+        Some(Value::Object(sweep)) => is_malformed_folder_field(sweep.get("folder")),
+        Some(_) => true,
+    }
+}
+
+/// True when a legacy `sweep` object carries an explicitly malformed
+/// `destination` (non-string, non-null, or whitespace-only string).
+pub fn has_malformed_sweep_destination(rule: &Value) -> bool {
+    rule.get("sweep")
+        .and_then(Value::as_object)
+        .is_some_and(|sweep| is_malformed_folder_field(sweep.get("destination")))
+}
+
+/// True when a rule's folder scope or legacy `sweep` metadata is malformed and
+/// must neither be migrated into an unrestricted rule nor executed.
+pub fn has_malformed_folder_spec(rule: &Value) -> bool {
+    has_malformed_scope(rule) || has_malformed_sweep_destination(rule)
+}
+
+/// True when `folder_id` collides with a reserved scope token in the persisted
+/// rule schema (`""` = any/inbox, `"*"` = all folders, or whitespace-only) and
+/// therefore cannot be stored unambiguously as a single-folder scope.
+pub fn is_unrepresentable_folder_scope_id(folder_id: &str) -> bool {
+    folder_id.trim().is_empty() || folder_id.trim() == "*"
+}
+
 /// Migrates a legacy saved `sweep` rule (using the old `scope` strings
 /// `"All messages"`, `"Keep latest"`, `"Older than 10 days"`) into the
 /// unified editable local rule format without losing any fields.
-/// Idempotent: already-migrated or ordinary rules are returned unchanged.
+/// Idempotent: already-migrated, malformed, or ordinary rules are returned unchanged.
 pub fn migrate_sweep_rule(rule: &Value) -> Value {
-    if !rule["sweep"].is_object() {
+    if !rule["sweep"].is_object() || has_malformed_folder_spec(rule) {
         return rule.clone();
     }
     let sweep = &rule["sweep"];
@@ -882,10 +990,9 @@ pub fn migrate_sweep_rule(rule: &Value) -> Value {
                 .map(|s| fold_address_raw(crate::junk::RawSender::new(s).as_raw()))
         })
         .unwrap_or_default();
-    let folder = sweep["folder"].as_str().unwrap_or("").trim().to_owned();
+    let folder = sweep["folder"].as_str().unwrap_or("").to_owned();
     let dest = sweep["destination"]
         .as_str()
-        .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .or_else(|| {
@@ -1085,12 +1192,13 @@ impl<'a> Prepared<'a> {
             sweeps: vec![],
         };
         for (i, r) in rules.iter().enumerate() {
-            let rule = if is_legacy_sweep_rule(r) {
+            let malformed = has_malformed_folder_spec(r);
+            let rule = if is_legacy_sweep_rule(r) && !malformed {
                 std::borrow::Cow::Owned(migrate_sweep_rule(r))
             } else {
                 std::borrow::Cow::Borrowed(r)
             };
-            if r["enabled"] == true {
+            if r["enabled"] == true && !malformed {
                 if r["stop"] == true {
                     match only_sender(&rule) {
                         Some((from, false)) => prepared.stops_from.entry(from).or_default().push(i),
@@ -1125,10 +1233,13 @@ impl<'a> Prepared<'a> {
 
     /// Whether rule `i` applies in `folder`.
     fn applies(&self, i: usize, folder: &str) -> bool {
+        let r = &self.ready[i];
+        if has_malformed_folder_spec(&r.rule) {
+            return false;
+        }
         if folder.is_empty() {
             return true;
         }
-        let r = &self.ready[i];
         if let Some(&known) = r.folders.borrow().get(folder) {
             return known;
         }
@@ -1192,7 +1303,11 @@ impl<'a> Prepared<'a> {
     pub fn rules_before(&self, upto: usize, message: &Value, now_micros: i64, past_kept: &PastKept) -> (Vec<MatchedRule<'a>>, bool) {
         let mut out = vec![];
         for (i, r) in self.rules[..upto].iter().enumerate() {
-            if r["enabled"] != true || r["sweep"].is_object() || !self.matches(i, message, now_micros) {
+            if r["enabled"] != true
+                || r["sweep"].is_object()
+                || has_malformed_folder_spec(r)
+                || !self.matches(i, message, now_micros)
+            {
                 continue;
             }
             let acts = !self.into_deleted(i)
@@ -1286,6 +1401,9 @@ pub fn find_existing_sweep_rule<'a>(
         return None;
     }
     let same_sender = |raw: &&Value| {
+        if has_malformed_folder_spec(raw) {
+            return false;
+        }
         let is_sweep = raw["sweep"].is_object()
             || raw["sweepRule"] == true
             || raw["name"].as_str().is_some_and(|n| n.starts_with("Sweep:"));

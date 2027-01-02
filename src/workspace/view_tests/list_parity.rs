@@ -1087,10 +1087,20 @@ fn s5_create_rule_carries_folder_to_local_rule_editor_and_omits_from_server_rule
     // Server replies unsupported -> must open local "New rule" dialog scoped to "Projects"!
     v.w.server_result("a", Ok(json!({"unsupported": true})), &v.ui);
     assert_eq!(v.ui.get_form(), "New rule", "unsupported server rules must open local rule editor");
-    let apply_to = v.w.fields.iter().find(|f| f.key == "Apply to").expect("Apply to field in local rule editor");
-    assert_eq!(apply_to.value_key.as_str(), "Projects", "local rule editor must carry clicked message's folder");
+    assert_eq!(
+        v.w.rule_editor_scope_choice(),
+        Some(RuleScopeChoice::Folder("Projects".into())),
+        "local rule editor must carry clicked message's folder"
+    );
     let pattern = v.w.fields.iter().find(|f| f.key == "Pattern").expect("Pattern field");
     assert_eq!(pattern.value.as_str(), "bob@x.test");
+    v.w.edit_field(0, "Projects sender".into(), &v.ui);
+    let saved = v.w.submit("Save", &v.ui).unwrap().expect("save job");
+    assert_eq!(saved["op"], "rule");
+    assert_eq!(
+        saved["body"]["folder"], "Projects",
+        "submitted rule must preserve raw folder ID"
+    );
     v.w.close_form(&v.ui);
 
     // 2. Outlook account where server rules ARE supported -> server rule runs on Inbox only,

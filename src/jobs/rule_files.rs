@@ -3,7 +3,12 @@ use super::*;
 use crate::server_rules::to_local::{self, interchange};
 
 /// What a rule matches and does, whatever it is called.
+/// Malformed rules and legacy unmigrated `sweep` rules are never considered
+/// duplicates of valid rules because runtime skips them.
 fn same(a: &Value, b: &Value) -> bool {
+    if crate::rules::has_malformed_folder_spec(a) || crate::rules::has_malformed_folder_spec(b) {
+        return false;
+    }
     [
         "conditions",
         "exceptions",
@@ -12,6 +17,7 @@ fn same(a: &Value, b: &Value) -> bool {
         "stop",
         "folder",
         "includeSubfolders",
+        "sweep",
     ]
     .iter()
     .all(|key| {
@@ -20,6 +26,17 @@ fn same(a: &Value, b: &Value) -> bool {
         };
         a[*key] == b[*key] || (empty(&a[*key]) && empty(&b[*key]))
     })
+}
+/// True when `rule` is eligible to execute and enforce `stop` at runtime
+/// (matches `Prepared::rules_before` in `src/rules.rs`).
+fn can_execute_stop(rule: &Value) -> bool {
+    rule["enabled"] == true
+        && !rule["sweep"].is_object()
+        && !crate::rules::has_malformed_folder_spec(rule)
+}
+/// Sort key matching `Store::rules` execution order in `src/store.rs`.
+fn rule_exec_key(rule: &Value) -> (u64, String) {
+    (rule["order"].as_u64().unwrap_or(u64::MAX), val(rule, "/id"))
 }
 /// A rule that sends or deletes mail, or that trusts a sender, waits for the
 /// reader to turn it on.
@@ -42,6 +59,7 @@ pub(crate) fn import(s: &Store, account: &str, bytes: &[u8], now: DateTime<Utc>)
     let cx = to_local::Context {
         account,
         imap: config["provider"] == "imap",
+        outlook: config["provider"] == "outlook",
         folders: &folders,
         labels: &Value::Null,
     };
@@ -53,27 +71,78 @@ pub(crate) fn import(s: &Store, account: &str, bytes: &[u8], now: DateTime<Utc>)
         }
     };
     let mut existing = s.rules(account)?;
-    let (mut added, mut off, mut already) = (0usize, 0usize, 0usize);
+    let (mut added, mut off, mut already, mut skipped) = (0usize, 0usize, 0usize, 0usize);
     let (mut left, mut last) = (vec![], String::new());
     let total = brought.len();
-    for one in brought {
+    let mut lost_stop = false;
+    let mut required_stop_before: Option<(u64, String)> = None;
+    let mut prior_active_stops: Vec<(u64, String)> = vec![];
+    for mut one in brought {
         let mut rule = one.rule;
-        if !one.gaps.is_empty() {
-            left.push(json!({"label":one.name,"gaps":one.gaps}));
+        if lost_stop && rule.is_object() && rule["enabled"] == true {
+            let g = to_local::gap("stopped", "", "", "");
+            if !one.gaps.contains(&g) {
+                one.gaps.push(g);
+            }
+            rule["enabled"] = json!(false);
         }
         if rule.is_null() {
+            if !one.gaps.is_empty() {
+                left.push(json!({"label":one.name,"gaps":one.gaps}));
+            }
+            skipped += 1;
             continue;
         }
         if val(&rule, "/name").is_empty() {
             rule["name"] = json!(crate::i18n::tr("Rule from a file"));
         }
+        let wanted_active_stop = rule["enabled"] == true && rule["stop"] == true;
         if existing.iter().any(|e| same(e, &rule)) {
             already += 1;
+            // If an existing executable duplicate executes BEFORE an earlier
+            // active stopping rule from this file under `Store::rules` order,
+            // report the ordering conflict alongside any prior conversion gaps
+            // without silently reordering rules.
+            let dup_precedes_prior_stop = existing
+                .iter()
+                .filter(|e| same(e, &rule) && can_execute_stop(e))
+                .map(rule_exec_key)
+                .any(|dup_key| prior_active_stops.iter().any(|stop_key| dup_key < *stop_key));
+            if dup_precedes_prior_stop {
+                let g = to_local::gap("stopped", "", "", "");
+                if !one.gaps.contains(&g) {
+                    one.gaps.push(g);
+                }
+            }
+            if !one.gaps.is_empty() {
+                left.push(json!({"label":one.name,"gaps":one.gaps}));
+            }
+            if wanted_active_stop {
+                if let Some(min_key) = existing
+                    .iter()
+                    .filter(|e| same(e, &rule) && can_execute_stop(e))
+                    .map(rule_exec_key)
+                    .min()
+                {
+                    prior_active_stops.push(min_key.clone());
+                    required_stop_before = Some(match required_stop_before {
+                        Some(prev) => prev.max(min_key),
+                        None => min_key,
+                    });
+                } else {
+                    lost_stop = true;
+                }
+            }
             continue;
         }
-        let kept = rule.clone();
         if let Err(e) = validate_and_prepare_rule(s, account, &mut rule, now) {
+            if !one.gaps.is_empty() {
+                left.push(json!({"label":one.name,"gaps":one.gaps}));
+            }
             left.push(json!({"label":one.name,"problem":e.to_string()}));
+            if wanted_active_stop {
+                lost_stop = true;
+            }
             continue;
         }
         if !one.gaps.is_empty() || needs_a_look(&rule) {
@@ -82,22 +151,51 @@ pub(crate) fn import(s: &Store, account: &str, bytes: &[u8], now: DateTime<Utc>)
         if !one.gaps.is_empty() {
             rule["source"] = json!({"file":kind.name(),"gaps":one.gaps});
         }
-        // Each is stored after the one before it, so they run in the file's
-        // order.
-        for attempt in 0.. {
-            let id = s.save_item(account, "Rules", rule.clone())?;
-            if id > last {
-                last = id;
-                break;
+        // Atomically assign a fresh ID strictly greater than `last`, check
+        // execution order against any deduplicated earlier active stopping
+        // rule BEFORE `tx.put`, and commit once so no unsafe enabled state is
+        // ever exposed on disk or to concurrent sync.
+        let enabled_before_insert = rule["enabled"] == true;
+        let stop_gap = to_local::gap("stopped", "", "", "");
+        let base_gaps = one.gaps.clone();
+        let file_kind = kind.name();
+        let stored = s.insert_rule_ordered(account, &last, rule, |assigned_id, candidate| {
+            let saved_key = (
+                candidate["order"].as_u64().unwrap_or(u64::MAX),
+                assigned_id.to_owned(),
+            );
+            if candidate["enabled"] == true
+                && required_stop_before
+                    .as_ref()
+                    .is_some_and(|req| saved_key <= *req)
+            {
+                let mut gaps = base_gaps.clone();
+                if !gaps.contains(&stop_gap) {
+                    gaps.push(stop_gap.clone());
+                }
+                candidate["enabled"] = json!(false);
+                candidate["source"] = json!({"file":file_kind,"gaps":gaps});
             }
-            s.remove(account, "Rules", &id)?;
-            if attempt == 50 {
-                return Err(crate::i18n::tr("Couldn't save the rule in order.").into());
+        })?;
+        last = val(&stored, "/id");
+        let disabled_by_order = enabled_before_insert && stored["enabled"] != true;
+        if disabled_by_order && !one.gaps.contains(&stop_gap) {
+            one.gaps.push(stop_gap);
+        }
+        if !one.gaps.is_empty() {
+            left.push(json!({"label":one.name,"gaps":one.gaps}));
+        }
+        if wanted_active_stop {
+            if stored["enabled"] != true {
+                lost_stop = true;
+            } else {
+                prior_active_stops.push(rule_exec_key(&stored));
             }
         }
-        existing.push(kept);
+        let is_off = stored["enabled"] != true;
+        existing.push(stored);
         added += 1;
-        off += usize::from(rule["enabled"] != true);
+        off += usize::from(is_off);
     }
     tracing::info!(
         event = "rules.import",
@@ -107,6 +205,7 @@ pub(crate) fn import(s: &Store, account: &str, bytes: &[u8], now: DateTime<Utc>)
         added,
         off,
         already,
+        skipped,
         incomplete = left.len(),
         milliseconds = started.elapsed().as_millis() as u64,
         "Read a rules file"
@@ -139,12 +238,13 @@ pub(crate) fn export(
             templates[&id] = template;
         }
     }
+    let outlook = config["provider"] == "outlook";
     let (text, left) = if sieve {
         let imap = config["provider"] == "imap";
-        interchange::to_sieve(&rules, &folders, &templates, imap)
+        interchange::to_sieve(&rules, &folders, &templates, imap, outlook)
     } else {
-        let file = interchange::to_json(&rules, &folders, &templates);
-        (serde_json::to_string_pretty(&file)?, vec![])
+        let (file, left) = interchange::export_json(&rules, &folders, &templates, outlook);
+        (serde_json::to_string_pretty(&file)?, left)
     };
     tracing::info!(
         event = "rules.export",

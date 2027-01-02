@@ -141,12 +141,14 @@ impl Workspace {
                 id: f.0.clone(),
                 name: f.1.clone(),
                 role: f.2.clone(),
+                parent_id: None,
             })
             .collect();
         let labels = self.copy_labels(account);
         let cx = to_local::Context {
             account,
             imap: a.provider == "imap",
+            outlook: a.provider == "outlook",
             folders: &folders,
             labels: &labels,
         };

@@ -7,21 +7,38 @@ use super::*;
 /// Move and Copy actions file into, "in folder" conditions, and automatic
 /// Sweep source/destination folders.
 fn remap_rule(rule: &mut Value, map: &std::collections::HashMap<String, String>) -> bool {
-    let mut changed = false;
-    let mut swap = |v: &mut Value| {
+    let swap = |v: &mut Value| -> bool {
         if let Some(new) = v.as_str().and_then(|old| map.get(old)) {
             *v = json!(new);
-            changed = true;
+            return true;
         }
+        false
     };
+    let swap_scope = |v: &mut Value| -> bool {
+        if let Some(old) = v.as_str() {
+            if crate::rules::is_unrepresentable_folder_scope_id(old) {
+                return false;
+            }
+            if let Some(new) = map.get(old) {
+                if crate::rules::is_unrepresentable_folder_scope_id(new) {
+                    return false;
+                }
+                *v = json!(new);
+                return true;
+            }
+        }
+        false
+    };
+    let mut changed = false;
     if let Some(folder) = rule.get_mut("folder") {
-        swap(folder);
+        changed |= swap_scope(folder);
     }
     if let Some(sweep) = rule.get_mut("sweep").and_then(Value::as_object_mut) {
-        for field in ["folder", "destination"] {
-            if let Some(v) = sweep.get_mut(field) {
-                swap(v);
-            }
+        if let Some(v) = sweep.get_mut("folder") {
+            changed |= swap_scope(v);
+        }
+        if let Some(v) = sweep.get_mut("destination") {
+            changed |= swap(v);
         }
     }
     for action in rule
@@ -35,7 +52,7 @@ fn remap_rule(rule: &mut Value, map: &std::collections::HashMap<String, String>)
             .is_some_and(|t| t.contains("move") || t.contains("copy"))
         {
             if let Some(v) = action.get_mut("value") {
-                swap(v);
+                changed |= swap(v);
             }
         }
     }
@@ -48,7 +65,7 @@ fn remap_rule(rule: &mut Value, map: &std::collections::HashMap<String, String>)
         {
             if c["field"] == "folder" {
                 if let Some(v) = c.get_mut("value") {
-                    swap(v);
+                    changed |= swap(v);
                 }
             }
         }

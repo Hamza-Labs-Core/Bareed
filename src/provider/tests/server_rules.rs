@@ -2228,11 +2228,11 @@ fn sweep_server_rules_map_and_link_for_graph_gmail_proton_and_managesieve() {
         .any(|r| r.method == "POST" && r.path.ends_with("/messageRules")));
     // Verify Graph Sweep rule round-trips cleanly through to_local & linked.
     let g_folders = vec![
-        to_local::Folder { id: "inbox-id".into(), name: "Inbox".into(), role: "inbox".into() },
-        to_local::Folder { id: "trash-id".into(), name: "Deleted Items".into(), role: "trash".into() },
-        to_local::Folder { id: "arch-id".into(), name: "Archive".into(), role: "archive".into() },
+        to_local::Folder { id: "inbox-id".into(), name: "Inbox".into(), role: "inbox".into(), parent_id: Some(String::new()) },
+        to_local::Folder { id: "trash-id".into(), name: "Deleted Items".into(), role: "trash".into(), parent_id: Some(String::new()) },
+        to_local::Folder { id: "arch-id".into(), name: "Archive".into(), role: "archive".into(), parent_id: Some(String::new()) },
     ];
-    let g_cx = to_local::Context { account: "ms", imap: false, folders: &g_folders, labels: &Value::Null };
+    let g_cx = to_local::Context { account: "ms", imap: false, outlook: true, folders: &g_folders, labels: &Value::Null };
     let copies = to_local::map(&res["rules"][0], "Sweep: news@shop.test", &g_cx);
     assert_eq!(copies.len(), 1);
     assert_eq!(copies[0].fit, to_local::Fit::Full);
@@ -2314,14 +2314,15 @@ fn sweep_server_rules_map_and_link_for_graph_gmail_proton_and_managesieve() {
     assert_eq!(gm_res["rules"][0]["action"]["addLabelIds"], json!(["Label_7"]));
     assert_eq!(gm_res["rules"][0]["action"]["removeLabelIds"], json!(["INBOX"]));
     let gm_folders = vec![
-        to_local::Folder { id: "INBOX".into(), name: "Inbox".into(), role: "inbox".into() },
-        to_local::Folder { id: "[Gmail]/Trash".into(), name: "Trash".into(), role: "trash".into() },
-        to_local::Folder { id: "[Gmail]/All Mail".into(), name: "All Mail".into(), role: "all".into() },
-        to_local::Folder { id: "Newsletters".into(), name: "Newsletters".into(), role: "".into() },
+        to_local::Folder { id: "INBOX".into(), name: "Inbox".into(), role: "inbox".into(), parent_id: None },
+        to_local::Folder { id: "[Gmail]/Trash".into(), name: "Trash".into(), role: "trash".into(), parent_id: None },
+        to_local::Folder { id: "[Gmail]/All Mail".into(), name: "All Mail".into(), role: "all".into(), parent_id: None },
+        to_local::Folder { id: "Newsletters".into(), name: "Newsletters".into(), role: "".into(), parent_id: None },
     ];
     let gm_cx = to_local::Context {
         account: "gm",
         imap: true,
+        outlook: false,
         folders: &gm_folders,
         labels: &gm_res["capabilities"]["labels"],
     };
@@ -2384,11 +2385,11 @@ fn sweep_server_rules_map_and_link_for_graph_gmail_proton_and_managesieve() {
     assert!(plog.iter().any(|r| r.method == "PUT" && r.path == "/mail/v4/filters/check"));
     assert!(plog.iter().any(|r| r.method == "POST" && r.path == "/mail/v4/filters"));
     let pr_folders = vec![
-        to_local::Folder { id: "0".into(), name: "Inbox".into(), role: "inbox".into() },
-        to_local::Folder { id: "3".into(), name: "Trash".into(), role: "trash".into() },
-        to_local::Folder { id: "6".into(), name: "Archive".into(), role: "archive".into() },
+        to_local::Folder { id: "0".into(), name: "Inbox".into(), role: "inbox".into(), parent_id: None },
+        to_local::Folder { id: "3".into(), name: "Trash".into(), role: "trash".into(), parent_id: None },
+        to_local::Folder { id: "6".into(), name: "Archive".into(), role: "archive".into(), parent_id: None },
     ];
-    let pr_cx = to_local::Context { account: "pr", imap: false, folders: &pr_folders, labels: &Value::Null };
+    let pr_cx = to_local::Context { account: "pr", imap: false, outlook: false, folders: &pr_folders, labels: &Value::Null };
     let pr_copies = to_local::map(&pr_res["rules"][0], "Sweep: alerts@bank.test", &pr_cx);
     assert_eq!(pr_copies.len(), 1);
     assert_eq!(pr_copies[0].fit, to_local::Fit::Full, "Proton fileinto trash must copy cleanly: {:?}", pr_copies[0].gaps);

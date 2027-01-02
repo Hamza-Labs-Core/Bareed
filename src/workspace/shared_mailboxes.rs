@@ -87,6 +87,39 @@ impl Workspace {
             .find(|f| f.2 == role && mailboxes::owner(&f.0) == mount)
             .map(|f| f.0.clone())
     }
+    /// The folder with `role` in the mailbox owning `scope` (for Outlook
+    /// personal or mounted shared mailboxes; non-Outlook providers have no
+    /// mounted shared mailboxes so literal `v1:shared:...` names stay in the
+    /// account itself).
+    pub(super) fn role_for_scope(&self, scope: &str, role: &str) -> Option<String> {
+        if self.current().provider != "outlook" {
+            return self
+                .current()
+                .folders
+                .iter()
+                .find(|f| f.2 == role)
+                .map(|f| f.0.clone());
+        }
+        if !scope.is_empty() && scope != "*" {
+            if let Some(mount) = mailboxes::owner(scope) {
+                return self.role_in(Some(mount), role);
+            }
+            if self.current().folders.iter().any(|f| f.0 == scope) {
+                return self.role_in(None, role);
+            }
+        }
+        self.role(role)
+    }
+    /// Whether `folder_id` is a Trash / Deleted Items folder in the active
+    /// account (personal or any mounted shared mailbox).
+    pub(super) fn is_trash_folder(&self, folder_id: &str) -> bool {
+        !folder_id.is_empty()
+            && self
+                .current()
+                .folders
+                .iter()
+                .any(|f| f.0 == folder_id && f.2 == "trash")
+    }
     /// The account's own Inbox, whatever is open.
     pub(super) fn home_inbox(&self) -> Option<String> {
         self.role_in(None, "inbox")

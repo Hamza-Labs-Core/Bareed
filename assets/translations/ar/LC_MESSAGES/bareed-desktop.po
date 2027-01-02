@@ -12751,3 +12751,33 @@ msgstr "يبحث Proton على خادمه في المرسلين والمستلم
 
 msgid "Bareed couldn't read its conditions or exceptions"
 msgstr "تعذّر على بريد قراءة شروطها أو استثناءاتها"
+
+msgid "The folder {} couldn't be matched unambiguously on this account"
+msgstr "تعذّر مطابقة المجلد {} دون التباس في هذا الحساب"
+
+msgid "The folder it names couldn't be matched unambiguously on this account"
+msgstr "تعذّر مطابقة المجلد المذكور دون التباس في هذا الحساب"
+
+msgid "Invalid folder"
+msgstr "مجلد غير صالح"
+
+msgid "Invalid folder — choose a folder to repair"
+msgstr "مجلد غير صالح — اختر مجلدًا للإصلاح"
+
+msgid "This rule has an invalid folder setting and won't run. Choose a valid folder in Apply to before previewing or saving."
+msgstr "تحتوي هذه القاعدة على إعداد مجلد غير صالح ولن تعمل. اختر مجلدًا صالحًا في «تطبيق على» قبل المعاينة أو الحفظ."
+
+msgid "Choose a valid folder in Apply to before previewing or saving this rule."
+msgstr "اختر مجلدًا صالحًا في «تطبيق على» قبل معاينة هذه القاعدة أو حفظها."
+
+msgid "Repairing this rule will enable deletion. Set Confirm deletion by this rule to Yes before saving."
+msgstr "سيؤدي إصلاح هذه القاعدة إلى تفعيل الحذف. اضبط «تأكيد الحذف بواسطة هذه القاعدة» على «نعم» قبل الحفظ."
+
+msgid "This legacy sweep rule has invalid folder data and can't be edited safely. Delete it and create a new rule."
+msgstr "تحتوي قاعدة التنظيف القديمة هذه على بيانات مجلد غير صالحة ولا يمكن تعديلها بأمان. احذفها وأنشئ قاعدة جديدة."
+
+msgid "This rule has an invalid folder setting. Edit it to choose a valid folder first."
+msgstr "تحتوي هذه القاعدة على إعداد مجلد غير صالح. عدّلها لاختيار مجلد صالح أولًا."
+
+msgid "A folder literally named * can't be used as a rule scope because * means All folders. Choose another folder or All folders."
+msgstr "لا يمكن استخدام مجلد اسمه الحرفي * كنطاق للقاعدة لأن * تعني كل المجلدات. اختر مجلدًا آخر أو كل المجلدات."

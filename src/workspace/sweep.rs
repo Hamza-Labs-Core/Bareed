@@ -201,8 +201,7 @@ pub(crate) fn build_server_sweep_change(
 /// `cache` is the server's rules list.
 pub(crate) fn sieve_sweep_change(sender: &str, dest_id: &str, cache: Option<&Value>) -> Result<(Value, bool)> {
     let sender = server_rule_sender(sender)?;
-    let dest_id = dest_id.trim();
-    if sender.is_empty() || dest_id.is_empty() {
+    if sender.is_empty() || dest_id.trim().is_empty() {
         return Err(crate::i18n::tr("Choose a sender in this folder.").into());
     }
     let block = format!(
@@ -614,13 +613,21 @@ impl Workspace {
             .sweep
             .as_ref()
             .ok_or_else(|| crate::i18n::tr("Sweep dialog is not open."))?;
-        let folder = if s.folder_scope == "all" {
+        let all_folders = s.folder_scope == "all";
+        if !all_folders && crate::rules::is_unrepresentable_folder_scope_id(&s.folder_id) {
+            return Err(crate::i18n::tr(
+                "A folder literally named * can't be used as a rule scope because * means All folders. Choose another folder or All folders.",
+            )
+            .into());
+        }
+        let folder = if all_folders {
             "*".to_owned()
         } else {
             s.folder_id.clone()
         };
         let mut spec = json!({
             "folder": folder,
+            "allFolders": all_folders,
             "sender": s.sender,
             "matchDomain": s.match_domain,
             "action": s.local_action,
@@ -939,6 +946,12 @@ impl Workspace {
             return self.reconnect_account_with(&acc, true, ui);
         }
         if s.tab == "server" {
+            if crate::rules::is_unrepresentable_folder_scope_id(&s.folder_id) {
+                return Err(crate::i18n::tr(
+                    "A folder literally named * can't be used as a rule scope because * means All folders. Choose another folder or All folders.",
+                )
+                .into());
+            }
             let (dest_id, dest_name, dest_role) = s
                 .dest_folders
                 .get(s.server_dest_index)

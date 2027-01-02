@@ -10,15 +10,20 @@
 use super::{Node, Script};
 use crate::store::val;
 use serde_json::{json, Value};
+use unicode_casefold::UnicodeCaseFold;
 
 pub mod interchange;
 mod outlook;
 
 /// A folder of the account the rules are copied in.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Folder {
     pub id: String,
     pub name: String,
     pub role: String,
+    /// The parent folder's ID from the provider tree (`Some("")` at top level,
+    /// `Some(id)` when nested, `None` when stored without tree metadata).
+    pub parent_id: Option<String>,
 }
 /// The account's folders, from its stored settings.
 pub fn folders(config: &Value) -> Vec<Folder> {
@@ -31,6 +36,10 @@ pub fn folders(config: &Value) -> Vec<Folder> {
             id: val(f, "/id"),
             name: val(f, "/name"),
             role: val(f, "/role"),
+            parent_id: f
+                .get("parentFolderId")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
         })
         .filter(|f| !f.id.is_empty())
         .collect()
@@ -39,6 +48,9 @@ pub struct Context<'a> {
     pub account: &'a str,
     /// An IMAP mailbox archives to All Mail with a move that says so.
     pub imap: bool,
+    /// An Outlook (Microsoft Graph) mailbox keeps folders in a tree whose
+    /// display names may themselves contain `" / "`.
+    pub outlook: bool,
     pub folders: &'a [Folder],
     /// Gmail's label names, by label ID.
     pub labels: &'a Value,
@@ -225,6 +237,12 @@ pub fn gap_template(kind: &str, named: bool) -> &'static str {
     match (kind, named) {
         ("folder", true) => "The folder {} wasn't found on this account",
         ("folder", false) => "The folder it moves mail to wasn't found on this account",
+        ("folder_ambiguous", true) => {
+            "The folder {} couldn't be matched unambiguously on this account"
+        }
+        ("folder_ambiguous", false) => {
+            "The folder it names couldn't be matched unambiguously on this account"
+        }
         ("combine", _) => "{} can't be combined with the other conditions in Bareed rules",
         ("branch", _) => {
             "It runs only when an earlier part of the script doesn't match, which Bareed rules can't keep"
@@ -265,9 +283,11 @@ pub fn server_forwards_gap() -> Value {
 }
 /// Every sentence `gap_template` can give.
 #[cfg(test)]
-pub const GAP_TEMPLATES: [&str; 20] = [
+pub const GAP_TEMPLATES: [&str; 22] = [
     "The folder {} wasn't found on this account",
     "The folder it moves mail to wasn't found on this account",
+    "The folder {} couldn't be matched unambiguously on this account",
+    "The folder it names couldn't be matched unambiguously on this account",
     "{} can't be combined with the other conditions in Bareed rules",
     "It runs only when an earlier part of the script doesn't match, which Bareed rules can't keep",
     "It runs on every message, and Bareed rules need a condition",
@@ -761,7 +781,7 @@ fn enabled(r: &Value) -> bool {
 fn is_set(v: &Value) -> bool {
     !(v.is_null() || *v == false || v.as_array().is_some_and(Vec::is_empty))
 }
-fn gap(kind: &str, key: &str, label: &str, value: &str) -> Value {
+pub(crate) fn gap(kind: &str, key: &str, label: &str, value: &str) -> Value {
     json!({"t": kind, "key": key, "label": label, "value": value})
 }
 fn cond(field: &str, op: &str, value: &str) -> Value {
@@ -850,6 +870,9 @@ struct Draft {
     inexact: bool,
     /// A condition or an exception of the server rule was left out.
     lossy: bool,
+    /// An Outlook folder lookup failed or was ambiguous; refuse the whole rule
+    /// instead of saving a partial rule with only remaining flag actions.
+    refused: bool,
 }
 impl Draft {
     fn finish(
@@ -910,7 +933,7 @@ impl Draft {
             && !conditions.iter().any(|c| c["field"] == "category")
             && (conditions.len() == 1 || mode == "any"))
             .then(|| conditions.clone());
-        let fit = if conditions.is_empty() || self.actions.is_empty() {
+        let fit = if self.refused || conditions.is_empty() || self.actions.is_empty() {
             Fit::None
         } else if self.gaps.is_empty() {
             Fit::Full
@@ -1397,9 +1420,31 @@ fn same_value(value: &str, ascii: bool) -> bool {
     !value.trim().is_empty()
         && value.trim().len() == value.len()
         && !(ascii
-            && value
-                .chars()
-                .any(|c| !c.is_ascii() && (c.is_lowercase() || c.is_uppercase())))
+            && value.chars().any(|c| {
+                !c.is_ascii()
+                    && (c.is_lowercase()
+                        || c.is_uppercase()
+                        || c.to_lowercase().ne(std::iter::once(c))
+                        || c.to_uppercase().ne(std::iter::once(c)))
+            }))
+}
+/// Builds a local condition for a Sieve leaf, preserving RFC 4790
+/// `i;ascii-casemap` semantics (`asciiCase: true`) whenever default Unicode /
+/// SpecialCasing folding would broaden matching (e.g. `*STRASSE*` vs `Straße`,
+/// `STRASSE` vs `Straße`, `invoice` vs `ﬁnvoice`, or address `*i*` vs `İ`).
+fn sieve_cond(field: &str, op: &str, text: &str, ascii: bool) -> Value {
+    let mut c = cond(field, op, text);
+    if ascii {
+        let same_as_default_fold = match field {
+            "subject" | "body" => interchange::ascii_casemap_exact_for_unicode_fold(op, text),
+            "sender" | "to" | "cc" => interchange::ascii_casemap_exact_for_address_fold(op, text),
+            _ => true,
+        };
+        if !same_as_default_fold {
+            c["asciiCase"] = json!(true);
+        }
+    }
+    c
 }
 /// The conditions a Sieve test is in Bareed rules: any of them holding is
 /// the test holding. None when Bareed rules can't make the same match. With
@@ -1459,6 +1504,18 @@ fn sieve_leaf(ast: &Script, n: &Node, vars: bool) -> Option<(Vec<Value>, bool)> 
                     if !same_value(value, ascii) {
                         return None;
                     }
+                    // Bareed evaluates `sender` against the first address in
+                    // `From:` only, whereas RFC 5228 `address ... "from"`
+                    // matches any address in `From:`. Likewise `fold_address_raw`
+                    // preserves `ß` and confusable characters rather than full
+                    // Unicode case-folding. As a positive condition Bareed
+                    // finds less mail (never broadens), so it stays importable;
+                    // as an exception (`not`), branch exclusion (`elsif`), or
+                    // halt exclusion (`stop;`) it would under-exclude mail and
+                    // broaden the protected rule.
+                    if field == "sender" || (!ascii && field != "subject") {
+                        exact = false;
+                    }
                     let (op, text) = if !address && field != "subject" {
                         // The header holds a name too; only "contains" finds
                         // the same mail in the address alone.
@@ -1472,7 +1529,17 @@ fn sieve_leaf(ast: &Script, n: &Node, vars: bool) -> Option<(Vec<Value>, bool)> 
                         match (part, kind) {
                             (":all", ":is") => ("equals", value.clone()),
                             (":all", ":contains") => ("contains", value.clone()),
-                            (":all", ":matches") if !value.contains('\\') => {
+                            // Bareed `glob` matches `?` against one Unicode
+                            // scalar value (vs one octet in RFC 5228 §2.7.1)
+                            // and matches all-`*` patterns against empty/absent
+                            // `Subject`/`From` values where Sieve fails on
+                            // absent headers. Reject both so fallback import
+                            // never broadens moves.
+                            (":all", ":matches")
+                                if !value.contains('\\')
+                                    && !value.contains('?')
+                                    && !value.bytes().all(|b| b == b'*') =>
+                            {
                                 ("wildcard", value.clone())
                             }
                             (":domain", ":is") => ("ends with", format!("@{value}")),
@@ -1480,7 +1547,7 @@ fn sieve_leaf(ast: &Script, n: &Node, vars: bool) -> Option<(Vec<Value>, bool)> 
                             _ => return None,
                         }
                     };
-                    out.push(cond(field, op, &text));
+                    out.push(sieve_cond(field, op, &text, ascii));
                 }
             }
         }
@@ -1492,7 +1559,7 @@ fn sieve_leaf(ast: &Script, n: &Node, vars: bool) -> Option<(Vec<Value>, bool)> 
                 if !same_value(value, ascii) {
                     return None;
                 }
-                out.push(cond("body", "contains", value));
+                out.push(sieve_cond("body", "contains", value, ascii));
             }
         }
         _ => return None,
@@ -1611,8 +1678,69 @@ fn may_end(ast: &Script, id: usize) -> bool {
     let n = &ast.nodes[id];
     ends_script(&n.key) || n.children.iter().any(|&child| may_end(ast, child))
 }
+/// True when `ids` contains any reachable `stop` or `return` command, skipping
+/// provably dead `false` branches and `elsif`/`else` after a provably `true`
+/// branch.
+fn reachable_may_end_in(ast: &Script, ids: &[usize]) -> bool {
+    let mut idx = 0;
+    while idx < ids.len() {
+        let id = ids[idx];
+        let n = &ast.nodes[id];
+        if ends_script(&n.key) {
+            return true;
+        }
+        if n.key == "if" {
+            let mut end = idx + 1;
+            while end < ids.len()
+                && matches!(ast.nodes[ids[end]].key.as_str(), "elsif" | "else")
+            {
+                end += 1;
+            }
+            let mut taken = false;
+            for &bid in &ids[idx..end] {
+                let bn = &ast.nodes[bid];
+                match bn.key.as_str() {
+                    "if" | "elsif" => {
+                        let test = bn.children.first().copied();
+                        if taken || test.is_some_and(|t| provably_false(ast, t)) {
+                            continue;
+                        }
+                        if reachable_may_end_in(ast, bn.children.get(1..).unwrap_or(&[])) {
+                            return true;
+                        }
+                        if test.is_some_and(|t| provably_true(ast, t)) {
+                            taken = true;
+                        }
+                    }
+                    "else" => {
+                        if taken {
+                            continue;
+                        }
+                        if reachable_may_end_in(ast, &bn.children) {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            idx = end;
+            continue;
+        }
+        if n.key == "elsif" {
+            if !n.children.first().is_some_and(|&t| provably_false(ast, t))
+                && reachable_may_end_in(ast, n.children.get(1..).unwrap_or(&[]))
+            {
+                return true;
+            }
+        } else if reachable_may_end_in(ast, &n.children) {
+            return true;
+        }
+        idx += 1;
+    }
+    false
+}
 /// The halt a block of a script is, if it may end the script.
-fn halt(ast: &Script, root: usize, vars: bool) -> Option<Halt> {
+fn halt(ast: &Script, root: usize, vars: bool, outlook: bool) -> Option<Halt> {
     let n = &ast.nodes[root];
     if n.key == "if" && spam_guard(ast, n) {
         return Some(Halt {
@@ -1621,16 +1749,28 @@ fn halt(ast: &Script, root: usize, vars: bool) -> Option<Halt> {
             spam: true,
         });
     }
-    if !may_end(ast, root) {
+    let body = match n.key.as_str() {
+        "if" | "elsif" => n.children.get(1..).unwrap_or(&[]),
+        "else" => n.children.as_slice(),
+        _ => &[],
+    };
+    let ends = if outlook {
+        reachable_may_end_in(ast, body)
+    } else {
+        may_end(ast, root)
+    };
+    if !ends {
         return None;
     }
-    // Only a plain `if` that ends the script itself ends it for all the
-    // mail its test matches, and no other.
+    // Only a plain `if` that ends the script itself (or unconditionally halts
+    // on every path of its body on Outlook) ends it for all the mail its test
+    // matches, and no other.
     let direct = n
         .children
         .iter()
         .skip(1)
-        .any(|&c| ends_script(&ast.nodes[c].key));
+        .any(|&c| ends_script(&ast.nodes[c].key))
+        || (outlook && unconditionally_halts_in(ast, body));
     let when = (n.key == "if" && direct)
         .then(|| n.children.first().copied())
         .flatten()
@@ -1642,15 +1782,129 @@ fn halt(ast: &Script, root: usize, vars: bool) -> Option<Halt> {
     })
 }
 fn sieve_commands(ast: &Script, ids: &[usize], vars: bool, cx: &Context, d: &mut Draft) {
-    for &id in ids {
+    let mut kept_snippet: Option<String> = None;
+    let mut branch_taken = false;
+    let mut prior_reachable_in_chain = false;
+    let mut chain_start: Option<usize> = None;
+    for (pos, &id) in ids.iter().enumerate() {
         let n = &ast.nodes[id];
         let o = operands(ast, n);
         let plain = o.comparator.is_empty() && !(vars && has_variable(&o));
+        if cx.outlook {
+            match n.key.as_str() {
+                "if" => {
+                    branch_taken = false;
+                    prior_reachable_in_chain = false;
+                    chain_start = Some(pos);
+                    let test = n.children.first().copied();
+                    if test.is_some_and(|t| provably_false(ast, t)) {
+                        continue;
+                    }
+                    if test.is_some_and(|t| provably_true(ast, t)) {
+                        branch_taken = true;
+                        let body = n.children.get(1..).unwrap_or(&[]);
+                        if pure_stop_body(ast, body) {
+                            d.stop = true;
+                            break;
+                        }
+                    }
+                    prior_reachable_in_chain = true;
+                }
+                "elsif" => {
+                    let test = n.children.first().copied();
+                    if branch_taken || test.is_some_and(|t| provably_false(ast, t)) {
+                        continue;
+                    }
+                    if test.is_some_and(|t| provably_true(ast, t)) {
+                        branch_taken = true;
+                        let body = n.children.get(1..).unwrap_or(&[]);
+                        if !prior_reachable_in_chain && pure_stop_body(ast, body) {
+                            d.stop = true;
+                            break;
+                        }
+                    }
+                    prior_reachable_in_chain = true;
+                }
+                "else" => {
+                    if branch_taken {
+                        continue;
+                    }
+                    if !prior_reachable_in_chain && pure_stop_body(ast, &n.children) {
+                        d.stop = true;
+                        break;
+                    }
+                }
+                _ => {
+                    branch_taken = false;
+                    prior_reachable_in_chain = false;
+                    chain_start = None;
+                }
+            }
+            if n.key != "fileinto" && reachable_fileinto_in(ast, &[id]) {
+                d.gaps.push(gap("unavailable", "", "", &snippet(ast, n)));
+                d.refused = true;
+                continue;
+            }
+        }
         match n.key.as_str() {
-            "keep" if o.tags.is_empty() => {}
-            "stop" => {
+            "keep" if o.tags.is_empty() && o.lists.is_empty() && n.children.is_empty() => {
+                if cx.outlook {
+                    if d.moved {
+                        d.gaps.push(gap("unavailable", "", "", &snippet(ast, n)));
+                        d.refused = true;
+                    } else if kept_snippet.is_none() {
+                        kept_snippet = Some(snippet(ast, n));
+                    }
+                }
+            }
+            "stop" if n.children.is_empty() => {
                 d.stop = true;
                 break;
+            }
+            "fileinto" if cx.outlook => {
+                let simple_target =
+                    plain && n.children.is_empty() && o.lists.len() == 1 && o.lists[0].len() == 1;
+                let single_move = simple_target
+                    && !d.moved
+                    && kept_snippet.is_none()
+                    && o.tags.iter().all(|t| t == ":create");
+                if single_move {
+                    d.moved = true;
+                    let path = &o.lists[0][0];
+                    match interchange::place_outlook_sieve(path, cx) {
+                        interchange::Placed::Found(f) => d.actions.push(move_to(cx, f)),
+                        interchange::Placed::Ambiguous => {
+                            d.gaps.push(gap("folder_ambiguous", "", "", path));
+                            d.refused = true;
+                        }
+                        interchange::Placed::Missing => {
+                            d.gaps.push(gap("folder", "", "", path));
+                            d.refused = true;
+                        }
+                    }
+                } else {
+                    if simple_target {
+                        let path = &o.lists[0][0];
+                        match interchange::place_outlook_sieve(path, cx) {
+                            interchange::Placed::Ambiguous => {
+                                d.gaps.push(gap("folder_ambiguous", "", "", path));
+                            }
+                            interchange::Placed::Missing => {
+                                d.gaps.push(gap("folder", "", "", path));
+                            }
+                            interchange::Placed::Found(_) => {
+                                let shown = kept_snippet
+                                    .as_deref()
+                                    .map(str::to_owned)
+                                    .unwrap_or_else(|| snippet(ast, n));
+                                d.gaps.push(gap("unavailable", "", "", &shown));
+                            }
+                        }
+                    } else {
+                        d.gaps.push(gap("unavailable", "", "", &snippet(ast, n)));
+                    }
+                    d.refused = true;
+                }
             }
             "fileinto"
                 if plain
@@ -1702,7 +1956,31 @@ fn sieve_commands(ast: &Script, ids: &[usize], vars: bool, cx: &Context, d: &mut
                     None => d.gaps.push(gap("unavailable", "", "", &snippet(ast, n))),
                 }
             }
-            _ => d.gaps.push(gap("unavailable", "", "", &snippet(ast, n))),
+            _ => {
+                if cx.outlook {
+                    if let Some(found) = reachable_overlap_in(ast, &[id]) {
+                        if d.moved {
+                            d.refused = true;
+                        } else if kept_snippet.is_none() {
+                            kept_snippet = Some(found);
+                        }
+                    }
+                }
+                d.gaps.push(gap("unavailable", "", "", &snippet(ast, n)));
+            }
+        }
+        if cx.outlook {
+            let next_continues = ids
+                .get(pos + 1)
+                .is_some_and(|&next| matches!(ast.nodes[next].key.as_str(), "elsif" | "else"));
+            if !next_continues {
+                if let Some(start) = chain_start.take() {
+                    if unconditionally_halts_in(ast, &ids[start..=pos]) {
+                        d.stop = true;
+                        break;
+                    }
+                }
+            }
         }
     }
 }
@@ -1793,6 +2071,399 @@ fn has(ast: &Script, id: usize, key: &str) -> bool {
     let n = &ast.nodes[id];
     n.key == key || n.children.iter().any(|&child| has(ast, child, key))
 }
+fn provably_false(ast: &Script, id: usize) -> bool {
+    let n = &ast.nodes[id];
+    match n.key.as_str() {
+        "false" => true,
+        "not" => n.children.first().is_some_and(|&c| provably_true(ast, c)),
+        "allof" => n.children.iter().any(|&c| provably_false(ast, c)),
+        "anyof" => n.children.iter().all(|&c| provably_false(ast, c)),
+        _ => false,
+    }
+}
+fn provably_true(ast: &Script, id: usize) -> bool {
+    let n = &ast.nodes[id];
+    match n.key.as_str() {
+        "true" => true,
+        "not" => n.children.first().is_some_and(|&c| provably_false(ast, c)),
+        "allof" => n.children.iter().all(|&c| provably_true(ast, c)),
+        "anyof" => n.children.iter().any(|&c| provably_true(ast, c)),
+        _ => false,
+    }
+}
+fn same_sieve_test(ast: &Script, a: usize, b: usize) -> bool {
+    let (na, nb) = (&ast.nodes[a], &ast.nodes[b]);
+    if na.key != nb.key || na.children.len() != nb.children.len() {
+        return false;
+    }
+    let (oa, ob) = (operands(ast, na), operands(ast, nb));
+    oa.comparator == ob.comparator
+        && oa.tags == ob.tags
+        && oa.lists == ob.lists
+        && na
+            .children
+            .iter()
+            .zip(&nb.children)
+            .all(|(&ca, &cb)| same_sieve_test(ast, ca, cb))
+}
+/// Exact Unicode case-folded literal values tested by
+/// `header :is "subject" [...]` (or default `:is`), matching both Sieve
+/// `i;unicode-casemap` and Bareed runtime (`Cond::new`/`Cond::hit`) folding so
+/// pairs like `"Straße"` and `"STRASSE"` are never misclassified as disjoint.
+/// Because RFC 5322 messages have at most one unstructured `Subject` header,
+/// two such tests with disjoint folded value sets cannot both match.
+fn single_subject_is_values(ast: &Script, id: usize, vars: bool) -> Option<Vec<String>> {
+    let n = &ast.nodes[id];
+    if n.key != "header" {
+        return None;
+    }
+    let o = operands(ast, n);
+    if vars && has_variable(&o) {
+        return None;
+    }
+    if !matches!(
+        o.comparator.as_str(),
+        "" | "i;octet" | "i;ascii-casemap" | "i;unicode-casemap"
+    ) {
+        return None;
+    }
+    if !o.tags.iter().all(|t| t == ":is") {
+        return None;
+    }
+    if o.lists.len() != 2
+        || o.lists[0].len() != 1
+        || !o.lists[0][0].eq_ignore_ascii_case("subject")
+        || o.lists[1].is_empty()
+    {
+        return None;
+    }
+    let mut folded = Vec::with_capacity(o.lists[1].len());
+    for s in &o.lists[1] {
+        let f: String = s.trim().case_fold().collect();
+        if f.is_empty() {
+            return None;
+        }
+        folded.push(f);
+    }
+    Some(folded)
+}
+/// Conservative proof that no message can satisfy both Sieve tests `a` and `b`.
+fn provably_disjoint(ast: &Script, a: usize, b: usize, vars: bool) -> bool {
+    if provably_false(ast, a) || provably_false(ast, b) {
+        return true;
+    }
+    let (na, nb) = (&ast.nodes[a], &ast.nodes[b]);
+    if na.key == "allof" {
+        return na
+            .children
+            .iter()
+            .any(|&ca| provably_disjoint(ast, ca, b, vars));
+    }
+    if nb.key == "allof" {
+        return nb
+            .children
+            .iter()
+            .any(|&cb| provably_disjoint(ast, a, cb, vars));
+    }
+    if na.key == "anyof" {
+        return !na.children.is_empty()
+            && na
+                .children
+                .iter()
+                .all(|&ca| provably_disjoint(ast, ca, b, vars));
+    }
+    if nb.key == "anyof" {
+        return !nb.children.is_empty()
+            && nb
+                .children
+                .iter()
+                .all(|&cb| provably_disjoint(ast, a, cb, vars));
+    }
+    if na.key == "not" && na.children.len() == 1 && same_sieve_test(ast, na.children[0], b) {
+        return true;
+    }
+    if nb.key == "not" && nb.children.len() == 1 && same_sieve_test(ast, a, nb.children[0]) {
+        return true;
+    }
+    if let (Some(va), Some(vb)) = (
+        single_subject_is_values(ast, a, vars),
+        single_subject_is_values(ast, b, vars),
+    ) {
+        if va.iter().all(|x| !vb.contains(x)) {
+            return true;
+        }
+    }
+    false
+}
+/// True when executing `ids` always terminates the script (`stop`/`return`)
+/// on every path (direct `stop;`, `if true { stop; }`, or an `if`/`elsif`/`else`
+/// chain where every reachable path halts).
+fn unconditionally_halts_in(ast: &Script, ids: &[usize]) -> bool {
+    let mut idx = 0;
+    while idx < ids.len() {
+        let n = &ast.nodes[ids[idx]];
+        if ends_script(&n.key) && n.children.is_empty() {
+            return true;
+        }
+        if n.key == "if" {
+            let mut end = idx + 1;
+            while end < ids.len()
+                && matches!(ast.nodes[ids[end]].key.as_str(), "elsif" | "else")
+            {
+                end += 1;
+            }
+            let mut taken = false;
+            let mut all_reachable_halt = true;
+            let mut has_else = false;
+            for &bid in &ids[idx..end] {
+                let bn = &ast.nodes[bid];
+                match bn.key.as_str() {
+                    "if" | "elsif" => {
+                        let test = bn.children.first().copied();
+                        if taken || test.is_some_and(|t| provably_false(ast, t)) {
+                            continue;
+                        }
+                        let body = bn.children.get(1..).unwrap_or(&[]);
+                        if !unconditionally_halts_in(ast, body) {
+                            all_reachable_halt = false;
+                        }
+                        if test.is_some_and(|t| provably_true(ast, t)) {
+                            taken = true;
+                        }
+                    }
+                    "else" => {
+                        if taken {
+                            continue;
+                        }
+                        has_else = true;
+                        if !unconditionally_halts_in(ast, &bn.children) {
+                            all_reachable_halt = false;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if (taken || has_else) && all_reachable_halt {
+                return true;
+            }
+            idx = end;
+            continue;
+        }
+        idx += 1;
+    }
+    false
+}
+/// True when `id` (or a nested test inside it) is Bareed's RFC 5231
+/// single-address `From:` guard (`address :count "eq" :comparator
+/// "i;ascii-numeric" "from" "1"`).
+fn has_single_from_guard(ast: &Script, id: usize) -> bool {
+    let n = &ast.nodes[id];
+    if n.key == "address" {
+        let o = operands(ast, n);
+        if o.tags.iter().any(|t| t == ":count")
+            && o.comparator == "i;ascii-numeric"
+            && o.lists.len() == 3
+            && o.lists[0].len() == 1
+            && o.lists[0][0].eq_ignore_ascii_case("eq")
+            && o.lists[1].len() == 1
+            && o.lists[1][0].eq_ignore_ascii_case("from")
+            && o.lists[2].len() == 1
+            && o.lists[2][0] == "1"
+        {
+            return true;
+        }
+    }
+    n.children.iter().any(|&c| has_single_from_guard(ast, c))
+}
+
+/// True when `root` is Bareed's trailing pure-stop `elsif <upper> { stop; }`
+/// guard paired with an earlier `if` carrying `has_single_from_guard`. It still
+/// records its halt in `halts`, without emitting a phantom empty rule draft.
+fn sender_count_stop_guard(ast: &Script, root: usize, chain: &[usize]) -> bool {
+    let n = &ast.nodes[root];
+    n.key == "elsif"
+        && pure_stop_body(ast, n.children.get(1..).unwrap_or(&[]))
+        && (chain.first().is_some_and(|&head| {
+            ast.nodes[head]
+                .children
+                .first()
+                .is_some_and(|&test_id| has_single_from_guard(ast, test_id))
+        }) || n
+            .children
+            .first()
+            .is_some_and(|&test_id| has_single_from_guard(ast, test_id)))
+}
+
+/// True when `ids` consists solely of a direct `stop`/`return` (after skipping
+/// any provably dead `if false` guards), with no other reachable actions.
+fn pure_stop_body(ast: &Script, ids: &[usize]) -> bool {
+    for &id in ids {
+        let n = &ast.nodes[id];
+        if ends_script(&n.key) && n.children.is_empty() {
+            return true;
+        }
+        match n.key.as_str() {
+            "if" | "elsif" => {
+                let test = n.children.first().copied();
+                if test.is_some_and(|t| provably_false(ast, t)) {
+                    continue;
+                }
+                if test.is_some_and(|t| provably_true(ast, t)) {
+                    return pure_stop_body(ast, n.children.get(1..).unwrap_or(&[]));
+                }
+                return false;
+            }
+            "else" => return pure_stop_body(ast, &n.children),
+            _ => return false,
+        }
+    }
+    false
+}
+/// True when `ids` contains any reachable `fileinto` command (skipping provably
+/// dead `false` branches, `elsif`/`else` after `true`, and statements after an
+/// unconditional halt).
+fn reachable_fileinto_in(ast: &Script, ids: &[usize]) -> bool {
+    let mut idx = 0;
+    while idx < ids.len() {
+        let id = ids[idx];
+        let n = &ast.nodes[id];
+        if ends_script(&n.key) && n.children.is_empty() {
+            break;
+        }
+        if n.key == "if" {
+            let mut end = idx + 1;
+            while end < ids.len()
+                && matches!(ast.nodes[ids[end]].key.as_str(), "elsif" | "else")
+            {
+                end += 1;
+            }
+            let mut taken = false;
+            for &bid in &ids[idx..end] {
+                let bn = &ast.nodes[bid];
+                match bn.key.as_str() {
+                    "if" | "elsif" => {
+                        let test = bn.children.first().copied();
+                        if taken || test.is_some_and(|t| provably_false(ast, t)) {
+                            continue;
+                        }
+                        if reachable_fileinto_in(ast, bn.children.get(1..).unwrap_or(&[])) {
+                            return true;
+                        }
+                        if test.is_some_and(|t| provably_true(ast, t)) {
+                            taken = true;
+                        }
+                    }
+                    "else" => {
+                        if taken {
+                            continue;
+                        }
+                        if reachable_fileinto_in(ast, &bn.children) {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if unconditionally_halts_in(ast, &ids[idx..end]) {
+                break;
+            }
+            idx = end;
+            continue;
+        }
+        match n.key.as_str() {
+            "fileinto" => return true,
+            "elsif" => {
+                if !n.children.first().is_some_and(|&t| provably_false(ast, t))
+                    && reachable_fileinto_in(ast, n.children.get(1..).unwrap_or(&[]))
+                {
+                    return true;
+                }
+            }
+            _ => {
+                if reachable_fileinto_in(ast, &n.children) {
+                    return true;
+                }
+            }
+        }
+        idx += 1;
+    }
+    false
+}
+/// First reachable delivery command (`keep`, `fileinto`, `fileinto :copy`,
+/// nested `fileinto`) inside `ids`, skipping provably unreachable `false`
+/// branches, `elsif`/`else` after a provably `true` branch, and commands after
+/// any unconditional halt.
+fn reachable_overlap_in(ast: &Script, ids: &[usize]) -> Option<String> {
+    let mut idx = 0;
+    while idx < ids.len() {
+        let id = ids[idx];
+        let n = &ast.nodes[id];
+        if ends_script(&n.key) && n.children.is_empty() {
+            break;
+        }
+        if n.key == "if" {
+            let mut end = idx + 1;
+            while end < ids.len()
+                && matches!(ast.nodes[ids[end]].key.as_str(), "elsif" | "else")
+            {
+                end += 1;
+            }
+            let mut taken = false;
+            for &bid in &ids[idx..end] {
+                let bn = &ast.nodes[bid];
+                match bn.key.as_str() {
+                    "if" | "elsif" => {
+                        let test = bn.children.first().copied();
+                        if taken || test.is_some_and(|t| provably_false(ast, t)) {
+                            continue;
+                        }
+                        if let Some(found) =
+                            reachable_overlap_in(ast, bn.children.get(1..).unwrap_or(&[]))
+                        {
+                            return Some(found);
+                        }
+                        if test.is_some_and(|t| provably_true(ast, t)) {
+                            taken = true;
+                        }
+                    }
+                    "else" => {
+                        if taken {
+                            continue;
+                        }
+                        if let Some(found) = reachable_overlap_in(ast, &bn.children) {
+                            return Some(found);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if unconditionally_halts_in(ast, &ids[idx..end]) {
+                break;
+            }
+            idx = end;
+            continue;
+        }
+        match n.key.as_str() {
+            "elsif" => {
+                if !n.children.first().is_some_and(|&t| provably_false(ast, t)) {
+                    if let Some(found) =
+                        reachable_overlap_in(ast, n.children.get(1..).unwrap_or(&[]))
+                    {
+                        return Some(found);
+                    }
+                }
+            }
+            "keep" | "fileinto" => return Some(snippet(ast, n)),
+            _ => {
+                if let Some(found) = reachable_overlap_in(ast, &n.children) {
+                    return Some(found);
+                }
+            }
+        }
+        idx += 1;
+    }
+    None
+}
 /// What a Proton filter stops the filters after it for (see `stopper`).
 /// Each filter is its own script, run as an included one: `return` ends
 /// the filter, and `stop` ends filtering.
@@ -1871,23 +2542,125 @@ fn sieve(r: &Value, name: &str, cx: &Context) -> Vec<Copy> {
         .required()
         .iter()
         .any(|s| s.eq_ignore_ascii_case("variables"));
-    // Each draft with the text its fingerprint is taken from.
-    let mut drafts: Vec<(Draft, String)> = vec![];
+    // Partition reachable top-level statements (before any top-level
+    // `stop`/`return` or, on Outlook, any unconditionally halting chain such as
+    // `if true { stop; }`) into mutually exclusive control-flow groups and note
+    // whether each branch is provably unreachable (`false` / after `true`).
+    let mut grouped_roots: Vec<(usize, usize, bool)> = vec![];
+    let mut group_id = 0usize;
+    let mut idx = 0usize;
+    while idx < ast.roots.len() {
+        let root = ast.roots[idx];
+        let n = &ast.nodes[root];
+        if matches!(n.key.as_str(), "stop" | "return") && n.children.is_empty() {
+            break;
+        }
+        if n.key == "if" {
+            group_id += 1;
+            let mut end = idx + 1;
+            while end < ast.roots.len()
+                && matches!(ast.nodes[ast.roots[end]].key.as_str(), "elsif" | "else")
+            {
+                end += 1;
+            }
+            let mut taken = false;
+            for &bid in &ast.roots[idx..end] {
+                let bn = &ast.nodes[bid];
+                let reachable = match bn.key.as_str() {
+                    "if" | "elsif" => {
+                        let test = bn.children.first().copied();
+                        let dead = taken || test.is_some_and(|t| provably_false(&ast, t));
+                        if !dead && test.is_some_and(|t| provably_true(&ast, t)) {
+                            taken = true;
+                        }
+                        !dead
+                    }
+                    "else" => !taken,
+                    _ => true,
+                };
+                grouped_roots.push((bid, group_id, reachable));
+            }
+            if cx.outlook && unconditionally_halts_in(&ast, &ast.roots[idx..end]) {
+                break;
+            }
+            idx = end;
+            continue;
+        }
+        group_id += 1;
+        grouped_roots.push((root, group_id, true));
+        idx += 1;
+    }
+    let root_delivery = |root: usize, reachable: bool| -> Option<String> {
+        if !reachable {
+            return None;
+        }
+        let n = &ast.nodes[root];
+        match n.key.as_str() {
+            "if" | "elsif" => reachable_overlap_in(&ast, n.children.get(1..).unwrap_or(&[])),
+            "else" => reachable_overlap_in(&ast, &n.children),
+            _ => reachable_overlap_in(&ast, &[root]),
+        }
+    };
+    let roots_disjoint = |r1: usize, r2: usize| -> bool {
+        let test_of = |r: usize| {
+            let n = &ast.nodes[r];
+            matches!(n.key.as_str(), "if" | "elsif")
+                .then(|| n.children.first().copied())
+                .flatten()
+        };
+        test_of(r1)
+            .zip(test_of(r2))
+            .is_some_and(|(t1, t2)| provably_disjoint(&ast, t1, t2, vars))
+    };
+    // Each draft with the text its fingerprint is taken from, its group, and its root node.
+    let mut drafts: Vec<(Draft, String, usize, usize)> = vec![];
     let mut chain: Vec<usize> = vec![];
     let mut halts: Vec<Halt> = vec![];
     let mut loose = false;
-    for &root in &ast.roots {
+    let mut prior_deliveries: Vec<(usize, String)> = vec![];
+    let mut pending_group_deliveries: Vec<(usize, String)> = vec![];
+    let mut last_group = 0usize;
+    for &(root, grp, reachable) in &grouped_roots {
+        if grp != last_group {
+            prior_deliveries.append(&mut pending_group_deliveries);
+            chain.clear();
+            last_group = grp;
+        }
         let n = &ast.nodes[root];
         let text = &ast.source[n.span.clone()];
         match n.key.as_str() {
-            "require" | "keep" => {}
+            "require" => {}
+            "keep" => {
+                if cx.outlook {
+                    pending_group_deliveries.push((root, snippet(&ast, n)));
+                }
+            }
             "set" if dollar_helper(&ast, n) => {}
             // Nothing after it runs.
-            "stop" | "return" => break,
+            "stop" | "return" if n.children.is_empty() => break,
             "if" | "elsif" | "else" => {
                 loose = false;
-                if n.key == "if" {
-                    chain.clear();
+                if cx.outlook && !reachable {
+                    // Provably dead branch (`if false`, or `elsif`/`else` after
+                    // `if true`): neither produces a rule nor records a halt.
+                    continue;
+                }
+                if cx.outlook
+                    && chain.is_empty()
+                    && match n.key.as_str() {
+                        "if" | "elsif" => {
+                            n.children.first().is_some_and(|&t| provably_true(&ast, t))
+                                && pure_stop_body(&ast, n.children.get(1..).unwrap_or(&[]))
+                        }
+                        "else" => pure_stop_body(&ast, &n.children),
+                        _ => false,
+                    }
+                {
+                    // Pure unconditional stop (`if true { stop; }`, or
+                    // `if false { ... } elsif true/else { stop; }` with no
+                    // earlier reachable branch in this chain) acts like
+                    // top-level `stop;` without emitting a spurious draft.
+                    continue;
                 }
                 // What the block does depends on the parts before it that
                 // keep mail from it: a change to them changes it.
@@ -1901,20 +2674,68 @@ fn sieve(r: &Value, name: &str, cx: &Context) -> Vec<Copy> {
                     print.push('\n');
                 }
                 print.push_str(text);
-                if !(n.key == "if" && spam_guard(&ast, n)) {
-                    drafts.push((sieve_block(&ast, root, &chain, &halts, vars, cx), print));
+                let branch_halt = halt(&ast, root, vars, cx.outlook);
+                if !(n.key == "if" && spam_guard(&ast, n))
+                    && !sender_count_stop_guard(&ast, root, &chain)
+                {
+                    let mut d = sieve_block(&ast, root, &chain, &halts, vars, cx);
+                    if cx.outlook && d.moved {
+                        if let Some((_, snip)) = prior_deliveries
+                            .iter()
+                            .find(|(r_prev, _)| !roots_disjoint(*r_prev, root))
+                        {
+                            let g = gap("unavailable", "", "", snip);
+                            if !d.gaps.contains(&g) {
+                                d.gaps.push(g);
+                            }
+                            d.refused = true;
+                        }
+                    }
+                    drafts.push((d, print, grp, root));
+                }
+                if cx.outlook {
+                    if let Some(snip) = root_delivery(root, reachable) {
+                        let exact_stop = branch_halt
+                            .as_ref()
+                            .is_some_and(|h| h.spam || h.when.is_some());
+                        if !exact_stop {
+                            pending_group_deliveries.push((root, snip));
+                        }
+                    }
                 }
                 chain.push(root);
-                halts.extend(halt(&ast, root, vars));
+                halts.extend(branch_halt);
             }
             // A command outside any `if` runs on every message.
             _ => {
                 chain.clear();
+                if cx.outlook {
+                    if let Some(snip) = root_delivery(root, reachable) {
+                        pending_group_deliveries.push((root, snip));
+                    }
+                }
                 if !loose {
                     loose = true;
                     let mut d = Draft::default();
                     d.gaps.push(gap("always", "", "", ""));
-                    drafts.push((d, text.to_owned()));
+                    drafts.push((d, text.to_owned(), grp, root));
+                }
+            }
+        }
+    }
+    if cx.outlook {
+        for (d, _, grp, root) in &mut drafts {
+            if d.moved && !d.stop {
+                if let Some(snip) = grouped_roots
+                    .iter()
+                    .filter(|&&(r_next, r_grp, _)| r_grp > *grp && !roots_disjoint(*root, r_next))
+                    .find_map(|&(r, _, r_ok)| root_delivery(r, r_ok))
+                {
+                    let g = gap("unavailable", "", "", &snip);
+                    if !d.gaps.contains(&g) {
+                        d.gaps.push(g);
+                    }
+                    d.refused = true;
                 }
             }
         }
@@ -1928,7 +2749,7 @@ fn sieve(r: &Value, name: &str, cx: &Context) -> Vec<Copy> {
     drafts
         .into_iter()
         .enumerate()
-        .map(|(i, (d, text))| {
+        .map(|(i, (d, text, _, _))| {
             if several {
                 // Every block is a copy of the one script: they are told
                 // apart by what they say, so a block that moves stays itself.
