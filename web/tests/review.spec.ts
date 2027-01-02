@@ -541,7 +541,10 @@ test("a reply starts without copies and sends only the ones added", async ({
     expect(message.toRecipients).toEqual(people("family"));
     expect(message.ccRecipients).toEqual(copies ? people("copy") : []);
     expect(message.bccRecipients).toEqual(copies ? people("hidden") : []);
-    await page.locator(".rail").getByRole("button", { name: /Inbox/ }).click();
+    await page
+      .locator(".rail")
+      .getByRole("button", { name: /^Inbox(?: \d+)?$/ })
+      .click();
     await page.getByText("Trip plans").click();
   }
   expect(sends(provider)).toHaveLength(2);
