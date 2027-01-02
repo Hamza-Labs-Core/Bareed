@@ -1,6 +1,26 @@
-import { expect, type Page, type Request } from "@playwright/test";
+import { once } from "node:events";
+import { createServer } from "node:net";
+import { expect, test as base, type Page, type Request } from "@playwright/test";
+
+// Interception only sees the first hop of an HTTP redirect. If a request
+// escapes the mocks, this loopback proxy rejects it without forwarding.
+export const test = base.extend({
+  proxy: async ({}, use) => {
+    const deny = createServer((socket) => socket.destroy());
+    deny.listen(0, "127.0.0.1");
+    await once(deny, "listening");
+    try {
+      const address = deny.address();
+      if (!address || typeof address === "string") throw new Error("No test proxy");
+      await use({ server: "http://127.0.0.1:" + address.port, bypass: "localhost" });
+    } finally {
+      deny.close();
+    }
+  },
+});
 
 const clientId = "11111111-1111-4111-8111-111111111111";
+const local = "http://localhost:4173";
 const authority = "https://login.microsoftonline.com/consumers";
 const graph = "https://graph.microsoft.com/v1.0/me";
 const users = "https://graph.microsoft.com/v1.0/users";
@@ -51,6 +71,9 @@ export async function outlook(page: Page, configured = true) {
     unexpected: [] as string[],
     auth: new URLSearchParams(),
     settingsGrant: undefined as string | undefined,
+    beforeSettingsResponse: undefined as (() => Promise<void>) | undefined,
+    onAuthorize: undefined as (() => void) | undefined,
+    beforeFolderList: undefined as Promise<void> | undefined,
     holdConsent: false,
     projectName: "Projects",
     prompts: [] as URLSearchParams[],
@@ -90,7 +113,7 @@ export async function outlook(page: Page, configured = true) {
         status,
         headers: { "access-control-allow-origin": "*" },
       });
-    if (url.origin === "http://localhost:4173") {
+    if (url.origin === local) {
       if (path === "/config.json" && configured) return json({ clientId });
       return route.continue();
     }
@@ -100,9 +123,12 @@ export async function outlook(page: Page, configured = true) {
     };
     if (url.origin === "https://login.microsoftonline.com") {
       if (path.endsWith("/authorize")) {
+        if (url.searchParams.get("redirect_uri") !== local + "/redirect.html" ||
+            url.searchParams.get("client_id") !== clientId) return unexpected();
         state.auth = url.searchParams;
         state.prompts.push(state.auth);
-        const callback = new URL(state.auth.get("redirect_uri")!);
+        state.onAuthorize?.();
+        const callback = new URL("/redirect.html", local);
         const response = new URLSearchParams({
           state: state.auth.get("state")!,
         });
@@ -151,7 +177,7 @@ export async function outlook(page: Page, configured = true) {
           name: state.account === "alex" ? "Alex Lee" : "Bea Lee",
           preferred_username: state.account + "@example.test",
         };
-        return json({
+        const response = {
           token_type: "Bearer",
           scope: grant ?? "Mail.ReadWrite Mail.Send",
           expires_in: 3600,
@@ -161,7 +187,9 @@ export async function outlook(page: Page, configured = true) {
           id_token: [encode({ alg: "none" }), encode(claims), "fixture"].join(
             ".",
           ),
-        });
+        };
+        if (settings) await state.beforeSettingsResponse?.();
+        return json(response);
       }
       if (path.endsWith("openid-configuration"))
         return json({
@@ -236,11 +264,13 @@ export async function outlook(page: Page, configured = true) {
       !paged || state.cycle ? root + part + "?$skip=1" : undefined;
     const project = { ...folder("Projects"), displayName: state.projectName };
     if (part === "/mailFolders/f-Projects") return json(project);
-    if (part === "/mailFolders")
+    if (part === "/mailFolders") {
+      if (!paged && state.beforeFolderList) await state.beforeFolderList;
       return json({
         value: paged ? [project] : folders.slice(0, -1).map(folder),
         "@odata.nextLink": continuation(user),
       });
+    }
     if (/^\/mailFolders\/[^/]+$/.test(part))
       return json(folder(part.split("/").pop()!.replace(/^f-/, "")));
     if (part === "/mailFolders/sentitems/messages/draft+1=")

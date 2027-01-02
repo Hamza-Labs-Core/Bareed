@@ -1,8 +1,11 @@
-import { test, expect, type Page, type Request } from "@playwright/test";
+import { expect, type Page, type Request } from "@playwright/test";
 import type { Rule } from "../src/rules";
-import { login, outlook } from "./outlook";
+import { login, outlook, test } from "./outlook";
 
-const endpoint = "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messageRules";
+const folderRoot = "https://graph.microsoft.com/v1.0/me/mailFolders/";
+const folderRequest = (id: string) => (url: URL) =>
+  url.origin + url.pathname === folderRoot + id;
+const endpoint = folderRoot + "inbox/messageRules";
 const read = "MailboxSettings.Read";
 const manage = "MailboxSettings.ReadWrite";
 const button = (page: Page, name: string) => page.getByRole("button", { name, exact: true });
@@ -278,6 +281,81 @@ test("cancelled consent permits normal sign-in and preserves an older account ca
   await expectNoBea(page);
 });
 
+test("a pending cancelled token cannot clear a new mail redirect", async ({ page }) => {
+  const state = await setup(page);
+  const cc = page.getByLabel("Cc", { exact: true });
+  const bcc = page.getByLabel("Bcc", { exact: true });
+  async function recoverDraft() {
+    await expect(page.locator("body")).not.toContainText("hidden@example.test");
+    await click(page, "Recover draft");
+    await expect(cc).toHaveValue("copy@example.test");
+    await expect(bcc).toHaveValue("hidden@example.test");
+    await expect(page.getByLabel("Message body")).toHaveValue("Across sign-in");
+  }
+  await click(page, "New message");
+  await cc.fill("copy@example.test");
+  await bcc.fill("hidden@example.test");
+  await page.getByLabel("Message body").fill("Across sign-in");
+  await click(page, "Close");
+
+  // Hold the first exchange after the popup has returned its code. Mail
+  // sign-in must reach /authorize even if this exchange never completes.
+  let release!: () => void;
+  const events: string[] = [];
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const exchanging = new Promise<void>((resolve) => {
+    state.mail.beforeSettingsResponse = async () => {
+      events.push("exchange");
+      resolve();
+      await held;
+      events.push("released");
+    };
+  });
+  await click(page, "Outlook Inbox rules");
+  await click(page, "Allow reading rules");
+  await exchanging;
+  await click(page, "Cancel permission request");
+  events.push("cancelled");
+  await click(page, "Close rules");
+  state.mail.listStatus = 401;
+  await click(page, "Refresh");
+  await expect(page.getByRole("alert")).toContainText("Session expired");
+  state.mail.listStatus = 200;
+
+  // Release the old request only after MSAL has reserved the new interaction
+  // and before the identity provider can return. The old document must
+  // already be gone, regardless of whether the browser drops its response.
+  page.on("response", (response) => {
+    if (response.url() === "http://localhost:4173/config.json" &&
+        !events.includes("authorize")) events.push("reloaded");
+  });
+  // Observe the mock directly. A second handler can expire and continue
+  // the navigation while the identity mock is fulfilling it.
+  state.mail.onAuthorize = () => {
+    events.push("authorize");
+    release();
+  };
+  try {
+    await click(page, "Sign in with Microsoft");
+    await expect(page.getByText("Trip plans")).toBeVisible({ timeout: 12000 });
+    expect(events).toEqual(["exchange", "cancelled", "reloaded", "authorize", "released"]);
+    expect(state.mail.prompts).toHaveLength(3);
+    expect(state.mail.auth.get("scope")).not.toContain("MailboxSettings");
+    expect(state.calls).toHaveLength(0);
+    await recoverDraft();
+    await page.reload();
+    await expect(page.getByText("Trip plans")).toBeVisible();
+    await recoverDraft();
+    expect(state.mail.calls.some((request) => request.method() !== "GET")).toBe(false);
+    expect(state.mail.prompts).toHaveLength(3);
+    expect(state.calls).toHaveLength(0);
+    expect(events).toEqual(["exchange", "cancelled", "reloaded", "authorize", "released"]);
+    expect(state.mail.unexpected).toEqual([]);
+  } finally {
+    release();
+  }
+});
+
 test("signing out during an abandoned grant cannot reopen the mailbox", async ({ page }) => {
   const state = await setup(page);
   const popup = await heldPopup(page, state);
@@ -298,10 +376,7 @@ test("late popup completion after cancellation does not load rules or reopen the
   let release!: () => void;
   const held = new Promise<void>((resolve) => { release = resolve; });
   const token = (url: URL) => url.pathname.endsWith("/token");
-  await page.context().route(token, async (route) => {
-    await held;
-    await route.fallback();
-  });
+  state.mail.beforeSettingsResponse = () => held;
   await click(page, "Outlook Inbox rules");
   const pending = page.waitForRequest((req) => token(new URL(req.url())));
   await click(page, "Allow reading rules");
@@ -357,7 +432,7 @@ test("a missing well-known folder during confirmation blocks a move", async ({ p
   await action(page, "Tickets", "Edit");
   await page.getByLabel("Move to folder").selectOption("f-Projects");
   await click(page, "Review change");
-  await page.route((url) => url.pathname.endsWith("/mailFolders/deleteditems"), (route) => route.fulfill({
+  await page.context().route(folderRequest("deleteditems"), (route) => route.fulfill({
     status: 404, json: {}, headers: { "access-control-allow-origin": "*" },
   }));
   await confirmChange(page, "Rules or folders changed");
@@ -373,7 +448,7 @@ test("an unchanged ID and stale root listing cannot conceal a moved or renamed f
     parentFolderId: "f-deleteditems",
   };
   let lookups = 0;
-  await page.route((url) => url.pathname.endsWith("/mailFolders/f-Projects"), (route) => {
+  await page.context().route(folderRequest("f-Projects"), (route) => {
     lookups++;
     return route.fulfill({ json: live, headers: { "access-control-allow-origin": "*" } });
   });
@@ -401,7 +476,7 @@ test("duplicate or malformed well-known IDs fail closed for Archive and custom m
   const state = await setup(page);
   await unlock(page);
   let deletedId = "f-junkemail";
-  await page.route((url) => url.pathname.endsWith("/mailFolders/deleteditems"), (route) =>
+  await page.context().route(folderRequest("deleteditems"), (route) =>
     route.fulfill({
       json: { id: deletedId, displayName: "deleteditems", parentFolderId: "f-msgfolderroot", isHidden: false },
       headers: { "access-control-allow-origin": "*" },
@@ -444,7 +519,7 @@ test("mail challenges preserve rule grants without suggesting new consent", asyn
   await action(page, "Tickets", "Edit");
   await page.getByLabel("Move to folder").selectOption("f-Projects");
   await click(page, "Review change");
-  await page.route((url) => url.pathname.endsWith("/mailFolders/inbox"), (route) =>
+  await page.context().route(folderRequest("inbox"), (route) =>
     route.fulfill({ status: 401, json: {}, headers: { "access-control-allow-origin": "*" } }),
     { times: 1 });
   await confirmChange(page, "Check your mail sign-in");

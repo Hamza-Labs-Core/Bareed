@@ -1,5 +1,5 @@
-﻿import { test, expect } from "@playwright/test";
-import { login, outlook } from "./outlook";
+﻿import { expect } from "@playwright/test";
+import { login, outlook, test } from "./outlook";
 
 test("unconfigured build stays disconnected", async ({ page }, info) => {
   const provider = await outlook(page, false);

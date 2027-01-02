@@ -1,5 +1,5 @@
-import { expect, test, type Page } from "@playwright/test";
-import { login, outlook } from "./outlook";
+import { expect, type Page } from "@playwright/test";
+import { login, outlook, test } from "./outlook";
 
 const button = (page: Page, name: string) =>
   page.getByRole("button", { name, exact: true });
@@ -165,16 +165,9 @@ test("an ambiguous failure stays locked after reload and Check Sent never posts"
   // Folder discovery can finish between pointer down and up on Recover draft.
   // The incoming list must not move the button out from under the pointer.
   let finishFolders!: () => void;
-  const held = new Promise<void>((resolve) => {
+  provider.beforeFolderList = new Promise<void>((resolve) => {
     finishFolders = resolve;
   });
-  await page.route(
-    (url) => url.pathname === "/v1.0/me/mailFolders",
-    async (route) => {
-      await held;
-      await route.fallback();
-    },
-  );
   await page.reload();
   await button(page, "Recover draft").hover();
   await page.mouse.down();
@@ -369,7 +362,7 @@ test("production CSP permits the personal login frame and limits the redirect br
   expect(html).toContain("Content-Security-Policy");
   expect(html).toContain("script-src 'self'");
   expect(html).toContain("base-uri 'none'");
-  await page.route("https://login.live.com/probe", (route) =>
+  await page.context().route("https://login.live.com/probe", (route) =>
     route.fulfill({ body: "Synthetic sign-in", contentType: "text/html" }),
   );
   await page.evaluate(() => {
@@ -419,7 +412,7 @@ test("a stalled attachment times out without losing the reader", async ({
     const timeout = AbortSignal.timeout.bind(AbortSignal);
     AbortSignal.timeout = () => timeout(50);
   });
-  await page.route("**/attachments/file/$value", async (route) => {
+  await page.context().route("https://graph.microsoft.com/v1.0/me/messages/*/attachments/file/$value", async (route) => {
     await new Promise((resolve) => setTimeout(resolve, 300));
     await route.fulfill({ body: "late" });
   });
