@@ -9480,11 +9480,14 @@ impl Workspace {
                     ));
                 }
                 if !pairs.is_empty() {
-                    let current = pairs
-                        .iter()
-                        .find(|(id, _)| id == current_value)
-                        .map(|(id, _)| id.as_str())
-                        .unwrap_or_else(|| pairs[0].0.as_str());
+                    let has_current = pairs.iter().any(|(id, _)| id == current_value);
+                    if !has_current {
+                        pairs.insert(
+                            0,
+                            (String::new(), crate::i18n::tr("Choose a folder").to_owned()),
+                        );
+                    }
+                    let current = if has_current { current_value } else { "" };
                     self.fields[5] =
                         choose_mapped_value("Destination folder or category", &pairs, current);
                 } else {
@@ -9694,10 +9697,15 @@ impl Workspace {
                 let had_folder_dest_picker = self.fields[5].key
                     == "Destination folder or category"
                     && self.fields[5].choice_keys.row_count() > 0;
-                let prev = if self.fields[5].choices.row_count() == 0
-                    || (had_folder_dest_picker
-                        && matches!(action.as_str(), "copy" | "move" | "mark read and move"))
-                {
+                let is_dest_action =
+                    matches!(action.as_str(), "copy" | "move" | "mark read and move");
+                let prev = if is_dest_action {
+                    if had_folder_dest_picker {
+                        canonical_field_value(&self.fields[5])
+                    } else {
+                        String::new()
+                    }
+                } else if self.fields[5].choices.row_count() == 0 {
                     canonical_field_value(&self.fields[5])
                 } else {
                     String::new()
@@ -9731,8 +9739,14 @@ impl Workspace {
     }
     /// Called when an editor or Run-rule-now checkbox (such as "Include subfolders") changes.
     pub fn rule_option_changed(&mut self, ui: &Desktop) {
-        if ui.get_form().as_str() == "Run rule now" {
+        let form = ui.get_form();
+        if form.as_str() == "Run rule now" {
             self.queue_run_rule_now_preview(ui);
+        } else if matches!(form.as_str(), "New rule" | "Edit rule") {
+            self.local_rule_preview_note.clear();
+            self.local_rule_preview_rev = self.local_rule_preview_rev.wrapping_add(1);
+            ui.set_rule_preview_open(false);
+            self.update_rule_editor_notice(ui, false);
         }
     }
     fn queue_run_rule_now_preview(&mut self, ui: &Desktop) {
@@ -9742,6 +9756,7 @@ impl Workspace {
         }
         let Some(choice) = self.run_rule_now_folder_choice() else {
             self.pending_local_rule_preview = None;
+            self.local_rule_preview_rev = self.local_rule_preview_rev.wrapping_add(1);
             self.draft_base["ids"] = Value::Null;
             ui.set_rule_subfolders_visible(false);
             ui.set_form_check(false);
@@ -12777,6 +12792,16 @@ impl Workspace {
                         .folders
                         .iter()
                         .find(|v| v.0 == picked)
+                        .or_else(|| {
+                            (self.fields[5].choice_keys.row_count() == 0).then(|| {
+                                let mut by_name =
+                                    self.current().folders.iter().filter(|v| v.1 == picked);
+                                match (by_name.next(), by_name.next()) {
+                                    (Some(f), None) => Some(f),
+                                    _ => None,
+                                }
+                            })?
+                        })
                         .ok_or(crate::i18n::tr("Enter an existing folder name"))?;
                     if kind == "mark read and move" {
                         actions_list.push(json!({"type": "mark read"}));
@@ -49291,6 +49316,202 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
             v.store.record("a", "Mail", "m-sub-purge").unwrap()["folder"],
             "Projects/Sub"
         );
+        v.w.close_form(&v.ui);
+    }
+
+    #[test]
+    fn include_subfolders_invalidates_stale_preview_and_category_never_becomes_folder_dest() {
+        let _en = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        let tmp = tempfile::tempdir().unwrap();
+        {
+            let seed = Store::open(tmp.path()).unwrap();
+            seed.save_config(
+                "a",
+                &json!({
+                    "id": "a",
+                    "email": "me@imap.test",
+                    "provider": "imap",
+                    "folders": [
+                        {"id": "INBOX", "name": "INBOX", "role": "inbox", "parentFolderId": ""},
+                        {"id": "Archive", "name": "Archive", "role": "archive", "parentFolderId": ""},
+                        {"id": "Trash", "name": "Trash", "role": "trash", "parentFolderId": ""},
+                        {"id": "Projects", "name": "Projects", "role": "", "parentFolderId": ""},
+                        {"id": "Projects/Sub", "name": "Projects/Sub", "role": "", "parentFolderId": "Projects"},
+                    ]
+                }),
+            )
+            .unwrap();
+            for (mid, folder) in [
+                ("m-proj", "Projects"),
+                ("m-sub", "Projects/Sub"),
+            ] {
+                seed.ingest(
+                    "a",
+                    mid,
+                    json!({
+                        "folder": folder,
+                        "subject": "needle",
+                        "from": {"emailAddress": {"name": "S", "address": "s@example.test"}},
+                        "receivedDateTime": "2026-01-01T10:00:00Z",
+                    }),
+                    &[],
+                )
+                .unwrap();
+            }
+            for rule in [
+                json!({
+                    "id": "r-proj",
+                    "name": "Projects mark",
+                    "enabled": true,
+                    "folder": "Projects",
+                    "includeSubfolders": false,
+                    "mode": "all",
+                    "conditions": [{"field": "subject", "op": "contains", "value": "needle"}],
+                    "exceptions": [],
+                    "actions": [{"type": "mark read"}],
+                }),
+                json!({
+                    "id": "r-cat",
+                    "name": "Categorize Archive",
+                    "enabled": true,
+                    "folder": "INBOX",
+                    "mode": "all",
+                    "conditions": [{"field": "subject", "op": "contains", "value": "needle"}],
+                    "exceptions": [],
+                    "actions": [{"type": "categorize", "value": "Archive"}],
+                }),
+                json!({
+                    "id": "r-move",
+                    "name": "Move Archive",
+                    "enabled": true,
+                    "folder": "INBOX",
+                    "mode": "all",
+                    "conditions": [{"field": "subject", "op": "contains", "value": "needle"}],
+                    "exceptions": [],
+                    "actions": [{"type": "move", "value": "Archive"}],
+                }),
+            ] {
+                seed.save_item("a", "Rules", rule).unwrap();
+            }
+        }
+
+        let store = Store::open(tmp.path()).unwrap();
+        let account = store.accounts().unwrap().remove(0);
+        let ui = Desktop::new().unwrap();
+        ui.on_highlight_sieve(|s| crate::server_rules::highlight(&s));
+        crate::pictures::mail::wire(&ui);
+        install_ribbon_menus(&ui);
+        let mut w = Workspace::new(Reader::manual(), vec![account]).unwrap();
+        w.refresh(&ui).unwrap();
+        let mut v = View {
+            _tmp: tmp,
+            picture_job: None,
+            store,
+            ui,
+            w,
+        };
+        v.run(Lane::List);
+        v.run(Lane::Detail);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+
+        // 1. Toggling Include subfolders invalidates any displayed preview and bumps the
+        // preview revision so delayed results for the old scope cannot repopulate it.
+        v.w.pick(rule_index(&v, "r-proj"), &v.ui).unwrap();
+        v.run(Lane::Detail);
+        v.command("Edit").unwrap();
+        let stale_req = v.w.submit("Test rule", &v.ui).unwrap().unwrap();
+        let stale_rev = stale_req["revision"].as_u64().unwrap();
+        let mut stale_res = crate::jobs::execute(&v.store, "a", stale_req).unwrap();
+        stale_res["revision"] = json!(stale_rev);
+        v.w.finish_local_rule_preview(stale_res.clone(), &v.ui);
+        assert!(v.ui.get_rule_preview_open());
+        assert_eq!(
+            v.ui.get_rule_preview_summary().as_str(),
+            "This rule matches 1 message now."
+        );
+
+        // Toggle Include subfolders -> preview closes immediately and delayed stale result is ignored.
+        v.ui.set_rule_include_subfolders(true);
+        v.w.rule_option_changed(&v.ui);
+        assert!(!v.ui.get_rule_preview_open());
+        assert!(v.w.local_rule_preview_note.is_empty());
+        v.w.finish_local_rule_preview(stale_res, &v.ui);
+        assert!(
+            !v.ui.get_rule_preview_open(),
+            "delayed preview for old scope must not repopulate after Include subfolders changed"
+        );
+
+        // Fresh Test rule reflects the expanded scope (2 messages).
+        let fresh_req = v.w.submit("Test rule", &v.ui).unwrap().unwrap();
+        let fresh_rev = fresh_req["revision"].as_u64().unwrap();
+        assert_ne!(fresh_rev, stale_rev);
+        let mut fresh_res = crate::jobs::execute(&v.store, "a", fresh_req).unwrap();
+        fresh_res["revision"] = json!(fresh_rev);
+        v.w.finish_local_rule_preview(fresh_res, &v.ui);
+        assert!(v.ui.get_rule_preview_open());
+        assert_eq!(
+            v.ui.get_rule_preview_summary().as_str(),
+            "This rule matches 2 messages now."
+        );
+        v.w.close_form(&v.ui);
+
+        // 2. Switching from a category action (including category text identical to an existing
+        // folder ID `"Archive"`, or unrelated `"Blue"`) to Move / Copy / Mark read and move must
+        // neither convert the category into a folder ID nor implicitly pick `pairs[0]` (INBOX).
+        for (category_text, target_action) in [
+            ("Archive", "move"),
+            ("Archive", "copy"),
+            ("Archive", "mark read and move"),
+            ("Blue", "move"),
+            ("Blue", "copy"),
+        ] {
+            v.w.pick(rule_index(&v, "@rules/"), &v.ui).unwrap();
+            v.command("New").unwrap();
+            v.w.edit_field(0, format!("Cat {category_text}->{target_action}").into(), &v.ui);
+            v.w.edit_field(3, "needle".into(), &v.ui);
+            v.w.edit_field(4, "categorize".into(), &v.ui);
+            v.w.edit_field(5, category_text.into(), &v.ui);
+
+            v.w.edit_field(4, target_action.into(), &v.ui);
+            assert_eq!(
+                canonical_field_value(&v.w.fields[5]),
+                "",
+                "category {category_text} must not become a folder ID or pick pairs[0] for {target_action}"
+            );
+            assert!(v.w.submit("Test rule", &v.ui).is_err(), "{category_text}->{target_action}");
+            assert!(v.w.submit("Save", &v.ui).is_err(), "{category_text}->{target_action}");
+
+            // Explicit valid folder selection succeeds, and destination-to-destination switching
+            // preserves that selection.
+            v.w.edit_field(5, "Projects".into(), &v.ui);
+            v.w.edit_field(4, "copy".into(), &v.ui);
+            assert_eq!(canonical_field_value(&v.w.fields[5]), "Projects");
+            let saved = v.w.submit("Save", &v.ui).unwrap().unwrap();
+            assert_eq!(saved["body"]["actions"][0]["type"], "copy");
+            assert_eq!(saved["body"]["actions"][0]["value"], "Projects");
+            v.w.close_form(&v.ui);
+        }
+
+        // Editing an existing `"categorize"` rule whose category is `"Archive"` and switching to
+        // `"move"` also requires explicit folder selection instead of reusing `"Archive"`.
+        v.w.pick(rule_index(&v, "r-cat"), &v.ui).unwrap();
+        v.run(Lane::Detail);
+        v.command("Edit").unwrap();
+        v.w.edit_field(4, "move".into(), &v.ui);
+        assert_eq!(canonical_field_value(&v.w.fields[5]), "");
+        assert!(v.w.submit("Test rule", &v.ui).is_err());
+        assert!(v.w.submit("Save", &v.ui).is_err());
+        v.w.close_form(&v.ui);
+
+        // Positive control: opening Edit on an existing `"move"` rule to `"Archive"` still
+        // selects `"Archive"` immediately.
+        v.w.pick(rule_index(&v, "r-move"), &v.ui).unwrap();
+        v.run(Lane::Detail);
+        v.command("Edit").unwrap();
+        assert_eq!(canonical_field_value(&v.w.fields[5]), "Archive");
+        let kept = v.w.submit("Save", &v.ui).unwrap().unwrap();
+        assert_eq!(kept["body"]["actions"][0]["value"], "Archive");
         v.w.close_form(&v.ui);
     }
 }
