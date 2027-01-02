@@ -1,21 +1,13 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useMemo, useState, type ReactNode } from "react";
 import type { AccountInfo } from "@azure/msal-browser";
 import {
-  Archive,
-  FilePenLine,
-  Folder as FolderIcon,
-  Inbox,
   ListFilter,
   LogOut,
   Menu,
   Paperclip,
   RefreshCw,
   Search,
-  Send,
-  ShieldAlert,
   SquarePen,
-  Trash2,
-  Upload,
   X,
 } from "lucide-react";
 import { mailbox, type Client } from "./auth";
@@ -26,6 +18,8 @@ import {
   type Folder,
   type Message,
 } from "./graph";
+import { FolderList } from "./FolderList";
+import { useFolderTree } from "./folderTree";
 import { Composer, recover } from "./Composer";
 import { ServerRules } from "./ServerRules";
 import { finishAbandonedConsent } from "./ruleAuth";
@@ -35,15 +29,6 @@ import { hasRules, rulesKey } from "./rule-engine";
 import { ruleLabels } from "./rules-labels";
 import type { Labels } from "./labels";
 
-const icons = {
-  inbox: Inbox,
-  sentitems: Send,
-  drafts: FilePenLine,
-  archive: Archive,
-  deleteditems: Trash2,
-  junkemail: ShieldAlert,
-  outbox: Upload,
-};
 interface Props {
   account: AccountInfo;
   client: Client;
@@ -89,7 +74,12 @@ export function Mailbox({
   const [retry, setRetry] = useState(0);
   const folderName = (item: Folder) =>
     item.role ? t[item.role] : item.displayName;
-  const current = folders.find((f) => f.id === folder || f.role === folder);
+  const { tree, dispatch, pathTo } = useFolderTree(graph, folders);
+  // The chosen folder stays open and named while the list around it reloads.
+  const [picked, setPicked] = useState<Folder>();
+  const found = pathTo(folder);
+  const path = found.length ? found : picked?.id === folder ? [picked] : [];
+  const current = path.at(-1);
   const sentFolderId = folders.find((f) => f.role === "sentitems")?.id;
   const name = account.name || account.username;
   useEffect(() => {
@@ -309,31 +299,15 @@ export function Mailbox({
               </button>
             </div>
           )}
-          <ul className="folder-list">
-            {folders.map((item) => {
-              const Icon = item.role ? icons[item.role] : FolderIcon;
-              const active = !search && item === current;
-              return (
-                <li key={item.id}>
-                  <button
-                    className={"folder-item" + (active ? " active" : "")}
-                    aria-current={active}
-                    onClick={() => navigate(item.role ?? item.id)}
-                  >
-                    <span className="folder-label">
-                      <Icon className="folder-icon" />
-                      <bdi>{folderName(item)}</bdi>
-                    </span>
-                    {!!item.unreadItemCount && (
-                      <span className="folder-count">
-                        {item.unreadItemCount}
-                      </span>
-                    )}
-                  </button>
-                </li>
-              );
-            })}
-          </ul>
+          <FolderList
+            {...{ folders, tree, dispatch, t, folderName, login }}
+            rtl={lang === "ar"}
+            current={search ? undefined : current?.id}
+            select={(item) => {
+              setPicked(item);
+              navigate(item.role ?? item.id);
+            }}
+          />
           <button
             className="folder-item"
             disabled={busy}
@@ -370,7 +344,16 @@ export function Mailbox({
         <section className="list-pane">
           <div className="list-header">
             <h1 className="list-title">
-              {search ? t.results : current ? folderName(current) : t.inbox}
+              {search
+                ? t.results
+                : !current
+                  ? t.inbox
+                  : path.map((item, i) => (
+                      <Fragment key={item.id}>
+                        {i > 0 && " › "}
+                        <bdi>{folderName(item)}</bdi>
+                      </Fragment>
+                    ))}
             </h1>
             <span className="list-count">{rows.length}</span>
             <button
@@ -399,7 +382,8 @@ export function Mailbox({
                         {m.isDraft ||
                         (search
                           ? sentFolderId && m.parentFolderId === sentFolderId
-                          : folder === "sentitems")
+                          : folder === "sentitems" ||
+                            path[0]?.role === "sentitems")
                           ? addresses(m.toRecipients) || t.noSubject
                           : sender(m)}
                       </bdi>

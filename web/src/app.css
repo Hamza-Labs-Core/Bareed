@@ -133,3 +133,50 @@ html[dir="ltr"] .reading-pane.mobile-open {
     max-height: 100dvh;
   }
 }
+.folder-row {
+  display: flex;
+  align-items: center;
+}
+.folder-row .folder-item {
+  flex: 1;
+  min-width: 0;
+}
+.folder-toggle {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 30px;
+  height: 38px;
+  border-radius: var(--radius-item);
+  color: var(--ink-secondary);
+}
+.folder-toggle:hover {
+  background: var(--bg-row-hover);
+  color: var(--ink-primary);
+}
+.folder-children {
+  padding-inline-start: 12px;
+}
+/* Deep folders keep enough room for their names. */
+.folder-children .folder-children .folder-children .folder-children .folder-children {
+  padding-inline-start: 0;
+}
+.folder-children ul {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-block: 4px;
+  list-style: none;
+}
+.folder-children .empty-state {
+  padding: 8px 12px;
+}
+.folder-note {
+  padding: 8px 12px;
+  color: var(--ink-muted);
+  font-size: 12.5px;
+}
+.list-title {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}

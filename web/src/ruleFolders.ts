@@ -30,7 +30,7 @@ const excluded: readonly Role[] = [
   "sentitems",
   "outbox",
 ];
-const isSearch = (f: Folder) =>
+export const isSearchFolder = (f: Folder) =>
   f["@odata.type"] === "#microsoft.graph.mailSearchFolder";
 /** An ordinary folder that Outlook says is visible. Silence doesn't count. */
 export function normalFolder(f: Folder) {
@@ -88,7 +88,37 @@ const maxNested = 1000;
 // Whether a folder has others inside that a rule could use.
 const opens = (f: Folder) =>
   isFolderId(f.id) && (f.childFolderCount ?? 0) > 0 && f.isHidden !== true &&
-  !isSearch(f) && !(f.role && excluded.includes(f.role));
+  !isSearchFolder(f) && !(f.role && excluded.includes(f.role));
+
+/**
+ * One answer about what is inside `parent`, checked against the folders already
+ * known. Undefined if the top level holds it. An answer that can't be right is
+ * an error.
+ */
+export function nestedChild(
+  raw: unknown,
+  parent: Folder,
+  known: ReadonlyMap<string, Folder>,
+  root?: string,
+): Folder | undefined {
+  const child = raw as Folder | null;
+  if (!child || !isFolderId(child.id) || child.id === root)
+    throw new Error("Invalid folder");
+  const same = known.get(child.id);
+  // The top level already holds well-known and search folders, wherever
+  // they are. Both answers must describe one folder. Any other repeat is
+  // a cycle, a contradiction or a folder on the move.
+  if (same && !same.listedIn && isSearchFolder(same) === isSearchFolder(child) &&
+      same.displayName === child.displayName &&
+      same.parentFolderId === child.parentFolderId &&
+      same.isHidden === child.isHidden &&
+      (isSearchFolder(child) || (same.role && child.parentFolderId === parent.id)))
+    return;
+  if (same || (!isSearchFolder(child) && child.parentFolderId !== parent.id))
+    throw new Error("Inconsistent folder list");
+  // No role: that comes only from Outlook's well-known names.
+  return { ...child, role: undefined, listedIn: parent.id };
+}
 
 /**
  * Adds the folders inside the top-level ones. Graph lists one level at a time.
@@ -122,7 +152,7 @@ export async function withNested(
       if (nested > maxNested) return;
       cursor = page.next;
     } while (cursor);
-    return found as (Folder | null)[];
+    return found;
   };
   let level = top.filter((f) => f.parentFolderId === root && wanted(f));
   for (let depth = 1; level.length && depth < maxDepth; depth++) {
@@ -136,22 +166,8 @@ export async function withNested(
         if (!found) return top;
         const short = found.length < parent.childFolderCount!;
         for (const child of found) {
-          if (!child || !isFolderId(child.id) || child.id === root)
-            throw new Error("Invalid folder");
-          const same = known.get(child.id);
-          // The top level already holds well-known and search folders, wherever
-          // they are. Both answers must describe one folder. Any other repeat is
-          // a cycle, a contradiction or a folder on the move.
-          if (same && !same.listedIn && isSearch(same) === isSearch(child) &&
-              same.displayName === child.displayName &&
-              same.parentFolderId === child.parentFolderId &&
-              same.isHidden === child.isHidden &&
-              (isSearch(child) || (same.role && child.parentFolderId === parent.id)))
-            continue;
-          if (same || (!isSearch(child) && child.parentFolderId !== parent.id))
-            throw new Error("Inconsistent folder list");
-          // No role: that comes only from Outlook's well-known names.
-          const folder: Folder = { ...child, role: undefined, listedIn: parent.id };
+          const folder = nestedChild(child, parent, known, root);
+          if (!folder) continue;
           known.set(folder.id, folder);
           if (short) continue;
           all.push(folder);
