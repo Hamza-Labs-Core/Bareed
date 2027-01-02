@@ -15,6 +15,11 @@ const en = {
     "These rules are too large to import again, so no file was made. Shorten or delete some, then export.",
   noFolders:
     "Rules need your Outlook folders. Close this window and refresh the mailbox.",
+  loadingFolders: "Checking nested folders…",
+  foldersFailed:
+    "Couldn’t check your nested Outlook folders. Rules stay off until that works.",
+  unlisted:
+    "Some nested folders couldn’t be listed, so they aren’t offered. Rules that use them don’t run.",
   none: "No rules yet.",
   add: "New rule",
   edit: "Edit rule",
@@ -137,6 +142,11 @@ const ar: RuleLabels = {
     "حجم هذه القواعد أكبر من أن تُستورد مجددًا، لذلك لم يُنشأ أي ملف. اختصر بعضها أو احذفه ثم صدّر.",
   noFolders:
     "تحتاج القواعد إلى مجلدات Outlook. أغلق هذه النافذة وحدّث صندوق البريد.",
+  loadingFolders: "جارٍ التحقق من المجلدات الفرعية…",
+  foldersFailed:
+    "تعذّر التحقق من مجلدات Outlook الفرعية. لن تعمل القواعد حتى ينجح ذلك.",
+  unlisted:
+    "تعذّر عرض بعض المجلدات الفرعية، لذلك لا يمكن اختيارها. لا تعمل القواعد التي تستخدمها.",
   none: "لا توجد قواعد بعد.",
   add: "قاعدة جديدة",
   edit: "تعديل القاعدة",

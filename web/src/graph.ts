@@ -77,10 +77,13 @@ export interface Folder {
   unreadItemCount: number;
   role?: Role;
   isHidden?: boolean;
+  childFolderCount?: number;
+  // Set by Bareed on nested folders: the folder whose listing held this one.
+  listedIn?: string;
   "@odata.type"?: string;
 }
 const folderSelect =
-  "?$select=id,displayName,parentFolderId,unreadItemCount,isHidden";
+  "?$select=id,displayName,parentFolderId,unreadItemCount,isHidden,childFolderCount";
 export interface Page<T> {
   value: T[];
   "@odata.nextLink"?: string;
@@ -279,6 +282,14 @@ export class Graph {
     )) return [];
     return named.concat(
       all.filter((item) => !named.some((f) => f.id === item.id)),
+    );
+  }
+  /** One page of the folders directly inside another, hidden ones included. */
+  childFolders(id: string, cursor?: Cursor) {
+    return this.page<unknown>(
+      "/mailFolders/" + quote(id) + "/childFolders" + folderSelect +
+        "&$top=100&includeHiddenFolders=true",
+      cursor,
     );
   }
   messages(folder: string, search: string, cursor?: Cursor) {

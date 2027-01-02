@@ -79,6 +79,14 @@ export async function outlook(page: Page, configured = true) {
     projectName: "Projects",
     archiveName: "archive",
     extraFolders: {} as Record<string, string>,
+    // Folders inside others: ID without "f-" to parent, name and any changes.
+    nested: {} as Record<
+      string,
+      { parent: string; name: string; [key: string]: unknown }
+    >,
+    // Replaces the listing inside one folder. A number is a status.
+    childAnswers: {} as Record<string, unknown>,
+    childPageSize: 100,
     prompts: [] as URLSearchParams[],
     confirmed: true,
     showSentCopy: false,
@@ -105,11 +113,22 @@ export async function outlook(page: Page, configured = true) {
     extraRecipient: false,
     serverRecipients: {} as Record<string, unknown>,
   };
+  const inside = (parent: string) =>
+    Object.entries(state.nested).filter(([, f]) => f.parent === parent);
+  const nestedFolder = (id: string) => {
+    const { parent, name, ...change } = state.nested[id];
+    return {
+      ...folder(id),
+      parentFolderId: "f-" + parent,
+      displayName: name,
+      ...change,
+    };
+  };
   const folder = (id: string) => ({
     id: "f-" + id,
     parentFolderId: "f-msgfolderroot",
     displayName: id === "archive" ? state.archiveName : id,
-    childFolderCount: 0,
+    childFolderCount: inside(id).length,
     isHidden: false,
     unreadItemCount: id === "inbox" ? 1 : 0,
   });
@@ -286,6 +305,24 @@ export async function outlook(page: Page, configured = true) {
         "@odata.nextLink": continuation(user),
       });
     }
+    const opened = /^\/mailFolders\/f-([^/]+)\/childFolders$/.exec(part)?.[1];
+    if (opened) {
+      expect(url.searchParams.get("includeHiddenFolders")).toBe("true");
+      const answer = state.childAnswers[opened];
+      if (typeof answer === "number") return json({}, answer);
+      if (answer) return json(answer);
+      const start = Number(url.searchParams.get("$skiptoken") ?? 0);
+      const end = start + state.childPageSize;
+      const list = inside(opened).map(([id]) => nestedFolder(id));
+      url.searchParams.set("$skiptoken", String(end));
+      return json({
+        value: list.slice(start, end),
+        ...(end < list.length ? { "@odata.nextLink": url.href } : {}),
+      });
+    }
+    const deep = /^\/mailFolders\/f-([^/]+)$/.exec(part)?.[1];
+    if (deep && Object.hasOwn(state.nested, deep))
+      return json(nestedFolder(deep));
     if (/^\/mailFolders\/[^/]+$/.test(part))
       return json(folder(part.split("/").pop()!.replace(/^f-/, "")));
     if (part === "/mailFolders/sentitems/messages/draft+1=")

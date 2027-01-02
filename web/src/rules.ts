@@ -1,5 +1,5 @@
 import { isFolderId, recipients, roles, validId, type Folder } from "./graph";
-import { distinctFolders, text } from "./ruleFolders";
+import { placedFolders, text } from "./ruleFolders";
 
 export type Fields = Record<string, unknown>;
 export interface Rule {
@@ -56,7 +56,14 @@ export function normalFolder(f: Folder) {
     (f["@odata.type"] === undefined || f["@odata.type"] === "#microsoft.graph.mailFolder");
 }
 
+// Each listing is a new array that nothing changes afterwards.
+const known = new WeakMap<Folder[], Folder[]>();
 export function targets(folders: Folder[]) {
+  const list = known.get(folders) ?? findTargets(folders);
+  known.set(folders, list);
+  return list;
+}
+function findTargets(folders: Folder[]) {
   // A missing or aliased well-known lookup could make Deleted Items look
   // custom. Require a distinct, unambiguous mapping including Archive.
   const special = folders.filter((item) => item.role !== undefined);
@@ -65,9 +72,8 @@ export function targets(folders: Folder[]) {
       !roles.every((role) => special.some((item) => item.role === role)) ||
       !special.every((item) => isFolderId(item.id) && item.id !== root &&
         folders.filter((other) => other.id === item.id).length === 1)) return [];
-  return distinctFolders(folders).filter((f) =>
-    (f.role === "archive" || f.role === undefined) &&
-    f.id !== root && f.parentFolderId === root && normalFolder(f));
+  return placedFolders(folders).filter((f) =>
+    (f.role === "archive" || f.role === undefined) && normalFolder(f));
 }
 
 function only(value: Fields, keys: string[]) {

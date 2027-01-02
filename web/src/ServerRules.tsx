@@ -3,7 +3,7 @@ import type { AccountInfo } from "@azure/msal-browser";
 import { ListOrdered, X } from "lucide-react";
 import type { Client } from "./auth";
 import type { Folder, Graph } from "./graph";
-import { distinctFolders, folderLabels } from "./ruleFolders";
+import { distinctFolders, folderLabels, hasUnlisted, withNested } from "./ruleFolders";
 import { allowRules, manageScope, prepareRules, readScope } from "./ruleAuth";
 import { expired, RuleReader, RuleWriter, type Outcome } from "./ruleGraph";
 import { ruleLabels, type RuleLabels } from "./ruleLabels";
@@ -154,7 +154,7 @@ function RulesDialog({ account, client, graph, lang, t, close }:
       const fresh = await source.list();
       if (session.signal.aborted) return;
       try {
-        setFolders(await graph.folders(true));
+        setFolders(await withNested(graph, await graph.folders(true)));
         setRules(fresh);
       } catch {
         setNotice("mailFolders");
@@ -334,6 +334,7 @@ function RulesDialog({ account, client, graph, lang, t, close }:
               <button className="primary" onClick={() => setEditing({ form: blank })}>{t.create}</button>)}
           </div>
           {ambiguous && <p role="alert">{t.ambiguous}</p>}
+          {rules && hasUnlisted(folders) && <p>{t.unlisted}</p>}
           {rules?.length === 0 && <p>{t.empty}</p>}
           <ol>
             {rules?.map((rule, i) => {
