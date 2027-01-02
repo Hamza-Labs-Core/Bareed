@@ -79,6 +79,8 @@ export async function outlook(page: Page, configured = true) {
     projectName: "Projects",
     archiveName: "archive",
     extraFolders: {} as Record<string, string>,
+    // Changes to folders in the root listing only, by ID without "f-".
+    listed: {} as Record<string, object>,
     // Folders inside others: ID without "f-" to parent, name and any changes.
     nested: {} as Record<
       string,
@@ -303,7 +305,11 @@ export async function outlook(page: Page, configured = true) {
     if (part === "/mailFolders") {
       if (!paged && state.beforeFolderList) await state.beforeFolderList;
       return json({
-        value: paged ? [project, ...extras] : folders.slice(0, -1).map(folder),
+        value: paged
+          ? [project, ...extras]
+          : folders
+              .slice(0, -1)
+              .map((id) => ({ ...folder(id), ...state.listed[id] })),
         "@odata.nextLink": continuation(user),
       });
     }

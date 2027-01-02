@@ -1101,3 +1101,28 @@ test("a search folder with an ordinary ID blocks a nested Inbox destination", as
   await confirmChange(page, "Couldn’t verify mail folders");
   expect(state.writes).toHaveLength(0);
 });
+
+const typed = (kind: string) => ({ "@odata.type": "#microsoft.graph." + kind });
+for (const [name, lookup, listing, allowed] of [
+  ["a search folder only in the list", {}, typed("mailSearchFolder"), false],
+  ["a search folder only by its name", typed("mailSearchFolder"), {}, false],
+  ["typed as ordinary only in the list", {}, typed("mailFolder"), true],
+  ["typed as ordinary only by its name", typed("mailFolder"), {}, true],
+] as const)
+  for (const to of ["archive", "A27"])
+    test(`Archive that is ${name} ${allowed ? "allows" : "blocks"} an Inbox move to ${to}`, async ({ page }) => {
+      const state = await setup(page);
+      state.mail.nested = nestedYears();
+      await unlock(page);
+      await action(page, "Tickets", "Edit");
+      await page.getByLabel("Move to folder").selectOption("f-" + to);
+      await click(page, "Review change");
+      await page.context().route(folderRequest("archive"), (route) => route.fulfill({
+        json: { id: "f-archive", displayName: "archive", parentFolderId: "f-msgfolderroot",
+          isHidden: false, childFolderCount: 1, ...lookup },
+        headers: { "access-control-allow-origin": "*" },
+      }));
+      state.mail.listed.archive = listing;
+      await confirmChange(page, allowed ? undefined : "Rules or folders changed");
+      expect(state.writes).toHaveLength(allowed ? 1 : 0);
+    });
