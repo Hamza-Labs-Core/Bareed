@@ -2407,26 +2407,44 @@ fn outlook_nested_sieve_fileinto_fails_closed_while_imap_mapping_stays_intact() 
     // Every unsupported nested command containing `fileinto` (nested `if`, `elsif`,
     // `else`, deeper nesting, extension block, or block-attached `fileinto`) must
     // refuse the whole rule on Outlook so preceding `addflag` never survives as a
-    // disabled partial rule, while a valid flat mixed rule still imports cleanly.
-    let mixed_nested = concat!(
-        "require [\"fileinto\", \"imap4flags\"];\r\n",
-        "if header :contains \"subject\" \"n1\" { addflag \"\\\\Seen\"; if true { fileinto \"Nowhere\"; } }\r\n",
-        "if header :contains \"subject\" \"n2\" { addflag \"\\\\Seen\"; if false { keep; } elsif true { fileinto \"Sales / Projects\"; } else { keep; } }\r\n",
-        "if header :contains \"subject\" \"n3\" { addflag \"\\\\Seen\"; if false { keep; } else { fileinto \"Shipping\"; } }\r\n",
-        "if header :contains \"subject\" \"n4\" { addflag \"\\\\Seen\"; if true { if true { fileinto \"Shipping\"; } } }\r\n",
-        "if header :contains \"subject\" \"n5\" { addflag \"\\\\Seen\"; foreverypart { fileinto \"Shipping\"; } }\r\n",
-        "if header :contains \"subject\" \"n6\" { addflag \"\\\\Seen\"; fileinto \"Shipping\" { fileinto \"Nowhere\"; } }\r\n",
-        "if header :contains \"subject\" \"ok-flat\" { addflag \"\\\\Seen\"; fileinto \"Shipping\"; }\r\n",
-    );
-    let out_report = crate::jobs::import_rules(
+    // disabled partial rule, while a valid flat mixed script still imports cleanly.
+    let nested_cases = [
+        "require [\"fileinto\", \"imap4flags\"];\r\nif header :contains \"subject\" \"n1\" { addflag \"\\\\Seen\"; if true { fileinto \"Nowhere\"; } }\r\n",
+        "require [\"fileinto\", \"imap4flags\"];\r\nif header :contains \"subject\" \"n2\" { addflag \"\\\\Seen\"; if false { keep; } elsif true { fileinto \"Sales / Projects\"; } else { keep; } }\r\n",
+        "require [\"fileinto\", \"imap4flags\"];\r\nif header :contains \"subject\" \"n3\" { addflag \"\\\\Seen\"; if false { keep; } else { fileinto \"Shipping\"; } }\r\n",
+        "require [\"fileinto\", \"imap4flags\"];\r\nif header :contains \"subject\" \"n4\" { addflag \"\\\\Seen\"; if true { if true { fileinto \"Shipping\"; } } }\r\n",
+        "require [\"fileinto\", \"imap4flags\"];\r\nif header :contains \"subject\" \"n5\" { addflag \"\\\\Seen\"; foreverypart { fileinto \"Shipping\"; } }\r\n",
+        "require [\"fileinto\", \"imap4flags\"];\r\nif header :contains \"subject\" \"n6\" { addflag \"\\\\Seen\"; fileinto \"Shipping\" { fileinto \"Nowhere\"; } }\r\n",
+    ];
+    for script in nested_cases {
+        let out_report = crate::jobs::import_rules(
+            &store,
+            "out",
+            script.as_bytes(),
+            chrono::Utc::now(),
+        )
+        .unwrap();
+        assert_eq!(out_report["added"], 0, "{script}\n{out_report}");
+        let out_left = out_report["left"].as_array().unwrap();
+        assert_eq!(out_left.len(), 1, "{script}\n{out_left:?}");
+        let gaps = out_left[0]["gaps"].as_array().unwrap();
+        assert!(
+            gaps.iter().any(|g| g["t"] == "unavailable"),
+            "expected unavailable gap in {script} => {out_left:?}"
+        );
+    }
+    assert!(store.rules("out").unwrap().is_empty());
+
+    let flat_script = "require [\"fileinto\", \"imap4flags\"];\r\nif header :contains \"subject\" \"ok-flat\" { addflag \"\\\\Seen\"; fileinto \"Shipping\"; }\r\n";
+    let flat_report = crate::jobs::import_rules(
         &store,
         "out",
-        mixed_nested.as_bytes(),
+        flat_script.as_bytes(),
         chrono::Utc::now(),
     )
     .unwrap();
-    assert_eq!(out_report["added"], 1, "{out_report}");
-    assert_eq!(out_report["off"], 0, "{out_report}");
+    assert_eq!(flat_report["added"], 1, "{flat_report}");
+    assert_eq!(flat_report["off"], 0, "{flat_report}");
     let out_saved = store.rules("out").unwrap();
     assert_eq!(out_saved.len(), 1, "{out_saved:?}");
     assert_eq!(out_saved[0]["enabled"], true);
@@ -2434,15 +2452,6 @@ fn outlook_nested_sieve_fileinto_fails_closed_while_imap_mapping_stays_intact() 
     assert_eq!(out_saved[0]["actions"][0]["type"], "mark read");
     assert_eq!(out_saved[0]["actions"][1]["type"], "move");
     assert_eq!(out_saved[0]["actions"][1]["value"], "d-ship");
-    let out_left = out_report["left"].as_array().unwrap();
-    assert_eq!(out_left.len(), 6, "{out_left:?}");
-    for entry in out_left {
-        let gaps = entry["gaps"].as_array().unwrap();
-        assert!(
-            gaps.iter().any(|g| g["t"] == "unavailable"),
-            "expected unavailable gap in {entry}"
-        );
-    }
 
     // Valid IMAP mappings (including partial mapping of nested `if` alongside
     // `addflag` and full mapping of flat `fileinto`) must stay intact.
@@ -2811,28 +2820,70 @@ fn outlook_explicit_keep_with_fileinto_fails_closed_while_imap_is_preserved() {
     // Explicit `keep;` combined with `fileinto` in either order (with or without
     // `addflag` / tags) must refuse the whole rule on Outlook rather than
     // converting into a destructive move or partial flag-only rule. Standalone
-    // `addflag + keep` and unreachable `keep` after `stop` remain supported.
-    let outlook_sieve = concat!(
-        "require [\"fileinto\", \"imap4flags\"];\r\n",
-        "if header :contains \"subject\" \"k1\" { keep; fileinto \"Shipping\"; }\r\n",
-        "if header :contains \"subject\" \"k2\" { fileinto \"Shipping\"; keep; }\r\n",
-        "if header :contains \"subject\" \"k3\" { addflag \"\\\\Seen\"; keep; fileinto \"Shipping\"; }\r\n",
-        "if header :contains \"subject\" \"k4\" { addflag \"\\\\Seen\"; fileinto \"Shipping\"; keep; }\r\n",
-        "if header :contains \"subject\" \"k5\" { keep :flags \"\\\\Seen\"; fileinto \"Shipping\"; }\r\n",
-        "if header :contains \"subject\" \"k6\" { keep; fileinto \"Sales / Projects\"; }\r\n",
-        "if header :contains \"subject\" \"k7\" { keep; fileinto \"Nowhere\"; }\r\n",
-        "if header :contains \"subject\" \"keep-only-flag\" { addflag \"\\\\Seen\"; keep; }\r\n",
-        "if header :contains \"subject\" \"after-stop-keep\" { fileinto \"Shipping\"; stop; keep; }\r\n",
-    );
-    let out_report = crate::jobs::import_rules(
+    // `addflag + keep` and unreachable `keep` after `stop` remain supported in
+    // independent scripts.
+    let refused_keep_cases = [
+        (
+            "require [\"fileinto\"];\r\nif header :contains \"subject\" \"k1\" { keep; fileinto \"Shipping\"; }\r\n",
+            "unavailable",
+        ),
+        (
+            "require [\"fileinto\"];\r\nif header :contains \"subject\" \"k2\" { fileinto \"Shipping\"; keep; }\r\n",
+            "unavailable",
+        ),
+        (
+            "require [\"fileinto\", \"imap4flags\"];\r\nif header :contains \"subject\" \"k3\" { addflag \"\\\\Seen\"; keep; fileinto \"Shipping\"; }\r\n",
+            "unavailable",
+        ),
+        (
+            "require [\"fileinto\", \"imap4flags\"];\r\nif header :contains \"subject\" \"k4\" { addflag \"\\\\Seen\"; fileinto \"Shipping\"; keep; }\r\n",
+            "unavailable",
+        ),
+        (
+            "require [\"fileinto\", \"imap4flags\"];\r\nif header :contains \"subject\" \"k5\" { keep :flags \"\\\\Seen\"; fileinto \"Shipping\"; }\r\n",
+            "unavailable",
+        ),
+        (
+            "require [\"fileinto\"];\r\nif header :contains \"subject\" \"k6\" { keep; fileinto \"Sales / Projects\"; }\r\n",
+            "folder_ambiguous",
+        ),
+        (
+            "require [\"fileinto\"];\r\nif header :contains \"subject\" \"k7\" { keep; fileinto \"Nowhere\"; }\r\n",
+            "folder",
+        ),
+    ];
+    for (script, expected_gap) in refused_keep_cases {
+        let rep = crate::jobs::import_rules(&store, "out", script.as_bytes(), chrono::Utc::now())
+            .unwrap();
+        assert_eq!(rep["added"], 0, "{script}\n{rep}");
+        let left = rep["left"].as_array().unwrap();
+        assert_eq!(left.len(), 1, "{script}\n{left:?}");
+        assert_eq!(left[0]["gaps"][0]["t"], expected_gap, "{script}\n{left:?}");
+    }
+    assert!(store.rules("out").unwrap().is_empty());
+
+    let keep_flag_script = "require [\"imap4flags\"];\r\nif header :contains \"subject\" \"keep-only-flag\" { addflag \"\\\\Seen\"; keep; }\r\n";
+    let keep_flag_rep = crate::jobs::import_rules(
         &store,
         "out",
-        outlook_sieve.as_bytes(),
+        keep_flag_script.as_bytes(),
         chrono::Utc::now(),
     )
     .unwrap();
-    assert_eq!(out_report["added"], 2, "{out_report}");
-    assert_eq!(out_report["off"], 0, "{out_report}");
+    assert_eq!(keep_flag_rep["added"], 1, "{keep_flag_rep}");
+    assert_eq!(keep_flag_rep["off"], 0, "{keep_flag_rep}");
+
+    let after_stop_script = "require [\"fileinto\"];\r\nif header :contains \"subject\" \"after-stop-keep\" { fileinto \"Shipping\"; stop; keep; }\r\n";
+    let after_stop_rep = crate::jobs::import_rules(
+        &store,
+        "out",
+        after_stop_script.as_bytes(),
+        chrono::Utc::now(),
+    )
+    .unwrap();
+    assert_eq!(after_stop_rep["added"], 1, "{after_stop_rep}");
+    assert_eq!(after_stop_rep["off"], 0, "{after_stop_rep}");
+
     let out_saved = store.rules("out").unwrap();
     assert_eq!(out_saved.len(), 2, "{out_saved:?}");
     let flag_only = out_saved
@@ -2849,16 +2900,6 @@ fn outlook_explicit_keep_with_fileinto_fails_closed_while_imap_is_preserved() {
     assert_eq!(after_stop["stop"], true);
     assert_eq!(after_stop["actions"][0]["type"], "move");
     assert_eq!(after_stop["actions"][0]["value"], "d-ship");
-
-    let out_left = out_report["left"].as_array().unwrap();
-    assert_eq!(out_left.len(), 7, "{out_left:?}");
-    assert_eq!(out_left[0]["gaps"][0]["t"], "unavailable");
-    assert_eq!(out_left[1]["gaps"][0]["t"], "unavailable");
-    assert_eq!(out_left[2]["gaps"][0]["t"], "unavailable");
-    assert_eq!(out_left[3]["gaps"][0]["t"], "unavailable");
-    assert_eq!(out_left[4]["gaps"][0]["t"], "unavailable");
-    assert_eq!(out_left[5]["gaps"][0]["t"], "folder_ambiguous");
-    assert_eq!(out_left[6]["gaps"][0]["t"], "folder");
 
     // Genuine IMAP behavior for `keep; fileinto` stays preserved.
     let imap_sieve = concat!(
@@ -2881,6 +2922,7 @@ fn outlook_explicit_keep_with_fileinto_fails_closed_while_imap_is_preserved() {
 fn outlook_cross_block_and_nested_keep_respects_reachability_and_stop() {
     let folders = vec![
         outlook_folder("d-in", "Inbox", "inbox", ""),
+        outlook_folder("d-arch", "Archive", "archive", ""),
         outlook_folder("d-ship", "Shipping", "", ""),
     ];
     let run_outlook = |script: &str| {
@@ -2942,17 +2984,30 @@ fn outlook_cross_block_and_nested_keep_respects_reachability_and_stop() {
     assert_eq!(if_else_keep[0].rule["enabled"], true);
     assert_eq!(if_else_keep[0].rule["actions"][0]["value"], "d-ship");
 
-    // 7. Earlier non-stopping conditional `keep` leaks into later `fileinto` -> refused whole;
-    // earlier exact `keep; stop;` excludes those messages via exceptions -> accepted move.
+    // 7. Earlier non-stopping OR inexact-stopping conditional `keep` leaks into later
+    // `fileinto` -> refused whole; earlier exact `keep; stop;` (`address :is "from"`)
+    // excludes those messages via exceptions -> accepted move.
     let leak_keep = run_outlook(
-        "require [\"fileinto\"];\r\nif header :contains \"from\" \"vip\" { keep; }\r\nif header :contains \"subject\" \"s7\" { fileinto \"Shipping\"; }\r\n",
+        "require [\"fileinto\"];\r\nif address :is \"from\" \"vip@example.test\" { keep; }\r\nif header :contains \"subject\" \"s7\" { fileinto \"Shipping\"; }\r\n",
     );
     assert!(leak_keep[1].rule.is_null(), "{:?}", leak_keep[1]);
+    let inexact_halt_keep = run_outlook(
+        "require [\"fileinto\"];\r\nif header :contains \"from\" \"vip\" { keep; stop; }\r\nif header :contains \"subject\" \"s7b\" { fileinto \"Shipping\"; }\r\n",
+    );
+    assert!(
+        inexact_halt_keep[1].rule.is_null(),
+        "inexact header :contains from halt must conservatively refuse: {:?}",
+        inexact_halt_keep[1]
+    );
     let halted_keep = run_outlook(
-        "require [\"fileinto\"];\r\nif header :contains \"from\" \"vip\" { keep; stop; }\r\nif header :contains \"subject\" \"s8\" { fileinto \"Shipping\"; }\r\n",
+        "require [\"fileinto\"];\r\nif address :is \"from\" \"vip@example.test\" { keep; stop; }\r\nif header :contains \"subject\" \"s8\" { fileinto \"Shipping\"; }\r\n",
     );
     assert!(halted_keep[1].gaps.is_empty(), "{:?}", halted_keep[1]);
     assert_eq!(halted_keep[1].rule["actions"][0]["value"], "d-ship");
+    assert_eq!(
+        halted_keep[1].rule["exceptions"],
+        json!([{"field": "sender", "op": "equals", "value": "vip@example.test"}])
+    );
 
     // 8. Nested `if true { keep; }` alongside flat `fileinto` (before or after, with or without
     // `addflag`): refused whole, NEVER saved as a disabled partial move or partial flag rule.
@@ -2973,9 +3028,52 @@ fn outlook_cross_block_and_nested_keep_respects_reachability_and_stop() {
     assert!(nested_after_stop[0].gaps.is_empty(), "{:?}", nested_after_stop[0]);
     assert_eq!(nested_after_stop[0].rule["actions"][0]["value"], "d-ship");
 
-    // 10. Genuine IMAP mappings stay intact for top-level and nested `keep`.
+    // 10. Cross-block overlapping `fileinto :copy` (before, after without `stop`, or top-level)
+    // refuses subsequent/prior move; intervening `stop;` or exact halting guard preserves move.
+    for script in [
+        "require [\"fileinto\", \"copy\"];\r\nif address :is \"from\" \"a@example.test\" { fileinto :copy \"Archive\"; }\r\nif header :contains \"subject\" \"c1\" { fileinto \"Shipping\"; }\r\n",
+        "require [\"fileinto\", \"copy\"];\r\nfileinto :copy \"Archive\";\r\nif header :contains \"subject\" \"c2\" { fileinto \"Shipping\"; }\r\n",
+    ] {
+        let res = run_outlook(script);
+        let move_draft = res.last().unwrap();
+        assert!(move_draft.rule.is_null(), "copy overlap must refuse: {script} => {move_draft:?}");
+    }
+    let copy_after_no_stop = run_outlook(
+        "require [\"fileinto\", \"copy\"];\r\nif header :contains \"subject\" \"c3\" { fileinto \"Shipping\"; }\r\nif address :is \"from\" \"a@example.test\" { fileinto :copy \"Archive\"; }\r\n",
+    );
+    assert!(copy_after_no_stop[0].rule.is_null(), "{:?}", copy_after_no_stop[0]);
+    let copy_after_with_stop = run_outlook(
+        "require [\"fileinto\", \"copy\"];\r\nif header :contains \"subject\" \"c4\" { fileinto \"Shipping\"; stop; }\r\nif address :is \"from\" \"a@example.test\" { fileinto :copy \"Archive\"; }\r\n",
+    );
+    assert!(copy_after_with_stop[0].gaps.is_empty(), "{:?}", copy_after_with_stop[0]);
+    assert_eq!(copy_after_with_stop[0].rule["actions"][0]["value"], "d-ship");
+    let copy_exact_halted = run_outlook(
+        "require [\"fileinto\", \"copy\"];\r\nif address :is \"from\" \"vip@example.test\" { fileinto :copy \"Archive\"; stop; }\r\nif header :contains \"subject\" \"c5\" { fileinto \"Shipping\"; }\r\n",
+    );
+    assert!(copy_exact_halted[1].gaps.is_empty(), "{:?}", copy_exact_halted[1]);
+    assert_eq!(copy_exact_halted[1].rule["actions"][0]["value"], "d-ship");
+
+    // 11. Provably unreachable `false` / post-`true` `else` branches do NOT block independent moves.
+    for script in [
+        "require [\"fileinto\"];\r\nif false { keep; }\r\nif header :contains \"subject\" \"f1\" { fileinto \"Shipping\"; }\r\n",
+        "require [\"fileinto\", \"copy\"];\r\nif false { fileinto :copy \"Archive\"; }\r\nif header :contains \"subject\" \"f2\" { fileinto \"Shipping\"; }\r\n",
+        "require [\"fileinto\", \"imap4flags\"];\r\nif true { addflag \"\\\\Seen\"; } else { keep; }\r\nif header :contains \"subject\" \"f3\" { fileinto \"Shipping\"; }\r\n",
+    ] {
+        let res = run_outlook(script);
+        let move_draft = res.last().unwrap();
+        assert!(move_draft.gaps.is_empty(), "provably false branch must not block: {script} => {move_draft:?}");
+        assert_eq!(move_draft.rule["actions"][0]["value"], "d-ship");
+    }
+    let false_after = run_outlook(
+        "require [\"fileinto\"];\r\nif header :contains \"subject\" \"f4\" { fileinto \"Shipping\"; }\r\nif false { keep; }\r\n",
+    );
+    assert!(false_after[0].gaps.is_empty(), "{:?}", false_after[0]);
+    assert_eq!(false_after[0].rule["actions"][0]["value"], "d-ship");
+
+    // 12. Genuine IMAP mappings stay intact for top-level `keep` and `fileinto :copy`.
     let imap_folders = vec![
         Folder { id: "INBOX".into(), name: "INBOX".into(), role: "inbox".into(), parent_id: None },
+        Folder { id: "Archive".into(), name: "Archive".into(), role: "archive".into(), parent_id: None },
         Folder { id: "Shipping".into(), name: "Shipping".into(), role: "".into(), parent_id: None },
     ];
     let imap_top = with(&imap_folders, true, |cx| {
@@ -2988,4 +3086,56 @@ fn outlook_cross_block_and_nested_keep_respects_reachability_and_stop() {
     .unwrap()
     .1;
     assert_eq!(imap_top[0].rule["actions"][0]["value"], "Shipping");
+    let imap_copy = with(&imap_folders, true, |cx| {
+        read(
+            b"require [\"fileinto\", \"copy\"];\r\nif address :is \"from\" \"a@example.test\" { fileinto :copy \"Archive\"; }\r\nif header :contains \"subject\" \"im2\" { fileinto \"Shipping\"; }\r\n",
+            "me@imap.test",
+            cx,
+        )
+    })
+    .unwrap()
+    .1;
+    assert_eq!(imap_copy[1].rule["actions"][0]["value"], "Shipping");
+
+    // 13. JSON import remapping a specific folder onto a literal `*` IMAP folder refuses
+    // instead of silently widening to All folders, while intentional `*` stays preserved.
+    let imap_with_star = vec![
+        Folder { id: "INBOX".into(), name: "INBOX".into(), role: "inbox".into(), parent_id: None },
+        Folder { id: "*".into(), name: "*".into(), role: "".into(), parent_id: None },
+    ];
+    let star_import = json!({
+        "format": "bareed-rules",
+        "version": 1,
+        "folders": {
+            "f-star": {"name": "*", "role": ""},
+        },
+        "templates": {},
+        "rules": [
+            {
+                "name": "Scoped to literal star",
+                "enabled": true,
+                "folder": "f-star",
+                "mode": "all",
+                "stop": false,
+                "conditions": [{"field": "subject", "op": "contains", "value": "x"}],
+                "exceptions": [],
+                "actions": [{"type": "mark read"}],
+            },
+            {
+                "name": "Intentional all folders",
+                "enabled": true,
+                "folder": "*",
+                "mode": "all",
+                "stop": false,
+                "conditions": [{"field": "subject", "op": "contains", "value": "y"}],
+                "exceptions": [],
+                "actions": [{"type": "mark read"}],
+            },
+        ]
+    });
+    let imported = with(&imap_with_star, true, |cx| from_json(&star_import, cx)).unwrap();
+    assert!(imported[0].rule.is_null(), "remapping to literal * must refuse: {:?}", imported[0]);
+    assert_eq!(imported[0].gaps[0]["t"], "folder_ambiguous");
+    assert!(imported[1].gaps.is_empty(), "{:?}", imported[1]);
+    assert_eq!(imported[1].rule["folder"], "*");
 }

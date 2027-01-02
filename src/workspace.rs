@@ -8818,7 +8818,10 @@ impl Workspace {
             .current()
             .folders
             .iter()
-            .filter(|f| crate::store::physical_folder(&f.2, f.3))
+            .filter(|f| {
+                crate::store::physical_folder(&f.2, f.3)
+                    && !crate::rules::is_unrepresentable_folder_scope_id(&f.0)
+            })
             .collect();
         folders.sort_by_key(|f| f.2 != "inbox");
         for f in folders {
@@ -8839,7 +8842,10 @@ impl Workspace {
             .current()
             .folders
             .iter()
-            .filter(|f| crate::store::physical_folder(&f.2, f.3))
+            .filter(|f| {
+                crate::store::physical_folder(&f.2, f.3)
+                    && !crate::rules::is_unrepresentable_folder_scope_id(&f.0)
+            })
             .collect();
         folders.sort_by_key(|f| f.2 != "inbox");
         for f in folders {
@@ -9131,6 +9137,20 @@ impl Workspace {
             let match_field = canonical_field_value(&self.fields[1]);
             let match_op = canonical_field_value(&self.fields[2]);
             ui.set_rule_pattern_help(crate::rules::pattern_help(&match_field, &match_op).into());
+        }
+        if ui.get_form() == "Edit rule" || ui.get_form() == "New rule" {
+            if matches!(
+                self.rule_editor_scope_choice(),
+                Some(RuleScopeChoice::Folder(ref id))
+                    if crate::rules::is_unrepresentable_folder_scope_id(id)
+            ) {
+                notes.push(
+                    crate::i18n::tr(
+                        "A folder literally named * can't be used as a rule scope because * means All folders. Choose another folder or All folders.",
+                    )
+                    .to_owned(),
+                );
+            }
         }
         if ui.get_form() == "Edit rule" {
             let norm = crate::rules::migrate_sweep_rule(&self.selected);
@@ -12467,6 +12487,14 @@ impl Workspace {
                     )
                     .into());
                 };
+                if let RuleScopeChoice::Folder(id) = &scope_choice {
+                    if crate::rules::is_unrepresentable_folder_scope_id(id) {
+                        return Err(crate::i18n::tr(
+                            "A folder literally named * can't be used as a rule scope because * means All folders. Choose another folder or All folders.",
+                        )
+                        .into());
+                    }
+                }
                 let scope_raw: &str = match &scope_choice {
                     RuleScopeChoice::Folder(id) => id.as_str(),
                     RuleScopeChoice::All => "*",
@@ -17567,7 +17595,9 @@ impl Workspace {
         if let Some(fld) = self.fields.iter_mut().find(|f| f.key == "Pattern") {
             fld.value = pattern.into();
         }
-        if let Some(target_folder) = folder.filter(|f| !f.is_empty()) {
+        if let Some(target_folder) =
+            folder.filter(|f| !crate::rules::is_unrepresentable_folder_scope_id(f))
+        {
             let encoded = RuleScopeChoice::folder_key(target_folder);
             let allowed = self.rule_editor_scope_pairs();
             if allowed.iter().any(|(fid, _)| fid == &encoded) {
@@ -47917,5 +47947,193 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
                 .unwrap()["folder"],
             "@invalid-scope"
         );
+    }
+
+    #[test]
+    fn imap_shared_named_scope_resolves_ordinary_roles_and_literal_star_cannot_widen() {
+        let _ = slint::platform::set_platform(Box::new(Headless));
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = json!({
+            "id": "a",
+            "email": "me@imap.test",
+            "provider": "imap",
+            "folders": [
+                {"id": "INBOX", "name": "INBOX", "role": "inbox"},
+                {"id": "Projects", "name": "Projects", "role": ""},
+                {"id": "v1:shared:m1:proj", "name": "v1:shared:m1:proj", "role": ""},
+                {"id": "*", "name": "*", "role": ""},
+                {"id": "Archive", "name": "Archive", "role": "archive"},
+                {"id": "Trash", "name": "Trash", "role": "trash"},
+            ]
+        });
+        {
+            let seed = Store::open(tmp.path()).unwrap();
+            seed.save_config("a", &cfg).unwrap();
+            seed.ingest(
+                "a",
+                "m-in",
+                json!({
+                    "folder": "INBOX",
+                    "subject": "Hi",
+                    "isRead": false,
+                    "receivedDateTime": "2026-12-01T09:00:00Z",
+                    "from": {"emailAddress": {"name": "Sender", "address": "s@example.test"}},
+                }),
+                &[],
+            )
+            .unwrap();
+            for rule in [
+                json!({
+                    "id": "r-proj",
+                    "name": "Projects mark",
+                    "enabled": true,
+                    "folder": "Projects",
+                    "mode": "all",
+                    "conditions": [{"field": "subject", "op": "contains", "value": "p"}],
+                    "exceptions": [],
+                    "actions": [{"type": "mark read"}],
+                }),
+                json!({
+                    "id": "r-all",
+                    "name": "Intentional all folders",
+                    "enabled": true,
+                    "folder": "*",
+                    "mode": "all",
+                    "conditions": [{"field": "subject", "op": "contains", "value": "a"}],
+                    "exceptions": [],
+                    "actions": [{"type": "mark read"}],
+                }),
+            ] {
+                seed.save_item("a", "Rules", rule).unwrap();
+            }
+        }
+
+        let store = Store::open(tmp.path()).unwrap();
+        let account = store.accounts().unwrap().remove(0);
+        let ui = Desktop::new().unwrap();
+        ui.on_highlight_sieve(|s| crate::server_rules::highlight(&s));
+        crate::pictures::mail::wire(&ui);
+        install_ribbon_menus(&ui);
+        let mut w = Workspace::new(Reader::manual(), vec![account]).unwrap();
+        w.refresh(&ui).unwrap();
+        let mut v = View {
+            _tmp: tmp,
+            picture_job: None,
+            store,
+            ui,
+            w,
+        };
+        v.run(Lane::List);
+        v.run(Lane::Detail);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+
+        let field_idx = |v: &View, key: &str| -> usize {
+            v.w.fields
+                .iter()
+                .position(|f| f.key == key)
+                .unwrap_or_else(|| panic!("missing field {key}"))
+        };
+
+        // 1. On IMAP, selecting a literal `v1:shared:m1:proj` scope still resolves ordinary
+        // Delete, Permanently delete, and Archive to the account's Trash and Archive folders.
+        for (action_kind, expected_dest, needs_confirm) in [
+            ("delete", "Trash", true),
+            ("permanently delete", "Trash", true),
+            ("archive", "Archive", false),
+        ] {
+            v.w.pick(rule_index(&v, "@rules/"), &v.ui).unwrap();
+            v.command("New").unwrap();
+            v.w.edit_field(0, format!("Shared-named {action_kind}").into(), &v.ui);
+            v.w.edit_field(3, "needle".into(), &v.ui);
+            v.w.edit_field(4, action_kind.into(), &v.ui);
+            let apply_i = field_idx(&v, "Apply to");
+            v.w.edit_field(
+                apply_i,
+                RuleScopeChoice::folder_key("v1:shared:m1:proj").into(),
+                &v.ui,
+            );
+            if needs_confirm {
+                let confirm_i = field_idx(&v, "Confirm deletion by this rule");
+                v.w.edit_field(confirm_i, "Yes".into(), &v.ui);
+            }
+            let req = v.w.submit("Save", &v.ui).unwrap().unwrap();
+            assert_eq!(req["body"]["folder"], "v1:shared:m1:proj", "{action_kind}");
+            assert_eq!(
+                req["body"]["actions"][0]["value"], expected_dest,
+                "{action_kind} must resolve ordinary IMAP destination"
+            );
+            v.w.close_form(&v.ui);
+        }
+
+        // 2. Literal `*` IMAP folder cannot be selected in the picker, and even if forced
+        // into Apply to, both Test rule and Save fail closed; intentional All folders works.
+        v.w.pick(rule_index(&v, "@rules/"), &v.ui).unwrap();
+        v.command("New").unwrap();
+        assert!(
+            v.w.rule_editor_scope_pairs()
+                .iter()
+                .all(|(k, _)| k != &RuleScopeChoice::folder_key("*")),
+            "picker must not offer unrepresentable literal * scope"
+        );
+        v.w.edit_field(0, "Star test".into(), &v.ui);
+        v.w.edit_field(3, "star".into(), &v.ui);
+        let apply_i = field_idx(&v, "Apply to");
+        v.w.fields[apply_i].value_key = RuleScopeChoice::folder_key("*").into();
+        assert!(v.w.submit("Test rule", &v.ui).is_err());
+        assert!(v.w.submit("Save", &v.ui).is_err());
+        // Switching to intentional All folders succeeds cleanly.
+        v.w.edit_field(apply_i, RuleScopeChoice::All.encode().into(), &v.ui);
+        let all_save = v.w.submit("Save", &v.ui).unwrap().unwrap();
+        assert_eq!(all_save["body"]["folder"], "*");
+        v.w.close_form(&v.ui);
+
+        // 3. Rename / remap refuses to widen `Projects -> *` and refuses to corrupt intentional `*`.
+        let to_star: std::collections::HashMap<String, String> =
+            [("Projects".into(), "*".into())].into_iter().collect();
+        assert_eq!(v.store.rename_rule_folders("a", &to_star).unwrap(), 0);
+        assert_eq!(
+            v.store.record("a", "Rules", "r-proj").unwrap()["folder"],
+            "Projects"
+        );
+        let from_star: std::collections::HashMap<String, String> =
+            [("*".into(), "StarRenamed".into())].into_iter().collect();
+        assert_eq!(v.store.rename_rule_folders("a", &from_star).unwrap(), 0);
+        assert_eq!(
+            v.store.record("a", "Rules", "r-all").unwrap()["folder"],
+            "*"
+        );
+
+        // 4. Sweep rejects ambiguous literal `*` folder without explicit `allFolders: true`,
+        // while intentional All folders (`allFolders: true`) still previews cleanly.
+        let now = 1_800_000_000_000_000i64;
+        assert!(v
+            .store
+            .preview_sweep(
+                "a",
+                &json!({
+                    "folder": "*",
+                    "destination": "Archive",
+                    "sender": "s@example.test",
+                    "scope": "All messages",
+                }),
+                now,
+            )
+            .is_err());
+        let ok_all = v
+            .store
+            .preview_sweep(
+                "a",
+                &json!({
+                    "folder": "*",
+                    "allFolders": true,
+                    "destination": "Archive",
+                    "sender": "s@example.test",
+                    "scope": "All messages",
+                }),
+                now,
+            )
+            .unwrap();
+        assert_eq!(ok_all["count"], 1, "{ok_all}");
     }
 }

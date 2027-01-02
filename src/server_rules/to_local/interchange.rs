@@ -861,6 +861,11 @@ fn one(written: &Value, file: &Value, cx: &Context) -> Brought {
         let folder = val(&rule, "/folder");
         if !matches!(folder.as_str(), "" | "*") {
             match place(&file["folders"], &folder, cx) {
+                Placed::Found(f) if crate::rules::is_unrepresentable_folder_scope_id(&f.id) => {
+                    let label = folder_label(&file["folders"], &folder);
+                    push_gap(&mut gaps, gap("folder_ambiguous", "", "", &label));
+                    refused = true;
+                }
                 Placed::Found(f) => rule["folder"] = json!(f.id),
                 Placed::Ambiguous => {
                     let label = folder_label(&file["folders"], &folder);

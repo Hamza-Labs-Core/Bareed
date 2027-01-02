@@ -903,6 +903,13 @@ pub fn has_malformed_folder_spec(rule: &Value) -> bool {
     has_malformed_scope(rule) || has_malformed_sweep_destination(rule)
 }
 
+/// True when `folder_id` collides with a reserved scope token in the persisted
+/// rule schema (`""` = any/inbox, `"*"` = all folders, or whitespace-only) and
+/// therefore cannot be stored unambiguously as a single-folder scope.
+pub fn is_unrepresentable_folder_scope_id(folder_id: &str) -> bool {
+    folder_id.trim().is_empty() || folder_id.trim() == "*"
+}
+
 /// Migrates a legacy saved `sweep` rule (using the old `scope` strings
 /// `"All messages"`, `"Keep latest"`, `"Older than 10 days"`) into the
 /// unified editable local rule format without losing any fields.

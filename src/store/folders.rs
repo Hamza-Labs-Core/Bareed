@@ -14,14 +14,29 @@ fn remap_rule(rule: &mut Value, map: &std::collections::HashMap<String, String>)
             changed = true;
         }
     };
+    let mut swap_scope = |v: &mut Value| {
+        if let Some(old) = v.as_str() {
+            if crate::rules::is_unrepresentable_folder_scope_id(old) {
+                return;
+            }
+            if let Some(new) = map.get(old) {
+                if crate::rules::is_unrepresentable_folder_scope_id(new) {
+                    return;
+                }
+                *v = json!(new);
+                changed = true;
+            }
+        }
+    };
     if let Some(folder) = rule.get_mut("folder") {
-        swap(folder);
+        swap_scope(folder);
     }
     if let Some(sweep) = rule.get_mut("sweep").and_then(Value::as_object_mut) {
-        for field in ["folder", "destination"] {
-            if let Some(v) = sweep.get_mut(field) {
-                swap(v);
-            }
+        if let Some(v) = sweep.get_mut("folder") {
+            swap_scope(v);
+        }
+        if let Some(v) = sweep.get_mut("destination") {
+            swap(v);
         }
     }
     for action in rule

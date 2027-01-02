@@ -87,10 +87,19 @@ impl Workspace {
             .find(|f| f.2 == role && mailboxes::owner(&f.0) == mount)
             .map(|f| f.0.clone())
     }
-    /// The folder with `role` in the mailbox owning `scope` (a personal or
-    /// mounted shared folder ID), falling back to the mailbox in view when
-    /// `scope` is empty or `"*"`.
+    /// The folder with `role` in the mailbox owning `scope` (for Outlook
+    /// personal or mounted shared mailboxes; non-Outlook providers have no
+    /// mounted shared mailboxes so literal `v1:shared:...` names stay in the
+    /// account itself).
     pub(super) fn role_for_scope(&self, scope: &str, role: &str) -> Option<String> {
+        if self.current().provider != "outlook" {
+            return self
+                .current()
+                .folders
+                .iter()
+                .find(|f| f.2 == role)
+                .map(|f| f.0.clone());
+        }
         if !scope.is_empty() && scope != "*" {
             if let Some(mount) = mailboxes::owner(scope) {
                 return self.role_in(Some(mount), role);

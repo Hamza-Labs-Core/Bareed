@@ -1786,7 +1786,7 @@ fn sieve_commands(ast: &Script, ids: &[usize], vars: bool, cx: &Context, d: &mut
             }
             _ => {
                 if cx.outlook {
-                    if let Some(found) = reachable_keep(ast, id) {
+                    if let Some(found) = reachable_overlap_in(ast, &[id], false) {
                         if d.moved {
                             d.refused = true;
                         } else if kept_snippet.is_none() {
@@ -1886,25 +1886,108 @@ fn has(ast: &Script, id: usize, key: &str) -> bool {
     let n = &ast.nodes[id];
     n.key == key || n.children.iter().any(|&child| has(ast, child, key))
 }
-/// First reachable `keep` command inside `id` (stopping at any direct `stop`
-/// or `return` within a command list).
-fn reachable_keep(ast: &Script, id: usize) -> Option<String> {
+fn provably_false(ast: &Script, id: usize) -> bool {
     let n = &ast.nodes[id];
     match n.key.as_str() {
-        "keep" => Some(snippet(ast, n)),
-        "stop" | "return" if n.children.is_empty() => None,
-        "if" | "elsif" => reachable_keep_in(ast, n.children.get(1..).unwrap_or(&[])),
-        _ => reachable_keep_in(ast, &n.children),
+        "false" => true,
+        "not" => n.children.first().is_some_and(|&c| provably_true(ast, c)),
+        "allof" => n.children.iter().any(|&c| provably_false(ast, c)),
+        "anyof" => n.children.iter().all(|&c| provably_false(ast, c)),
+        _ => false,
     }
 }
-fn reachable_keep_in(ast: &Script, ids: &[usize]) -> Option<String> {
+fn provably_true(ast: &Script, id: usize) -> bool {
+    let n = &ast.nodes[id];
+    match n.key.as_str() {
+        "true" => true,
+        "not" => n.children.first().is_some_and(|&c| provably_false(ast, c)),
+        "allof" => n.children.iter().all(|&c| provably_true(ast, c)),
+        "anyof" => n.children.iter().any(|&c| provably_true(ast, c)),
+        _ => false,
+    }
+}
+/// First reachable overlapping delivery command (`keep`, `fileinto :copy`,
+/// nested/loose/multi `fileinto`) inside `ids`, skipping provably unreachable
+/// `false` branches, `elsif`/`else` after a provably `true` branch, and
+/// commands after a direct `stop`/`return`.
+///
+/// When `allow_single_plain_fileinto` is true (a top-level `if`/`elsif`/`else`
+/// branch), one direct plain `fileinto` (no `:copy`, no children) is allowed as
+/// that branch's own representable move; any copy, `keep`, nested, or second
+/// delivery is reported as an overlapping delivery.
+fn reachable_overlap_in(
+    ast: &Script,
+    ids: &[usize],
+    allow_single_plain_fileinto: bool,
+) -> Option<String> {
+    let mut seen_plain_fileinto = false;
+    let mut branch_taken = false;
     for &id in ids {
         let n = &ast.nodes[id];
         if ends_script(&n.key) && n.children.is_empty() {
             break;
         }
-        if let Some(found) = reachable_keep(ast, id) {
-            return Some(found);
+        match n.key.as_str() {
+            "if" => {
+                branch_taken = false;
+                let test = n.children.first().copied();
+                if test.is_some_and(|t| provably_false(ast, t)) {
+                    continue;
+                }
+                if let Some(found) =
+                    reachable_overlap_in(ast, n.children.get(1..).unwrap_or(&[]), false)
+                {
+                    return Some(found);
+                }
+                if test.is_some_and(|t| provably_true(ast, t)) {
+                    branch_taken = true;
+                }
+            }
+            "elsif" => {
+                let test = n.children.first().copied();
+                if branch_taken || test.is_some_and(|t| provably_false(ast, t)) {
+                    continue;
+                }
+                if let Some(found) =
+                    reachable_overlap_in(ast, n.children.get(1..).unwrap_or(&[]), false)
+                {
+                    return Some(found);
+                }
+                if test.is_some_and(|t| provably_true(ast, t)) {
+                    branch_taken = true;
+                }
+            }
+            "else" => {
+                if branch_taken {
+                    continue;
+                }
+                if let Some(found) = reachable_overlap_in(ast, &n.children, false) {
+                    return Some(found);
+                }
+            }
+            "keep" => {
+                branch_taken = false;
+                return Some(snippet(ast, n));
+            }
+            "fileinto" => {
+                branch_taken = false;
+                let o = operands(ast, n);
+                let plain_move = allow_single_plain_fileinto
+                    && !seen_plain_fileinto
+                    && n.children.is_empty()
+                    && o.tags.iter().all(|t| t == ":create");
+                if plain_move {
+                    seen_plain_fileinto = true;
+                } else {
+                    return Some(snippet(ast, n));
+                }
+            }
+            _ => {
+                branch_taken = false;
+                if let Some(found) = reachable_overlap_in(ast, &n.children, false) {
+                    return Some(found);
+                }
+            }
         }
     }
     None
@@ -1989,42 +2072,72 @@ fn sieve(r: &Value, name: &str, cx: &Context) -> Vec<Copy> {
         .any(|s| s.eq_ignore_ascii_case("variables"));
     // Partition reachable top-level statements (before top-level `stop`/`return`)
     // into mutually exclusive control-flow groups (`if`/`elsif`/`else` chains
-    // share a group; each standalone statement gets its own group).
-    let mut grouped_roots: Vec<(usize, usize)> = vec![];
+    // share a group; each standalone statement gets its own group) and note
+    // whether each branch is provably unreachable (`false` / after `true`).
+    let mut grouped_roots: Vec<(usize, usize, bool)> = vec![];
     let mut group_id = 0usize;
     let mut in_branch = false;
+    let mut group_taken = false;
     for &root in &ast.roots {
         let n = &ast.nodes[root];
         if matches!(n.key.as_str(), "stop" | "return") && n.children.is_empty() {
             break;
         }
-        match n.key.as_str() {
+        let reachable = match n.key.as_str() {
             "if" => {
                 group_id += 1;
                 in_branch = true;
+                group_taken = false;
+                let test = n.children.first().copied();
+                let dead = test.is_some_and(|t| provably_false(&ast, t));
+                if !dead && test.is_some_and(|t| provably_true(&ast, t)) {
+                    group_taken = true;
+                }
+                !dead
             }
-            "elsif" | "else" if in_branch => {}
+            "elsif" if in_branch => {
+                let test = n.children.first().copied();
+                let dead = group_taken || test.is_some_and(|t| provably_false(&ast, t));
+                if !dead && test.is_some_and(|t| provably_true(&ast, t)) {
+                    group_taken = true;
+                }
+                !dead
+            }
+            "else" if in_branch => !group_taken,
             _ => {
                 group_id += 1;
                 in_branch = false;
+                group_taken = false;
+                true
             }
-        }
-        grouped_roots.push((root, group_id));
+        };
+        grouped_roots.push((root, group_id, reachable));
     }
+    let root_overlap = |root: usize, reachable: bool| -> Option<String> {
+        if !reachable {
+            return None;
+        }
+        let n = &ast.nodes[root];
+        match n.key.as_str() {
+            "if" | "elsif" => reachable_overlap_in(&ast, n.children.get(1..).unwrap_or(&[]), true),
+            "else" => reachable_overlap_in(&ast, &n.children, true),
+            _ => reachable_overlap_in(&ast, &[root], false),
+        }
+    };
     // Each draft with the text its fingerprint is taken from and its group.
     let mut drafts: Vec<(Draft, String, usize)> = vec![];
     let mut chain: Vec<usize> = vec![];
     let mut halts: Vec<Halt> = vec![];
     let mut loose = false;
-    let mut prior_keep: Option<String> = None;
-    let mut pending_group_keep: Option<String> = None;
+    let mut prior_overlap: Option<String> = None;
+    let mut pending_group_overlap: Option<String> = None;
     let mut last_group = 0usize;
-    for &(root, grp) in &grouped_roots {
+    for &(root, grp, reachable) in &grouped_roots {
         if grp != last_group {
-            if prior_keep.is_none() {
-                prior_keep = pending_group_keep.take();
+            if prior_overlap.is_none() {
+                prior_overlap = pending_group_overlap.take();
             } else {
-                pending_group_keep = None;
+                pending_group_overlap = None;
             }
             last_group = grp;
         }
@@ -2033,8 +2146,8 @@ fn sieve(r: &Value, name: &str, cx: &Context) -> Vec<Copy> {
         match n.key.as_str() {
             "require" => {}
             "keep" => {
-                if cx.outlook && pending_group_keep.is_none() {
-                    pending_group_keep = Some(snippet(&ast, n));
+                if cx.outlook && pending_group_overlap.is_none() {
+                    pending_group_overlap = Some(snippet(&ast, n));
                 }
             }
             "set" if dollar_helper(&ast, n) => {}
@@ -2061,7 +2174,7 @@ fn sieve(r: &Value, name: &str, cx: &Context) -> Vec<Copy> {
                 if !(n.key == "if" && spam_guard(&ast, n)) {
                     let mut d = sieve_block(&ast, root, &chain, &halts, vars, cx);
                     if cx.outlook && d.moved {
-                        if let Some(snip) = &prior_keep {
+                        if let Some(snip) = &prior_overlap {
                             let g = gap("unavailable", "", "", snip);
                             if !d.gaps.contains(&g) {
                                 d.gaps.push(g);
@@ -2071,13 +2184,13 @@ fn sieve(r: &Value, name: &str, cx: &Context) -> Vec<Copy> {
                     }
                     drafts.push((d, print, grp));
                 }
-                if cx.outlook && pending_group_keep.is_none() {
-                    if let Some(snip) = reachable_keep(&ast, root) {
+                if cx.outlook && pending_group_overlap.is_none() {
+                    if let Some(snip) = root_overlap(root, reachable) {
                         let exact_stop = branch_halt
                             .as_ref()
                             .is_some_and(|h| h.spam || h.when.is_some());
                         if !exact_stop {
-                            pending_group_keep = Some(snip);
+                            pending_group_overlap = Some(snip);
                         }
                     }
                 }
@@ -2087,8 +2200,8 @@ fn sieve(r: &Value, name: &str, cx: &Context) -> Vec<Copy> {
             // A command outside any `if` runs on every message.
             _ => {
                 chain.clear();
-                if cx.outlook && pending_group_keep.is_none() {
-                    pending_group_keep = reachable_keep(&ast, root);
+                if cx.outlook && pending_group_overlap.is_none() {
+                    pending_group_overlap = root_overlap(root, reachable);
                 }
                 if !loose {
                     loose = true;
@@ -2104,8 +2217,8 @@ fn sieve(r: &Value, name: &str, cx: &Context) -> Vec<Copy> {
             if d.moved && !d.stop {
                 if let Some(snip) = grouped_roots
                     .iter()
-                    .filter(|&&(_, r_grp)| r_grp > *grp)
-                    .find_map(|&(r, _)| reachable_keep(&ast, r))
+                    .filter(|&&(_, r_grp, _)| r_grp > *grp)
+                    .find_map(|&(r, _, r_ok)| root_overlap(r, r_ok))
                 {
                     let g = gap("unavailable", "", "", &snip);
                     if !d.gaps.contains(&g) {

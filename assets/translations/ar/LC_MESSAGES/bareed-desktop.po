@@ -12778,3 +12778,6 @@ msgstr "تحتوي قاعدة التنظيف القديمة هذه على بيا
 
 msgid "This rule has an invalid folder setting. Edit it to choose a valid folder first."
 msgstr "تحتوي هذه القاعدة على إعداد مجلد غير صالح. عدّلها لاختيار مجلد صالح أولًا."
+
+msgid "A folder literally named * can't be used as a rule scope because * means All folders. Choose another folder or All folders."
+msgstr "لا يمكن استخدام مجلد اسمه الحرفي * كنطاق للقاعدة لأن * تعني كل المجلدات. اختر مجلدًا آخر أو كل المجلدات."

@@ -161,6 +161,12 @@ fn move_action_for(config: &Value, destination: &str) -> Value {
 
 fn resolve_sweep_plan(config: &Value, spec: &Value) -> Result<SweepPlan> {
     let folder_scope = val(spec, "/folder").trim().to_owned();
+    if folder_scope == "*" && spec["allFolders"] != true && physical_id(config, "*") {
+        return Err(crate::i18n::tr(
+            "A folder literally named * can't be used as a rule scope because * means All folders. Choose another folder or All folders.",
+        )
+        .into());
+    }
     let match_domain = spec["matchDomain"] == true;
     let raw_sender_str = val(spec, "/sender");
     let raw_sender = crate::junk::RawSender::new(&raw_sender_str);
