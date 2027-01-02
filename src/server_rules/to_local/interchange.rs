@@ -962,19 +962,46 @@ fn matching(op: &str, value: &str) -> Option<(&'static str, String)> {
     })
 }
 /// A Bareed condition as a Sieve test. None when the two don't match the same.
-fn test(c: &Value, needs: &mut std::collections::BTreeSet<&'static str>) -> Option<String> {
+/// When `unicode_text` is true (or a text pattern contains non-ASCII
+/// characters), emits `:comparator "i;unicode-casemap"` and requires
+/// `"comparator-i;unicode-casemap"` so Sieve matches Bareed's Unicode case
+/// folding (e.g. `Straße` vs `STRASSE`).
+fn test(
+    c: &Value,
+    unicode_text: bool,
+    needs: &mut std::collections::BTreeSet<&'static str>,
+) -> Option<String> {
     let (field, op) = (c["field"].as_str()?, c["op"].as_str().unwrap_or_default());
     let value = c["value"].as_str()?.trim();
     if value.is_empty() {
         return None;
     }
     let quote = super::super::quote;
+    let text_cmp = |val: &str, needs: &mut std::collections::BTreeSet<&'static str>| -> &'static str {
+        if !val.is_ascii() || (unicode_text && val.bytes().any(|b| b.is_ascii_alphabetic())) {
+            needs.insert("comparator-i;unicode-casemap");
+            ":comparator \"i;unicode-casemap\" "
+        } else {
+            ""
+        }
+    };
     match field {
         "subject" => {
             let (how, text) = matching(op, value)?;
-            Some(format!("header {how} \"subject\" {}", quote(&text)))
+            let cmp = text_cmp(value, needs);
+            Some(format!("header {cmp}{how} \"subject\" {}", quote(&text)))
         }
         "sender" | "to" | "cc" | "bcc" => {
+            // Bareed folds address fields via `fold_address_raw` (ASCII folded,
+            // non-ASCII lowercased without confusable or `ß`->`ss` folding),
+            // which agrees with Sieve's default `i;ascii-casemap` only when the
+            // pattern has no non-ASCII cased characters.
+            if value
+                .chars()
+                .any(|ch| !ch.is_ascii() && (ch.is_lowercase() || ch.is_uppercase()))
+            {
+                return None;
+            }
             let header = if field == "sender" { "from" } else { field };
             if op == "domain" {
                 let domain = value.trim_start_matches('@');
@@ -988,7 +1015,8 @@ fn test(c: &Value, needs: &mut std::collections::BTreeSet<&'static str>) -> Opti
         }
         "body" if op == "contains" => {
             needs.insert("body");
-            Some(format!("body :text :contains {}", quote(value)))
+            let cmp = text_cmp(value, needs);
+            Some(format!("body {cmp}:text :contains {}", quote(value)))
         }
         "header" => {
             let (name, value) = match c["header"].as_str() {
@@ -1000,12 +1028,16 @@ fn test(c: &Value, needs: &mut std::collections::BTreeSet<&'static str>) -> Opti
                 return None;
             }
             let (how, text) = matching(op, value)?;
-            Some(format!("header {how} {} {}", quote(name), quote(&text)))
+            let cmp = text_cmp(value, needs);
+            Some(format!("header {cmp}{how} {} {}", quote(name), quote(&text)))
         }
-        "reference" => Some(format!(
-            "header :contains [\"references\", \"in-reply-to\"] {}",
-            quote(value)
-        )),
+        "reference" => {
+            let cmp = text_cmp(value, needs);
+            Some(format!(
+                "header {cmp}:contains [\"references\", \"in-reply-to\"] {}",
+                quote(value)
+            ))
+        }
         // Sieve's are "more than" and "less than".
         "size at least" => Some(format!(
             "size :over {}",
@@ -1118,7 +1150,7 @@ pub fn to_sieve(
     let mut needs = std::collections::BTreeSet::new();
     let (mut code, mut left) = (String::new(), vec![]);
     let mut lost_stop = false;
-    for raw in rules {
+    for (idx, raw) in rules.iter().enumerate() {
         let malformed_scope = crate::rules::has_malformed_scope(raw);
         let malformed_action = if outlook {
             has_malformed_outlook_action(raw)
@@ -1127,6 +1159,16 @@ pub fn to_sieve(
         };
         let rule = crate::rules::migrate_sweep_rule(raw);
         let name = crate::store::display_rule_name(&rule);
+        let has_later_enabled = rules[idx + 1..]
+            .iter()
+            .any(|later| later["enabled"] == true && !crate::rules::has_malformed_folder_spec(later));
+        let is_active_stop_guard =
+            rule["enabled"] == true && rule["stop"] == true && has_later_enabled;
+        let is_purge = rule["actions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|a| a["purgeAfterMove"] == true);
         let mut gaps = vec![];
         if rule["enabled"] != true {
             gaps.push(gap("off", "", "", ""));
@@ -1165,17 +1207,20 @@ pub fn to_sieve(
         let mut emitted = false;
         if !(malformed_scope || malformed_action) {
             let mut wanted = needs.clone();
-            let mut tests = |part: &str| -> Vec<String> {
+            let mut tests = |part: &str, unicode_text: bool| -> Vec<String> {
                 let mut out = vec![];
                 for c in rule[part].as_array().into_iter().flatten() {
-                    match test(c, &mut wanted) {
+                    match test(c, unicode_text, &mut wanted) {
                         Some(t) => out.push(t),
                         None => gaps.push(gap("sieve", "", named(&val(c, "/field")), "")),
                     }
                 }
                 out
             };
-            let (mut when, unless) = (tests("conditions"), tests("exceptions"));
+            let (mut when, unless) = (
+                tests("conditions", is_active_stop_guard),
+                tests("exceptions", is_active_stop_guard || is_purge),
+            );
             let then = commands(&rule, folders, imap, outlook, &mut wanted, &mut gaps);
             // Nothing runs of a rule that a script can say only in part.
             let whole = gaps.is_empty() && !when.is_empty() && !then.is_empty();

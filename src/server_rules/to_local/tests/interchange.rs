@@ -4222,3 +4222,388 @@ fn malformed_action_stop_execution_order_dedup_and_unicode_address_stop_guards()
     assert!(prep_ascii.rules_for(&vip_x, now, &past).0.is_empty());
     assert_eq!(prep_ascii.rules_for(&non_vip_x, now, &past).0.len(), 1);
 }
+
+#[test]
+fn atomic_rule_publish_mixed_order_conflict_and_unicode_sieve_export_guards() {
+    let now = 1_800_000_000_000_000i64;
+    let past = crate::rules::PastKept::new();
+    let folders = vec![
+        outlook_folder("d-in", "Inbox", "inbox", ""),
+        outlook_folder("d-arch", "Archive", "archive", ""),
+        outlook_folder("d-ship", "Shipping", "", ""),
+        outlook_folder("d-trash", "Deleted Items", "trash", ""),
+    ];
+    let cfg = json!({
+        "id": "out",
+        "email": "me@outlook.test",
+        "provider": "outlook",
+        "folders": [
+            {"id": "d-in", "name": "Inbox", "role": "inbox", "parentFolderId": ""},
+            {"id": "d-arch", "name": "Archive", "role": "archive", "parentFolderId": ""},
+            {"id": "d-ship", "name": "Shipping", "role": "", "parentFolderId": ""},
+            {"id": "d-trash", "name": "Deleted Items", "role": "trash", "parentFolderId": ""},
+        ]
+    });
+
+    // 1. Atomic single-publish & failure safety for ordered rule insertion:
+    // - Impossible `after_id` (`"~"`) fails without persisting any partial/enabled rule.
+    // - Single commit publishes disabled state directly without ever exposing an enabled
+    //   Shipping rule to concurrent readers or overwriting `"r-vip"`.
+    let tmp = tempfile::tempdir().unwrap();
+    let store = std::sync::Arc::new(crate::store::Store::open(tmp.path()).unwrap());
+    store.save_config("out-atomic", &cfg).unwrap();
+    let vip_rule = json!({
+        "id": "r-vip",
+        "name": "VIP to Archive",
+        "enabled": true,
+        "folder": "d-in",
+        "mode": "all",
+        "stop": true,
+        "conditions": [{"field": "sender", "op": "equals", "value": "vip@example.test"}],
+        "exceptions": [],
+        "actions": [{"type": "move", "value": "d-arch"}],
+    });
+    store
+        .save_item("out-atomic", "Rules", vip_rule.clone())
+        .unwrap();
+    let ship_rule = json!({
+        "name": "Subject x to Shipping",
+        "enabled": true,
+        "folder": "d-in",
+        "mode": "all",
+        "stop": false,
+        "conditions": [{"field": "subject", "op": "contains", "value": "x"}],
+        "exceptions": [],
+        "actions": [{"type": "move", "value": "d-ship"}],
+    });
+    // Failure to allocate an ID strictly greater than `"~"` leaves the store untouched.
+    assert!(store
+        .insert_rule_ordered("out-atomic", "~", ship_rule.clone(), |_, _| {})
+        .is_err());
+    assert_eq!(store.rules("out-atomic").unwrap().len(), 1);
+
+    // Concurrent reader polling `store.rules` during import of `[VIP stop, Shipping]`
+    // with un-ordered existing `"r-vip"` must NEVER observe Shipping with `enabled == true`.
+    let pair_bytes = serde_json::to_vec(&json!({
+        "format": "bareed-rules",
+        "version": 1,
+        "folders": {
+            "d-in": {"name": "Inbox", "role": "inbox"},
+            "d-arch": {"name": "Archive", "role": "archive"},
+            "d-ship": {"name": "Shipping", "role": ""},
+        },
+        "templates": {},
+        "rules": [
+            {
+                "name": "VIP to Archive",
+                "enabled": true,
+                "folder": "d-in",
+                "mode": "all",
+                "stop": true,
+                "conditions": [{"field": "sender", "op": "equals", "value": "vip@example.test"}],
+                "exceptions": [],
+                "actions": [{"type": "move", "value": "d-arch"}],
+            },
+            ship_rule.clone(),
+        ]
+    }))
+    .unwrap();
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_enabled_ship = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reader_store = store.clone();
+    let reader_done = done.clone();
+    let reader_flag = saw_enabled_ship.clone();
+    let reader = std::thread::spawn(move || {
+        while !reader_done.load(std::sync::atomic::Ordering::Acquire) {
+            if let Ok(list) = reader_store.rules("out-atomic") {
+                if list
+                    .iter()
+                    .any(|r| r["name"] == "Subject x to Shipping" && r["enabled"] == true)
+                {
+                    reader_flag.store(true, std::sync::atomic::Ordering::Release);
+                    break;
+                }
+            }
+            std::thread::yield_now();
+        }
+    });
+    let rep =
+        crate::jobs::import_rules(&store, "out-atomic", &pair_bytes, chrono::Utc::now()).unwrap();
+    done.store(true, std::sync::atomic::Ordering::Release);
+    reader.join().unwrap();
+    assert!(
+        !saw_enabled_ship.load(std::sync::atomic::Ordering::Acquire),
+        "concurrent reader must never observe an intermediate enabled Shipping rule"
+    );
+    assert_eq!(rep["already"], 1, "{rep}");
+    assert_eq!(rep["added"], 1, "{rep}");
+    assert_eq!(rep["off"], 1, "{rep}");
+    assert_eq!(
+        store.record("out-atomic", "Rules", "r-vip").unwrap()["name"],
+        "VIP to Archive"
+    );
+
+    // 2. Mixed-order duplicate detection (P2): importing `[new VIP stop, existing Shipping at
+    // order 1]` detects and reports the ordering conflict without altering existing rules.
+    store.save_config("out-mixed", &cfg).unwrap();
+    store
+        .save_item(
+            "out-mixed",
+            "Rules",
+            json!({
+                "id": "r-ship-first",
+                "order": 1,
+                "name": "Subject x to Shipping",
+                "enabled": true,
+                "folder": "d-in",
+                "mode": "all",
+                "stop": true,
+                "conditions": [{"field": "subject", "op": "contains", "value": "x"}],
+                "exceptions": [],
+                "actions": [{"type": "move", "value": "d-ship"}],
+            }),
+        )
+        .unwrap();
+    store
+        .save_item(
+            "out-mixed",
+            "Rules",
+            json!({
+                "id": "r-other",
+                "order": 2,
+                "name": "Unrelated",
+                "enabled": true,
+                "folder": "d-in",
+                "mode": "all",
+                "stop": false,
+                "conditions": [{"field": "subject", "op": "contains", "value": "zzz"}],
+                "exceptions": [],
+                "actions": [{"type": "flag"}],
+            }),
+        )
+        .unwrap();
+    let mixed_bytes = serde_json::to_vec(&json!({
+        "format": "bareed-rules",
+        "version": 1,
+        "folders": {
+            "d-in": {"name": "Inbox", "role": "inbox"},
+            "d-arch": {"name": "Archive", "role": "archive"},
+            "d-ship": {"name": "Shipping", "role": ""},
+        },
+        "templates": {},
+        "rules": [
+            {
+                "name": "VIP to Archive",
+                "enabled": true,
+                "folder": "d-in",
+                "mode": "all",
+                "stop": true,
+                "conditions": [{"field": "sender", "op": "equals", "value": "vip@example.test"}],
+                "exceptions": [],
+                "actions": [{"type": "move", "value": "d-arch"}],
+            },
+            {
+                "name": "Subject x to Shipping",
+                "enabled": true,
+                "folder": "d-in",
+                "mode": "all",
+                "stop": true,
+                "conditions": [{"field": "subject", "op": "contains", "value": "x"}],
+                "exceptions": [],
+                "actions": [{"type": "move", "value": "d-ship"}],
+            },
+        ]
+    }))
+    .unwrap();
+    let mixed_rep =
+        crate::jobs::import_rules(&store, "out-mixed", &mixed_bytes, chrono::Utc::now()).unwrap();
+    assert_eq!(mixed_rep["added"], 1, "{mixed_rep}");
+    assert_eq!(mixed_rep["already"], 1, "{mixed_rep}");
+    let mixed_left = mixed_rep["left"].as_array().unwrap();
+    assert_eq!(mixed_left.len(), 1, "{mixed_left:?}");
+    assert_eq!(mixed_left[0]["label"], "Subject x to Shipping");
+    assert_eq!(mixed_left[0]["gaps"][0]["t"], "stopped");
+    // Existing rules were not reordered.
+    assert_eq!(
+        store.record("out-mixed", "Rules", "r-ship-first").unwrap()["order"],
+        1
+    );
+    assert_eq!(
+        store.record("out-mixed", "Rules", "r-other").unwrap()["order"],
+        2
+    );
+    let mixed_rules = store.rules("out-mixed").unwrap();
+    assert_eq!(mixed_rules[0]["id"], "r-ship-first");
+
+    // Positive control: existing duplicates already in file order produce no conflict.
+    store.save_config("out-inorder", &cfg).unwrap();
+    store
+        .save_item(
+            "out-inorder",
+            "Rules",
+            json!({
+                "id": "r-vip-1",
+                "order": 1,
+                "name": "VIP to Archive",
+                "enabled": true,
+                "folder": "d-in",
+                "mode": "all",
+                "stop": true,
+                "conditions": [{"field": "sender", "op": "equals", "value": "vip@example.test"}],
+                "exceptions": [],
+                "actions": [{"type": "move", "value": "d-arch"}],
+            }),
+        )
+        .unwrap();
+    store
+        .save_item(
+            "out-inorder",
+            "Rules",
+            json!({
+                "id": "r-ship-2",
+                "order": 2,
+                "name": "Subject x to Shipping",
+                "enabled": true,
+                "folder": "d-in",
+                "mode": "all",
+                "stop": true,
+                "conditions": [{"field": "subject", "op": "contains", "value": "x"}],
+                "exceptions": [],
+                "actions": [{"type": "move", "value": "d-ship"}],
+            }),
+        )
+        .unwrap();
+    let inorder_rep =
+        crate::jobs::import_rules(&store, "out-inorder", &mixed_bytes, chrono::Utc::now())
+            .unwrap();
+    assert_eq!(inorder_rep["already"], 2, "{inorder_rep}");
+    assert_eq!(inorder_rep["left"], json!([]), "{inorder_rep}");
+
+    // 3. Executable Sieve export Unicode subject stop (`STRASSE` stop + `Stra` purge):
+    // Direct executable Sieve output (NOT embedded JSON) must declare
+    // `"comparator-i;unicode-casemap"` and emit `:comparator "i;unicode-casemap"` on the
+    // stopping subject guard so `Straße` stops before `discard;`.
+    let strasse_stop = json!({
+        "name": "STRASSE stop",
+        "enabled": true,
+        "folder": "d-in",
+        "mode": "all",
+        "stop": true,
+        "conditions": [{"field": "subject", "op": "equals", "value": "STRASSE"}],
+        "exceptions": [],
+        "actions": [{"type": "mark read"}],
+    });
+    let stra_purge = json!({
+        "name": "Stra purge",
+        "enabled": true,
+        "folder": "d-in",
+        "mode": "all",
+        "stop": false,
+        "conditions": [{"field": "subject", "op": "contains", "value": "Stra"}],
+        "exceptions": [],
+        "actions": [{"type": "move", "value": "d-trash", "purgeAfterMove": true}],
+    });
+    let (sieve_text, sieve_left) =
+        to_sieve(&[strasse_stop, stra_purge.clone()], &folders, &json!({}), false, true);
+    assert!(sieve_left.is_empty(), "{sieve_left:?}");
+    let exec = code(&sieve_text);
+    assert!(Script::parse(&exec).is_ok(), "{exec}");
+    assert!(
+        exec.contains("\"comparator-i;unicode-casemap\""),
+        "must declare RFC 5051 unicode comparator capability: {exec}"
+    );
+    assert!(
+        exec.contains("header :comparator \"i;unicode-casemap\" :is \"subject\" \"STRASSE\""),
+        "stopping guard must use i;unicode-casemap: {exec}"
+    );
+    assert!(exec.contains("stop;"), "{exec}");
+    assert!(exec.contains("discard;"), "{exec}");
+
+    // Re-importing the raw executable Sieve (bypassing embedded JSON) into Bareed preserves
+    // the stop exception so `Prepared::rules_for` stops on `Straße`.
+    let (_, from_exec) =
+        with_outlook(&folders, |cx| read(exec.as_bytes(), "me@outlook.test", cx)).unwrap();
+    assert_eq!(from_exec.len(), 2, "{from_exec:?}");
+    assert_eq!(from_exec[0].rule["stop"], true);
+    assert_eq!(
+        from_exec[0].rule["conditions"],
+        json!([{"field": "subject", "op": "equals", "value": "STRASSE"}])
+    );
+    let exec_rules = [from_exec[0].rule.clone()];
+    let prep_exec = crate::rules::Prepared::new(&cfg, &exec_rules);
+    let msg_strasse = json!({
+        "folder": "d-in",
+        "subject": "Straße",
+        "from": {"emailAddress": {"address": "a@example.test"}},
+    });
+    let (m_exec, stopped_exec) = prep_exec.rules_for(&msg_strasse, now, &past);
+    assert!(stopped_exec && m_exec.len() == 1);
+
+    // Non-ASCII cased address stopping guard cannot be represented equivalently in Sieve ->
+    // omitted and suppresses subsequent executable `discard;`.
+    let unicode_addr_stop = json!({
+        "name": "Unicode addr stop",
+        "enabled": true,
+        "folder": "d-in",
+        "mode": "all",
+        "stop": true,
+        "conditions": [{"field": "sender", "op": "equals", "value": "straße@example.test"}],
+        "exceptions": [],
+        "actions": [{"type": "mark read"}],
+    });
+    let (sieve_addr, addr_left) =
+        to_sieve(&[unicode_addr_stop, stra_purge], &folders, &json!({}), false, true);
+    assert!(!code(&sieve_addr).contains("discard;"), "{sieve_addr}");
+    assert_eq!(addr_left.len(), 2, "{addr_left:?}");
+    assert_eq!(addr_left[1].1[0]["t"], "stopped");
+
+    // Purge rule with ASCII subject exception also uses `i;unicode-casemap` so `Straße` stays safe.
+    let purge_with_exc = json!({
+        "name": "Purge with STRASSE exception",
+        "enabled": true,
+        "folder": "d-in",
+        "mode": "all",
+        "stop": false,
+        "conditions": [{"field": "subject", "op": "contains", "value": "Stra"}],
+        "exceptions": [{"field": "subject", "op": "equals", "value": "STRASSE"}],
+        "actions": [{"type": "move", "value": "d-trash", "purgeAfterMove": true}],
+    });
+    let (sieve_exc, exc_left) =
+        to_sieve(&[purge_with_exc], &folders, &json!({}), false, true);
+    assert!(exc_left.is_empty(), "{exc_left:?}");
+    let exec_exc = code(&sieve_exc);
+    assert!(exec_exc.contains("\"comparator-i;unicode-casemap\""), "{exec_exc}");
+    assert!(
+        exec_exc.contains("header :comparator \"i;unicode-casemap\" :is \"subject\" \"STRASSE\""),
+        "{exec_exc}"
+    );
+
+    // Positive control: pure ASCII address stop + subject purge needs no unicode comparator.
+    let ascii_addr_stop = json!({
+        "name": "ASCII VIP stop",
+        "enabled": true,
+        "folder": "d-in",
+        "mode": "all",
+        "stop": true,
+        "conditions": [{"field": "sender", "op": "equals", "value": "vip@example.test"}],
+        "exceptions": [],
+        "actions": [{"type": "mark read"}],
+    });
+    let x_purge = json!({
+        "name": "X purge",
+        "enabled": true,
+        "folder": "d-in",
+        "mode": "all",
+        "stop": false,
+        "conditions": [{"field": "subject", "op": "contains", "value": "x"}],
+        "exceptions": [],
+        "actions": [{"type": "move", "value": "d-trash", "purgeAfterMove": true}],
+    });
+    let (sieve_ascii, ascii_left) =
+        to_sieve(&[ascii_addr_stop, x_purge], &folders, &json!({}), false, true);
+    assert!(ascii_left.is_empty(), "{ascii_left:?}");
+    let exec_ascii = code(&sieve_ascii);
+    assert!(!exec_ascii.contains("comparator-i;unicode-casemap"), "{exec_ascii}");
+    assert!(exec_ascii.contains("address :is \"from\" \"vip@example.test\""), "{exec_ascii}");
+    assert!(exec_ascii.contains("discard;"), "{exec_ascii}");
+}

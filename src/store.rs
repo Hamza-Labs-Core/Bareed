@@ -16648,6 +16648,54 @@ impl Store {
             Ok(item)
         })
     }
+    /// Atomically inserts a new rule with a fresh unique ID strictly greater
+    /// than `after_id` without overwriting any existing rule ID or committing
+    /// any intermediate state. `finalize(id, &mut item)` runs inside the
+    /// transaction before `tx.put` so callers can inspect the final assigned ID
+    /// (for example to validate execution order against deduplicated stops) and
+    /// adjust fields such as `enabled` / `source` prior to the single publish.
+    pub fn insert_rule_ordered(
+        &self,
+        account: &str,
+        after_id: &str,
+        item: Value,
+        mut finalize: impl FnMut(&str, &mut Value),
+    ) -> Result<Value> {
+        self.retrying(|| {
+            let tx = self.tx();
+            Self::mark_organizer_edit(&tx, account, "Rules")?;
+            let mut chosen = None;
+            let mut ts = Utc::now().timestamp_micros();
+            for attempt in 0..64i64 {
+                let cand = format!("{:016x}{}", ts + attempt, uid());
+                if cand.as_str() <= after_id {
+                    if let Some(prev_ts) = after_id
+                        .get(..16)
+                        .and_then(|hex| i64::from_str_radix(hex, 16).ok())
+                    {
+                        if prev_ts >= ts + attempt {
+                            ts = prev_ts + 1 - attempt;
+                        }
+                    }
+                    continue;
+                }
+                let k = Self::record_key(account, "Rules", &cand);
+                if tx.get_for_update(&k, true)?.is_none() {
+                    chosen = Some((cand, k));
+                    break;
+                }
+            }
+            let (id, k) = chosen
+                .ok_or_else(|| crate::i18n::tr("Couldn't save the rule in order."))?;
+            let mut final_item = item.clone();
+            final_item["id"] = json!(id);
+            finalize(&id, &mut final_item);
+            tx.put(k, self.pack(&final_item))?;
+            self.commit(tx)?;
+            self.changed("Rules");
+            Ok(final_item)
+        })
+    }
     pub fn remove(&self, account: &str, kind: &str, id: &str) -> Result<()> {
         self.retrying(|| {
             let tx = self.tx();
