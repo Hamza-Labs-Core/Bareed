@@ -2773,3 +2773,106 @@ fn saved_store_reopen_preserves_malformed_legacy_sweeps_and_blocks_execution_and
     let out2_rules = store.rules("out2").unwrap();
     assert_eq!(out2_rules.len(), 2, "{out2_rules:?}");
 }
+
+#[test]
+fn outlook_explicit_keep_with_fileinto_fails_closed_while_imap_is_preserved() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(tmp.path()).unwrap();
+    store
+        .save_config(
+            "out",
+            &json!({
+                "id": "out",
+                "email": "me@outlook.test",
+                "provider": "outlook",
+                "folders": [
+                    {"id": "d-in", "name": "Inbox", "role": "inbox", "parentFolderId": ""},
+                    {"id": "d-ship", "name": "Shipping", "role": "", "parentFolderId": ""},
+                    {"id": "d-sales-proj", "name": "Sales / Projects", "role": "", "parentFolderId": ""},
+                ]
+            }),
+        )
+        .unwrap();
+    store
+        .save_config(
+            "imap1",
+            &json!({
+                "id": "imap1",
+                "email": "me@imap.test",
+                "provider": "imap",
+                "folders": [
+                    {"id": "INBOX", "name": "INBOX", "role": "inbox"},
+                    {"id": "Shipping", "name": "Shipping", "role": ""},
+                ]
+            }),
+        )
+        .unwrap();
+
+    // Explicit `keep;` combined with `fileinto` in either order (with or without
+    // `addflag` / tags) must refuse the whole rule on Outlook rather than
+    // converting into a destructive move or partial flag-only rule. Standalone
+    // `addflag + keep` and unreachable `keep` after `stop` remain supported.
+    let outlook_sieve = concat!(
+        "require [\"fileinto\", \"imap4flags\"];\r\n",
+        "if header :contains \"subject\" \"k1\" { keep; fileinto \"Shipping\"; }\r\n",
+        "if header :contains \"subject\" \"k2\" { fileinto \"Shipping\"; keep; }\r\n",
+        "if header :contains \"subject\" \"k3\" { addflag \"\\\\Seen\"; keep; fileinto \"Shipping\"; }\r\n",
+        "if header :contains \"subject\" \"k4\" { addflag \"\\\\Seen\"; fileinto \"Shipping\"; keep; }\r\n",
+        "if header :contains \"subject\" \"k5\" { keep :flags \"\\\\Seen\"; fileinto \"Shipping\"; }\r\n",
+        "if header :contains \"subject\" \"k6\" { keep; fileinto \"Sales / Projects\"; }\r\n",
+        "if header :contains \"subject\" \"k7\" { keep; fileinto \"Nowhere\"; }\r\n",
+        "if header :contains \"subject\" \"keep-only-flag\" { addflag \"\\\\Seen\"; keep; }\r\n",
+        "if header :contains \"subject\" \"after-stop-keep\" { fileinto \"Shipping\"; stop; keep; }\r\n",
+    );
+    let out_report = crate::jobs::import_rules(
+        &store,
+        "out",
+        outlook_sieve.as_bytes(),
+        chrono::Utc::now(),
+    )
+    .unwrap();
+    assert_eq!(out_report["added"], 2, "{out_report}");
+    assert_eq!(out_report["off"], 0, "{out_report}");
+    let out_saved = store.rules("out").unwrap();
+    assert_eq!(out_saved.len(), 2, "{out_saved:?}");
+    let flag_only = out_saved
+        .iter()
+        .find(|r| r["conditions"][0]["value"] == "keep-only-flag")
+        .unwrap();
+    assert_eq!(flag_only["enabled"], true);
+    assert_eq!(flag_only["actions"], json!([{"type": "mark read"}]));
+    let after_stop = out_saved
+        .iter()
+        .find(|r| r["conditions"][0]["value"] == "after-stop-keep")
+        .unwrap();
+    assert_eq!(after_stop["enabled"], true);
+    assert_eq!(after_stop["stop"], true);
+    assert_eq!(after_stop["actions"][0]["type"], "move");
+    assert_eq!(after_stop["actions"][0]["value"], "d-ship");
+
+    let out_left = out_report["left"].as_array().unwrap();
+    assert_eq!(out_left.len(), 7, "{out_left:?}");
+    assert_eq!(out_left[0]["gaps"][0]["t"], "unavailable");
+    assert_eq!(out_left[1]["gaps"][0]["t"], "unavailable");
+    assert_eq!(out_left[2]["gaps"][0]["t"], "unavailable");
+    assert_eq!(out_left[3]["gaps"][0]["t"], "unavailable");
+    assert_eq!(out_left[4]["gaps"][0]["t"], "unavailable");
+    assert_eq!(out_left[5]["gaps"][0]["t"], "folder_ambiguous");
+    assert_eq!(out_left[6]["gaps"][0]["t"], "folder");
+
+    // Genuine IMAP behavior for `keep; fileinto` stays preserved.
+    let imap_sieve = concat!(
+        "require [\"fileinto\"];\r\n",
+        "if header :contains \"subject\" \"imap-k1\" { keep; fileinto \"Shipping\"; }\r\n",
+        "if header :contains \"subject\" \"imap-k2\" { fileinto \"Shipping\"; keep; }\r\n",
+    );
+    let imap_report = crate::jobs::import_rules(
+        &store,
+        "imap1",
+        imap_sieve.as_bytes(),
+        chrono::Utc::now(),
+    )
+    .unwrap();
+    assert_eq!(imap_report["added"], 2, "{imap_report}");
+    assert_eq!(store.rules("imap1").unwrap().len(), 2);
+}

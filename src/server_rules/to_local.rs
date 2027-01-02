@@ -1664,6 +1664,7 @@ fn halt(ast: &Script, root: usize, vars: bool) -> Option<Halt> {
     })
 }
 fn sieve_commands(ast: &Script, ids: &[usize], vars: bool, cx: &Context, d: &mut Draft) {
+    let mut kept_snippet: Option<String> = None;
     for &id in ids {
         let n = &ast.nodes[id];
         let o = operands(ast, n);
@@ -1674,7 +1675,16 @@ fn sieve_commands(ast: &Script, ids: &[usize], vars: bool, cx: &Context, d: &mut
             continue;
         }
         match n.key.as_str() {
-            "keep" if o.tags.is_empty() => {}
+            "keep" if o.tags.is_empty() && o.lists.is_empty() && n.children.is_empty() => {
+                if cx.outlook {
+                    if d.moved {
+                        d.gaps.push(gap("unavailable", "", "", &snippet(ast, n)));
+                        d.refused = true;
+                    } else if kept_snippet.is_none() {
+                        kept_snippet = Some(snippet(ast, n));
+                    }
+                }
+            }
             "stop" => {
                 d.stop = true;
                 break;
@@ -1682,8 +1692,10 @@ fn sieve_commands(ast: &Script, ids: &[usize], vars: bool, cx: &Context, d: &mut
             "fileinto" if cx.outlook => {
                 let simple_target =
                     plain && n.children.is_empty() && o.lists.len() == 1 && o.lists[0].len() == 1;
-                let single_move =
-                    simple_target && !d.moved && o.tags.iter().all(|t| t == ":create");
+                let single_move = simple_target
+                    && !d.moved
+                    && kept_snippet.is_none()
+                    && o.tags.iter().all(|t| t == ":create");
                 if single_move {
                     d.moved = true;
                     let path = &o.lists[0][0];
@@ -1709,7 +1721,11 @@ fn sieve_commands(ast: &Script, ids: &[usize], vars: bool, cx: &Context, d: &mut
                                 d.gaps.push(gap("folder", "", "", path));
                             }
                             interchange::Placed::Found(_) => {
-                                d.gaps.push(gap("unavailable", "", "", &snippet(ast, n)));
+                                let shown = kept_snippet
+                                    .as_deref()
+                                    .map(str::to_owned)
+                                    .unwrap_or_else(|| snippet(ast, n));
+                                d.gaps.push(gap("unavailable", "", "", &shown));
                             }
                         }
                     } else {
@@ -1768,7 +1784,16 @@ fn sieve_commands(ast: &Script, ids: &[usize], vars: bool, cx: &Context, d: &mut
                     None => d.gaps.push(gap("unavailable", "", "", &snippet(ast, n))),
                 }
             }
-            _ => d.gaps.push(gap("unavailable", "", "", &snippet(ast, n))),
+            _ => {
+                if cx.outlook && n.key == "keep" {
+                    if d.moved {
+                        d.refused = true;
+                    } else if kept_snippet.is_none() {
+                        kept_snippet = Some(snippet(ast, n));
+                    }
+                }
+                d.gaps.push(gap("unavailable", "", "", &snippet(ast, n)));
+            }
         }
     }
 }

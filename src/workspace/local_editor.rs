@@ -379,12 +379,17 @@ impl Workspace {
                 rule[group] = Value::Array(rows);
             }
         }
+        let repaired_from_malformed = crate::rules::has_malformed_folder_spec(&shown.rule);
         let actions = &rule["actions"];
-        if !test && (*actions != shown.rule["actions"] || ui.get_rule_run_now()) {
+        if !test
+            && (*actions != shown.rule["actions"]
+                || ui.get_rule_run_now()
+                || repaired_from_malformed)
+        {
             if actions.as_array().into_iter().flatten().any(|a| {
                 a["type"] == "move"
                     && (a["purgeAfterMove"] == true
-                        || (*actions != shown.rule["actions"]
+                        || ((*actions != shown.rule["actions"] || repaired_from_malformed)
                             && self.role("trash").is_some_and(|t| a["value"] == t)))
             }) && self.rule_field_value(CONFIRM) != "Yes"
             {

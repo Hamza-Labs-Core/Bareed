@@ -388,6 +388,9 @@ pub fn format_rule_folder_scope(
     rule: &Value,
     folders: &[(String, String, String, bool)],
 ) -> String {
+    if has_malformed_folder_spec(rule) {
+        return crate::i18n::tr("Invalid folder").to_owned();
+    }
     let scope = rule_folder_scope(rule);
     if scope == "*" {
         return crate::i18n::tr("All folders").to_owned();

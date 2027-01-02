@@ -6439,6 +6439,12 @@ pub(crate) fn run_with_clock(
             } else {
                 b.clone()
             };
+            if crate::rules::has_malformed_folder_spec(&rule_val) {
+                return Err(crate::i18n::tr(
+                    "This rule has an invalid folder setting. Edit it to choose a valid folder first.",
+                )
+                .into());
+            }
             let mut out = s.preview_local_rule_details(
                 account,
                 &rule_val,
@@ -7305,6 +7311,14 @@ pub(crate) fn run_with_clock(
             }));
         }
         "rule" => {
+            if crate::rules::has_malformed_folder_spec(b)
+                && (b["enabled"] != false || req["runNow"] == true)
+            {
+                return Err(crate::i18n::tr(
+                    "This rule has an invalid folder setting. Edit it to choose a valid folder first.",
+                )
+                .into());
+            }
             if req["runNow"] == true {
                 // Found out now, not once the rule is saved and the run fails.
                 s.check_destination(account, b)?;
@@ -7422,6 +7436,12 @@ pub(crate) fn run_with_clock(
                 let changed = (|| -> Result<()> {
                     match action.as_str() {
                         "toggle" => change_stored_rule(s, account, id, |rule| {
+                            if on && crate::rules::has_malformed_folder_spec(rule) {
+                                return Err(crate::i18n::tr(
+                                    "This rule has an invalid folder setting. Edit it to choose a valid folder first.",
+                                )
+                                .into());
+                            }
                             rule["enabled"] = json!(on);
                             clear_rule_pause(rule);
                             if on {
@@ -7432,6 +7452,12 @@ pub(crate) fn run_with_clock(
                         "delete" => remove_rule(s, account, id)?,
                         "duplicate" => {
                             let mut rule = s.record(account, "Rules", id)?;
+                            if crate::rules::has_malformed_folder_spec(&rule) {
+                                return Err(crate::i18n::tr(
+                                    "This rule has an invalid folder setting. Edit it to choose a valid folder first.",
+                                )
+                                .into());
+                            }
                             if let Some(o) = rule.as_object_mut() {
                                 o.remove("id");
                             }
@@ -7962,6 +7988,12 @@ pub(crate) fn run_with_clock(
         // the rule has been read into the reading pane yet.
         "toggle-rule" => change_stored_rule(s, account, &id, |rule| {
             let next_on = rule["enabled"] != true;
+            if next_on && crate::rules::has_malformed_folder_spec(rule) {
+                return Err(crate::i18n::tr(
+                    "This rule has an invalid folder setting. Edit it to choose a valid folder first.",
+                )
+                .into());
+            }
             rule["enabled"] = json!(next_on);
             clear_rule_pause(rule);
             if next_on {
@@ -10370,6 +10402,12 @@ fn strip_prepended_resent_headers(raw: &[u8]) -> Vec<u8> {
 fn run_one_rule(s: &Store, account: &str, b: &Value, now: DateTime<Utc>) -> Result<Value> {
     let rule_id = required(b, "/ruleId")?;
     let rule = s.record(account, "Rules", &rule_id)?;
+    if crate::rules::has_malformed_folder_spec(&rule) {
+        return Err(crate::i18n::tr(
+            "This rule has an invalid folder setting. Edit it to choose a valid folder first.",
+        )
+        .into());
+    }
     s.check_destination(account, &rule)?;
     let at = now.timestamp_micros();
     let folder = b["folder"].as_str().filter(|f| !f.is_empty());
