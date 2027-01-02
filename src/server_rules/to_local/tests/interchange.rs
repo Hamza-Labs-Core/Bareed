@@ -4479,10 +4479,84 @@ fn atomic_rule_publish_mixed_order_conflict_and_unicode_sieve_export_guards() {
     assert_eq!(inorder_rep["already"], 2, "{inorder_rep}");
     assert_eq!(inorder_rep["left"], json!([]), "{inorder_rep}");
 
-    // 3. Executable Sieve export Unicode subject stop (`STRASSE` stop + `Stra` purge):
-    // Direct executable Sieve output (NOT embedded JSON) must declare
-    // `"comparator-i;unicode-casemap"` and emit `:comparator "i;unicode-casemap"` on the
-    // stopping subject guard so `Straße` stops before `discard;`.
+    // Mixed-order duplicate that ALREADY carries another conversion gap (unsupported extra
+    // action `"launch"`) must report BOTH gaps (`unavailable` AND `stopped`) in `left`.
+    store.save_config("out-mixed-gap", &cfg).unwrap();
+    store
+        .save_item(
+            "out-mixed-gap",
+            "Rules",
+            json!({
+                "id": "r-ship-first",
+                "order": 1,
+                "name": "Subject x to Shipping",
+                "enabled": true,
+                "folder": "d-in",
+                "mode": "all",
+                "stop": true,
+                "conditions": [{"field": "subject", "op": "contains", "value": "x"}],
+                "exceptions": [],
+                "actions": [{"type": "move", "value": "d-ship"}],
+            }),
+        )
+        .unwrap();
+    let mixed_gap_bytes = serde_json::to_vec(&json!({
+        "format": "bareed-rules",
+        "version": 1,
+        "folders": {
+            "d-in": {"name": "Inbox", "role": "inbox"},
+            "d-arch": {"name": "Archive", "role": "archive"},
+            "d-ship": {"name": "Shipping", "role": ""},
+        },
+        "templates": {},
+        "rules": [
+            {
+                "name": "VIP to Archive",
+                "enabled": true,
+                "folder": "d-in",
+                "mode": "all",
+                "stop": true,
+                "conditions": [{"field": "sender", "op": "equals", "value": "vip@example.test"}],
+                "exceptions": [],
+                "actions": [{"type": "move", "value": "d-arch"}],
+            },
+            {
+                "name": "Subject x to Shipping",
+                "enabled": true,
+                "folder": "d-in",
+                "mode": "all",
+                "stop": true,
+                "conditions": [{"field": "subject", "op": "contains", "value": "x"}],
+                "exceptions": [],
+                "actions": [{"type": "launch", "value": "cmd"}, {"type": "move", "value": "d-ship"}],
+            },
+        ]
+    }))
+    .unwrap();
+    let mixed_gap_rep =
+        crate::jobs::import_rules(&store, "out-mixed-gap", &mixed_gap_bytes, chrono::Utc::now())
+            .unwrap();
+    assert_eq!(mixed_gap_rep["added"], 1, "{mixed_gap_rep}");
+    assert_eq!(mixed_gap_rep["already"], 1, "{mixed_gap_rep}");
+    let mg_left = mixed_gap_rep["left"].as_array().unwrap();
+    assert_eq!(mg_left.len(), 1, "{mg_left:?}");
+    let mg_types: Vec<&str> = mg_left[0]["gaps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| g["t"].as_str().unwrap())
+        .collect();
+    assert!(
+        mg_types.contains(&"unavailable") && mg_types.contains(&"stopped"),
+        "report must keep both conversion gap and ordering conflict: {mg_left:?}"
+    );
+
+    // 3. Executable Sieve export RFC 5228 / RFC 5051 comparator safety:
+    // Because neither RFC 5228 `i;ascii-casemap` nor RFC 5051 `i;unicode-casemap` implements
+    // Bareed's full `CaseFolding.txt` (`ß` -> `ss` without decomposition):
+    // - A stopping guard `subject equals "STRASSE"` cannot prove `Straße` stops under Sieve,
+    //   so dependent `Stra` purge MUST be suppressed (ZERO `discard;`) in direct executable
+    //   output while embedded JSON still preserves both rules for Bareed round-trip.
     let strasse_stop = json!({
         "name": "STRASSE stop",
         "enabled": true,
@@ -4503,41 +4577,84 @@ fn atomic_rule_publish_mixed_order_conflict_and_unicode_sieve_export_guards() {
         "exceptions": [],
         "actions": [{"type": "move", "value": "d-trash", "purgeAfterMove": true}],
     });
-    let (sieve_text, sieve_left) =
-        to_sieve(&[strasse_stop, stra_purge.clone()], &folders, &json!({}), false, true);
-    assert!(sieve_left.is_empty(), "{sieve_left:?}");
-    let exec = code(&sieve_text);
-    assert!(Script::parse(&exec).is_ok(), "{exec}");
-    assert!(
-        exec.contains("\"comparator-i;unicode-casemap\""),
-        "must declare RFC 5051 unicode comparator capability: {exec}"
-    );
-    assert!(
-        exec.contains("header :comparator \"i;unicode-casemap\" :is \"subject\" \"STRASSE\""),
-        "stopping guard must use i;unicode-casemap: {exec}"
-    );
-    assert!(exec.contains("stop;"), "{exec}");
-    assert!(exec.contains("discard;"), "{exec}");
-
-    // Re-importing the raw executable Sieve (bypassing embedded JSON) into Bareed preserves
-    // the stop exception so `Prepared::rules_for` stops on `Straße`.
-    let (_, from_exec) =
-        with_outlook(&folders, |cx| read(exec.as_bytes(), "me@outlook.test", cx)).unwrap();
-    assert_eq!(from_exec.len(), 2, "{from_exec:?}");
-    assert_eq!(from_exec[0].rule["stop"], true);
-    assert_eq!(
-        from_exec[0].rule["conditions"],
-        json!([{"field": "subject", "op": "equals", "value": "STRASSE"}])
-    );
-    let exec_rules = [from_exec[0].rule.clone()];
-    let prep_exec = crate::rules::Prepared::new(&cfg, &exec_rules);
+    // Confirm Bareed runtime stops on `Straße` for `[strasse_stop, stra_purge]`.
+    let rt_pair = [strasse_stop.clone(), stra_purge.clone()];
+    let prep_rt = crate::rules::Prepared::new(&cfg, &rt_pair);
     let msg_strasse = json!({
         "folder": "d-in",
         "subject": "Straße",
         "from": {"emailAddress": {"address": "a@example.test"}},
     });
-    let (m_exec, stopped_exec) = prep_exec.rules_for(&msg_strasse, now, &past);
-    assert!(stopped_exec && m_exec.len() == 1);
+    let (m_rt, stopped_rt) = prep_rt.rules_for(&msg_strasse, now, &past);
+    assert!(stopped_rt && m_rt.len() == 1 && m_rt[0].rule["name"] == "STRASSE stop");
+
+    let (sieve_text, sieve_left) =
+        to_sieve(&[strasse_stop, stra_purge.clone()], &folders, &json!({}), false, true);
+    let exec = code(&sieve_text);
+    assert!(Script::parse(&exec).is_ok(), "{exec}");
+    assert!(
+        !exec.contains("discard;"),
+        "dependent discard must be suppressed when STRASSE stop cannot match Straße under RFC Sieve: {exec}"
+    );
+    assert!(
+        !exec.contains("comparator-i;unicode-casemap"),
+        "must not emit RFC 5051 comparator claiming full case-folding equivalence: {exec}"
+    );
+    assert_eq!(sieve_left.len(), 1, "{sieve_left:?}");
+    assert_eq!(sieve_left[0].0, "Stra purge");
+    assert_eq!(sieve_left[0].1[0]["t"], "stopped");
+    // Embedded JSON still preserves both rules intact for Bareed round-trip.
+    let (_, roundtrip) =
+        with_outlook(&folders, |cx| read(sieve_text.as_bytes(), "me@outlook.test", cx)).unwrap();
+    assert_eq!(roundtrip.len(), 2, "{roundtrip:?}");
+
+    // Decomposed `Cafe\u{0301}` vs precomposed `Café`: Bareed does NOT match `Cafe\u{0301}`
+    // against `Café`. Exported Sieve uses `i;ascii-casemap` (NO RFC 5051 decomposition), so
+    // `Café` purge never widens to `Cafe\u{0301}`; and a `Café` stopping guard suppresses a
+    // dependent `discard;` because `i;ascii-casemap` cannot match `CAFÉ`.
+    let cafe_purge = json!({
+        "name": "Cafe purge",
+        "enabled": true,
+        "folder": "d-in",
+        "mode": "all",
+        "stop": false,
+        "conditions": [{"field": "subject", "op": "equals", "value": "Caf\u{00e9}"}],
+        "exceptions": [],
+        "actions": [{"type": "move", "value": "d-trash", "purgeAfterMove": true}],
+    });
+    let cafe_rules = [cafe_purge.clone()];
+    let prep_cafe = crate::rules::Prepared::new(&cfg, &cafe_rules);
+    let decomposed_cafe = json!({
+        "folder": "d-in",
+        "subject": "Cafe\u{0301}",
+        "from": {"emailAddress": {"address": "a@example.test"}},
+    });
+    assert!(prep_cafe.rules_for(&decomposed_cafe, now, &past).0.is_empty());
+    let (sieve_cafe, cafe_left) =
+        to_sieve(&[cafe_purge], &folders, &json!({}), false, true);
+    assert!(cafe_left.is_empty(), "{cafe_left:?}");
+    let exec_cafe = code(&sieve_cafe);
+    assert!(
+        !exec_cafe.contains("comparator-i;unicode-casemap"),
+        "must not emit RFC 5051 decomposing comparator that widens Café to Cafe\\u0301: {exec_cafe}"
+    );
+    assert!(exec_cafe.contains("header :is \"subject\" \"Caf\u{00e9}\""), "{exec_cafe}");
+    assert!(exec_cafe.contains("discard;"), "{exec_cafe}");
+
+    let cafe_stop = json!({
+        "name": "Cafe stop",
+        "enabled": true,
+        "folder": "d-in",
+        "mode": "all",
+        "stop": true,
+        "conditions": [{"field": "subject", "op": "equals", "value": "Caf\u{00e9}"}],
+        "exceptions": [],
+        "actions": [{"type": "mark read"}],
+    });
+    let (sieve_cafe_stop, cafe_stop_left) =
+        to_sieve(&[cafe_stop, stra_purge.clone()], &folders, &json!({}), false, true);
+    assert!(!code(&sieve_cafe_stop).contains("discard;"), "{sieve_cafe_stop}");
+    assert_eq!(cafe_stop_left[0].1[0]["t"], "stopped");
 
     // Non-ASCII cased address stopping guard cannot be represented equivalently in Sieve ->
     // omitted and suppresses subsequent executable `discard;`.
@@ -4557,7 +4674,8 @@ fn atomic_rule_publish_mixed_order_conflict_and_unicode_sieve_export_guards() {
     assert_eq!(addr_left.len(), 2, "{addr_left:?}");
     assert_eq!(addr_left[1].1[0]["t"], "stopped");
 
-    // Purge rule with ASCII subject exception also uses `i;unicode-casemap` so `Straße` stays safe.
+    // Purge rule with an inexact subject exception (`STRASSE` missing `Straße` under RFC Sieve)
+    // must fail closed rather than emitting executable `discard;` that would purge `Straße`.
     let purge_with_exc = json!({
         "name": "Purge with STRASSE exception",
         "enabled": true,
@@ -4570,15 +4688,13 @@ fn atomic_rule_publish_mixed_order_conflict_and_unicode_sieve_export_guards() {
     });
     let (sieve_exc, exc_left) =
         to_sieve(&[purge_with_exc], &folders, &json!({}), false, true);
-    assert!(exc_left.is_empty(), "{exc_left:?}");
-    let exec_exc = code(&sieve_exc);
-    assert!(exec_exc.contains("\"comparator-i;unicode-casemap\""), "{exec_exc}");
-    assert!(
-        exec_exc.contains("header :comparator \"i;unicode-casemap\" :is \"subject\" \"STRASSE\""),
-        "{exec_exc}"
-    );
+    assert!(!code(&sieve_exc).contains("discard;"), "{sieve_exc}");
+    assert_eq!(exc_left.len(), 1, "{exc_left:?}");
+    assert_eq!(exc_left[0].1[0]["t"], "sieve");
 
-    // Positive control: pure ASCII address stop + subject purge needs no unicode comparator.
+    // Positive controls: provably exact ASCII guards (pure ASCII address stop, and ASCII
+    // subject with no Unicode case-folding collision letters like `"ORDER-42"`) emit both
+    // `stop;` and dependent `discard;` cleanly without `comparator-i;unicode-casemap`.
     let ascii_addr_stop = json!({
         "name": "ASCII VIP stop",
         "enabled": true,
@@ -4600,10 +4716,28 @@ fn atomic_rule_publish_mixed_order_conflict_and_unicode_sieve_export_guards() {
         "actions": [{"type": "move", "value": "d-trash", "purgeAfterMove": true}],
     });
     let (sieve_ascii, ascii_left) =
-        to_sieve(&[ascii_addr_stop, x_purge], &folders, &json!({}), false, true);
+        to_sieve(&[ascii_addr_stop, x_purge.clone()], &folders, &json!({}), false, true);
     assert!(ascii_left.is_empty(), "{ascii_left:?}");
     let exec_ascii = code(&sieve_ascii);
     assert!(!exec_ascii.contains("comparator-i;unicode-casemap"), "{exec_ascii}");
     assert!(exec_ascii.contains("address :is \"from\" \"vip@example.test\""), "{exec_ascii}");
     assert!(exec_ascii.contains("discard;"), "{exec_ascii}");
+
+    let exact_subj_stop = json!({
+        "name": "ORDER-42 stop",
+        "enabled": true,
+        "folder": "d-in",
+        "mode": "all",
+        "stop": true,
+        "conditions": [{"field": "subject", "op": "equals", "value": "ORDER-42"}],
+        "exceptions": [],
+        "actions": [{"type": "mark read"}],
+    });
+    let (sieve_exact_subj, exact_left) =
+        to_sieve(&[exact_subj_stop, x_purge], &folders, &json!({}), false, true);
+    assert!(exact_left.is_empty(), "{exact_left:?}");
+    let exec_exact_subj = code(&sieve_exact_subj);
+    assert!(exec_exact_subj.contains("header :is \"subject\" \"ORDER-42\""), "{exec_exact_subj}");
+    assert!(exec_exact_subj.contains("stop;"), "{exec_exact_subj}");
+    assert!(exec_exact_subj.contains("discard;"), "{exec_exact_subj}");
 }

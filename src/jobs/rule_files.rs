@@ -86,11 +86,10 @@ pub(crate) fn import(s: &Store, account: &str, bytes: &[u8], now: DateTime<Utc>)
             }
             rule["enabled"] = json!(false);
         }
-        let had_gaps = !one.gaps.is_empty();
-        if had_gaps {
-            left.push(json!({"label":one.name,"gaps":one.gaps}));
-        }
         if rule.is_null() {
+            if !one.gaps.is_empty() {
+                left.push(json!({"label":one.name,"gaps":one.gaps}));
+            }
             skipped += 1;
             continue;
         }
@@ -102,7 +101,8 @@ pub(crate) fn import(s: &Store, account: &str, bytes: &[u8], now: DateTime<Utc>)
             already += 1;
             // If an existing executable duplicate executes BEFORE an earlier
             // active stopping rule from this file under `Store::rules` order,
-            // report the ordering conflict without silently reordering rules.
+            // report the ordering conflict alongside any prior conversion gaps
+            // without silently reordering rules.
             let dup_precedes_prior_stop = existing
                 .iter()
                 .filter(|e| same(e, &rule) && can_execute_stop(e))
@@ -113,9 +113,9 @@ pub(crate) fn import(s: &Store, account: &str, bytes: &[u8], now: DateTime<Utc>)
                 if !one.gaps.contains(&g) {
                     one.gaps.push(g);
                 }
-                if !had_gaps {
-                    left.push(json!({"label":one.name,"gaps":one.gaps}));
-                }
+            }
+            if !one.gaps.is_empty() {
+                left.push(json!({"label":one.name,"gaps":one.gaps}));
             }
             if wanted_active_stop {
                 if let Some(min_key) = existing
@@ -136,6 +136,9 @@ pub(crate) fn import(s: &Store, account: &str, bytes: &[u8], now: DateTime<Utc>)
             continue;
         }
         if let Err(e) = validate_and_prepare_rule(s, account, &mut rule, now) {
+            if !one.gaps.is_empty() {
+                left.push(json!({"label":one.name,"gaps":one.gaps}));
+            }
             left.push(json!({"label":one.name,"problem":e.to_string()}));
             if wanted_active_stop {
                 lost_stop = true;
@@ -176,13 +179,11 @@ pub(crate) fn import(s: &Store, account: &str, bytes: &[u8], now: DateTime<Utc>)
         })?;
         last = val(&stored, "/id");
         let disabled_by_order = enabled_before_insert && stored["enabled"] != true;
-        if disabled_by_order {
-            if !one.gaps.contains(&stop_gap) {
-                one.gaps.push(stop_gap);
-            }
-            if !had_gaps {
-                left.push(json!({"label":one.name,"gaps":one.gaps}));
-            }
+        if disabled_by_order && !one.gaps.contains(&stop_gap) {
+            one.gaps.push(stop_gap);
+        }
+        if !one.gaps.is_empty() {
+            left.push(json!({"label":one.name,"gaps":one.gaps}));
         }
         if wanted_active_stop {
             if stored["enabled"] != true {

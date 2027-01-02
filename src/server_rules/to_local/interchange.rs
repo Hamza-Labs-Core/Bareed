@@ -961,35 +961,73 @@ fn matching(op: &str, value: &str) -> Option<(&'static str, String)> {
         _ => return None,
     })
 }
-/// A Bareed condition as a Sieve test. None when the two don't match the same.
-/// When `unicode_text` is true (or a text pattern contains non-ASCII
-/// characters), emits `:comparator "i;unicode-casemap"` and requires
-/// `"comparator-i;unicode-casemap"` so Sieve matches Bareed's Unicode case
-/// folding (e.g. `Straße` vs `STRASSE`).
+/// True when Sieve's default `i;ascii-casemap` comparator is mathematically
+/// guaranteed to match the exact same set of Unicode strings as Bareed's full
+/// `UnicodeCaseFold` (`CaseFolding.txt` C+F, no normalization) for `(op, value)`.
+///
+/// RFC 5051 (`i;unicode-casemap`) performs titlecasing plus recursive
+/// decomposition via `UnicodeData.txt` — it neither maps `ß` (`U+00DF`) to
+/// `ss` nor avoids decomposing `é` (`U+00E9`) to `e\u{0301}`, so it is neither
+/// a subset nor a superset of Bareed's folding. Default `i;ascii-casemap`
+/// never decomposes (always a subset on positive conditions) and is exact when
+/// no non-ASCII `CaseFolding.txt` (C+F) entry can match any part of `value`.
+fn ascii_casemap_exact_for_unicode_fold(op: &str, value: &str) -> bool {
+    if !value.is_ascii() {
+        return false;
+    }
+    let lower = value.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    // Wildcards can split ligatures or combining foldings at arbitrary positions.
+    if op == "wildcard" && bytes.iter().any(|b| b.is_ascii_alphabetic()) {
+        return false;
+    }
+    // Single-ASCII / `ss` targets of non-ASCII chars: `ſ`->`s`, `ß`/`ẞ`->`ss`, `K`->`k`.
+    if bytes.iter().any(|&b| matches!(b, b's' | b'k')) {
+        return false;
+    }
+    // Multi-ASCII ligatures: `ﬀ`->`ff`, `ﬁ`->`fi`, `ﬂ`->`fl`, `ﬃ`->`ffi`,
+    // `ﬄ`->`ffl`, `ﬅ`/`ﬆ`->`st`.
+    if ["ff", "fi", "fl", "st"].iter().any(|lig| lower.contains(lig)) {
+        return false;
+    }
+    // Unanchored start (`contains` / `ends with`) can split the tail of a
+    // ligature or `ŉ`->`\u{02bc}n`.
+    if matches!(op, "contains" | "ends with")
+        && bytes
+            .first()
+            .is_some_and(|&b| matches!(b, b'f' | b'i' | b'l' | b't' | b'n'))
+    {
+        return false;
+    }
+    // Unanchored end (`contains` / `starts with`) can split the head of a
+    // ligature or ASCII+combining foldings (`İ`, `ǰ`, `ẖ`, `ẗ`, `ẘ`, `ẙ`, `ẚ`).
+    if matches!(op, "contains" | "starts with")
+        && bytes
+            .last()
+            .is_some_and(|&b| matches!(b, b'f' | b'i' | b'h' | b'j' | b't' | b'w' | b'y' | b'a'))
+    {
+        return false;
+    }
+    true
+}
+/// A Bareed condition as a Sieve test, plus whether default `i;ascii-casemap`
+/// is strictly equivalent to Bareed runtime matching (required for exceptions
+/// and for stopping rules that protect later executable rules).
 fn test(
     c: &Value,
-    unicode_text: bool,
     needs: &mut std::collections::BTreeSet<&'static str>,
-) -> Option<String> {
+) -> Option<(String, bool)> {
     let (field, op) = (c["field"].as_str()?, c["op"].as_str().unwrap_or_default());
     let value = c["value"].as_str()?.trim();
     if value.is_empty() {
         return None;
     }
     let quote = super::super::quote;
-    let text_cmp = |val: &str, needs: &mut std::collections::BTreeSet<&'static str>| -> &'static str {
-        if !val.is_ascii() || (unicode_text && val.bytes().any(|b| b.is_ascii_alphabetic())) {
-            needs.insert("comparator-i;unicode-casemap");
-            ":comparator \"i;unicode-casemap\" "
-        } else {
-            ""
-        }
-    };
     match field {
         "subject" => {
             let (how, text) = matching(op, value)?;
-            let cmp = text_cmp(value, needs);
-            Some(format!("header {cmp}{how} \"subject\" {}", quote(&text)))
+            let exact = ascii_casemap_exact_for_unicode_fold(op, value);
+            Some((format!("header {how} \"subject\" {}", quote(&text)), exact))
         }
         "sender" | "to" | "cc" | "bcc" => {
             // Bareed folds address fields via `fold_address_raw` (ASCII folded,
@@ -1005,18 +1043,18 @@ fn test(
             let header = if field == "sender" { "from" } else { field };
             if op == "domain" {
                 let domain = value.trim_start_matches('@');
-                return Some(format!(
-                    "address :domain :is \"{header}\" {}",
-                    quote(domain)
+                return Some((
+                    format!("address :domain :is \"{header}\" {}", quote(domain)),
+                    true,
                 ));
             }
             let (how, text) = matching(op, value)?;
-            Some(format!("address {how} \"{header}\" {}", quote(&text)))
+            Some((format!("address {how} \"{header}\" {}", quote(&text)), true))
         }
         "body" if op == "contains" => {
             needs.insert("body");
-            let cmp = text_cmp(value, needs);
-            Some(format!("body {cmp}:text :contains {}", quote(value)))
+            let exact = ascii_casemap_exact_for_unicode_fold("contains", value);
+            Some((format!("body :text :contains {}", quote(value)), exact))
         }
         "header" => {
             let (name, value) = match c["header"].as_str() {
@@ -1028,24 +1066,27 @@ fn test(
                 return None;
             }
             let (how, text) = matching(op, value)?;
-            let cmp = text_cmp(value, needs);
-            Some(format!("header {cmp}{how} {} {}", quote(name), quote(&text)))
+            let exact = ascii_casemap_exact_for_unicode_fold(op, value);
+            Some((format!("header {how} {} {}", quote(name), quote(&text)), exact))
         }
         "reference" => {
-            let cmp = text_cmp(value, needs);
-            Some(format!(
-                "header {cmp}:contains [\"references\", \"in-reply-to\"] {}",
-                quote(value)
+            let exact = ascii_casemap_exact_for_unicode_fold("contains", value);
+            Some((
+                format!(
+                    "header :contains [\"references\", \"in-reply-to\"] {}",
+                    quote(value)
+                ),
+                exact,
             ))
         }
         // Sieve's are "more than" and "less than".
-        "size at least" => Some(format!(
-            "size :over {}",
-            value.parse::<u64>().ok()?.checked_sub(1)?
+        "size at least" => Some((
+            format!("size :over {}", value.parse::<u64>().ok()?.checked_sub(1)?),
+            true,
         )),
-        "size at most" => Some(format!(
-            "size :under {}",
-            value.parse::<u64>().ok()?.checked_add(1)?
+        "size at most" => Some((
+            format!("size :under {}", value.parse::<u64>().ok()?.checked_add(1)?),
+            true,
         )),
         _ => None,
     }
@@ -1150,7 +1191,7 @@ pub fn to_sieve(
     let mut needs = std::collections::BTreeSet::new();
     let (mut code, mut left) = (String::new(), vec![]);
     let mut lost_stop = false;
-    for (idx, raw) in rules.iter().enumerate() {
+    for raw in rules {
         let malformed_scope = crate::rules::has_malformed_scope(raw);
         let malformed_action = if outlook {
             has_malformed_outlook_action(raw)
@@ -1159,16 +1200,6 @@ pub fn to_sieve(
         };
         let rule = crate::rules::migrate_sweep_rule(raw);
         let name = crate::store::display_rule_name(&rule);
-        let has_later_enabled = rules[idx + 1..]
-            .iter()
-            .any(|later| later["enabled"] == true && !crate::rules::has_malformed_folder_spec(later));
-        let is_active_stop_guard =
-            rule["enabled"] == true && rule["stop"] == true && has_later_enabled;
-        let is_purge = rule["actions"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|a| a["purgeAfterMove"] == true);
         let mut gaps = vec![];
         if rule["enabled"] != true {
             gaps.push(gap("off", "", "", ""));
@@ -1205,22 +1236,33 @@ pub fn to_sieve(
             }
         }
         let mut emitted = false;
+        let mut all_conditions_exact = true;
         if !(malformed_scope || malformed_action) {
             let mut wanted = needs.clone();
-            let mut tests = |part: &str, unicode_text: bool| -> Vec<String> {
-                let mut out = vec![];
-                for c in rule[part].as_array().into_iter().flatten() {
-                    match test(c, unicode_text, &mut wanted) {
-                        Some(t) => out.push(t),
-                        None => gaps.push(gap("sieve", "", named(&val(c, "/field")), "")),
+            let mut when = vec![];
+            for c in rule["conditions"].as_array().into_iter().flatten() {
+                match test(c, &mut wanted) {
+                    Some((t, exact)) => {
+                        when.push(t);
+                        all_conditions_exact &= exact;
+                    }
+                    None => {
+                        all_conditions_exact = false;
+                        gaps.push(gap("sieve", "", named(&val(c, "/field")), ""));
                     }
                 }
-                out
-            };
-            let (mut when, unless) = (
-                tests("conditions", is_active_stop_guard),
-                tests("exceptions", is_active_stop_guard || is_purge),
-            );
+            }
+            let mut unless = vec![];
+            for c in rule["exceptions"].as_array().into_iter().flatten() {
+                match test(c, &mut wanted) {
+                    Some((t, true)) => unless.push(t),
+                    // An exception that under-matches under `i;ascii-casemap`
+                    // (e.g. `STRASSE` missing `Straße`) would broaden the rule.
+                    Some((_, false)) | None => {
+                        gaps.push(gap("sieve", "", named(&val(c, "/field")), ""));
+                    }
+                }
+            }
             let then = commands(&rule, folders, imap, outlook, &mut wanted, &mut gaps);
             // Nothing runs of a rule that a script can say only in part.
             let whole = gaps.is_empty() && !when.is_empty() && !then.is_empty();
@@ -1244,7 +1286,7 @@ pub fn to_sieve(
                 ));
             }
         }
-        if !emitted
+        if (!emitted || !all_conditions_exact)
             && rule["enabled"] == true
             && rule["stop"] == true
             && !crate::rules::has_malformed_folder_spec(raw)
