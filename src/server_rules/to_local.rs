@@ -1674,16 +1674,13 @@ fn sieve_commands(ast: &Script, ids: &[usize], vars: bool, cx: &Context, d: &mut
                 d.stop = true;
                 break;
             }
-            "fileinto"
-                if plain
-                    && !d.moved
-                    && o.tags.iter().all(|t| t == ":create")
-                    && o.lists.len() == 1
-                    && o.lists[0].len() == 1 =>
-            {
-                d.moved = true;
-                let path = &o.lists[0][0];
-                if cx.outlook {
+            "fileinto" if cx.outlook => {
+                let simple_target = plain && o.lists.len() == 1 && o.lists[0].len() == 1;
+                let single_move =
+                    simple_target && !d.moved && o.tags.iter().all(|t| t == ":create");
+                if single_move {
+                    d.moved = true;
+                    let path = &o.lists[0][0];
                     match interchange::place_outlook_sieve(path, cx) {
                         interchange::Placed::Found(f) => d.actions.push(move_to(cx, f)),
                         interchange::Placed::Ambiguous => {
@@ -1696,10 +1693,37 @@ fn sieve_commands(ast: &Script, ids: &[usize], vars: bool, cx: &Context, d: &mut
                         }
                     }
                 } else {
-                    match by_path(cx, path) {
-                        Some(f) => d.actions.push(move_to(cx, f)),
-                        None => d.gaps.push(gap("folder", "", "", path)),
+                    if simple_target {
+                        let path = &o.lists[0][0];
+                        match interchange::place_outlook_sieve(path, cx) {
+                            interchange::Placed::Ambiguous => {
+                                d.gaps.push(gap("folder_ambiguous", "", "", path));
+                            }
+                            interchange::Placed::Missing => {
+                                d.gaps.push(gap("folder", "", "", path));
+                            }
+                            interchange::Placed::Found(_) => {
+                                d.gaps.push(gap("unavailable", "", "", &snippet(ast, n)));
+                            }
+                        }
+                    } else {
+                        d.gaps.push(gap("unavailable", "", "", &snippet(ast, n)));
                     }
+                    d.refused = true;
+                }
+            }
+            "fileinto"
+                if plain
+                    && !d.moved
+                    && o.tags.iter().all(|t| t == ":create")
+                    && o.lists.len() == 1
+                    && o.lists[0].len() == 1 =>
+            {
+                d.moved = true;
+                let path = &o.lists[0][0];
+                match by_path(cx, path) {
+                    Some(f) => d.actions.push(move_to(cx, f)),
+                    None => d.gaps.push(gap("folder", "", "", path)),
                 }
             }
             "addflag" | "setflag" | "removeflag"

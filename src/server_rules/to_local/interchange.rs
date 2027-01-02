@@ -279,6 +279,44 @@ fn folder_record(folders: &[Folder], f: &Folder, outlook: bool) -> Value {
     record
 }
 
+fn bad_scope_value(v: Option<&Value>) -> bool {
+    match v {
+        None | Some(Value::Null) => false,
+        Some(Value::String(s)) => !s.is_empty() && s.trim().is_empty(),
+        Some(_) => true,
+    }
+}
+
+/// True when a raw (pre-migration) Outlook rule carries an explicitly malformed
+/// folder scope — a non-string, non-null value or a whitespace-only string — in
+/// top-level `folder` or legacy `sweep.folder` (or a non-object, non-null
+/// `sweep`). Absent, `null`, `""`, and `"*"` remain valid.
+fn has_malformed_outlook_scope(raw: &Value) -> bool {
+    if bad_scope_value(raw.get("folder")) {
+        return true;
+    }
+    match raw.get("sweep") {
+        None | Some(Value::Null) => false,
+        Some(Value::Object(sweep)) => bad_scope_value(sweep.get("folder")),
+        Some(_) => true,
+    }
+}
+
+fn has_malformed_outlook_action(raw: &Value) -> bool {
+    if raw["actions"].as_array().into_iter().flatten().any(|a| {
+        matches!(a["type"].as_str(), Some("move" | "copy"))
+            && (a.get("value").is_some_and(|v| !v.is_string())
+                || a["value"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty() && s.trim().is_empty()))
+    }) {
+        return true;
+    }
+    raw.get("sweep")
+        .and_then(Value::as_object)
+        .is_some_and(|sweep| bad_scope_value(sweep.get("destination")))
+}
+
 /// The rules with what they name: folders by their name and role (plus optional
 /// exact `path` segments and `topRole` metadata for Outlook folders whose path
 /// or name could otherwise be ambiguous), and reply templates (`templates`, by
@@ -287,8 +325,9 @@ fn folder_record(folders: &[Folder], f: &Folder, outlook: bool) -> Value {
 /// Mounted shared-mailbox IDs (`v1:shared:...`) never emit portable `folders`
 /// metadata so they can only match a unique exact qualified ID on re-import and
 /// never silently fall back to personal folders on desktop or web. Outlook
-/// rules referencing contradictory duplicate folder IDs (leaf or ancestor) are
-/// skipped explicitly and reported in the returned `left` list.
+/// rules referencing contradictory duplicate folder IDs (leaf or ancestor) or
+/// malformed scopes are skipped explicitly and reported in the returned `left`
+/// list.
 pub fn export_json(
     rules: &[Value],
     folders: &[Folder],
@@ -299,25 +338,16 @@ pub fn export_json(
     let mut replies = json!({});
     let mut out = vec![];
     let mut left = vec![];
-    for rule in rules {
-        let mut rule = crate::rules::migrate_sweep_rule(rule);
+    for raw in rules {
+        let malformed_scope = has_malformed_outlook_scope(raw);
+        let malformed_action = has_malformed_outlook_action(raw);
+        let mut rule = crate::rules::migrate_sweep_rule(raw);
         let display_name = crate::store::display_rule_name(&rule);
         if let Some(o) = rule.as_object_mut() {
             for key in OWN {
                 o.remove(key);
             }
         }
-        let malformed_scope = rule
-            .get("folder")
-            .is_some_and(|v| !v.is_null() && !v.is_string());
-        let malformed_action = rule["actions"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|a| {
-                matches!(a["type"].as_str(), Some("move" | "copy"))
-                    && a.get("value").is_some_and(|v| !v.is_string())
-            });
         let mut ids = vec![];
         let scope = val(&rule, "/folder");
         if !matches!(scope.as_str(), "" | "*") {
@@ -396,7 +426,7 @@ pub(super) enum Placed<'a> {
 /// Safe folder lookup for plain or edited Sieve `fileinto` targets on an
 /// Outlook account. Fails closed on path-like names (which carry no segment
 /// metadata in Sieve), contradictory duplicate IDs (leaf or ancestor), missing
-/// mounted shared-mailbox IDs, and ambiguous names or roles.
+/// mounted shared-mailbox IDs, and ambiguous names or standard-role aliases.
 pub(super) fn place_outlook_sieve<'a>(target: &str, cx: &'a Context) -> Placed<'a> {
     if target.is_empty() {
         return Placed::Missing;
@@ -412,14 +442,23 @@ pub(super) fn place_outlook_sieve<'a>(target: &str, cx: &'a Context) -> Placed<'
     if reads_as_path(target) {
         return Placed::Ambiguous;
     }
-    let mut found: Option<&'a Folder> = None;
+    let alias_role = match target.to_ascii_lowercase().as_str() {
+        "trash" => Some("trash"),
+        "archive" => Some("archive"),
+        "spam" | "junk" => Some("junk"),
+        "inbox" => Some("inbox"),
+        _ => None,
+    };
+    let mut exact_matches: Vec<&'a Folder> = vec![];
+    let mut ci_matches: Vec<&'a Folder> = vec![];
+    let mut role_matches: Vec<&'a Folder> = vec![];
     let mut saw_duplicate = false;
-    for f in cx
-        .folders
-        .iter()
-        .filter(|f| is_own_folder(*f) && f.parent_id.as_deref().is_none_or(str::is_empty))
-    {
-        if f.name != target {
+    for f in cx.folders.iter().filter(|f| is_own_folder(*f)) {
+        let top = f.parent_id.as_deref().is_none_or(str::is_empty);
+        let is_exact = top && f.name == target;
+        let is_ci = top && f.name.eq_ignore_ascii_case(target);
+        let is_role = alias_role.is_some_and(|r| f.role == r);
+        if !(is_exact || is_ci || is_role) {
             continue;
         }
         if matches!(
@@ -429,44 +468,39 @@ pub(super) fn place_outlook_sieve<'a>(target: &str, cx: &'a Context) -> Placed<'
             saw_duplicate = true;
             continue;
         }
-        if found.is_some() {
-            return Placed::Ambiguous;
+        if is_exact {
+            exact_matches.push(f);
         }
-        found = Some(f);
+        if is_ci {
+            ci_matches.push(f);
+        }
+        if is_role {
+            role_matches.push(f);
+        }
     }
     if saw_duplicate {
         return Placed::Ambiguous;
     }
-    if let Some(f) = found {
-        return Placed::Found(f);
+    // Check all distinct candidates across exact/case-insensitive top-level
+    // names and standard role aliases before choosing one: any collision
+    // (such as custom "Archive" beside localized Archive) must refuse.
+    let mut candidates: Vec<&'a Folder> = vec![];
+    for f in exact_matches.iter().chain(&ci_matches).chain(&role_matches) {
+        if !candidates.iter().any(|c| c.id == f.id) {
+            candidates.push(*f);
+        }
     }
-    let role = match target.to_ascii_lowercase().as_str() {
-        "trash" => "trash",
-        "archive" => "archive",
-        "spam" | "junk" => "junk",
-        "inbox" => "inbox",
-        _ => return Placed::Missing,
-    };
-    let custom_collision = cx.folders.iter().any(|f| {
-        is_own_folder(f)
-            && f.role.is_empty()
-            && f.parent_id.as_deref().is_none_or(str::is_empty)
-            && f.name.eq_ignore_ascii_case(target)
-    });
-    if custom_collision {
+    if candidates.len() > 1 {
         return Placed::Ambiguous;
     }
-    let mut matches = cx
-        .folders
-        .iter()
-        .filter(|f| is_own_folder(*f) && f.role == role);
-    match (matches.next(), matches.next()) {
-        (Some(f), None) => match check_outlook_tree(cx.folders, &f.id) {
-            TreeCheck::Unique(u) => Placed::Found(u),
-            _ => Placed::Ambiguous,
-        },
-        (Some(_), Some(_)) => Placed::Ambiguous,
-        (None, _) => Placed::Missing,
+    match candidates.first().copied() {
+        Some(f)
+            if exact_matches.iter().any(|e| e.id == f.id)
+                || role_matches.iter().any(|r| r.id == f.id) =>
+        {
+            Placed::Found(f)
+        }
+        _ => Placed::Missing,
     }
 }
 
@@ -478,14 +512,36 @@ fn place<'a>(named: &Value, id: &str, cx: &'a Context) -> Placed<'a> {
     let known = &named[id];
     let (name, role) = (val(known, "/name"), val(known, "/role"));
     // IDs shaped like Outlook mounted shared-mailbox IDs (`v1:shared:...`) can
-    // still be genuine IMAP folder names, so allow an exact ID+name match on
-    // non-Outlook accounts while forbidding role/path fallback to personal
+    // be genuine IMAP folder names, so require affirmative matching metadata
+    // (as genuine IMAP exports always supply, without Outlook path metadata or
+    // absent-metadata fallback) and forbid role/path fallback to personal
     // folders.
     if !is_own_id(id) {
+        let Some(known_obj) = named
+            .as_object()
+            .and_then(|o| o.get(id))
+            .and_then(Value::as_object)
+        else {
+            return Placed::Missing;
+        };
+        let Some(known_name) = known_obj.get("name").and_then(Value::as_str) else {
+            return Placed::Missing;
+        };
+        let known_role = match known_obj.get("role") {
+            None | Some(Value::Null) => "",
+            Some(Value::String(s)) => s.as_str(),
+            Some(_) => return Placed::Missing,
+        };
+        if known_name.is_empty()
+            || known_obj.contains_key("path")
+            || known_obj.contains_key("topRole")
+        {
+            return Placed::Missing;
+        }
         return match cx
             .folders
             .iter()
-            .find(|f| f.id == id && (known.is_null() || f.name == name))
+            .find(|f| f.id == id && f.name == known_name && f.role == known_role)
         {
             Some(f) => Placed::Found(f),
             None => Placed::Missing,
@@ -700,6 +756,8 @@ fn named(key: &str) -> &str {
     }
 }
 fn one(written: &Value, file: &Value, cx: &Context) -> Brought {
+    let raw_malformed_scope = cx.outlook && has_malformed_outlook_scope(written);
+    let raw_malformed_action = cx.outlook && has_malformed_outlook_action(written);
     let mut rule = crate::rules::migrate_sweep_rule(written);
     let mut gaps = vec![];
     let name: String = val(&rule, "/name").trim().chars().take(300).collect();
@@ -749,13 +807,22 @@ fn one(written: &Value, file: &Value, cx: &Context) -> Brought {
         }
     };
     let mut refused = false;
+    if raw_malformed_action {
+        push_gap(&mut gaps, gap("folder_ambiguous", "", "", ""));
+        refused = true;
+    }
     let mut actions = vec![];
     let written = o.get("actions").and_then(Value::as_array).cloned();
     for mut a in written.unwrap_or_default() {
         let (kind, value) = (val(&a, "/type"), val(&a, "/value"));
         match kind.as_str() {
             "move" | "copy" => {
-                if cx.outlook && a.get("value").is_some_and(|v| !v.is_string()) {
+                if cx.outlook
+                    && (a.get("value").is_some_and(|v| !v.is_string())
+                        || a["value"]
+                            .as_str()
+                            .is_some_and(|s| !s.is_empty() && s.trim().is_empty()))
+                {
                     push_gap(&mut gaps, gap("folder_ambiguous", "", "", ""));
                     refused = true;
                     continue;
@@ -803,10 +870,8 @@ fn one(written: &Value, file: &Value, cx: &Context) -> Brought {
         }
         actions.push(a);
     }
-    let malformed_scope = cx.outlook
-        && rule
-            .get("folder")
-            .is_some_and(|v| !v.is_null() && !v.is_string());
+    let malformed_scope = raw_malformed_scope
+        || (cx.outlook && has_malformed_outlook_scope(&rule));
     if malformed_scope {
         push_gap(&mut gaps, gap("folder_ambiguous", "", "", ""));
         refused = true;
@@ -952,7 +1017,12 @@ fn commands(
             "flag" => flag("addflag", "Flagged"),
             "unflag" => flag("removeflag", "Flagged"),
             "move" | "copy" => {
-                if outlook && a.get("value").is_some_and(|v| !v.is_string()) {
+                if outlook
+                    && (a.get("value").is_some_and(|v| !v.is_string())
+                        || a["value"]
+                            .as_str()
+                            .is_some_and(|s| !s.is_empty() && s.trim().is_empty()))
+                {
                     gaps.push(gap("folder_ambiguous", "", "", ""));
                     continue;
                 }
@@ -1024,37 +1094,40 @@ pub fn to_sieve(
 ) -> (String, Vec<(String, Vec<Value>)>) {
     let mut needs = std::collections::BTreeSet::new();
     let (mut code, mut left) = (String::new(), vec![]);
-    for rule in rules {
-        let rule = crate::rules::migrate_sweep_rule(rule);
+    for raw in rules {
+        let malformed_scope = outlook && has_malformed_outlook_scope(raw);
+        let malformed_action = outlook && has_malformed_outlook_action(raw);
+        let rule = crate::rules::migrate_sweep_rule(raw);
         let name = crate::store::display_rule_name(&rule);
         let mut gaps = vec![];
         if rule["enabled"] != true {
             gaps.push(gap("off", "", "", ""));
         }
-        let malformed_scope = outlook
-            && rule
-                .get("folder")
-                .is_some_and(|v| !v.is_null() && !v.is_string());
-        let scope = crate::rules::rule_folder_scope(&rule);
-        if malformed_scope {
+        if malformed_scope || malformed_action {
             gaps.push(gap("folder_ambiguous", "", "", ""));
-        } else if outlook && !matches!(scope.as_str(), "" | "*") {
-            match check_outlook_tree(folders, &scope) {
-                TreeCheck::DuplicateOrCycle => {
-                    let label = folders
-                        .iter()
-                        .find(|f| f.id == scope && !f.name.is_empty())
-                        .map_or(scope.as_str(), |f| f.name.as_str());
-                    gaps.push(gap("folder_ambiguous", "", "", label));
+        } else if outlook {
+            let scope = val(&rule, "/folder");
+            if scope == "*" {
+                gaps.push(gap("scope", "", "", ""));
+            } else if !scope.is_empty() {
+                match check_outlook_tree(folders, &scope) {
+                    TreeCheck::DuplicateOrCycle => {
+                        let label = folders
+                            .iter()
+                            .find(|f| f.id == scope && !f.name.is_empty())
+                            .map_or(scope.as_str(), |f| f.name.as_str());
+                        gaps.push(gap("folder_ambiguous", "", "", label));
+                    }
+                    TreeCheck::Unique(f) if is_own_folder(f) && f.role == "inbox" => {}
+                    TreeCheck::Unique(_) => gaps.push(gap("scope", "", "", "")),
+                    TreeCheck::Missing => gaps.push(gap("folder", "", "", &scope)),
                 }
-                TreeCheck::Unique(f) if is_own_folder(f) && f.role == "inbox" => {}
-                TreeCheck::Unique(_) => gaps.push(gap("scope", "", "", "")),
-                TreeCheck::Missing => gaps.push(gap("folder", "", "", &scope)),
             }
         } else {
-            let inbox = folders.iter().any(|f| {
-                (!outlook || is_own_folder(f)) && f.id == scope && f.role == "inbox"
-            });
+            let scope = crate::rules::rule_folder_scope(&rule);
+            let inbox = folders
+                .iter()
+                .any(|f| f.id == scope && f.role == "inbox");
             if !(scope.is_empty() || inbox) {
                 gaps.push(gap("scope", "", "", ""));
             }

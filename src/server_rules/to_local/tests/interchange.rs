@@ -2074,4 +2074,298 @@ fn imap_literal_v1_shared_folder_names_are_preserved_without_outlook_fallback() 
     let brought = with(&imap_folders, true, |cx| from_json(&mounted_outlook, cx)).unwrap();
     assert!(brought[0].rule.is_null(), "mounted Outlook inbox must not fall back to IMAP INBOX");
     assert!(brought[1].rule.is_null(), "mounted Outlook proj must not match mismatched literal or personal folder");
+
+    // 4. Newly exported Outlook mounted move (which deliberately omits folders[id] metadata)
+    // must NOT match a literal IMAP folder named "v1:shared:m1:proj" without affirmative metadata.
+    let outlook_mounted_folders = vec![
+        outlook_folder("p-in", "Inbox", "inbox", ""),
+        outlook_folder("v1:shared:m1:proj", "Sales / Projects", "", ""),
+    ];
+    let outlook_mounted_export = to_json(
+        &[move_rule("Outlook mounted", "p-in", "v1:shared:m1:proj")],
+        &outlook_mounted_folders,
+        &json!({}),
+        true,
+    );
+    assert!(outlook_mounted_export["folders"]
+        .get("v1:shared:m1:proj")
+        .is_none());
+    let brought = with(&imap_folders, true, |cx| {
+        from_json(&outlook_mounted_export, cx)
+    })
+    .unwrap();
+    assert!(
+        brought[0].rule.is_null(),
+        "absent-metadata mounted Outlook ref must never retarget literal IMAP folder"
+    );
+
+    // Outlook-shaped metadata (carrying path/topRole) is also refused on IMAP even if name matches.
+    let outlook_path_meta = json!({
+        "format": "bareed-rules",
+        "version": 1,
+        "folders": {
+            "INBOX": {"name": "Inbox", "role": "inbox"},
+            "v1:shared:m1:proj": {
+                "name": "v1:shared:m1:proj",
+                "role": "",
+                "path": ["v1:shared:m1:proj"],
+                "topRole": ""
+            },
+        },
+        "templates": {},
+        "rules": [move_rule("Outlook path meta", "INBOX", "v1:shared:m1:proj")]
+    });
+    let brought = with(&imap_folders, true, |cx| from_json(&outlook_path_meta, cx)).unwrap();
+    assert!(brought[0].rule.is_null());
+}
+
+#[test]
+fn outlook_sieve_refuses_copy_multiple_unsupported_fileinto_and_exact_alias_collisions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(tmp.path()).unwrap();
+    store
+        .save_config(
+            "out",
+            &json!({
+                "id": "out",
+                "email": "me@outlook.test",
+                "provider": "outlook",
+                "folders": [
+                    {"id": "d-in", "name": "Inbox", "role": "inbox", "parentFolderId": ""},
+                    {"id": "d-arch", "name": "الأرشيف", "role": "archive", "parentFolderId": ""},
+                    {"id": "d-ship", "name": "Shipping", "role": "", "parentFolderId": ""},
+                    {"id": "d-sales-proj", "name": "Sales / Projects", "role": "", "parentFolderId": ""},
+                ]
+            }),
+        )
+        .unwrap();
+
+    // Every :copy, second fileinto, variable fileinto, or unknown-tag fileinto
+    // alongside addflag must refuse the entire rule (never saving a partial rule).
+    let mixed_sieve = concat!(
+        "require [\"fileinto\", \"copy\", \"imap4flags\", \"variables\"];\r\n",
+        "if header :contains \"subject\" \"copy-ambig\" {\r\n",
+        "  addflag \"\\\\Seen\";\r\n",
+        "  fileinto :copy \"Sales / Projects\";\r\n",
+        "}\r\n",
+        "if header :contains \"subject\" \"copy-missing\" {\r\n",
+        "  addflag \"\\\\Seen\";\r\n",
+        "  fileinto :copy \"Nowhere\";\r\n",
+        "}\r\n",
+        "if header :contains \"subject\" \"copy-valid\" {\r\n",
+        "  addflag \"\\\\Seen\";\r\n",
+        "  fileinto :copy \"Shipping\";\r\n",
+        "}\r\n",
+        "if header :contains \"subject\" \"second-ambig\" {\r\n",
+        "  addflag \"\\\\Seen\";\r\n",
+        "  fileinto \"Shipping\";\r\n",
+        "  fileinto \"Sales / Projects\";\r\n",
+        "}\r\n",
+        "if header :contains \"subject\" \"second-valid\" {\r\n",
+        "  addflag \"\\\\Seen\";\r\n",
+        "  fileinto \"Shipping\";\r\n",
+        "  fileinto \"Archive\";\r\n",
+        "}\r\n",
+        "if header :contains \"subject\" \"var-fileinto\" {\r\n",
+        "  addflag \"\\\\Seen\";\r\n",
+        "  fileinto \"${dest}\";\r\n",
+        "}\r\n",
+        "if header :contains \"subject\" \"tag-fileinto\" {\r\n",
+        "  addflag \"\\\\Seen\";\r\n",
+        "  fileinto :flags \"\\\\Seen\" \"Shipping\";\r\n",
+        "}\r\n",
+    );
+    let report =
+        crate::jobs::import_rules(&store, "out", mixed_sieve.as_bytes(), chrono::Utc::now())
+            .unwrap();
+    assert_eq!(report["added"], 0, "{report}");
+    assert!(store.rules("out").unwrap().is_empty());
+    let left = report["left"].as_array().unwrap();
+    assert_eq!(left.len(), 7, "{left:?}");
+    assert_eq!(left[0]["gaps"][0]["t"], "folder_ambiguous");
+    assert_eq!(left[1]["gaps"][0]["t"], "folder");
+    assert_eq!(left[2]["gaps"][0]["t"], "unavailable");
+    assert_eq!(left[3]["gaps"][0]["t"], "folder_ambiguous");
+    assert_eq!(left[4]["gaps"][0]["t"], "unavailable");
+    assert_eq!(left[5]["gaps"][0]["t"], "unavailable");
+    assert_eq!(left[6]["gaps"][0]["t"], "unavailable");
+
+    // Exact-case AND differently-cased custom folder collisions against localized
+    // standard roles must ALL refuse as ambiguous (never silently selecting the custom folder).
+    let exact_archive_collision = vec![
+        outlook_folder("d-in", "Inbox", "inbox", ""),
+        outlook_folder("d-arch", "الأرشيف", "archive", ""),
+        outlook_folder("d-custom-arch", "Archive", "", ""),
+    ];
+    for target in ["Archive", "archive", "ARCHIVE"] {
+        let script = format!(
+            "require [\"fileinto\", \"imap4flags\"];\r\nif header :contains \"subject\" \"a\" {{ addflag \"\\\\Seen\"; fileinto \"{target}\"; }}\r\n"
+        );
+        let (_, brought) = with_outlook(&exact_archive_collision, |cx| {
+            read(script.as_bytes(), "me@outlook.test", cx)
+        })
+        .unwrap();
+        assert!(brought[0].rule.is_null(), "target {target} must be refused");
+        assert_eq!(brought[0].gaps[0]["t"], "folder_ambiguous", "{target}");
+    }
+
+    let exact_inbox_collision = vec![
+        outlook_folder("d-in", "Posteingang", "inbox", ""),
+        outlook_folder("d-custom-in", "Inbox", "", ""),
+    ];
+    let in_script = "require [\"fileinto\"];\r\nif header :contains \"subject\" \"i\" { fileinto \"Inbox\"; }\r\n";
+    let (_, brought) = with_outlook(&exact_inbox_collision, |cx| {
+        read(in_script.as_bytes(), "me@outlook.test", cx)
+    })
+    .unwrap();
+    assert!(brought[0].rule.is_null());
+    assert_eq!(brought[0].gaps[0]["t"], "folder_ambiguous");
+
+    // Differently-cased custom siblings also refuse as ambiguous.
+    let cased_siblings = vec![
+        outlook_folder("d-in", "Inbox", "inbox", ""),
+        outlook_folder("d-s1", "Shipping", "", ""),
+        outlook_folder("d-s2", "shipping", "", ""),
+    ];
+    let ship_script = "require [\"fileinto\"];\r\nif header :contains \"subject\" \"s\" { fileinto \"Shipping\"; }\r\n";
+    let (_, brought) = with_outlook(&cased_siblings, |cx| {
+        read(ship_script.as_bytes(), "me@outlook.test", cx)
+    })
+    .unwrap();
+    assert!(brought[0].rule.is_null());
+    assert_eq!(brought[0].gaps[0]["t"], "folder_ambiguous");
+}
+
+#[test]
+fn outlook_malformed_legacy_sweep_and_whitespace_scopes_are_rejected_including_purge() {
+    let folders = vec![
+        outlook_folder("d-in", "Inbox", "inbox", ""),
+        outlook_folder("d-trash", "Deleted Items", "trash", ""),
+        outlook_folder("d-ship", "Shipping", "", ""),
+    ];
+
+    // 1. JSON import refuses whitespace-only scope, malformed legacy sweep.folder (numeric
+    // and whitespace-only), and malformed sweep.destination while keeping valid legacy sweeps.
+    let file = json!({
+        "format": "bareed-rules",
+        "version": 1,
+        "folders": {
+            "d-in": {"name": "Inbox", "role": "inbox"},
+            "d-trash": {"name": "Deleted Items", "role": "trash"},
+            "d-ship": {"name": "Shipping", "role": ""},
+        },
+        "templates": {},
+        "rules": [
+            {
+                "name": "Whitespace scope",
+                "enabled": true,
+                "folder": "   ",
+                "mode": "all",
+                "stop": false,
+                "conditions": [{"field": "subject", "op": "contains", "value": "ws"}],
+                "exceptions": [],
+                "actions": [{"type": "mark read"}],
+            },
+            {
+                "name": "Legacy numeric sweep folder",
+                "enabled": true,
+                "sweep": {"sender": "a@example.test", "folder": 42, "scope": "All messages", "destination": "d-trash"},
+            },
+            {
+                "name": "Legacy whitespace sweep folder",
+                "enabled": true,
+                "sweep": {"sender": "b@example.test", "folder": "   ", "scope": "All messages", "destination": "d-trash"},
+            },
+            {
+                "name": "Legacy numeric sweep dest",
+                "enabled": true,
+                "sweep": {"sender": "c@example.test", "folder": "d-in", "scope": "All messages", "destination": 7},
+            },
+            {
+                "name": "Valid legacy sweep with folder",
+                "enabled": true,
+                "sweep": {"sender": "d@example.test", "folder": "d-in", "scope": "All messages", "destination": "d-ship"},
+            },
+            {
+                "name": "Valid legacy sweep absent folder",
+                "enabled": true,
+                "sweep": {"sender": "e@example.test", "scope": "All messages", "destination": "d-ship"},
+            },
+        ]
+    });
+    let brought = with_outlook(&folders, |cx| from_json(&file, cx)).unwrap();
+    for i in 0..4 {
+        assert!(brought[i].rule.is_null(), "{} must be refused", brought[i].name);
+        assert_eq!(brought[i].gaps[0]["t"], "folder_ambiguous", "{}", brought[i].name);
+    }
+    assert!(brought[4].gaps.is_empty() && brought[4].rule.is_object());
+    assert_eq!(brought[4].rule["folder"], "d-in");
+    assert_eq!(brought[4].rule["actions"][0]["value"], "d-ship");
+    assert!(brought[5].gaps.is_empty() && brought[5].rule.is_object());
+    assert_eq!(brought[5].rule["actions"][0]["value"], "d-ship");
+
+    // 2. Permanent-delete Sieve export refuses whitespace-only scope, malformed legacy
+    // sweep.folder (numeric & whitespace-only), and wildcard "*" scope BEFORE emitting `discard;`.
+    let rules = vec![
+        json!({
+            "name": "Whitespace scope purge",
+            "enabled": true,
+            "folder": "   ",
+            "mode": "all",
+            "stop": false,
+            "conditions": [{"field": "subject", "op": "contains", "value": "ws-purge"}],
+            "exceptions": [],
+            "actions": [{"type": "move", "value": "d-trash", "purgeAfterMove": true}],
+        }),
+        json!({
+            "name": "Legacy numeric sweep purge",
+            "enabled": true,
+            "sweep": {"sender": "a@example.test", "folder": 42, "scope": "All messages", "destination": "d-trash"},
+            "actions": [{"type": "move", "value": "d-trash", "purgeAfterMove": true}],
+        }),
+        json!({
+            "name": "Legacy whitespace sweep purge",
+            "enabled": true,
+            "sweep": {"sender": "b@example.test", "folder": "   ", "scope": "All messages", "destination": "d-trash"},
+            "actions": [{"type": "move", "value": "d-trash", "purgeAfterMove": true}],
+        }),
+        json!({
+            "name": "All folders purge",
+            "enabled": true,
+            "folder": "*",
+            "mode": "all",
+            "stop": false,
+            "conditions": [{"field": "subject", "op": "contains", "value": "all-purge"}],
+            "exceptions": [],
+            "actions": [{"type": "move", "value": "d-trash", "purgeAfterMove": true}],
+        }),
+        json!({
+            "name": "Valid inbox purge",
+            "enabled": true,
+            "folder": "d-in",
+            "mode": "all",
+            "stop": false,
+            "conditions": [{"field": "subject", "op": "contains", "value": "ok-purge"}],
+            "exceptions": [],
+            "actions": [{"type": "move", "value": "d-trash", "purgeAfterMove": true}],
+        }),
+    ];
+    let (script, sieve_left) = to_sieve(&rules, &folders, &json!({}), false, true);
+    let executable = code(&script);
+    assert_eq!(executable.matches("discard;").count(), 1, "{executable}");
+    assert!(executable.contains("\"ok-purge\""), "{executable}");
+    for bad in ["ws-purge", "a@example.test", "b@example.test", "all-purge"] {
+        assert!(!executable.contains(bad), "{bad}\n{executable}");
+    }
+    assert_eq!(sieve_left.len(), 4, "{sieve_left:?}");
+
+    let (exported, json_left) = export_json(&rules, &folders, &json!({}), true);
+    let exported_names: Vec<&str> = exported["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(exported_names, ["All folders purge", "Valid inbox purge"]);
+    assert_eq!(json_left.len(), 3, "{json_left:?}");
 }
