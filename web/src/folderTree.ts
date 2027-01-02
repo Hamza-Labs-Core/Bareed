@@ -28,6 +28,8 @@ interface Branch {
 export interface Tree {
   open: ReadonlySet<string>;
   branches: ReadonlyMap<string, Branch>;
+  // The top-level list that the last refresh was for.
+  top?: Folder[];
 }
 type Loaded = { value: unknown[]; next?: Cursor };
 type Action =
@@ -175,7 +177,8 @@ function accept(old: Tree, action: Action & { kind: "loaded" }): Tree {
 
 function reduce(tree: Tree, action: Action): Tree {
   if (action.kind === "refresh") {
-    if (!tree.branches.size) return tree;
+    const { top } = action;
+    if (!tree.branches.size) return { ...tree, top };
     // What is closed is read again only when it is opened.
     const branches = new Map<string, Branch>();
     const settled = settle(tree, action.top);
@@ -189,7 +192,7 @@ function reduce(tree: Tree, action: Action): Tree {
         });
       return true;
     });
-    return { ...tree, branches };
+    return { ...tree, branches, top };
   }
   const { id } = action;
   const branch = tree.branches.get(id);
@@ -297,7 +300,8 @@ export function useFolderTree(
   const { listed, settled } = useMemo(() => {
     const all = everyFolder(top, tree);
     const folder = all.find((f) => f.id === chosen || f.role === chosen);
-    let settled = true;
+    // With a new top-level list, the open folders are about to be read again.
+    let settled = tree.top === top;
     walk(top, tree, (_, branch) => {
       if (branch?.status !== "ready" && branch?.status !== "error")
         settled = false;

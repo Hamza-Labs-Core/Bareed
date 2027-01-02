@@ -455,8 +455,17 @@ test("a chosen folder is followed where it moves and left when it is gone", asyn
 
   // The folder above it moves into one that is closed.
   provider.nested.SubB.parent = "archive";
+  const calls = provider.calls.length;
   await refresh(page);
   await expect(title(page)).toHaveText("Archive › Team B › Deep");
+  // Looked up once, after the open folders were read again without it.
+  const paths = provider.calls
+    .slice(calls)
+    .map((r) => new URL(r.url()).pathname.split("/mailFolders/")[1]);
+  expect(paths.filter((p) => p === "f-Deep")).toHaveLength(1);
+  expect(paths.indexOf("f-Deep")).toBeGreaterThan(
+    paths.indexOf("f-Projects/childFolders"),
+  );
   await expect(names(page, "Projects")).toHaveText(["Team A"]);
   await expect(button(page, "Deep")).toHaveCount(0);
   await expect(page.getByText("Mail in Deep")).toBeVisible();
