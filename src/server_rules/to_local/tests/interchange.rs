@@ -2369,3 +2369,407 @@ fn outlook_malformed_legacy_sweep_and_whitespace_scopes_are_rejected_including_p
     assert_eq!(exported_names, ["All folders purge", "Valid inbox purge"]);
     assert_eq!(json_left.len(), 3, "{json_left:?}");
 }
+
+#[test]
+fn outlook_nested_sieve_fileinto_fails_closed_while_imap_mapping_stays_intact() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(tmp.path()).unwrap();
+    store
+        .save_config(
+            "out",
+            &json!({
+                "id": "out",
+                "email": "me@outlook.test",
+                "provider": "outlook",
+                "folders": [
+                    {"id": "d-in", "name": "Inbox", "role": "inbox", "parentFolderId": ""},
+                    {"id": "d-ship", "name": "Shipping", "role": "", "parentFolderId": ""},
+                    {"id": "d-lit", "name": "Sales / Projects", "role": "", "parentFolderId": ""},
+                ]
+            }),
+        )
+        .unwrap();
+    store
+        .save_config(
+            "imap1",
+            &json!({
+                "id": "imap1",
+                "email": "me@imap.test",
+                "provider": "imap",
+                "folders": [
+                    {"id": "INBOX", "name": "INBOX", "role": "inbox"},
+                    {"id": "Shipping", "name": "Shipping", "role": ""},
+                ]
+            }),
+        )
+        .unwrap();
+
+    // Every unsupported nested command containing `fileinto` (nested `if`, `elsif`,
+    // `else`, deeper nesting, extension block, or block-attached `fileinto`) must
+    // refuse the whole rule on Outlook so preceding `addflag` never survives as a
+    // disabled partial rule, while a valid flat mixed rule still imports cleanly.
+    let mixed_nested = concat!(
+        "require [\"fileinto\", \"imap4flags\"];\r\n",
+        "if header :contains \"subject\" \"n1\" { addflag \"\\\\Seen\"; if true { fileinto \"Nowhere\"; } }\r\n",
+        "if header :contains \"subject\" \"n2\" { addflag \"\\\\Seen\"; if false { keep; } elsif true { fileinto \"Sales / Projects\"; } else { keep; } }\r\n",
+        "if header :contains \"subject\" \"n3\" { addflag \"\\\\Seen\"; if false { keep; } else { fileinto \"Shipping\"; } }\r\n",
+        "if header :contains \"subject\" \"n4\" { addflag \"\\\\Seen\"; if true { if true { fileinto \"Shipping\"; } } }\r\n",
+        "if header :contains \"subject\" \"n5\" { addflag \"\\\\Seen\"; foreverypart { fileinto \"Shipping\"; } }\r\n",
+        "if header :contains \"subject\" \"n6\" { addflag \"\\\\Seen\"; fileinto \"Shipping\" { fileinto \"Nowhere\"; } }\r\n",
+        "if header :contains \"subject\" \"ok-flat\" { addflag \"\\\\Seen\"; fileinto \"Shipping\"; }\r\n",
+    );
+    let out_report = crate::jobs::import_rules(
+        &store,
+        "out",
+        mixed_nested.as_bytes(),
+        chrono::Utc::now(),
+    )
+    .unwrap();
+    assert_eq!(out_report["added"], 1, "{out_report}");
+    assert_eq!(out_report["off"], 0, "{out_report}");
+    let out_saved = store.rules("out").unwrap();
+    assert_eq!(out_saved.len(), 1, "{out_saved:?}");
+    assert_eq!(out_saved[0]["enabled"], true);
+    assert_eq!(out_saved[0]["conditions"][0]["value"], "ok-flat");
+    assert_eq!(out_saved[0]["actions"][0]["type"], "mark read");
+    assert_eq!(out_saved[0]["actions"][1]["type"], "move");
+    assert_eq!(out_saved[0]["actions"][1]["value"], "d-ship");
+    let out_left = out_report["left"].as_array().unwrap();
+    assert_eq!(out_left.len(), 6, "{out_left:?}");
+    for entry in out_left {
+        let gaps = entry["gaps"].as_array().unwrap();
+        assert!(
+            gaps.iter().any(|g| g["t"] == "unavailable"),
+            "expected unavailable gap in {entry}"
+        );
+    }
+
+    // Valid IMAP mappings (including partial mapping of nested `if` alongside
+    // `addflag` and full mapping of flat `fileinto`) must stay intact.
+    let imap_script = concat!(
+        "require [\"fileinto\", \"imap4flags\"];\r\n",
+        "if header :contains \"subject\" \"n1\" { addflag \"\\\\Seen\"; if true { fileinto \"Nowhere\"; } }\r\n",
+        "if header :contains \"subject\" \"imap-ok\" { addflag \"\\\\Seen\"; fileinto \"Shipping\"; }\r\n",
+    );
+    let imap_report = crate::jobs::import_rules(
+        &store,
+        "imap1",
+        imap_script.as_bytes(),
+        chrono::Utc::now(),
+    )
+    .unwrap();
+    assert_eq!(imap_report["added"], 2, "{imap_report}");
+    assert_eq!(imap_report["off"], 1, "{imap_report}");
+    let imap_saved = store.rules("imap1").unwrap();
+    assert_eq!(imap_saved.len(), 2, "{imap_saved:?}");
+    let imap_partial = imap_saved
+        .iter()
+        .find(|r| r["conditions"][0]["value"] == "n1")
+        .unwrap();
+    assert_eq!(imap_partial["enabled"], false);
+    assert_eq!(imap_partial["actions"], json!([{"type": "mark read"}]));
+    let imap_full = imap_saved
+        .iter()
+        .find(|r| r["conditions"][0]["value"] == "imap-ok")
+        .unwrap();
+    assert_eq!(imap_full["enabled"], true);
+    assert_eq!(imap_full["actions"][1]["value"], "Shipping");
+}
+
+#[test]
+fn saved_store_reopen_preserves_malformed_legacy_sweeps_and_blocks_execution_and_export() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = json!({
+        "id": "out",
+        "email": "me@outlook.test",
+        "provider": "outlook",
+        "folders": [
+            {"id": "d-in", "name": "Inbox", "role": "inbox", "parentFolderId": ""},
+            {"id": "d-other", "name": "Newsletters", "role": "", "parentFolderId": ""},
+            {"id": "d-trash", "name": "Deleted Items", "role": "trash", "parentFolderId": ""},
+            {"id": "d-ship", "name": "Shipping", "role": "", "parentFolderId": ""},
+        ]
+    });
+    let raw_bad_num = json!({
+        "id": "r-bad-num",
+        "name": "Legacy numeric sweep purge",
+        "enabled": true,
+        "stop": true,
+        "sweep": {"sender": "num@example.test", "folder": 42, "scope": "All messages", "destination": "d-trash"},
+        "actions": [{"type": "move", "value": "d-trash", "purgeAfterMove": true}],
+    });
+    let raw_bad_ws = json!({
+        "id": "r-bad-ws",
+        "name": "Legacy whitespace sweep purge",
+        "enabled": true,
+        "sweep": {"sender": "ws@example.test", "folder": "   ", "scope": "All messages", "destination": "d-trash"},
+        "actions": [{"type": "move", "value": "d-trash", "purgeAfterMove": true}],
+    });
+    let raw_bad_dest = json!({
+        "id": "r-bad-dest",
+        "name": "Legacy numeric sweep dest",
+        "enabled": true,
+        "sweep": {"sender": "dest@example.test", "folder": "d-in", "scope": "All messages", "destination": 7},
+    });
+    let raw_bad_ord = json!({
+        "id": "r-bad-ord",
+        "name": "Whitespace ordinary purge",
+        "enabled": true,
+        "stop": true,
+        "folder": "   ",
+        "mode": "all",
+        "conditions": [{"field": "sender", "op": "equals", "value": "ord@example.test"}],
+        "exceptions": [],
+        "actions": [{"type": "move", "value": "d-trash", "purgeAfterMove": true}],
+    });
+    let raw_ok_scoped = json!({
+        "id": "r-ok-scoped",
+        "enabled": true,
+        "sweep": {"sender": "ok@example.test", "folder": "d-in", "scope": "All messages", "destination": "d-ship"},
+    });
+    let raw_ok_absent = json!({
+        "id": "r-ok-absent",
+        "enabled": true,
+        "sweep": {"sender": "ok2@example.test", "scope": "All messages", "destination": "d-ship"},
+    });
+
+    {
+        let store = crate::store::Store::open(dir.path()).unwrap();
+        store.save_config("out", &config).unwrap();
+        for rule in [
+            &raw_bad_num,
+            &raw_bad_ws,
+            &raw_bad_dest,
+            &raw_bad_ord,
+            &raw_ok_scoped,
+            &raw_ok_absent,
+        ] {
+            store.save_item("out", "Rules", rule.clone()).unwrap();
+        }
+    }
+
+    // First reopen runs startup sweep migration; second reopen verifies repeated reopen safety.
+    {
+        let store = crate::store::Store::open(dir.path()).unwrap();
+        let after_first = store.rules("out").unwrap();
+        assert_eq!(after_first.len(), 6);
+    }
+    let store = crate::store::Store::open(dir.path()).unwrap();
+    let persisted = store.rules("out").unwrap();
+    assert_eq!(persisted.len(), 6);
+    let by_id = |id: &str| {
+        persisted
+            .iter()
+            .find(|r| r["id"] == id)
+            .unwrap_or_else(|| panic!("missing rule {id}"))
+    };
+
+    // Malformed legacy sweeps and malformed scopes are preserved intact, never widened.
+    let bad_num = by_id("r-bad-num");
+    assert_eq!(bad_num["sweep"]["folder"], 42);
+    assert_eq!(bad_num["actions"][0]["purgeAfterMove"], true);
+    assert!(bad_num.get("sweepRule").is_none());
+
+    let bad_ws = by_id("r-bad-ws");
+    assert_eq!(bad_ws["sweep"]["folder"], "   ");
+    assert_eq!(bad_ws["actions"][0]["purgeAfterMove"], true);
+    assert!(bad_ws.get("sweepRule").is_none());
+
+    let bad_dest = by_id("r-bad-dest");
+    assert_eq!(bad_dest["sweep"]["destination"], 7);
+    assert!(bad_dest.get("sweepRule").is_none());
+
+    let bad_ord = by_id("r-bad-ord");
+    assert_eq!(bad_ord["folder"], "   ");
+
+    // Valid legacy sweeps migrate cleanly and survive repeated reopen intact.
+    let ok_scoped = by_id("r-ok-scoped");
+    assert_eq!(ok_scoped["sweepRule"], true);
+    assert!(ok_scoped.get("sweep").is_none());
+    assert_eq!(ok_scoped["folder"], "d-in");
+    assert_eq!(ok_scoped["actions"][0]["value"], "d-ship");
+
+    let ok_absent = by_id("r-ok-absent");
+    assert_eq!(ok_absent["sweepRule"], true);
+    assert!(ok_absent.get("sweep").is_none());
+    assert_eq!(ok_absent["actions"][0]["value"], "d-ship");
+
+    // Seed synthetic messages and verify runtime execution never runs malformed rules.
+    let mk_msg = |folder: &str, sender: &str, subj: &str| {
+        json!({
+            "folder": folder,
+            "subject": subj,
+            "isRead": false,
+            "receivedDateTime": "2026-12-01T09:00:00Z",
+            "from": {"emailAddress": {"name": "Sender", "address": sender}},
+        })
+    };
+    let seeded = [
+        ("m-num-in", "d-in", "num@example.test", "Num inbox"),
+        ("m-num-other", "d-other", "num@example.test", "Num other"),
+        ("m-ws-in", "d-in", "ws@example.test", "Ws inbox"),
+        ("m-dest-in", "d-in", "dest@example.test", "Dest inbox"),
+        ("m-ord-in", "d-in", "ord@example.test", "Ord inbox"),
+        ("m-ok-in", "d-in", "ok@example.test", "Ok inbox"),
+        ("m-ok-other", "d-other", "ok@example.test", "Ok other"),
+        ("m-ok2-in", "d-in", "ok2@example.test", "Ok2 inbox"),
+    ];
+    for (id, folder, sender, subj) in seeded {
+        store
+            .ingest("out", id, mk_msg(folder, sender, subj), &[])
+            .unwrap();
+    }
+
+    let now = 1_800_000_000_000_000i64;
+    for bad in [bad_num, bad_ws, bad_dest, bad_ord] {
+        assert!(!crate::rules::applies_in(&config, bad, "d-in"), "{bad}");
+        assert!(!crate::rules::applies_in(&config, bad, ""), "{bad}");
+        assert!(
+            crate::store::Store::rule_folders(&config, bad, None, None).is_empty(),
+            "{bad}"
+        );
+        assert!(
+            crate::store::Store::rule_folders(&config, bad, Some("d-in"), None).is_empty(),
+            "{bad}"
+        );
+        assert!(
+            store
+                .rule_matches("out", bad, None, None, None, None, now)
+                .unwrap()
+                .is_empty(),
+            "{bad}"
+        );
+        assert!(
+            store
+                .rule_matches("out", bad, Some("d-in"), None, None, None, now)
+                .unwrap()
+                .is_empty(),
+            "{bad}"
+        );
+        assert_eq!(
+            store
+                .run_rule_now("out", bad, None, None, None, None, now)
+                .unwrap(),
+            0,
+            "{bad}"
+        );
+        assert_eq!(
+            store
+                .run_rule_now("out", bad, Some("d-in"), None, None, None, now)
+                .unwrap(),
+            0,
+            "{bad}"
+        );
+    }
+
+    // A malformed rule with `stop: true` must neither match nor stop valid rules after it.
+    let valid_after = json!({
+        "id": "r-valid-after",
+        "enabled": true,
+        "folder": "d-in",
+        "mode": "all",
+        "conditions": [{"field": "sender", "op": "equals", "value": "ord@example.test"}],
+        "exceptions": [],
+        "actions": [{"type": "mark read"}],
+    });
+    let ord_msg = store.record("out", "Mail", "m-ord-in").unwrap();
+    let ordered_rules = [bad_ord.clone(), valid_after];
+    let matched_after = crate::rules::matched_rules_in(&config, &ordered_rules, &ord_msg);
+    assert_eq!(matched_after.len(), 1);
+    assert_eq!(matched_after[0].rule["id"], "r-valid-after");
+
+    // Full store passes (`run_rules` and `run_sweeps`) leave malformed targets untouched
+    // while executing valid migrated legacy sweeps within their true scope.
+    store.run_rules("out", "d-in").unwrap();
+    store.run_sweeps("out", now).unwrap();
+    assert_eq!(store.record("out", "Mail", "m-num-in").unwrap()["folder"], "d-in");
+    assert_eq!(store.record("out", "Mail", "m-num-other").unwrap()["folder"], "d-other");
+    assert_eq!(store.record("out", "Mail", "m-ws-in").unwrap()["folder"], "d-in");
+    assert_eq!(store.record("out", "Mail", "m-dest-in").unwrap()["folder"], "d-in");
+    assert_eq!(store.record("out", "Mail", "m-ord-in").unwrap()["folder"], "d-in");
+    for id in ["m-num-in", "m-num-other", "m-ws-in", "m-dest-in", "m-ord-in"] {
+        let msg = store.record("out", "Mail", id).unwrap();
+        assert!(msg["pendingPurge"].is_null(), "{id} must not be purged: {msg}");
+    }
+    assert_eq!(store.record("out", "Mail", "m-ok-in").unwrap()["folder"], "d-ship");
+    assert_eq!(store.record("out", "Mail", "m-ok-other").unwrap()["folder"], "d-other");
+    assert_eq!(store.record("out", "Mail", "m-ok2-in").unwrap()["folder"], "d-ship");
+
+    // Export safety after repeated reopen: neither JSON nor Sieve emits malformed rules
+    // or executable `discard;`, and embedded Sieve JSON matches the clean exported set.
+    let (json_text, json_left) = crate::jobs::export_rules(&store, "out", false)
+        .unwrap()
+        .unwrap();
+    let exported: Value = serde_json::from_str(&json_text).unwrap();
+    let exported_rules = exported["rules"].as_array().unwrap();
+    assert_eq!(exported_rules.len(), 2, "{exported_rules:?}");
+    assert_eq!(json_left.len(), 4, "{json_left:?}");
+    for entry in &json_left {
+        assert_eq!(entry["gaps"][0]["t"], "folder_ambiguous", "{entry}");
+    }
+
+    let (sieve_text, sieve_left) = crate::jobs::export_rules(&store, "out", true)
+        .unwrap()
+        .unwrap();
+    let executable = code(&sieve_text);
+    assert!(!executable.contains("discard;"), "{executable}");
+    for forbidden in [
+        "num@example.test",
+        "ws@example.test",
+        "dest@example.test",
+        "ord@example.test",
+    ] {
+        assert!(!executable.contains(forbidden), "{forbidden}\n{executable}");
+    }
+    assert!(executable.contains("ok@example.test"), "{executable}");
+    assert!(executable.contains("ok2@example.test"), "{executable}");
+    assert_eq!(sieve_left.len(), 4, "{sieve_left:?}");
+
+    let out_folders = super::super::folders(&store.config("out").unwrap());
+    let (kind, roundtripped) = with_outlook(&out_folders, |cx| {
+        read(sieve_text.as_bytes(), "me@outlook.test", cx)
+    })
+    .unwrap();
+    assert_eq!(kind, Kind::Sieve);
+    assert_eq!(roundtripped.len(), 2, "{roundtripped:?}");
+    assert!(roundtripped.iter().all(|b| b.rule.is_object() && b.gaps.is_empty()));
+
+    // JSON import into a fresh account also rejects raw malformed legacy sweeps while
+    // importing valid legacy sweeps intact.
+    store
+        .save_config(
+            "out2",
+            &json!({
+                "id": "out2",
+                "email": "me2@outlook.test",
+                "provider": "outlook",
+                "folders": config["folders"],
+            }),
+        )
+        .unwrap();
+    let import_payload = serde_json::to_vec(&json!({
+        "format": "bareed-rules",
+        "version": 1,
+        "folders": {
+            "d-in": {"name": "Inbox", "role": "inbox"},
+            "d-trash": {"name": "Deleted Items", "role": "trash"},
+            "d-ship": {"name": "Shipping", "role": ""},
+        },
+        "templates": {},
+        "rules": [
+            raw_bad_num,
+            raw_bad_ws,
+            raw_bad_dest,
+            raw_bad_ord,
+            raw_ok_scoped,
+            raw_ok_absent,
+        ],
+    }))
+    .unwrap();
+    let imp = crate::jobs::import_rules(&store, "out2", &import_payload, chrono::Utc::now())
+        .unwrap();
+    assert_eq!(imp["added"], 2, "{imp}");
+    assert_eq!(imp["left"].as_array().unwrap().len(), 4, "{imp}");
+    let out2_rules = store.rules("out2").unwrap();
+    assert_eq!(out2_rules.len(), 2, "{out2_rules:?}");
+}

@@ -365,6 +365,9 @@ pub fn scope_folders(config: &Value, scope: &str, include_subfolders: bool) -> V
 /// unless it goes over old mail by itself (`needs_sweep_pass`): that one
 /// stays in the inbox.
 pub fn applies_in(config: &Value, rule: &Value, folder: &str) -> bool {
+    if has_malformed_folder_spec(rule) {
+        return false;
+    }
     if folder.is_empty() {
         return true;
     }
@@ -860,12 +863,49 @@ pub fn is_legacy_sweep_rule(rule: &Value) -> bool {
     rule["sweep"].is_object()
 }
 
+fn is_malformed_folder_field(v: Option<&Value>) -> bool {
+    match v {
+        None | Some(Value::Null) => false,
+        Some(Value::String(s)) => !s.is_empty() && s.trim().is_empty(),
+        Some(_) => true,
+    }
+}
+
+/// True when a rule carries an explicitly malformed folder scope — a non-string,
+/// non-null value or a whitespace-only string — in top-level `folder` or legacy
+/// `sweep.folder` (or a non-object, non-null `sweep`). Absent, `null`, `""`,
+/// and `"*"` remain valid.
+pub fn has_malformed_scope(rule: &Value) -> bool {
+    if is_malformed_folder_field(rule.get("folder")) {
+        return true;
+    }
+    match rule.get("sweep") {
+        None | Some(Value::Null) => false,
+        Some(Value::Object(sweep)) => is_malformed_folder_field(sweep.get("folder")),
+        Some(_) => true,
+    }
+}
+
+/// True when a legacy `sweep` object carries an explicitly malformed
+/// `destination` (non-string, non-null, or whitespace-only string).
+pub fn has_malformed_sweep_destination(rule: &Value) -> bool {
+    rule.get("sweep")
+        .and_then(Value::as_object)
+        .is_some_and(|sweep| is_malformed_folder_field(sweep.get("destination")))
+}
+
+/// True when a rule's folder scope or legacy `sweep` metadata is malformed and
+/// must neither be migrated into an unrestricted rule nor executed.
+pub fn has_malformed_folder_spec(rule: &Value) -> bool {
+    has_malformed_scope(rule) || has_malformed_sweep_destination(rule)
+}
+
 /// Migrates a legacy saved `sweep` rule (using the old `scope` strings
 /// `"All messages"`, `"Keep latest"`, `"Older than 10 days"`) into the
 /// unified editable local rule format without losing any fields.
-/// Idempotent: already-migrated or ordinary rules are returned unchanged.
+/// Idempotent: already-migrated, malformed, or ordinary rules are returned unchanged.
 pub fn migrate_sweep_rule(rule: &Value) -> Value {
-    if !rule["sweep"].is_object() {
+    if !rule["sweep"].is_object() || has_malformed_folder_spec(rule) {
         return rule.clone();
     }
     let sweep = &rule["sweep"];
@@ -1085,12 +1125,13 @@ impl<'a> Prepared<'a> {
             sweeps: vec![],
         };
         for (i, r) in rules.iter().enumerate() {
-            let rule = if is_legacy_sweep_rule(r) {
+            let malformed = has_malformed_folder_spec(r);
+            let rule = if is_legacy_sweep_rule(r) && !malformed {
                 std::borrow::Cow::Owned(migrate_sweep_rule(r))
             } else {
                 std::borrow::Cow::Borrowed(r)
             };
-            if r["enabled"] == true {
+            if r["enabled"] == true && !malformed {
                 if r["stop"] == true {
                     match only_sender(&rule) {
                         Some((from, false)) => prepared.stops_from.entry(from).or_default().push(i),
@@ -1125,10 +1166,13 @@ impl<'a> Prepared<'a> {
 
     /// Whether rule `i` applies in `folder`.
     fn applies(&self, i: usize, folder: &str) -> bool {
+        let r = &self.ready[i];
+        if has_malformed_folder_spec(&r.rule) {
+            return false;
+        }
         if folder.is_empty() {
             return true;
         }
-        let r = &self.ready[i];
         if let Some(&known) = r.folders.borrow().get(folder) {
             return known;
         }
@@ -1192,7 +1236,11 @@ impl<'a> Prepared<'a> {
     pub fn rules_before(&self, upto: usize, message: &Value, now_micros: i64, past_kept: &PastKept) -> (Vec<MatchedRule<'a>>, bool) {
         let mut out = vec![];
         for (i, r) in self.rules[..upto].iter().enumerate() {
-            if r["enabled"] != true || r["sweep"].is_object() || !self.matches(i, message, now_micros) {
+            if r["enabled"] != true
+                || r["sweep"].is_object()
+                || has_malformed_folder_spec(r)
+                || !self.matches(i, message, now_micros)
+            {
                 continue;
             }
             let acts = !self.into_deleted(i)
@@ -1286,6 +1334,9 @@ pub fn find_existing_sweep_rule<'a>(
         return None;
     }
     let same_sender = |raw: &&Value| {
+        if has_malformed_folder_spec(raw) {
+            return false;
+        }
         let is_sweep = raw["sweep"].is_object()
             || raw["sweepRule"] == true
             || raw["name"].as_str().is_some_and(|n| n.starts_with("Sweep:"));

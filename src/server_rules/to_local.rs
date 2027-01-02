@@ -1668,6 +1668,11 @@ fn sieve_commands(ast: &Script, ids: &[usize], vars: bool, cx: &Context, d: &mut
         let n = &ast.nodes[id];
         let o = operands(ast, n);
         let plain = o.comparator.is_empty() && !(vars && has_variable(&o));
+        if cx.outlook && n.key != "fileinto" && has(ast, id, "fileinto") {
+            d.gaps.push(gap("unavailable", "", "", &snippet(ast, n)));
+            d.refused = true;
+            continue;
+        }
         match n.key.as_str() {
             "keep" if o.tags.is_empty() => {}
             "stop" => {
@@ -1675,7 +1680,8 @@ fn sieve_commands(ast: &Script, ids: &[usize], vars: bool, cx: &Context, d: &mut
                 break;
             }
             "fileinto" if cx.outlook => {
-                let simple_target = plain && o.lists.len() == 1 && o.lists[0].len() == 1;
+                let simple_target =
+                    plain && n.children.is_empty() && o.lists.len() == 1 && o.lists[0].len() == 1;
                 let single_move =
                     simple_target && !d.moved && o.tags.iter().all(|t| t == ":create");
                 if single_move {

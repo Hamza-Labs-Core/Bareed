@@ -279,42 +279,17 @@ fn folder_record(folders: &[Folder], f: &Folder, outlook: bool) -> Value {
     record
 }
 
-fn bad_scope_value(v: Option<&Value>) -> bool {
-    match v {
-        None | Some(Value::Null) => false,
-        Some(Value::String(s)) => !s.is_empty() && s.trim().is_empty(),
-        Some(_) => true,
-    }
-}
-
-/// True when a raw (pre-migration) Outlook rule carries an explicitly malformed
-/// folder scope — a non-string, non-null value or a whitespace-only string — in
-/// top-level `folder` or legacy `sweep.folder` (or a non-object, non-null
-/// `sweep`). Absent, `null`, `""`, and `"*"` remain valid.
-fn has_malformed_outlook_scope(raw: &Value) -> bool {
-    if bad_scope_value(raw.get("folder")) {
+fn has_malformed_outlook_action(raw: &Value) -> bool {
+    if crate::rules::has_malformed_sweep_destination(raw) {
         return true;
     }
-    match raw.get("sweep") {
-        None | Some(Value::Null) => false,
-        Some(Value::Object(sweep)) => bad_scope_value(sweep.get("folder")),
-        Some(_) => true,
-    }
-}
-
-fn has_malformed_outlook_action(raw: &Value) -> bool {
-    if raw["actions"].as_array().into_iter().flatten().any(|a| {
+    raw["actions"].as_array().into_iter().flatten().any(|a| {
         matches!(a["type"].as_str(), Some("move" | "copy"))
             && (a.get("value").is_some_and(|v| !v.is_string())
                 || a["value"]
                     .as_str()
                     .is_some_and(|s| !s.is_empty() && s.trim().is_empty()))
-    }) {
-        return true;
-    }
-    raw.get("sweep")
-        .and_then(Value::as_object)
-        .is_some_and(|sweep| bad_scope_value(sweep.get("destination")))
+    })
 }
 
 /// The rules with what they name: folders by their name and role (plus optional
@@ -324,10 +299,10 @@ fn has_malformed_outlook_action(raw: &Value) -> bool {
 ///
 /// Mounted shared-mailbox IDs (`v1:shared:...`) never emit portable `folders`
 /// metadata so they can only match a unique exact qualified ID on re-import and
-/// never silently fall back to personal folders on desktop or web. Outlook
-/// rules referencing contradictory duplicate folder IDs (leaf or ancestor) or
-/// malformed scopes are skipped explicitly and reported in the returned `left`
-/// list.
+/// never silently fall back to personal folders on desktop or web. Rules
+/// referencing malformed scopes/sweep metadata or contradictory duplicate
+/// Outlook folder IDs (leaf or ancestor) are skipped explicitly and reported in
+/// the returned `left` list.
 pub fn export_json(
     rules: &[Value],
     folders: &[Folder],
@@ -339,8 +314,12 @@ pub fn export_json(
     let mut out = vec![];
     let mut left = vec![];
     for raw in rules {
-        let malformed_scope = has_malformed_outlook_scope(raw);
-        let malformed_action = has_malformed_outlook_action(raw);
+        let malformed_scope = crate::rules::has_malformed_scope(raw);
+        let malformed_action = if outlook {
+            has_malformed_outlook_action(raw)
+        } else {
+            crate::rules::has_malformed_sweep_destination(raw)
+        };
         let mut rule = crate::rules::migrate_sweep_rule(raw);
         let display_name = crate::store::display_rule_name(&rule);
         if let Some(o) = rule.as_object_mut() {
@@ -359,11 +338,11 @@ pub fn export_json(
                 ids.push(value);
             }
         }
+        let mut gaps = vec![];
+        if malformed_scope || malformed_action {
+            gaps.push(gap("folder_ambiguous", "", "", ""));
+        }
         if outlook {
-            let mut gaps = vec![];
-            if malformed_scope || malformed_action {
-                gaps.push(gap("folder_ambiguous", "", "", ""));
-            }
             for id in &ids {
                 if matches!(check_outlook_tree(folders, id), TreeCheck::DuplicateOrCycle) {
                     let label = folders
@@ -376,10 +355,10 @@ pub fn export_json(
                     }
                 }
             }
-            if !gaps.is_empty() {
-                left.push((display_name, gaps));
-                continue;
-            }
+        }
+        if !gaps.is_empty() {
+            left.push((display_name, gaps));
+            continue;
         }
         for a in rule["actions"].as_array().into_iter().flatten() {
             let value = val(a, "/value");
@@ -756,8 +735,12 @@ fn named(key: &str) -> &str {
     }
 }
 fn one(written: &Value, file: &Value, cx: &Context) -> Brought {
-    let raw_malformed_scope = cx.outlook && has_malformed_outlook_scope(written);
-    let raw_malformed_action = cx.outlook && has_malformed_outlook_action(written);
+    let raw_malformed_scope = crate::rules::has_malformed_scope(written);
+    let raw_malformed_action = if cx.outlook {
+        has_malformed_outlook_action(written)
+    } else {
+        crate::rules::has_malformed_sweep_destination(written)
+    };
     let mut rule = crate::rules::migrate_sweep_rule(written);
     let mut gaps = vec![];
     let name: String = val(&rule, "/name").trim().chars().take(300).collect();
@@ -870,8 +853,7 @@ fn one(written: &Value, file: &Value, cx: &Context) -> Brought {
         }
         actions.push(a);
     }
-    let malformed_scope = raw_malformed_scope
-        || (cx.outlook && has_malformed_outlook_scope(&rule));
+    let malformed_scope = raw_malformed_scope || crate::rules::has_malformed_scope(&rule);
     if malformed_scope {
         push_gap(&mut gaps, gap("folder_ambiguous", "", "", ""));
         refused = true;
@@ -1095,8 +1077,12 @@ pub fn to_sieve(
     let mut needs = std::collections::BTreeSet::new();
     let (mut code, mut left) = (String::new(), vec![]);
     for raw in rules {
-        let malformed_scope = outlook && has_malformed_outlook_scope(raw);
-        let malformed_action = outlook && has_malformed_outlook_action(raw);
+        let malformed_scope = crate::rules::has_malformed_scope(raw);
+        let malformed_action = if outlook {
+            has_malformed_outlook_action(raw)
+        } else {
+            crate::rules::has_malformed_sweep_destination(raw)
+        };
         let rule = crate::rules::migrate_sweep_rule(raw);
         let name = crate::store::display_rule_name(&rule);
         let mut gaps = vec![];
@@ -1132,38 +1118,40 @@ pub fn to_sieve(
                 gaps.push(gap("scope", "", "", ""));
             }
         }
-        let mut wanted = needs.clone();
-        let mut tests = |part: &str| -> Vec<String> {
-            let mut out = vec![];
-            for c in rule[part].as_array().into_iter().flatten() {
-                match test(c, &mut wanted) {
-                    Some(t) => out.push(t),
-                    None => gaps.push(gap("sieve", "", named(&val(c, "/field")), "")),
+        if !(malformed_scope || malformed_action) {
+            let mut wanted = needs.clone();
+            let mut tests = |part: &str| -> Vec<String> {
+                let mut out = vec![];
+                for c in rule[part].as_array().into_iter().flatten() {
+                    match test(c, &mut wanted) {
+                        Some(t) => out.push(t),
+                        None => gaps.push(gap("sieve", "", named(&val(c, "/field")), "")),
+                    }
                 }
-            }
-            out
-        };
-        let (mut when, unless) = (tests("conditions"), tests("exceptions"));
-        let then = commands(&rule, folders, imap, outlook, &mut wanted, &mut gaps);
-        // Nothing runs of a rule that a script can say only in part.
-        let whole = gaps.is_empty() && !when.is_empty() && !then.is_empty();
-        if whole {
-            needs = wanted;
-            if rule["mode"] == "any" && when.len() > 1 {
-                when = vec![format!("anyof (\r\n    {}\r\n  )", when.join(",\r\n    "))];
-            }
-            if !unless.is_empty() {
-                when.push(format!("not anyof ({})", unless.join(", ")));
-            }
-            let when = match when.as_slice() {
-                [one] => one.clone(),
-                _ => format!("allof (\r\n  {}\r\n)", when.join(",\r\n  ")),
+                out
             };
-            code.push_str(&format!(
-                "\r\n# {}\r\nif {when} {{\r\n  {}\r\n}}\r\n",
-                line(&name),
-                then.join("\r\n  ")
-            ));
+            let (mut when, unless) = (tests("conditions"), tests("exceptions"));
+            let then = commands(&rule, folders, imap, outlook, &mut wanted, &mut gaps);
+            // Nothing runs of a rule that a script can say only in part.
+            let whole = gaps.is_empty() && !when.is_empty() && !then.is_empty();
+            if whole {
+                needs = wanted;
+                if rule["mode"] == "any" && when.len() > 1 {
+                    when = vec![format!("anyof (\r\n    {}\r\n  )", when.join(",\r\n    "))];
+                }
+                if !unless.is_empty() {
+                    when.push(format!("not anyof ({})", unless.join(", ")));
+                }
+                let when = match when.as_slice() {
+                    [one] => one.clone(),
+                    _ => format!("allof (\r\n  {}\r\n)", when.join(",\r\n  ")),
+                };
+                code.push_str(&format!(
+                    "\r\n# {}\r\nif {when} {{\r\n  {}\r\n}}\r\n",
+                    line(&name),
+                    then.join("\r\n  ")
+                ));
+            }
         }
         if !gaps.is_empty() {
             code.push_str(&format!("\r\n# Not in this script: {}\r\n", line(&name)));

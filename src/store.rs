@@ -17529,7 +17529,9 @@ impl Store {
                     continue;
                 };
                 let rule = self.unpack(&raw)?;
-                if !crate::rules::is_legacy_sweep_rule(&rule) {
+                if !crate::rules::is_legacy_sweep_rule(&rule)
+                    || crate::rules::has_malformed_folder_spec(&rule)
+                {
                     continue;
                 }
                 let updated = crate::rules::migrate_sweep_rule(&rule);
