@@ -83,6 +83,8 @@ async function mailbox(page: Page, mails: Mail[], rules?: unknown) {
     childPageSize: 100,
     // Answers that wait: the root listing, and what is inside a folder.
     holdList: undefined as Promise<void> | undefined,
+    // Fails the next root listing.
+    failList: false,
     holdInside: {} as Record<string, Promise<void>>,
     // Requests for what is inside a folder: unanswered now, and the most ever.
     insideWaiting: 0,
@@ -124,6 +126,10 @@ async function mailbox(page: Page, mails: Mail[], rules?: unknown) {
       });
       if (part === "/mailFolders") {
         await state.holdList;
+        if (state.failList) {
+          state.failList = false;
+          return reply({}, 500);
+        }
         return reply({
           value: inside("root").map((f) => ({
             ...counted(f),
@@ -3203,6 +3209,37 @@ for (const listing of ["the same", "another"] as const)
     );
     expect(state.insidePeak).toBe(2);
     expect(state.insideWaiting).toBe(0);
+  });
+
+for (const ending of ["ends", "fails"] as const)
+  test(`rules unlock once after a run, when its mailbox refresh ${ending}`, async ({
+    page,
+  }) => {
+    const state = await nestedMailbox(
+      page,
+      years(),
+      [mail("a")],
+      [rule("r", { actions: { move: "f-C27" } })],
+    );
+    await open(page);
+    await preview(page);
+    await expect(rows(page)).toHaveCount(1);
+    const [list, releaseList] = pause();
+    // The run has read its folders by now. Only the refresh is left to wait.
+    state.written = () => {
+      state.holdList = list;
+    };
+    await apply(page, 1);
+    await expect(panel(page)).toContainText("Finished.");
+    await expect(button(page, "Preview")).toBeDisabled();
+    await expect(button(page, "New rule")).toBeDisabled();
+    if (ending === "fails") state.failList = true;
+    state.holdList = undefined;
+    releaseList();
+    await preview(page);
+    // That one click was enough. The moved message is gone from the preview.
+    await expect(panel(page)).toContainText("Checked 0 messages.");
+    expect(state.writes).toEqual(['POST a {"destinationId":"f-C27"}']);
   });
 
 test("a failed list ends the walk beside it", async ({ page }) => {

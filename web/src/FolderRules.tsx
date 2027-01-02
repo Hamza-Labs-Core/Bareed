@@ -159,6 +159,8 @@ interface Props {
   source?: Message;
   setBusy: (busy: boolean) => void;
   setFolders: (folders: Folder[]) => void;
+  // Why the sidebar's list couldn't be read, if it couldn't.
+  folderError: unknown;
   close: () => void;
   refresh: () => void;
 }
@@ -176,6 +178,7 @@ export function Rules({
   source,
   setBusy,
   setFolders,
+  folderError,
   close,
   refresh,
 }: Props) {
@@ -314,7 +317,14 @@ export function Rules({
     setTree(all);
     setFolders(top);
   }
-  const blocked = loading || !!treeError;
+  // A run ends with a mailbox refresh, and its list is read below again. Stay
+  // locked until then. Unlocking in between could swallow a click.
+  const [refreshing, setRefreshing] = useState(false);
+  useEffect(() => setRefreshing(false), [mailFolders]);
+  useEffect(() => {
+    if (folderError) setRefreshing(false);
+  }, [folderError]);
+  const blocked = loading || refreshing || !!treeError;
   useEffect(() => {
     if (working !== "run") return;
     const warn = (e: BeforeUnloadEvent) => e.preventDefault();
@@ -466,6 +476,7 @@ export function Rules({
     } finally {
       setWorking(undefined);
       setBusy(false);
+      setRefreshing(true);
       refresh();
     }
   }
