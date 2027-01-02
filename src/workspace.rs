@@ -49422,8 +49422,8 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
         v.command("Edit").unwrap();
         let stale_req = v.w.submit("Test rule", &v.ui).unwrap().unwrap();
         let stale_rev = stale_req["revision"].as_u64().unwrap();
-        let mut stale_res = crate::jobs::execute(&v.store, "a", stale_req).unwrap();
-        stale_res["revision"] = json!(stale_rev);
+        let stale_res = crate::jobs::execute(&v.store, "a", stale_req).unwrap();
+        assert_eq!(stale_res["revision"], json!(stale_rev));
         v.w.finish_local_rule_preview(stale_res.clone(), &v.ui);
         assert!(v.ui.get_rule_preview_open());
         assert_eq!(
@@ -49446,8 +49446,8 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
         let fresh_req = v.w.submit("Test rule", &v.ui).unwrap().unwrap();
         let fresh_rev = fresh_req["revision"].as_u64().unwrap();
         assert_ne!(fresh_rev, stale_rev);
-        let mut fresh_res = crate::jobs::execute(&v.store, "a", fresh_req).unwrap();
-        fresh_res["revision"] = json!(fresh_rev);
+        let fresh_res = crate::jobs::execute(&v.store, "a", fresh_req).unwrap();
+        assert_eq!(fresh_res["revision"], json!(fresh_rev));
         v.w.finish_local_rule_preview(fresh_res, &v.ui);
         assert!(v.ui.get_rule_preview_open());
         assert_eq!(
