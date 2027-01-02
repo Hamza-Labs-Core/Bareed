@@ -32,6 +32,11 @@ const excluded: readonly Role[] = [
 ];
 const isSearch = (f: Folder) =>
   f["@odata.type"] === "#microsoft.graph.mailSearchFolder";
+/** An ordinary folder that Outlook says is visible. Silence doesn't count. */
+export function normalFolder(f: Folder) {
+  return isFolderId(f.id) && f.isHidden === false &&
+    (f["@odata.type"] === undefined || f["@odata.type"] === "#microsoft.graph.mailFolder");
+}
 
 /**
  * The mailbox root, or undefined unless Outlook identified Inbox and every
@@ -67,6 +72,13 @@ export function placesOf(folders: Folder[], ids: Iterable<string>) {
   const wanted = new Set(ids);
   return [...new Set(folders.filter((f) => wanted.has(f.id)).flatMap(line))];
 }
+/** The folders above these IDs. The ones named are only in it if they hold another. */
+export function containersOf(folders: Folder[], ids: Iterable<string>) {
+  const line = lineage(folders);
+  const wanted = new Set(ids);
+  return new Set(folders.filter((f) => wanted.has(f.id))
+    .flatMap((f) => line(f).slice(0, -1).map((p) => p.id)));
+}
 
 // Outlook allows four requests at a time for each mailbox. Stay below that.
 const atOnce = 3;
@@ -83,7 +95,7 @@ const opens = (f: Folder) =>
  * Excluded folders are never opened. If the mailbox has more folders than the
  * limits allow, only the top level comes back. A list shorter than its parent's
  * count is left out. An answer that contradicts itself is an error. `through`
- * limits the walk to the folders on a known path.
+ * limits the walk to these folders.
  */
 export async function withNested(
   graph: Graph,
@@ -128,10 +140,14 @@ export async function withNested(
             throw new Error("Invalid folder");
           const same = known.get(child.id);
           // The top level already holds well-known and search folders, wherever
-          // they are. Any other repeat is a cycle or a folder on the move.
-          if (same && !same.listedIn && (isSearch(child) ||
-              (same.role && same.parentFolderId === parent.id &&
-                same.displayName === child.displayName))) continue;
+          // they are. Both answers must describe one folder. Any other repeat is
+          // a cycle, a contradiction or a folder on the move.
+          if (same && !same.listedIn && isSearch(same) === isSearch(child) &&
+              same.displayName === child.displayName &&
+              same.parentFolderId === child.parentFolderId &&
+              same.isHidden === child.isHidden &&
+              (isSearch(child) || (same.role && child.parentFolderId === parent.id)))
+            continue;
           if (same || (!isSearch(child) && child.parentFolderId !== parent.id))
             throw new Error("Inconsistent folder list");
           // No role: that comes only from Outlook's well-known names.
@@ -200,10 +216,9 @@ export function placedFolders(folders: Folder[]) {
   return distinctFolders(folders).filter((f) => {
     const above = line(f);
     return above[0].parentFolderId === root && above.every((p) =>
-      p.id !== root && !isSearch(p) &&
+      p.id !== root && normalFolder(p) &&
       // Deleted folders keep their ID but sit inside Deleted Items.
       (!p.role || p.role === "inbox" || p.role === "archive") &&
-      (above.length === 1 || p.isHidden === false) &&
       (p.listedIn === undefined || p.listedIn === p.parentFolderId));
   });
 }

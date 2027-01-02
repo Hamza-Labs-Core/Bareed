@@ -51,11 +51,6 @@ export function ordered(rules: Rule[]) {
       (!i || rules[i - 1].sequence < r.sequence));
 }
 
-export function normalFolder(f: Folder) {
-  return isFolderId(f.id) && f.isHidden === false &&
-    (f["@odata.type"] === undefined || f["@odata.type"] === "#microsoft.graph.mailFolder");
-}
-
 // Each listing is a new array that nothing changes afterwards.
 const known = new WeakMap<Folder[], Folder[]>();
 export function targets(folders: Folder[]) {
@@ -73,7 +68,7 @@ function findTargets(folders: Folder[]) {
       !special.every((item) => isFolderId(item.id) && item.id !== root &&
         folders.filter((other) => other.id === item.id).length === 1)) return [];
   return placedFolders(folders).filter((f) =>
-    (f.role === "archive" || f.role === undefined) && normalFolder(f));
+    f.role === "archive" || f.role === undefined);
 }
 
 function only(value: Fields, keys: string[]) {

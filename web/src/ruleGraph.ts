@@ -1,8 +1,8 @@
 import type { AccountInfo } from "@azure/msal-browser";
 import { Graph, GraphError, validId, type Folder } from "./graph";
-import { placesOf, withNested } from "./ruleFolders";
+import { containersOf, normalFolder, placesOf, withNested } from "./ruleFolders";
 import {
-  editable, equal, fields, neighbor, normalFolder, ordered, parseRule, record, validForm,
+  editable, equal, fields, neighbor, ordered, parseRule, record, validForm,
   type Change, type Fields, type Rule,
 } from "./rules";
 
@@ -140,10 +140,10 @@ export class RuleWriter extends Graph {
       ].filter(validId);
       if (destinations.length) {
         // A nested destination also depends on every folder above it. Open only
-        // those again, then check each one.
+        // those again, never the destination itself, then check each one.
         const places = placesOf(folders, destinations);
         const fresh = await withNested(mail, await mail.folders(true),
-          new Set(places.map((f) => f.id)));
+          containersOf(folders, destinations));
         if (!plan(rules, fresh, change)) return { outcome: "conflict" };
         // An immutable ID survives moving the folder under Deleted Items.
         // Check its current parent independently of the paged root listing.

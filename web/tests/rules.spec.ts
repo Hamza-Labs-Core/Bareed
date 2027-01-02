@@ -2893,8 +2893,18 @@ test("exports name nested folders by path, and import never swaps them", async (
   const buffer = await readFile(await download(page));
   // The desktop joins an Outlook folder's path the same way.
   expect(JSON.parse(buffer.toString("utf8")).folders).toEqual({
-    "f-P27": { name: "Projects / 2027", role: "" },
-    "f-C27": { name: "Clients / 2027", role: "" },
+    "f-P27": {
+      name: "Projects / 2027",
+      role: "",
+      path: ["Projects", "2027"],
+      topRole: "",
+    },
+    "f-C27": {
+      name: "Clients / 2027",
+      role: "",
+      path: ["Clients", "2027"],
+      topRole: "",
+    },
   });
   const bring = async () => {
     await button(page, "Close").click();
@@ -2934,6 +2944,350 @@ test("exports name nested folders by path, and import never swaps them", async (
     "f-NewP",
     "f-NewC",
     false,
+  ]);
+  expect(state.writes).toEqual([]);
+});
+
+const searchType = { "@odata.type": "#microsoft.graph.mailSearchFolder" };
+for (const [what, id, parent, name] of [
+  ["a folder above the destination", "f-C27", "f-Clients", "2027"],
+  ["a top-level destination", "f-Projects", "root", "Projects"],
+] as const)
+  for (const [state, changes] of [
+    ["hidden", { isHidden: true }],
+    ["of unknown visibility", { isHidden: undefined }],
+    ["a search folder", searchType],
+  ] as const)
+    for (const when of ["before", "after"] as const)
+      test(`${what} found to be ${state} ${when} the mark stops the move`, async ({
+        page,
+      }) => {
+        const box = await nestedMailbox(
+          page,
+          years(),
+          [mail("a"), mail("b")],
+          [
+            rule("r", {
+              actions: {
+                read: true,
+                move: id === "f-C27" ? "f-Old" : id,
+              },
+            }),
+          ],
+        );
+        await open(page);
+        await preview(page);
+        await expect(rows(page)).toHaveCount(2);
+        // Only the direct answer changes. ID, name, place and listing don't.
+        const act = () => {
+          box.special[id] = sub(id, parent, name, changes);
+        };
+        if (when === "before") act();
+        else box.written = act;
+        await apply(page, 2);
+        await expect(panel(page)).toContainText("something changed in Outlook");
+        await expect(panel(page).locator(".rules-result li")).toHaveText(
+          when === "before"
+            ? ["Not attempted: 2"]
+            : ["Partly applied, not moved: 1", "Not attempted: 1"],
+        );
+        expect(box.writes).toEqual(
+          when === "before" ? [] : ['PATCH a {"isRead":true}'],
+        );
+      });
+
+test("top-level folders that are hidden or of unknown visibility aren't offered", async ({
+  page,
+}) => {
+  await nestedMailbox(
+    page,
+    [
+      sub("f-Hide", "root", "Hidden", { isHidden: true }),
+      sub("f-Vague", "root", "Vague", { isHidden: undefined }),
+    ],
+    [],
+  );
+  await open(page);
+  await expect(button(page, "Preview")).toBeEnabled();
+  const options = await optionsOf(page, "Folder to check");
+  expect(options).toHaveProperty("f-Ready");
+  expect(options).not.toHaveProperty("f-Hide");
+  expect(options).not.toHaveProperty("f-Vague");
+});
+
+test("a search folder can't borrow an ordinary folder's ID", async ({ page }) => {
+  const state = await nestedMailbox(
+    page,
+    [...years(), sub("f-Weekly", "root", "Weekly", searchType)],
+    [mail("a")],
+    [rule("r", { actions: { move: "f-C27" } })],
+  );
+  const real = sub("f-C27", "f-Clients", "2027");
+  const weekly = sub("f-Weekly", "root", "Weekly", searchType);
+  const fake = sub("f-Projects", "f-Clients", "Projects", searchType);
+  const alert = panel(page).getByRole("alert");
+  for (const bad of [
+    fake,
+    { ...fake, parentFolderId: "root" },
+    // A real search folder described two ways.
+    { ...weekly, displayName: "Daily" },
+    { ...weekly, isHidden: true },
+  ]) {
+    state.inside["f-Clients"] = { value: [real, bad] };
+    await open(page);
+    await expect(alert).toContainText("nested Outlook folders");
+    await button(page, "Close").click();
+  }
+  // The same search folder, listed in both places, is no contradiction.
+  state.inside["f-Clients"] = { value: [real, weekly] };
+  await open(page);
+  await preview(page);
+  await expect(rows(page)).toHaveCount(1);
+  state.inside["f-Clients"] = { value: [real, fake] };
+  await apply(page, 1);
+  await expect(panel(page)).toContainText("Not attempted: 1");
+  expect(state.writes).toEqual([]);
+});
+
+test("a run never opens the folders it reads from or moves to", async ({
+  page,
+}) => {
+  const state = await nestedMailbox(
+    page,
+    [...years(), sub("f-In", "f-inbox", "Family")],
+    [mail("a")],
+    [rule("r", { actions: { move: "f-Projects" } })],
+  );
+  await open(page);
+  await preview(page);
+  await expect(rows(page)).toHaveCount(1);
+  state.inside["f-Projects"] = 500;
+  state.inside["f-inbox"] = 500;
+  await apply(page, 1);
+  await expect(panel(page)).toContainText("Finished.");
+  expect(state.writes).toEqual(['POST a {"destinationId":"f-Projects"}']);
+});
+
+const many = (count: number, make: (i: number) => ReturnType<typeof sub>[]) =>
+  Array.from({ length: count }, (_, i) => make(i)).flat();
+for (const [name, folders, pageSize, requests, last] of [
+  [
+    "1,000 nested folders in 100 requests",
+    () => many(1000, (i) => [sub("f-Many" + i, "f-Clients", "Client " + i)]),
+    10,
+    100,
+    "f-Many999",
+  ],
+  [
+    "a 101st page",
+    () => many(909, (i) => [sub("f-Many" + i, "f-Clients", "Client " + i)]),
+    9,
+    100,
+    undefined,
+  ],
+  [
+    "100 folders that hold others",
+    () =>
+      many(100, (i) => [
+        sub("f-Top" + i, "root", "Top " + i),
+        sub("f-Many" + i, "f-Top" + i, "Inside"),
+      ]),
+    100,
+    100,
+    "f-Many99",
+  ],
+  [
+    "101 folders that hold others",
+    () =>
+      many(101, (i) => [
+        sub("f-Top" + i, "root", "Top " + i),
+        sub("f-Many" + i, "f-Top" + i, "Inside"),
+      ]),
+    100,
+    0,
+    undefined,
+  ],
+] as const)
+  test(`the traversal limit at ${name}`, async ({ page }) => {
+    const state = await nestedMailbox(page, folders(), []);
+    state.childPageSize = pageSize;
+    await open(page);
+    await expect(button(page, "Preview")).toBeEnabled({ timeout: 20000 });
+    expect(state.opened).toHaveLength(requests);
+    const options = await optionsOf(page, "Folder to check");
+    const nested = Object.keys(options).filter((id) => id.startsWith("f-Many"));
+    const note = panel(page).getByText("Some nested folders couldn’t be");
+    if (last) {
+      expect(options).toHaveProperty(last);
+      await expect(note).toHaveCount(0);
+    } else {
+      expect(nested).toEqual([]);
+      expect(options).toHaveProperty("f-Clients");
+      await expect(note).toBeVisible();
+    }
+  });
+
+for (const levels of [10, 11])
+  test(`a folder tree ${levels} levels deep`, async ({ page }) => {
+    const state = await nestedMailbox(
+      page,
+      many(levels, (i) => [
+        sub(
+          "f-Level" + (i + 1),
+          i ? "f-Level" + i : "root",
+          "Level " + "ABCDEFGHIJK"[i],
+        ),
+      ]),
+      [],
+    );
+    await open(page);
+    await expect(button(page, "Preview")).toBeEnabled();
+    const options = await optionsOf(page, "Folder to check");
+    expect(options).toHaveProperty("f-Level10");
+    expect(options).not.toHaveProperty("f-Level11");
+    await expect(
+      panel(page).getByText("Some nested folders couldn’t be"),
+    ).toHaveCount(levels - 10);
+    expect(state.opened).toHaveLength(9);
+  });
+
+// One text, three folders: a top-level name, and a path from Clients or Inbox.
+const lookalikes = {
+  top: [sub("f-X", "root", "Clients / 2027")],
+  nested: [sub("f-X", "f-Clients", "2027")],
+};
+for (const [from, to] of [
+  ["top", "nested"],
+  ["nested", "top"],
+  ["top", "top"],
+  ["nested", "nested"],
+] as const)
+  for (const parts of [true, false])
+    test(`a ${from} folder exported ${parts ? "with" : "without"} its parts meets a ${to} one`, async ({
+      page,
+    }) => {
+      const state = await nestedMailbox(
+        page,
+        [...lookalikes[from]],
+        [],
+        [rule("r", { actions: { move: "f-X" } })],
+      );
+      await open(page);
+      const file = JSON.parse(await readFile(await download(page), "utf8"));
+      expect(file.folders["f-X"]).toEqual({
+        name: "Clients / 2027",
+        role: "",
+        path: from === "top" ? ["Clients / 2027"] : ["Clients", "2027"],
+        topRole: "",
+      });
+      if (!parts) {
+        delete file.folders["f-X"].path;
+        delete file.folders["f-X"].topRole;
+      }
+      const bring = async () => {
+        await button(page, "Close").click();
+        await page.evaluate((k) => sessionStorage.removeItem(k), key);
+        await open(page);
+        await panel(page)
+          .locator('input[type="file"]')
+          .setInputFiles({
+            name: "r.json",
+            mimeType: "application/json",
+            buffer: Buffer.from(JSON.stringify(file)),
+          });
+      };
+      const stored = () =>
+        page.evaluate((k) => sessionStorage.getItem(k), key);
+      // The mailbox that has the ID always knows its folder.
+      await bring();
+      await expect(panel(page)).toContainText("Imported 1 rules.");
+      expect(await stored()).toContain('"move":"f-X"');
+
+      state.folders = state.folders
+        .filter((f) => f.id !== "f-X")
+        .concat(lookalikes[to].map((f) => ({ ...f, id: "f-Y" })));
+      await bring();
+      if (parts && from === to) {
+        await expect(panel(page)).toContainText("Imported 1 rules.");
+        expect(await stored()).toContain('"move":"f-Y"');
+      } else {
+        await expect(panel(page).locator(".rules-rejected li")).toHaveText([
+          "Rule r",
+        ]);
+        expect(await stored()).toBeNull();
+      }
+      expect(state.writes).toEqual([]);
+    });
+
+test("damaged parts and another kind of top folder are refused", async ({
+  page,
+}) => {
+  // Here Inbox has another name, and an ordinary folder is called "Inbox".
+  const state = await nestedMailbox(
+    page,
+    [
+      sub("f-Plain", "root", "Inbox"),
+      sub("f-Travel", "f-Plain", "Travel"),
+      sub("f-C27", "f-Clients", "2027"),
+    ],
+    [],
+  );
+  const record = (change: object) => ({
+    name: "Inbox / Travel",
+    role: "",
+    path: ["Inbox", "Travel"],
+    topRole: "",
+    ...change,
+  });
+  const records = {
+    Ordinary: record({}),
+    Standard: record({ topRole: "inbox" }),
+    Swapped: record({ path: ["Clients", "2027"] }),
+    Split: record({ path: ["Inbox / Travel"] }),
+    Text: record({ path: "Inbox / Travel" }),
+    Number: record({ path: [1] }),
+    "No parts": record({ path: undefined }),
+    "No top": record({ topRole: undefined }),
+    "Odd top": record({ topRole: "drafts" }),
+    "Two roles": record({ role: "inbox" }),
+    "IMAP path": { name: "Clients/2027", role: "" },
+    "IMAP dots": { name: "INBOX.Travel", role: "" },
+  };
+  change("f-inbox", { displayName: "Posteingang" })(state);
+  await open(page);
+  await panel(page)
+    .locator('input[type="file"]')
+    .setInputFiles({
+      name: "r.json",
+      mimeType: "application/json",
+      buffer: Buffer.from(
+        JSON.stringify({
+          format: "bareed-rules",
+          version: 1,
+          folders: {
+            "old-in": { name: "Inbox", role: "inbox" },
+            ...Object.fromEntries(
+              Object.entries(records).map(([name, r]) => ["old-" + name, r]),
+            ),
+          },
+          templates: {},
+          rules: Object.keys(records).map((name) => ({
+            name,
+            folder: "old-in",
+            conditions: [{ field: "subject", op: "contains", value: "invoice" }],
+            actions: [{ type: "move", value: "old-" + name }],
+          })),
+        }),
+      ),
+    });
+  await expect(panel(page).locator(".rules-rejected li")).toHaveText(
+    Object.keys(records).slice(1),
+  );
+  const saved = JSON.parse(
+    (await page.evaluate((k) => sessionStorage.getItem(k), key))!,
+  );
+  expect(saved.map((r: Rule) => [r.name, r.enabled, r.actions])).toEqual([
+    ["Ordinary", false, { move: "f-Travel" }],
   ]);
   expect(state.writes).toEqual([]);
 });

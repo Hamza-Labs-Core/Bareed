@@ -8,7 +8,14 @@ import {
   type Folder,
   type Graph,
 } from "./graph";
-import { lineage, placedFolders, placesOf, withNested } from "./ruleFolders";
+import {
+  containersOf,
+  lineage,
+  normalFolder,
+  placedFolders,
+  placesOf,
+  withNested,
+} from "./ruleFolders";
 
 export const fields = ["sender", "to", "subject", "attachments"] as const;
 const addressOps = ["equals", "domain"] as const;
@@ -251,35 +258,58 @@ export function saveRules(key: string, rules: Rule[]) {
  */
 export const ruleFolders = placedFolders;
 
-/** Whether an answer about one folder is exactly the folder already known. */
+/**
+ * Whether an answer about one folder is exactly the folder already known, and
+ * still one that rules may use: visible, and not a search folder.
+ */
 const isSame = (now: unknown, folder: Folder) =>
   isObject(now) &&
+  normalFolder(now as unknown as Folder) &&
   now.id === folder.id &&
   now.displayName === folder.displayName &&
   now.parentFolderId === folder.parentFolderId;
 
-// The desktop names a nested Outlook folder by its path, joined this way. With
-// the same ID under another parent, the name in a file no longer matches.
-function fileNames(folders: Folder[]) {
+/**
+ * A folder as a file records it. The desktop names a nested Outlook folder by
+ * its path, joined with " / ". A top-level name can hold the same text, so such
+ * records also carry the parts, and the role of the folder at the top. The
+ * desktop ignores both.
+ */
+interface FileFolder {
+  name: string;
+  role: string;
+  path?: string[];
+  topRole?: string;
+}
+// IMAP accounts on the desktop join paths with "/" or, under INBOX, with ".".
+const readsAsPath = (name: string) => /\/|^inbox\./i.test(name);
+function fileFolders(folders: Folder[]) {
   const line = lineage(folders);
-  return (f: Folder) => line(f).map((p) => p.displayName).join(" / ");
+  const roleOf = (f: Folder) =>
+    f.role === "inbox" || f.role === "archive" ? f.role : "";
+  return (f: Folder): FileFolder => {
+    const above = line(f);
+    const path = above.map((p) => p.displayName);
+    const name = path.join(" / ");
+    return {
+      name,
+      role: roleOf(f),
+      ...(path.length > 1 || readsAsPath(name)
+        ? { path, topRole: above.length ? roleOf(above[0]) : "" }
+        : {}),
+    };
+  };
 }
 // Desktop interchange, format "bareed-rules" version 1.
 function interchange(rules: Rule[], folders: Folder[]) {
-  const named: [string, { name: string; role: string }][] = [];
-  const nameIn = fileNames(folders);
+  const named: [string, FileFolder][] = [];
+  const inFile = fileFolders(folders);
   for (const id of new Set(
     rules.flatMap((r) => [r.folder, r.actions.move ?? r.folder]),
   )) {
     const f = folders.find((f) => f.id === id);
     if (f)
-      named.push([
-        id,
-        {
-          name: nameIn(f),
-          role: f.role === "inbox" || f.role === "archive" ? f.role : "",
-        },
-      ]);
+      named.push([id, inFile(f)]);
   }
   return JSON.stringify({
     format: "bareed-rules",
@@ -388,12 +418,13 @@ function importOne(raw: unknown, place: (id: unknown) => string | undefined) {
 /**
  * Finds the folder a file means, or none. An ID this mailbox knows is that
  * folder only while its path and role are as exported. Names and roles stand in
- * for an ID only when the mailbox has no folder with it.
+ * for an ID only when the mailbox has no folder with it, and a name that could
+ * be either a path or one folder's own name never does without its parts.
  */
 async function placer(graph: Graph, file: Json, all: Folder[]) {
   const named = (file.folders ?? {}) as Json;
   const eligible = ruleFolders(all);
-  const nameIn = fileNames(all);
+  const inFile = fileFolders(all);
   const record = (id: string) =>
     Object.hasOwn(named, id) ? named[id] : undefined;
   // A usable rule has one folder and at most three actions: read, flag, move.
@@ -464,19 +495,39 @@ async function placer(graph: Graph, file: Json, all: Folder[]) {
       typeof (known.role ?? "") !== "string"
     )
       return;
+    const { path, topRole } = known;
+    const parts = path !== undefined || topRole !== undefined;
+    if (
+      parts &&
+      (!Array.isArray(path) ||
+        !path.every((p) => typeof p === "string") ||
+        path.join(" / ") !== known.name ||
+        (topRole !== "" && topRole !== "inbox" && topRole !== "archive") ||
+        (known.role && (path.length !== 1 || topRole !== known.role)))
+    )
+      return;
+    const fits = (f: Folder) => {
+      const here = inFile(f);
+      return (
+        here.name === known.name &&
+        (!parts ||
+          (JSON.stringify(here.path ?? [here.name]) === JSON.stringify(path) &&
+            (here.topRole ?? here.role) === topRole))
+      );
+    };
     // Inbox and Archive have the same role names on the desktop.
     const role = known.role || "";
     if (same)
       return eligible.includes(same) &&
-        nameIn(same) === known.name &&
+        fits(same) &&
         (same.role ?? "") === role
         ? id
         : undefined;
     if (role) return eligible.find((f) => f.role === role)?.id;
+    // Without its parts, this could be another folder that only reads the same.
+    if (!parts && readsAsPath(known.name)) return;
     // Two folders with one name leave the target unknown.
-    const matches = eligible.filter(
-      (f) => !f.role && nameIn(f) === known.name,
-    );
+    const matches = eligible.filter((f) => !f.role && fits(f));
     return matches.length === 1 ? matches[0].id : undefined;
   };
 }
@@ -829,12 +880,15 @@ export function runRules(
           preview.folders,
           [preview.source, ...preview.targets].map((f) => f.id),
         );
-        // Only the folders on those paths are opened again.
+        // Only the folders above those are opened again.
         const now = ruleFolders(
           await withNested(
             graph,
             await graph.folders(),
-            new Set(places.map((f) => f.id)),
+            containersOf(
+              preview.folders,
+              [preview.source, ...preview.targets].map((f) => f.id),
+            ),
           ),
         );
         if (

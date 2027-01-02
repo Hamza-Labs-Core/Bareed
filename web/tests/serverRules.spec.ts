@@ -1071,3 +1071,33 @@ test("unreadable nested folders lock Inbox rules, short lists lock their moves",
   await expect(row(page, "Receipts").getByRole("button", { name: "Enable" })).toBeVisible();
   expect(state.writes).toHaveLength(0);
 });
+
+test("a destination's own folders can't block an Inbox rule", async ({ page }) => {
+  const state = await setup(page);
+  state.mail.nested = nestedYears();
+  await unlock(page);
+  for (const [from, to] of [["Tickets", "Projects"], ["Receipts", "P27"]] as const) {
+    await action(page, from, "Edit");
+    await page.getByLabel("Move to folder").selectOption("f-" + to);
+    await click(page, "Review change");
+    state.mail.childAnswers = { [to]: 500 };
+    await confirmChange(page);
+  }
+  expect(state.writes.map((r) => r.postDataJSON().actions.moveToFolder))
+    .toEqual(["f-Projects", "f-P27"]);
+});
+
+test("a search folder with an ordinary ID blocks a nested Inbox destination", async ({ page }) => {
+  const state = await setup(page);
+  state.mail.nested = nestedYears();
+  await unlock(page);
+  await action(page, "Tickets", "Edit");
+  await page.getByLabel("Move to folder").selectOption("f-P27");
+  await click(page, "Review change");
+  const child = (id: string, displayName: string, more = {}) =>
+    ({ id, displayName, parentFolderId: "f-Projects", isHidden: false, childFolderCount: 0, ...more });
+  state.mail.childAnswers.Projects = { value: [child("f-P27", "2027"),
+    child("f-archive", "archive", { "@odata.type": "#microsoft.graph.mailSearchFolder" })] };
+  await confirmChange(page, "Couldn’t verify mail folders");
+  expect(state.writes).toHaveLength(0);
+});
