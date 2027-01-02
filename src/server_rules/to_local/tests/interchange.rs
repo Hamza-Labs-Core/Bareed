@@ -3053,22 +3053,52 @@ fn outlook_cross_block_and_nested_keep_respects_reachability_and_stop() {
     assert!(copy_exact_halted[1].gaps.is_empty(), "{:?}", copy_exact_halted[1]);
     assert_eq!(copy_exact_halted[1].rule["actions"][0]["value"], "d-ship");
 
-    // 11. Provably unreachable `false` / post-`true` `else` branches do NOT block independent moves.
+    // 11. Consistent Outlook reachability across draft construction, halts, nested
+    // commands, and unconditional halts (including all three reviewer repros & variants).
     for script in [
+        // Repro 1: dead `if false { keep; stop; }` must neither leak keep nor create an inexact halt.
+        "require [\"fileinto\"];\r\nif false { keep; stop; }\r\nif header :contains \"subject\" \"x\" { fileinto \"Shipping\"; }\r\n",
+        // Repro 2: unconditional `if true { stop; }` makes later `fileinto :copy` unreachable.
+        "require [\"fileinto\", \"copy\"];\r\nif header :contains \"subject\" \"x\" { fileinto \"Shipping\"; }\r\nif true { stop; }\r\nfileinto :copy \"Archive\";\r\n",
+        // Repro 3: unreachable nested `if false { fileinto :copy ... }` does not refuse valid move.
+        "require [\"fileinto\", \"copy\"];\r\nif header :contains \"subject\" \"x\" { if false { fileinto :copy \"Archive\"; } fileinto \"Shipping\"; }\r\n",
+        // Dead `if false` before `elsif` move stays enabled without spurious branch gap.
+        "require [\"fileinto\"];\r\nif false { keep; } elsif header :contains \"subject\" \"x\" { fileinto \"Shipping\"; }\r\n",
+        // Dead top-level `if false { keep; }` / `if false { fileinto :copy ... }` / post-`true` `else { keep; }`.
         "require [\"fileinto\"];\r\nif false { keep; }\r\nif header :contains \"subject\" \"f1\" { fileinto \"Shipping\"; }\r\n",
         "require [\"fileinto\", \"copy\"];\r\nif false { fileinto :copy \"Archive\"; }\r\nif header :contains \"subject\" \"f2\" { fileinto \"Shipping\"; }\r\n",
         "require [\"fileinto\", \"imap4flags\"];\r\nif true { addflag \"\\\\Seen\"; } else { keep; }\r\nif header :contains \"subject\" \"f3\" { fileinto \"Shipping\"; }\r\n",
+        // Nested unconditional halt (`if true { stop; }`) makes later nested `fileinto :copy` unreachable.
+        "require [\"fileinto\", \"copy\"];\r\nif header :contains \"subject\" \"f5\" { fileinto \"Shipping\"; if true { stop; } fileinto :copy \"Archive\"; }\r\n",
     ] {
         let res = run_outlook(script);
         let move_draft = res.last().unwrap();
-        assert!(move_draft.gaps.is_empty(), "provably false branch must not block: {script} => {move_draft:?}");
+        assert!(
+            move_draft.gaps.is_empty() && move_draft.rule["enabled"] == true,
+            "unreachable dead branch must not disable/refuse move: {script} => {move_draft:?}"
+        );
         assert_eq!(move_draft.rule["actions"][0]["value"], "d-ship");
     }
     let false_after = run_outlook(
         "require [\"fileinto\"];\r\nif header :contains \"subject\" \"f4\" { fileinto \"Shipping\"; }\r\nif false { keep; }\r\n",
     );
-    assert!(false_after[0].gaps.is_empty(), "{:?}", false_after[0]);
+    assert!(false_after[0].gaps.is_empty() && false_after[0].rule["enabled"] == true);
     assert_eq!(false_after[0].rule["actions"][0]["value"], "d-ship");
+
+    // Negative controls: reachable `keep; stop;` inside `if true`, conditional `stop;`
+    // before `fileinto :copy`, and reachable nested `elsif true { fileinto ... }` STILL refuse.
+    for script in [
+        "require [\"fileinto\", \"copy\"];\r\nif header :contains \"subject\" \"x\" { fileinto \"Shipping\"; }\r\nif true { keep; stop; }\r\nfileinto :copy \"Archive\";\r\n",
+        "require [\"fileinto\", \"copy\"];\r\nif header :contains \"subject\" \"x\" { fileinto \"Shipping\"; }\r\nif header :contains \"subject\" \"y\" { stop; }\r\nfileinto :copy \"Archive\";\r\n",
+        "require [\"fileinto\"];\r\nif header :contains \"subject\" \"x\" { if false { fileinto \"Nowhere\"; } elsif true { fileinto \"Archive\"; } fileinto \"Shipping\"; }\r\n",
+    ] {
+        let res = run_outlook(script);
+        assert!(
+            res[0].rule.is_null(),
+            "reachable overlap/nested fileinto must still refuse: {script} => {:?}",
+            res[0]
+        );
+    }
 
     // 12. Genuine IMAP mappings stay intact for top-level `keep` and `fileinto :copy`.
     let imap_folders = vec![
@@ -3138,4 +3168,67 @@ fn outlook_cross_block_and_nested_keep_respects_reachability_and_stop() {
     assert_eq!(imported[0].gaps[0]["t"], "folder_ambiguous");
     assert!(imported[1].gaps.is_empty(), "{:?}", imported[1]);
     assert_eq!(imported[1].rule["folder"], "*");
+
+    // 14. Padded wildcard scopes (`" * "`, `" *"`, `"* "`) are rejected before trimming
+    // across import, legacy sweep migration, runtime, and export, preserving exact `"*"`.
+    let padded_file = json!({
+        "format": "bareed-rules",
+        "version": 1,
+        "folders": {
+            "d-in": {"name": "Inbox", "role": "inbox"},
+            "d-ship": {"name": "Shipping", "role": ""},
+        },
+        "templates": {},
+        "rules": [
+            {
+                "name": "Padded wildcard ordinary",
+                "enabled": true,
+                "folder": " * ",
+                "mode": "all",
+                "stop": false,
+                "conditions": [{"field": "subject", "op": "contains", "value": "p1"}],
+                "exceptions": [],
+                "actions": [{"type": "mark read"}],
+            },
+            {
+                "name": "Padded wildcard legacy sweep",
+                "enabled": true,
+                "sweep": {"sender": "p@example.test", "folder": " * ", "scope": "All messages", "destination": "d-ship"},
+            },
+            {
+                "name": "Exact intentional wildcard",
+                "enabled": true,
+                "folder": "*",
+                "mode": "all",
+                "stop": false,
+                "conditions": [{"field": "subject", "op": "contains", "value": "p2"}],
+                "exceptions": [],
+                "actions": [{"type": "mark read"}],
+            },
+        ]
+    });
+    let padded_res = with_outlook(&folders, |cx| from_json(&padded_file, cx)).unwrap();
+    assert!(padded_res[0].rule.is_null());
+    assert_eq!(padded_res[0].gaps[0]["t"], "folder_ambiguous");
+    assert!(padded_res[1].rule.is_null());
+    assert_eq!(padded_res[1].gaps[0]["t"], "folder_ambiguous");
+    assert!(padded_res[2].gaps.is_empty());
+    assert_eq!(padded_res[2].rule["folder"], "*");
+
+    let raw_padded_sweep = json!({
+        "id": "r-pad-sw",
+        "enabled": true,
+        "sweep": {"sender": "p@example.test", "folder": " * ", "scope": "All messages", "destination": "d-ship"},
+    });
+    assert_eq!(crate::rules::migrate_sweep_rule(&raw_padded_sweep), raw_padded_sweep);
+    let cfg = json!({"folders": [{"id": "d-in", "name": "Inbox", "role": "inbox"}]});
+    assert!(!crate::rules::applies_in(&cfg, &raw_padded_sweep, "d-in"));
+    assert!(!crate::rules::applies_in(
+        &cfg,
+        &json!({"enabled": true, "folder": " * ", "conditions": [], "actions": []}),
+        "d-in",
+    ));
+    let (sieve_pad, pad_left) = to_sieve(&[raw_padded_sweep], &folders, &json!({}), false, true);
+    assert!(!code(&sieve_pad).contains("fileinto"), "{sieve_pad}");
+    assert_eq!(pad_left.len(), 1);
 }

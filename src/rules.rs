@@ -869,7 +869,9 @@ pub fn is_legacy_sweep_rule(rule: &Value) -> bool {
 fn is_malformed_folder_field(v: Option<&Value>) -> bool {
     match v {
         None | Some(Value::Null) => false,
-        Some(Value::String(s)) => !s.is_empty() && s.trim().is_empty(),
+        Some(Value::String(s)) => {
+            (!s.is_empty() && s.trim().is_empty()) || (s != "*" && s.trim() == "*")
+        }
         Some(_) => true,
     }
 }

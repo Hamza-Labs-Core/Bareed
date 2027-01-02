@@ -8861,7 +8861,43 @@ impl Workspace {
         pairs
     }
     fn rule_editor_scope_choice(&self) -> Option<RuleScopeChoice> {
-        RuleScopeChoice::decode(&self.rule_field_value("Apply to"))
+        use slint::Model;
+        let f = self.fields.iter().find(|f| f.key == "Apply to")?;
+        let vk = f.value_key.trim();
+        if !vk.is_empty() {
+            // A non-empty picker key must never silently fall back to matching
+            // a different scope by display label. Reject unknown or unlisted
+            // keys so stale/invalid state fails closed.
+            let decoded = RuleScopeChoice::decode(vk)?;
+            if f.choice_keys.row_count() > 0
+                && f.choice_keys.row_count() == f.choices.row_count()
+            {
+                let in_choices = (0..f.choice_keys.row_count())
+                    .any(|idx| f.choice_keys.row_data(idx).is_some_and(|k| k.as_str() == vk));
+                if !in_choices {
+                    return None;
+                }
+            }
+            return Some(decoded);
+        }
+        let val = f.value.trim();
+        if f.choice_keys.row_count() > 0 && f.choice_keys.row_count() == f.choices.row_count() {
+            let mut matched: Option<String> = None;
+            for idx in 0..f.choices.row_count() {
+                if f.choices
+                    .row_data(idx)
+                    .is_some_and(|label| label.as_str() == val)
+                {
+                    let key = f.choice_keys.row_data(idx)?.to_string();
+                    if matched.is_some() {
+                        return None;
+                    }
+                    matched = Some(key);
+                }
+            }
+            return matched.as_deref().and_then(RuleScopeChoice::decode);
+        }
+        RuleScopeChoice::decode(val)
     }
     fn rule_keep_pairs() -> Vec<(String, String)> {
         vec![
@@ -42938,7 +42974,12 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
         .into_iter()
         .map(|value| field("", value.into()))
         .collect();
+        let scope_pairs = v.w.rule_editor_scope_pairs();
+        let inbox_key = RuleScopeChoice::folder_key("Inbox");
+        v.w.fields
+            .push(choose_mapped_value("Apply to", &scope_pairs, &inbox_key));
         let request = v.w.submit("Save", &v.ui).unwrap().unwrap();
+        assert_eq!(request["body"]["folder"], "Inbox");
         assert_eq!(
             request["body"]["actions"][0],
             json!({"type":"move","value":"Alle","archiveAll":true})
@@ -47994,6 +48035,16 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
                     "actions": [{"type": "mark read"}],
                 }),
                 json!({
+                    "id": "r-padded-star",
+                    "name": "Padded wildcard scope",
+                    "enabled": true,
+                    "folder": " * ",
+                    "mode": "all",
+                    "conditions": [{"field": "subject", "op": "contains", "value": "pad"}],
+                    "exceptions": [],
+                    "actions": [{"type": "move", "value": "Trash", "purgeAfterMove": true}],
+                }),
+                json!({
                     "id": "r-all",
                     "name": "Intentional all folders",
                     "enabled": true,
@@ -48066,8 +48117,9 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
             v.w.close_form(&v.ui);
         }
 
-        // 2. Literal `*` IMAP folder cannot be selected in the picker, and even if forced
-        // into Apply to, both Test rule and Save fail closed; intentional All folders works.
+        // 2. Literal `*` IMAP folder cannot be selected in the picker; stale/unlisted
+        // keys never fall back to display labels (`Inbox` / `All folders`); an explicit
+        // `Folder("*")` field fails closed with guidance; intentional All folders works.
         v.w.pick(rule_index(&v, "@rules/"), &v.ui).unwrap();
         v.command("New").unwrap();
         assert!(
@@ -48079,7 +48131,30 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
         v.w.edit_field(0, "Star test".into(), &v.ui);
         v.w.edit_field(3, "star".into(), &v.ui);
         let apply_i = field_idx(&v, "Apply to");
+        // Stale key while display label still says "Inbox" must fail closed (no label fallback).
         v.w.fields[apply_i].value_key = RuleScopeChoice::folder_key("*").into();
+        assert_eq!(v.w.rule_editor_scope_choice(), None);
+        assert!(v.w.submit("Test rule", &v.ui).is_err());
+        assert!(v.w.submit("Save", &v.ui).is_err());
+        // Stale removed key while display label says "All folders" must NOT widen via label fallback.
+        v.w.fields[apply_i].value = crate::i18n::tr("All folders").into();
+        v.w.fields[apply_i].value_key = RuleScopeChoice::folder_key("gone-folder").into();
+        assert_eq!(v.w.rule_editor_scope_choice(), None);
+        assert!(v.w.submit("Test rule", &v.ui).is_err());
+        assert!(v.w.submit("Save", &v.ui).is_err());
+        // An actual Apply to field selecting literal `folder:*` fails closed with guidance.
+        let star_pairs = vec![
+            (RuleScopeChoice::folder_key("*"), "*".to_owned()),
+            (RuleScopeChoice::All.encode(), crate::i18n::tr("All folders").to_owned()),
+        ];
+        let star_key = RuleScopeChoice::folder_key("*");
+        v.w.fields[apply_i] = choose_mapped_value("Apply to", &star_pairs, &star_key);
+        assert_eq!(
+            v.w.rule_editor_scope_choice(),
+            Some(RuleScopeChoice::Folder("*".into()))
+        );
+        v.w.update_rule_editor_notice(&v.ui, false);
+        assert!(!v.ui.get_form_message().is_empty());
         assert!(v.w.submit("Test rule", &v.ui).is_err());
         assert!(v.w.submit("Save", &v.ui).is_err());
         // Switching to intentional All folders succeeds cleanly.
@@ -48087,6 +48162,22 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
         let all_save = v.w.submit("Save", &v.ui).unwrap().unwrap();
         assert_eq!(all_save["body"]["folder"], "*");
         v.w.close_form(&v.ui);
+
+        // 2b. Padded wildcard scope (`" * "`) opens as Invalid, blocks preview/save until
+        // explicit repair + deletion confirmation, and never widens to All folders.
+        let pad_idx = rule_index(&v, "r-padded-star");
+        v.w.pick(pad_idx, &v.ui).unwrap();
+        v.run(Lane::Detail);
+        v.command("Edit").unwrap();
+        assert_eq!(v.w.rule_editor_scope_choice(), Some(RuleScopeChoice::Invalid));
+        v.w.edit_field(0, "Renamed padded star".into(), &v.ui);
+        assert!(v.w.submit("Test rule", &v.ui).is_err());
+        assert!(v.w.submit("Save", &v.ui).is_err());
+        v.w.submit("Cancel", &v.ui).unwrap();
+        assert_eq!(
+            v.store.record("a", "Rules", "r-padded-star").unwrap()["folder"],
+            " * "
+        );
 
         // 3. Rename / remap refuses to widen `Projects -> *` and refuses to corrupt intentional `*`.
         let to_star: std::collections::HashMap<String, String> =
@@ -48104,15 +48195,31 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
             "*"
         );
 
-        // 4. Sweep rejects ambiguous literal `*` folder without explicit `allFolders: true`,
-        // while intentional All folders (`allFolders: true`) still previews cleanly.
+        // 4. Sweep rejects ambiguous literal `*` folder and padded `" * "` without explicit
+        // `allFolders: true`, while intentional All folders (`"*"` + `allFolders: true`) works.
         let now = 1_800_000_000_000_000i64;
+        for bad_folder in ["*", " * "] {
+            assert!(v
+                .store
+                .preview_sweep(
+                    "a",
+                    &json!({
+                        "folder": bad_folder,
+                        "destination": "Archive",
+                        "sender": "s@example.test",
+                        "scope": "All messages",
+                    }),
+                    now,
+                )
+                .is_err());
+        }
         assert!(v
             .store
             .preview_sweep(
                 "a",
                 &json!({
-                    "folder": "*",
+                    "folder": " * ",
+                    "allFolders": true,
                     "destination": "Archive",
                     "sender": "s@example.test",
                     "scope": "All messages",
