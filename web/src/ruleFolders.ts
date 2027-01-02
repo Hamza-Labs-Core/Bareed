@@ -91,6 +91,42 @@ const atOnce = 3;
 const maxDepth = 10;
 const maxRequests = 100;
 const maxNested = 1000;
+// Every walk of a mailbox shares these places, whichever window, preview,
+// import, run or change started it. The sidebar has its own.
+interface Places {
+  free: number;
+  queue: (() => void)[];
+}
+const places = new WeakMap<Graph, Places>();
+/**
+ * Waits in line for a place and resolves to the function that gives it back. A
+ * walk that is ended by `signal` leaves the line at once. A place is only ever
+ * held during one request, which has a time limit, so the line always moves.
+ */
+async function takePlace(graph: Graph, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  const shared = places.get(graph) ?? { free: atOnce, queue: [] };
+  places.set(graph, shared);
+  if (shared.free > 0) shared.free--;
+  else
+    await new Promise<void>((resolve, reject) => {
+      const enter = () => {
+        signal?.removeEventListener("abort", leave);
+        resolve();
+      };
+      const leave = () => {
+        shared.queue.splice(shared.queue.indexOf(enter), 1);
+        reject(signal?.reason);
+      };
+      shared.queue.push(enter);
+      signal?.addEventListener("abort", leave, { once: true });
+    });
+  return () => {
+    const next = shared.queue.shift();
+    if (next) next();
+    else shared.free++;
+  };
+}
 // Whether a folder has others inside that a rule could use.
 const opens = (f: Folder) =>
   isFolderId(f.id) && (f.childFolderCount ?? 0) > 0 && f.isHidden !== true &&
@@ -124,13 +160,20 @@ export async function withNested(
     let cursor: Cursor | undefined;
     try {
       do {
-        signal?.throwIfAborted();
-        if (ended || requests >= maxRequests) {
-          ended = true;
-          return;
+        const leavePlace = await takePlace(graph, signal);
+        let page: Awaited<ReturnType<Graph["childFolders"]>>;
+        try {
+          // All of this can have changed while waiting.
+          signal?.throwIfAborted();
+          if (ended || requests >= maxRequests) {
+            ended = true;
+            return;
+          }
+          requests++;
+          page = await graph.childFolders(parent.id, cursor);
+        } finally {
+          leavePlace();
         }
-        requests++;
-        const page = await graph.childFolders(parent.id, cursor);
         if (!Array.isArray(page.value)) throw new Error("Invalid folder list");
         found.push(...page.value);
         nested += page.value.length;
