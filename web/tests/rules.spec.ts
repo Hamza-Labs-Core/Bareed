@@ -3509,28 +3509,62 @@ for (const outcome of ["success", "failure"] as const)
     expect(state.writes).toEqual([]);
   });
 
-const throttledOnce = async (page: Page) =>
-  (await page.waitForResponse((r) => r.status() === 429)).finished();
-// Longer than the longest Retry-After that Bareed waits for.
-const outlastRetry = (page: Page) => page.waitForTimeout(5500);
+// Follows the page's own timers, as Bareed drops the body of a 429 and its
+// response may never count as finished. Nothing else in Bareed waits 4 seconds.
+// Needs the clock installed before the page loads.
+const retryAfter = "4";
+async function retryDelays(page: Page) {
+  await page.evaluate((length) => {
+    const seen = { started: 0, cancelled: 0 };
+    const waiting = new Set<unknown>();
+    const start = window.setTimeout as (...args: unknown[]) => number;
+    const cancel = window.clearTimeout;
+    Object.assign(window, {
+      retryDelays: seen,
+      setTimeout: (run: () => void, ms?: number, ...args: unknown[]) => {
+        if (ms !== length) return start(run, ms, ...args);
+        const timer: number = start(() => {
+          waiting.delete(timer);
+          run();
+        }, ms);
+        waiting.add(timer);
+        seen.started++;
+        return timer;
+      },
+      clearTimeout: (timer?: number) => {
+        if (waiting.delete(timer)) seen.cancelled++;
+        cancel(timer);
+      },
+    });
+  }, Number(retryAfter) * 1000);
+  return (started: number, cancelled: number) =>
+    expect
+      .poll(() => page.evaluate(() => Reflect.get(window, "retryDelays")))
+      .toEqual({ started, cancelled });
+}
+// Runs every timer that is left from a retry delay.
+const outlastRetry = (page: Page) =>
+  page.clock.fastForward(Number(retryAfter) * 1000 + 500);
 
 test("rules windows closed during a retry delay never send the retry", async ({
   page,
 }) => {
+  await page.clock.install();
   const state = await nestedMailbox(
     page,
     years(),
     [mail("a")],
     [rule("r", { actions: { move: "f-C27" } })],
   );
+  const delays = await retryDelays(page);
   // One request of each window. Together they would hold all three places.
-  state.throttled = { 1: "5", 3: "5", 5: "5" };
-  for (const sent of [2, 4, 6]) {
-    const throttled = throttledOnce(page);
+  state.throttled = { 1: retryAfter, 3: retryAfter, 5: retryAfter };
+  for (const window of [1, 2, 3]) {
     await open(page);
-    await throttled;
-    await expect.poll(() => state.opened.length).toBe(sent);
+    await delays(window, window - 1);
+    await expect.poll(() => state.opened.length).toBe(window * 2);
     await button(page, "Close").click();
+    await delays(window, window);
   }
   await open(page);
   await preview(page);
@@ -3538,7 +3572,11 @@ test("rules windows closed during a retry delay never send the retry", async ({
   // The fourth window and its preview, each in full, and no retry.
   expect(state.opened).toHaveLength(12);
   await outlastRetry(page);
-  expect(state.opened).toHaveLength(12);
+  // A retry would be counted before this preview's three.
+  await preview(page);
+  await expect(rows(page)).toHaveCount(1);
+  expect(state.opened).toHaveLength(15);
+  await delays(3, 3);
   await expect(panel(page).getByRole("alert")).toHaveCount(0);
   expect(state.insidePeak).toBeLessThanOrEqual(3);
   expect(state.insideWaiting).toBe(0);
@@ -3547,28 +3585,31 @@ test("rules windows closed during a retry delay never send the retry", async ({
 test("a walk replaced by a preview during a retry delay never sends the retry", async ({
   page,
 }) => {
+  await page.clock.install();
   const { state, releaseList } = await heldRefresh(page);
+  const delays = await retryDelays(page);
   const [newer, releaseNewer] = pause();
   state.holdInside = { "f-Projects": newer, "f-Clients": newer };
   await preview(page);
   await expect.poll(() => state.opened.length).toBe(2);
   state.holdInside = {};
-  state.throttled = { 3: "5" };
-  const throttled = throttledOnce(page);
+  state.throttled = { 3: retryAfter };
   // The refresh starts a walk whose first request is told to wait.
   releaseList();
-  await throttled;
+  await delays(1, 0);
   releaseNewer();
   await expect(rows(page)).toHaveCount(1);
   await expect(button(page, "Preview")).toBeEnabled();
+  await delays(1, 1);
   // Its other request had its turn, as had the rest of the preview.
   await expect.poll(() => state.opened.length).toBe(5);
   await outlastRetry(page);
-  expect(state.opened).toHaveLength(5);
   await expect(panel(page).getByRole("alert")).toHaveCount(0);
+  // A retry would be counted before this preview's three.
   await preview(page);
   await expect(rows(page)).toHaveCount(1);
   expect(state.opened).toHaveLength(8);
+  await delays(1, 1);
   expect(state.insidePeak).toBe(3);
   expect(state.writes).toEqual([]);
 });

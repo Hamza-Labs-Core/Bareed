@@ -4,7 +4,7 @@ A standalone English and Arabic browser client for a personal Microsoft account 
 
 ## Run the browser tests
 
-Use Node 24 and npm from this directory in a full checkout. The Web mailbox workflow runs these commands on Linux.
+Use Node 24 and npm from this directory in a full checkout. The Web mailbox workflow runs these commands on Linux, with one job per browser.
 
 ```sh
 npm ci
@@ -18,7 +18,7 @@ CI packs [wrangler.jsonc](wrangler.jsonc) and the production `dist/` into one ar
 
 Leave the committed [config.json](public/config.json) empty for this run. The unconfigured test checks that build as shipped. Other tests intercept the configuration request to supply a synthetic client ID. Playwright routes the Microsoft identity pages, token exchange and Graph calls inside each browser context. It blocks unexpected external requests and service workers. The real MSAL client and redirect bridge run in Chromium, Firefox and WebKit. No cloud account, credentials or registration are required. Test code stays outside the Vite entries.
 
-CI saves screenshots of synthetic mail as the **synthetic-mailbox** artifact. The tests cover consent denial, opening and paging Inbox, custom folders, search, text rendering, downloads, recoverable errors, mobile navigation in both directions, composing and replying with Cc and Bcc, recipient changes on the Outlook draft, attachment upload, reload recovery, failed uploads, quota limits, uncertain submission and sign-out. These checks cannot verify a tenant's registration, actual Outlook behavior or delivery.
+CI saves screenshots of synthetic mail in one **synthetic-mailbox** artifact per browser. The tests cover consent denial, opening and paging Inbox, custom folders, search, text rendering, downloads, recoverable errors, mobile navigation in both directions, composing and replying with Cc and Bcc, recipient changes on the Outlook draft, attachment upload, reload recovery, failed uploads, quota limits, uncertain submission and sign-out. These checks cannot verify a tenant's registration, actual Outlook behavior or delivery.
 
 ## Run against a registered client
 
