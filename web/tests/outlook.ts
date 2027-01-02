@@ -86,9 +86,16 @@ export async function outlook(page: Page, configured = true) {
       string,
       { parent: string; name: string; [key: string]: unknown }
     >,
+    // Folders Outlook no longer has, by ID without "f-".
+    gone: [] as string[],
     // Replaces the listing inside one folder. A number is a status.
     childAnswers: {} as Record<string, unknown>,
     childPageSize: 100,
+    // Holds the answer about one folder, already made, until this resolves.
+    holdChildren: {} as Record<string, Promise<void>>,
+    // Requests for what is inside a folder: unanswered now, and the most ever.
+    childrenWaiting: 0,
+    childrenPeak: 0,
     prompts: [] as URLSearchParams[],
     confirmed: true,
     showSentCopy: false,
@@ -314,19 +321,35 @@ export async function outlook(page: Page, configured = true) {
     const opened = /^\/mailFolders\/f-([^/]+)\/childFolders$/.exec(part)?.[1];
     if (opened) {
       expect(url.searchParams.get("includeHiddenFolders")).toBe("true");
+      state.childrenPeak = Math.max(
+        state.childrenPeak,
+        ++state.childrenWaiting,
+      );
+      const held = state.holdChildren[opened];
+      const reply = async (data: unknown, status?: number) => {
+        if (held) await held;
+        // Before the answer leaves, as the page may ask again at once.
+        state.childrenWaiting--;
+        // The page that asked may be gone.
+        return json(data, status).catch((error) => {
+          if (!held) throw error;
+        });
+      };
       const answer = state.childAnswers[opened];
-      if (typeof answer === "number") return json({}, answer);
-      if (answer) return json(answer);
+      if (typeof answer === "number") return reply({}, answer);
+      if (answer) return reply(answer);
       const start = Number(url.searchParams.get("$skiptoken") ?? 0);
       const end = start + state.childPageSize;
       const list = inside(opened).map(([id]) => nestedFolder(id));
       url.searchParams.set("$skiptoken", String(end));
-      return json({
+      const data = {
         value: list.slice(start, end),
         ...(end < list.length ? { "@odata.nextLink": url.href } : {}),
-      });
+      };
+      return reply(data);
     }
     const deep = /^\/mailFolders\/f-([^/]+)$/.exec(part)?.[1];
+    if (deep && state.gone.includes(deep)) return json({}, 404);
     if (deep && Object.hasOwn(state.nested, deep))
       return json(nestedFolder(deep));
     if (/^\/mailFolders\/[^/]+$/.test(part))
@@ -398,6 +421,10 @@ export async function outlook(page: Page, configured = true) {
         return json({ error: { message: "private diagnostic" } }, 500);
       if (url.searchParams.has("$search"))
         return json({ value: [{ ...message, subject: "Search result" }] });
+      const box = /^\/mailFolders\/f-([^/]+)\/messages$/.exec(part)?.[1];
+      if (box && state.gone.includes(box)) return json({}, 404);
+      if (box && Object.hasOwn(state.nested, box))
+        return json({ value: [{ ...message, subject: "Mail in " + box }] });
       if (part.includes("Projects"))
         return json({ value: [{ ...message, subject: "Project notes" }] });
       if (part.includes("inbox")) {
