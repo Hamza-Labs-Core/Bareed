@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
-import { expect, test, type Page } from "@playwright/test";
-import { login, outlook } from "./outlook";
+import { expect, type Page } from "@playwright/test";
+import { login, outlook, test } from "./outlook";
 
 const key = "bareed.rules.v1.alex.9188040d-6c67-4c5b-b112-36a304b66dad";
 const button = (page: Page, name: string) =>
