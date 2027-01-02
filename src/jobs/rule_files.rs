@@ -34,6 +34,10 @@ fn can_execute_stop(rule: &Value) -> bool {
         && !rule["sweep"].is_object()
         && !crate::rules::has_malformed_folder_spec(rule)
 }
+/// Sort key matching `Store::rules` execution order in `src/store.rs`.
+fn rule_exec_key(rule: &Value) -> (u64, String) {
+    (rule["order"].as_u64().unwrap_or(u64::MAX), val(rule, "/id"))
+}
 /// A rule that sends or deletes mail, or that trusts a sender, waits for the
 /// reader to turn it on.
 fn needs_a_look(rule: &Value) -> bool {
@@ -71,6 +75,7 @@ pub(crate) fn import(s: &Store, account: &str, bytes: &[u8], now: DateTime<Utc>)
     let (mut left, mut last) = (vec![], String::new());
     let total = brought.len();
     let mut lost_stop = false;
+    let mut required_stop_before: Option<(u64, String)> = None;
     for mut one in brought {
         let mut rule = one.rule;
         if lost_stop && rule.is_object() && rule["enabled"] == true {
@@ -80,7 +85,8 @@ pub(crate) fn import(s: &Store, account: &str, bytes: &[u8], now: DateTime<Utc>)
             }
             rule["enabled"] = json!(false);
         }
-        if !one.gaps.is_empty() {
+        let had_gaps = !one.gaps.is_empty();
+        if had_gaps {
             left.push(json!({"label":one.name,"gaps":one.gaps}));
         }
         if rule.is_null() {
@@ -93,16 +99,23 @@ pub(crate) fn import(s: &Store, account: &str, bytes: &[u8], now: DateTime<Utc>)
         let wanted_active_stop = rule["enabled"] == true && rule["stop"] == true;
         if existing.iter().any(|e| same(e, &rule)) {
             already += 1;
-            if wanted_active_stop
-                && !existing
+            if wanted_active_stop {
+                if let Some(min_key) = existing
                     .iter()
-                    .any(|e| same(e, &rule) && can_execute_stop(e))
-            {
-                lost_stop = true;
+                    .filter(|e| same(e, &rule) && can_execute_stop(e))
+                    .map(rule_exec_key)
+                    .min()
+                {
+                    required_stop_before = Some(match required_stop_before {
+                        Some(prev) => prev.max(min_key),
+                        None => min_key,
+                    });
+                } else {
+                    lost_stop = true;
+                }
             }
             continue;
         }
-        let kept = rule.clone();
         if let Err(e) = validate_and_prepare_rule(s, account, &mut rule, now) {
             left.push(json!({"label":one.name,"problem":e.to_string()}));
             if wanted_active_stop {
@@ -113,26 +126,53 @@ pub(crate) fn import(s: &Store, account: &str, bytes: &[u8], now: DateTime<Utc>)
         if !one.gaps.is_empty() || needs_a_look(&rule) {
             rule["enabled"] = json!(false);
         }
-        if wanted_active_stop && rule["enabled"] != true {
-            lost_stop = true;
-        }
         if !one.gaps.is_empty() {
             rule["source"] = json!({"file":kind.name(),"gaps":one.gaps});
         }
         // Each is stored after the one before it, so they run in the file's
         // order.
-        for attempt in 0.. {
-            let id = s.save_item(account, "Rules", rule.clone())?;
-            if id > last {
-                last = id;
-                break;
+        let saved_id = {
+            let mut attempt = 0u8;
+            loop {
+                let id = s.save_item(account, "Rules", rule.clone())?;
+                if id > last {
+                    last = id.clone();
+                    break id;
+                }
+                s.remove(account, "Rules", &id)?;
+                if attempt == 50 {
+                    return Err(crate::i18n::tr("Couldn't save the rule in order.").into());
+                }
+                attempt += 1;
             }
-            s.remove(account, "Rules", &id)?;
-            if attempt == 50 {
-                return Err(crate::i18n::tr("Couldn't save the rule in order.").into());
+        };
+        // Verify that any deduplicated earlier active stopping rule actually
+        // precedes this saved rule in `Store::rules` execution order without
+        // reordering existing unrelated rules.
+        let saved_key = (rule["order"].as_u64().unwrap_or(u64::MAX), saved_id.clone());
+        if rule["enabled"] == true
+            && required_stop_before
+                .as_ref()
+                .is_some_and(|req| saved_key <= *req)
+        {
+            let g = to_local::gap("stopped", "", "", "");
+            if !one.gaps.contains(&g) {
+                one.gaps.push(g);
+            }
+            rule["enabled"] = json!(false);
+            rule["source"] = json!({"file":kind.name(),"gaps":one.gaps});
+            rule["id"] = json!(saved_id);
+            s.save_item(account, "Rules", rule.clone())?;
+            if !had_gaps {
+                left.push(json!({"label":one.name,"gaps":one.gaps}));
             }
         }
-        existing.push(kept);
+        if wanted_active_stop && rule["enabled"] != true {
+            lost_stop = true;
+        }
+        let mut stored = rule.clone();
+        stored["id"] = json!(saved_id);
+        existing.push(stored);
         added += 1;
         off += usize::from(rule["enabled"] != true);
     }

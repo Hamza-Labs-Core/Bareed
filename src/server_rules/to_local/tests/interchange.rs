@@ -3969,3 +3969,256 @@ fn ordered_stop_semantics_across_export_rwz_and_execution_aware_dedup() {
     let (matched_off, _) = prep_off.rules_for(&vip_x, now, &past);
     assert!(matched_off.is_empty(), "VIP mail must not move to Shipping when VIP stop is off");
 }
+
+#[test]
+fn malformed_action_stop_execution_order_dedup_and_unicode_address_stop_guards() {
+    let now = 1_800_000_000_000_000i64;
+    let past = crate::rules::PastKept::new();
+    let folders = vec![
+        outlook_folder("d-in", "Inbox", "inbox", ""),
+        outlook_folder("d-arch", "Archive", "archive", ""),
+        outlook_folder("d-ship", "Shipping", "", ""),
+        outlook_folder("d-trash", "Deleted Items", "trash", ""),
+    ];
+    let cfg = json!({
+        "id": "out",
+        "email": "me@outlook.test",
+        "provider": "outlook",
+        "folders": [
+            {"id": "d-in", "name": "Inbox", "role": "inbox", "parentFolderId": ""},
+            {"id": "d-arch", "name": "Archive", "role": "archive", "parentFolderId": ""},
+            {"id": "d-ship", "name": "Shipping", "role": "", "parentFolderId": ""},
+            {"id": "d-trash", "name": "Deleted Items", "role": "trash", "parentFolderId": ""},
+        ]
+    });
+
+    // 1. Malformed Outlook action (`{"type":"move","value":42}`) on an enabled Inbox VIP stop
+    // STILL matches and stops in `Prepared::rules_for`. Exporting must therefore treat its
+    // omission as a lost stop across JSON export, embedded Sieve JSON, and executable Sieve.
+    let bad_action_vip_stop = json!({
+        "id": "r-bad-act-vip",
+        "name": "VIP malformed action stop",
+        "enabled": true,
+        "folder": "d-in",
+        "mode": "all",
+        "stop": true,
+        "conditions": [{"field": "sender", "op": "equals", "value": "vip@example.test"}],
+        "exceptions": [],
+        "actions": [{"type": "move", "value": 42}],
+    });
+    let ship_after = json!({
+        "name": "Subject x to Shipping",
+        "enabled": true,
+        "folder": "d-in",
+        "mode": "all",
+        "stop": false,
+        "conditions": [{"field": "subject", "op": "contains", "value": "x"}],
+        "exceptions": [],
+        "actions": [{"type": "move", "value": "d-ship"}],
+    });
+    let purge_after = json!({
+        "name": "Subject x purge",
+        "enabled": true,
+        "folder": "d-in",
+        "mode": "all",
+        "stop": false,
+        "conditions": [{"field": "subject", "op": "contains", "value": "x"}],
+        "exceptions": [],
+        "actions": [{"type": "move", "value": "d-trash", "purgeAfterMove": true}],
+    });
+    let vip_x = json!({
+        "folder": "d-in",
+        "subject": "x",
+        "from": {"emailAddress": {"address": "vip@example.test"}},
+    });
+    let runtime_rules = [bad_action_vip_stop.clone(), ship_after.clone()];
+    let prep_rt = crate::rules::Prepared::new(&cfg, &runtime_rules);
+    let (rt_matched, rt_stopped) = prep_rt.rules_for(&vip_x, now, &past);
+    assert!(rt_stopped, "malformed-action rule still stops at runtime");
+    assert_eq!(rt_matched.len(), 1);
+    assert_eq!(rt_matched[0].rule["id"], "r-bad-act-vip");
+
+    let (exp_json, exp_left) = export_json(
+        &[bad_action_vip_stop.clone(), ship_after.clone()],
+        &folders,
+        &json!({}),
+        true,
+    );
+    assert_eq!(exp_json["rules"].as_array().unwrap().len(), 1);
+    assert_eq!(exp_json["rules"][0]["enabled"], false);
+    assert_eq!(exp_left.len(), 2, "{exp_left:?}");
+    assert_eq!(exp_left[1].1[0]["t"], "stopped");
+
+    let (sieve_purge, sieve_left) = to_sieve(
+        &[bad_action_vip_stop, purge_after],
+        &folders,
+        &json!({}),
+        false,
+        true,
+    );
+    assert!(!code(&sieve_purge).contains("discard;"), "{sieve_purge}");
+    assert_eq!(sieve_left.len(), 2, "{sieve_left:?}");
+    assert_eq!(sieve_left[1].1[0]["t"], "stopped");
+    let (_, reimported) =
+        with_outlook(&folders, |cx| read(sieve_purge.as_bytes(), "me@outlook.test", cx)).unwrap();
+    assert_eq!(reimported.len(), 1);
+    assert_eq!(reimported[0].rule["enabled"], false);
+
+    // 2. Deduplication must validate actual `Store::rules` execution order without reordering
+    // existing unrelated rules. An enabled VIP stop with id `"r-vip"` and no `order` sorts
+    // AFTER newly generated timestamp IDs, so importing `[VIP stop, Shipping]` must disable
+    // Shipping rather than letting Shipping run before `r-vip`.
+    let tmp = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(tmp.path()).unwrap();
+    store.save_config("out-late", &cfg).unwrap();
+    store
+        .save_item(
+            "out-late",
+            "Rules",
+            json!({
+                "id": "r-unrelated",
+                "name": "Unrelated",
+                "enabled": true,
+                "folder": "d-in",
+                "mode": "all",
+                "stop": false,
+                "conditions": [{"field": "subject", "op": "contains", "value": "zz"}],
+                "exceptions": [],
+                "actions": [{"type": "flag"}],
+            }),
+        )
+        .unwrap();
+    store
+        .save_item(
+            "out-late",
+            "Rules",
+            json!({
+                "id": "r-vip",
+                "name": "VIP to Archive",
+                "enabled": true,
+                "folder": "d-in",
+                "mode": "all",
+                "stop": true,
+                "conditions": [{"field": "sender", "op": "equals", "value": "vip@example.test"}],
+                "exceptions": [],
+                "actions": [{"type": "move", "value": "d-arch"}],
+            }),
+        )
+        .unwrap();
+    let pair_bytes = serde_json::to_vec(&json!({
+        "format": "bareed-rules",
+        "version": 1,
+        "folders": {
+            "d-in": {"name": "Inbox", "role": "inbox"},
+            "d-arch": {"name": "Archive", "role": "archive"},
+            "d-ship": {"name": "Shipping", "role": ""},
+        },
+        "templates": {},
+        "rules": [
+            {
+                "name": "VIP to Archive",
+                "enabled": true,
+                "folder": "d-in",
+                "mode": "all",
+                "stop": true,
+                "conditions": [{"field": "sender", "op": "equals", "value": "vip@example.test"}],
+                "exceptions": [],
+                "actions": [{"type": "move", "value": "d-arch"}],
+            },
+            ship_after.clone(),
+        ]
+    }))
+    .unwrap();
+    let late_rep =
+        crate::jobs::import_rules(&store, "out-late", &pair_bytes, chrono::Utc::now()).unwrap();
+    assert_eq!(late_rep["already"], 1, "{late_rep}");
+    assert_eq!(late_rep["added"], 1, "{late_rep}");
+    assert_eq!(late_rep["off"], 1, "{late_rep}");
+    // Existing rules were not reordered or given synthetic `order` values.
+    assert!(store.record("out-late", "Rules", "r-vip").unwrap()["order"].is_null());
+    assert!(store.record("out-late", "Rules", "r-unrelated").unwrap()["order"].is_null());
+    let late_rules = store.rules("out-late").unwrap();
+    let prep_late = crate::rules::Prepared::new(&cfg, &late_rules);
+    let (late_matched, late_stopped) = prep_late.rules_for(&vip_x, now, &past);
+    assert!(late_stopped);
+    assert_eq!(late_matched.len(), 1);
+    assert_eq!(late_matched[0].rule["id"], "r-vip");
+    assert_eq!(late_matched[0].actions[0]["value"], "d-arch");
+
+    // Positive control: when existing `r-vip` has `order: 1` (genuinely precedes newly saved
+    // rules in `Store::rules`), Shipping imports enabled and VIP mail still stops at `r-vip`.
+    store.save_config("out-ordered", &cfg).unwrap();
+    store
+        .save_item(
+            "out-ordered",
+            "Rules",
+            json!({
+                "id": "r-vip",
+                "order": 1,
+                "name": "VIP to Archive",
+                "enabled": true,
+                "folder": "d-in",
+                "mode": "all",
+                "stop": true,
+                "conditions": [{"field": "sender", "op": "equals", "value": "vip@example.test"}],
+                "exceptions": [],
+                "actions": [{"type": "move", "value": "d-arch"}],
+            }),
+        )
+        .unwrap();
+    let ord_rep =
+        crate::jobs::import_rules(&store, "out-ordered", &pair_bytes, chrono::Utc::now()).unwrap();
+    assert_eq!(ord_rep["already"], 1, "{ord_rep}");
+    assert_eq!(ord_rep["added"], 1, "{ord_rep}");
+    assert_eq!(ord_rep["off"], 0, "{ord_rep}");
+    let ord_rules = store.rules("out-ordered").unwrap();
+    let prep_ord = crate::rules::Prepared::new(&cfg, &ord_rules);
+    let (ord_vip, ord_stopped) = prep_ord.rules_for(&vip_x, now, &past);
+    assert!(ord_stopped);
+    assert_eq!(ord_vip.len(), 1);
+    assert_eq!(ord_vip[0].actions[0]["value"], "d-arch");
+    let non_vip_x = json!({
+        "folder": "d-in",
+        "subject": "x",
+        "from": {"emailAddress": {"address": "other@example.test"}},
+    });
+    let (ord_other, _) = prep_ord.rules_for(&non_vip_x, now, &past);
+    assert_eq!(ord_other.len(), 1);
+    assert_eq!(ord_other[0].actions[0]["value"], "d-ship");
+
+    // 3. Sieve `address :comparator "i;unicode-casemap"` disagrees with Bareed's
+    // `fold_address_raw` (`ß` != `ss`), so neither direct `stop;` nor nested unconditional
+    // `if true { stop; }` may treat it as an exact exception guarding a later Shipping move.
+    let run_outlook = |script: &str| {
+        with_outlook(&folders, |cx| {
+            read(script.as_bytes(), "me@outlook.test", cx)
+        })
+        .unwrap()
+        .1
+    };
+    for script in [
+        "require [\"fileinto\", \"comparator-i;unicode-casemap\"];\r\nif address :comparator \"i;unicode-casemap\" :is \"from\" \"straße@example.test\" { keep; if true { stop; } }\r\nif header :contains \"subject\" \"x\" { fileinto \"Shipping\"; }\r\n",
+        "require [\"fileinto\", \"comparator-i;unicode-casemap\"];\r\nif address :comparator \"i;unicode-casemap\" :is \"from\" \"straße@example.test\" { keep; stop; }\r\nif header :contains \"subject\" \"x\" { fileinto \"Shipping\"; }\r\n",
+    ] {
+        let out = run_outlook(script);
+        assert!(
+            out[1].rule.is_null(),
+            "unicode address stop must not silently let STRASSE@example.test move: {script} => {:?}",
+            out[1]
+        );
+    }
+
+    // Positive control: ASCII `address :is "from"` with nested unconditional `if true { stop; }`
+    // agrees with `fold_address_raw` and still excludes VIP mail accurately in `Prepared::rules_for`.
+    let ascii_nested_stop = concat!(
+        "require [\"fileinto\"];\r\n",
+        "if address :is \"from\" \"vip@example.test\" { keep; if true { stop; } }\r\n",
+        "if header :contains \"subject\" \"x\" { fileinto \"Shipping\"; }\r\n",
+    );
+    let ok_ascii = run_outlook(ascii_nested_stop);
+    assert!(ok_ascii[1].gaps.is_empty() && ok_ascii[1].rule["enabled"] == true, "{:?}", ok_ascii[1]);
+    let ascii_rules = [ok_ascii[1].rule.clone()];
+    let prep_ascii = crate::rules::Prepared::new(&cfg, &ascii_rules);
+    assert!(prep_ascii.rules_for(&vip_x, now, &past).0.is_empty());
+    assert_eq!(prep_ascii.rules_for(&non_vip_x, now, &past).0.len(), 1);
+}

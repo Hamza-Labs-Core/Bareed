@@ -9691,7 +9691,13 @@ impl Workspace {
                 self.update_rule_editor_notice(ui, true);
             } else if i == 4 {
                 let action = canonical_field_value(&self.fields[4]);
-                let prev = if self.fields[5].choices.row_count() == 0 {
+                let had_folder_dest_picker = self.fields[5].key
+                    == "Destination folder or category"
+                    && self.fields[5].choice_keys.row_count() > 0;
+                let prev = if self.fields[5].choices.row_count() == 0
+                    || (had_folder_dest_picker
+                        && matches!(action.as_str(), "copy" | "move" | "mark read and move"))
+                {
                     canonical_field_value(&self.fields[5])
                 } else {
                     String::new()
@@ -49031,5 +49037,260 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
         );
         assert!(sweep::sieve_sweep_change("s@example.test", "   ", None).is_err());
         let _ = now;
+    }
+
+    #[test]
+    fn reselect_dest_subfolder_purge_confirm_and_store_execution_after_refresh() {
+        let tmp = tempfile::tempdir().unwrap();
+        let now = 1_800_000_000_000_000i64;
+        let base_folders_json = json!([
+            {"id": "INBOX", "name": "INBOX", "role": "inbox", "parentFolderId": ""},
+            {"id": "Archive", "name": "Archive", "role": "archive", "parentFolderId": ""},
+            {"id": "Trash", "name": "Trash", "role": "trash", "parentFolderId": ""},
+            {"id": "Projects", "name": "Projects", "role": "", "parentFolderId": ""},
+            {"id": "Projects/Sub", "name": "Projects/Sub", "role": "", "parentFolderId": "Projects"},
+        ]);
+        {
+            let seed = Store::open(tmp.path()).unwrap();
+            seed.save_config(
+                "a",
+                &json!({
+                    "id": "a",
+                    "email": "me@imap.test",
+                    "provider": "imap",
+                    "folders": base_folders_json,
+                }),
+            )
+            .unwrap();
+            for (mid, folder) in [
+                ("m-in-purge", "INBOX"),
+                ("m-proj-purge", "Projects"),
+                ("m-sub-purge", "Projects/Sub"),
+                ("m-arch-keep", "Archive"),
+            ] {
+                seed.ingest(
+                    "a",
+                    mid,
+                    json!({
+                        "folder": folder,
+                        "subject": "purge me",
+                        "from": {"emailAddress": {"name": "S", "address": "s@example.test"}},
+                        "receivedDateTime": "2026-01-01T10:00:00Z",
+                    }),
+                    &[],
+                )
+                .unwrap();
+            }
+            for rule in [
+                json!({
+                    "id": "r-proj-purge",
+                    "name": "Projects purge",
+                    "enabled": true,
+                    "folder": "Projects",
+                    "includeSubfolders": false,
+                    "mode": "all",
+                    "conditions": [{"field": "subject", "op": "contains", "value": "purge"}],
+                    "exceptions": [],
+                    "actions": [{"type": "move", "value": "Trash", "purgeAfterMove": true}],
+                }),
+                json!({
+                    "id": "r-proj-sub-already",
+                    "name": "Projects sub purge already on",
+                    "enabled": true,
+                    "folder": "Projects",
+                    "includeSubfolders": true,
+                    "mode": "all",
+                    "conditions": [{"field": "subject", "op": "contains", "value": "purge"}],
+                    "exceptions": [],
+                    "actions": [{"type": "move", "value": "Trash", "purgeAfterMove": true}],
+                }),
+            ] {
+                seed.save_item("a", "Rules", rule).unwrap();
+            }
+        }
+
+        let store = Store::open(tmp.path()).unwrap();
+        let account = store.accounts().unwrap().remove(0);
+        let ui = Desktop::new().unwrap();
+        ui.on_highlight_sieve(|s| crate::server_rules::highlight(&s));
+        crate::pictures::mail::wire(&ui);
+        install_ribbon_menus(&ui);
+        let mut w = Workspace::new(Reader::manual(), vec![account]).unwrap();
+        w.refresh(&ui).unwrap();
+        let mut v = View {
+            _tmp: tmp,
+            picture_job: None,
+            store,
+            ui,
+            w,
+        };
+        v.run(Lane::List);
+        v.run(Lane::Detail);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+
+        let field_idx = |v: &View, key: &str| -> usize {
+            v.w.fields
+                .iter()
+                .position(|f| f.key == key)
+                .unwrap_or_else(|| panic!("missing field {key}"))
+        };
+
+        // 1. Expanding an existing Projects purge rule to subfolders requires deletion
+        // confirmation; once confirmed and executed on the store, descendant messages in
+        // `Projects/Sub` are matched. Existing `includeSubfolders: true` renames stay smooth.
+        v.w.pick(rule_index(&v, "r-proj-purge"), &v.ui).unwrap();
+        v.run(Lane::Detail);
+        v.command("Edit").unwrap();
+        v.ui.set_rule_include_subfolders(true);
+        assert!(
+            v.w.submit("Save", &v.ui).is_err(),
+            "expanding a purge rule to subfolders must require deletion confirmation"
+        );
+        let confirm_i = field_idx(&v, "Confirm deletion by this rule");
+        v.w.edit_field(confirm_i, "Yes".into(), &v.ui);
+        let expanded = v.w.submit("Save", &v.ui).unwrap().unwrap();
+        assert_eq!(expanded["body"]["includeSubfolders"], true);
+        let sub_matches = v
+            .store
+            .rule_matches("a", &expanded["body"], None, None, None, None, now)
+            .unwrap();
+        let mut sub_ids: Vec<String> = sub_matches.into_iter().map(|f| f.id).collect();
+        sub_ids.sort();
+        assert_eq!(sub_ids, vec!["m-proj-purge", "m-sub-purge"]);
+        v.w.close_form(&v.ui);
+
+        // Positive control: renaming an existing purge rule whose `includeSubfolders` is
+        // already true (or narrowing it to false) does not require spurious confirmation.
+        v.w.pick(rule_index(&v, "r-proj-sub-already"), &v.ui)
+            .unwrap();
+        v.run(Lane::Detail);
+        v.command("Edit").unwrap();
+        v.w.edit_field(0, "Renamed sub purge".into(), &v.ui);
+        let ok_same_sub = v.w.submit("Save", &v.ui).unwrap().unwrap();
+        assert_eq!(ok_same_sub["body"]["includeSubfolders"], true);
+        v.ui.set_rule_include_subfolders(false);
+        let ok_narrow = v.w.submit("Save", &v.ui).unwrap().unwrap();
+        assert_eq!(ok_narrow["body"]["includeSubfolders"], false);
+        v.w.close_form(&v.ui);
+
+        // 2. Real refresh updating BOTH store config and workspace removes `Projects`.
+        // Re-selecting Move/Copy or switching Move -> Mark read and move / Copy must keep
+        // `"Projects"` (missing label) and fail closed, never substituting `pairs[0]` (INBOX).
+        let refreshed_folders_json = json!([
+            {"id": "INBOX", "name": "INBOX", "role": "inbox", "parentFolderId": ""},
+            {"id": "Archive", "name": "Archive", "role": "archive", "parentFolderId": ""},
+            {"id": "Trash", "name": "Trash", "role": "trash", "parentFolderId": ""},
+            {"id": "Projects/Sub", "name": "Projects/Sub", "role": "", "parentFolderId": ""},
+        ]);
+        for (start_action, next_action) in [
+            ("move", "move"),
+            ("copy", "copy"),
+            ("move", "mark read and move"),
+            ("move", "copy"),
+        ] {
+            v.store
+                .save_config(
+                    "a",
+                    &json!({
+                        "id": "a",
+                        "email": "me@imap.test",
+                        "provider": "imap",
+                        "folders": base_folders_json,
+                    }),
+                )
+                .unwrap();
+            v.w.accounts = v.store.accounts().unwrap();
+            v.w.pick(rule_index(&v, "@rules/"), &v.ui).unwrap();
+            v.command("New").unwrap();
+            v.w.edit_field(0, format!("Switch {start_action}->{next_action}").into(), &v.ui);
+            v.w.edit_field(3, "purge".into(), &v.ui);
+            v.w.edit_field(4, start_action.into(), &v.ui);
+            v.w.edit_field(5, "Projects".into(), &v.ui);
+
+            // Simulate account refresh removing `Projects` from both store and workspace.
+            v.store
+                .save_config(
+                    "a",
+                    &json!({
+                        "id": "a",
+                        "email": "me@imap.test",
+                        "provider": "imap",
+                        "folders": refreshed_folders_json,
+                    }),
+                )
+                .unwrap();
+            v.w.accounts = v.store.accounts().unwrap();
+
+            // Re-selecting or switching destination action must preserve `"Projects"`, not `INBOX`.
+            v.w.edit_field(4, next_action.into(), &v.ui);
+            assert_eq!(
+                canonical_field_value(&v.w.fields[5]),
+                "Projects",
+                "{start_action}->{next_action}"
+            );
+            assert!(
+                v.w.submit("Test rule", &v.ui).is_err(),
+                "{start_action}->{next_action}"
+            );
+            assert!(
+                v.w.submit("Save", &v.ui).is_err(),
+                "{start_action}->{next_action}"
+            );
+            // Explicitly selecting Archive repairs it cleanly.
+            v.w.edit_field(5, "Archive".into(), &v.ui);
+            let ok = v.w.submit("Save", &v.ui).unwrap().unwrap();
+            let dest_act = ok["body"]["actions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|a| matches!(a["type"].as_str(), Some("move" | "copy")))
+                .unwrap();
+            assert_eq!(dest_act["value"], "Archive", "{start_action}->{next_action}");
+            v.w.close_form(&v.ui);
+        }
+
+        // 3. Actual store execution of `Run rule now` after refresh removed `Projects`:
+        // no implicit Inbox preview/execution; explicit INBOX selection affects ONLY `m-in-purge`.
+        v.store
+            .save_config(
+                "a",
+                &json!({
+                    "id": "a",
+                    "email": "me@imap.test",
+                    "provider": "imap",
+                    "folders": refreshed_folders_json,
+                }),
+            )
+            .unwrap();
+        v.w.accounts = v.store.accounts().unwrap();
+        v.w.pick(rule_index(&v, "r-proj-purge"), &v.ui).unwrap();
+        v.run(Lane::Detail);
+        v.command("Run rule now").unwrap();
+        assert!(v.w.take_pending_local_rule_preview().is_none());
+        assert!(v.w.submit("Run now", &v.ui).is_err());
+
+        v.w.edit_field(0, RuleScopeChoice::folder_key("INBOX").into(), &v.ui);
+        let prev_req = v.w.take_pending_local_rule_preview().unwrap();
+        let prev_res = crate::jobs::execute(&v.store, "a", prev_req).unwrap();
+        assert_eq!(prev_res["ids"], json!(["m-in-purge"]), "{prev_res}");
+        v.w.finish_local_rule_preview(prev_res, &v.ui);
+        v.ui.set_form_check(true);
+        let run_req = v.w.submit("Run now", &v.ui).unwrap().unwrap();
+        crate::jobs::execute(&v.store, "a", run_req).unwrap();
+        // Only `m-in-purge` moved to Trash (pending purge); `m-arch-keep` and `m-sub-purge` stayed intact.
+        assert_eq!(
+            v.store.record("a", "Mail", "m-in-purge").unwrap()["folder"],
+            "Trash"
+        );
+        assert_eq!(
+            v.store.record("a", "Mail", "m-arch-keep").unwrap()["folder"],
+            "Archive"
+        );
+        assert_eq!(
+            v.store.record("a", "Mail", "m-sub-purge").unwrap()["folder"],
+            "Projects/Sub"
+        );
+        v.w.close_form(&v.ui);
     }
 }

@@ -359,11 +359,12 @@ pub fn export_json(
         }
         if !gaps.is_empty() {
             // An omitted enabled stopping rule that can execute at runtime
-            // (not malformed) leaves later exported rules without its stop
-            // guard, so subsequent enabled rules must be exported turned off.
+            // (`Prepared::rules_before` skips only malformed folder specs, not
+            // malformed Outlook actions) leaves later exported rules without
+            // its stop guard, so subsequent enabled rules must be exported off.
             if rule["enabled"] == true
                 && rule["stop"] == true
-                && !(malformed_scope || malformed_action)
+                && !crate::rules::has_malformed_folder_spec(raw)
             {
                 lost_stop = true;
             }
@@ -1201,7 +1202,7 @@ pub fn to_sieve(
         if !emitted
             && rule["enabled"] == true
             && rule["stop"] == true
-            && !(malformed_scope || malformed_action)
+            && !crate::rules::has_malformed_folder_spec(raw)
         {
             let scope_can_hit_inbox = if outlook {
                 let scope = val(&rule, "/folder");

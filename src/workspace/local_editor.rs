@@ -394,8 +394,12 @@ impl Workspace {
             } else {
                 prior_scope
             };
+        let subfolders_expanded = shown.rule.is_object()
+            && !matches!(scope, "" | "*")
+            && ui.get_rule_include_subfolders()
+            && shown.rule["includeSubfolders"] != true;
         let scope_changed = shown.rule.is_object()
-            && (implicit_inbox_missing || prior_effective_scope != scope);
+            && (implicit_inbox_missing || prior_effective_scope != scope || subfolders_expanded);
         let actions = &rule["actions"];
         if !test
             && (*actions != shown.rule["actions"]

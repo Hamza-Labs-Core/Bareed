@@ -1482,6 +1482,15 @@ fn sieve_leaf(ast: &Script, n: &Node, vars: bool) -> Option<(Vec<Value>, bool)> 
                     if !same_value(value, ascii) {
                         return None;
                     }
+                    // Bareed evaluates address fields (`sender`, `to`, `cc`)
+                    // with `fold_address_raw` (preserving `ß` and confusable
+                    // characters rather than full Unicode case-folding), so
+                    // `i;unicode-casemap` on address fields can match less mail
+                    // than the server and must never be treated as an exact
+                    // exception or exact-stop guard.
+                    if !ascii && field != "subject" {
+                        exact = false;
+                    }
                     let (op, text) = if !address && field != "subject" {
                         // The header holds a name too; only "contains" finds
                         // the same mail in the address alone.
