@@ -10,6 +10,7 @@
 use super::{Node, Script};
 use crate::store::val;
 use serde_json::{json, Value};
+use unicode_casefold::UnicodeCaseFold;
 
 pub mod interchange;
 mod outlook;
@@ -1633,8 +1634,69 @@ fn may_end(ast: &Script, id: usize) -> bool {
     let n = &ast.nodes[id];
     ends_script(&n.key) || n.children.iter().any(|&child| may_end(ast, child))
 }
+/// True when `ids` contains any reachable `stop` or `return` command, skipping
+/// provably dead `false` branches and `elsif`/`else` after a provably `true`
+/// branch.
+fn reachable_may_end_in(ast: &Script, ids: &[usize]) -> bool {
+    let mut idx = 0;
+    while idx < ids.len() {
+        let id = ids[idx];
+        let n = &ast.nodes[id];
+        if ends_script(&n.key) {
+            return true;
+        }
+        if n.key == "if" {
+            let mut end = idx + 1;
+            while end < ids.len()
+                && matches!(ast.nodes[ids[end]].key.as_str(), "elsif" | "else")
+            {
+                end += 1;
+            }
+            let mut taken = false;
+            for &bid in &ids[idx..end] {
+                let bn = &ast.nodes[bid];
+                match bn.key.as_str() {
+                    "if" | "elsif" => {
+                        let test = bn.children.first().copied();
+                        if taken || test.is_some_and(|t| provably_false(ast, t)) {
+                            continue;
+                        }
+                        if reachable_may_end_in(ast, bn.children.get(1..).unwrap_or(&[])) {
+                            return true;
+                        }
+                        if test.is_some_and(|t| provably_true(ast, t)) {
+                            taken = true;
+                        }
+                    }
+                    "else" => {
+                        if taken {
+                            continue;
+                        }
+                        if reachable_may_end_in(ast, &bn.children) {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            idx = end;
+            continue;
+        }
+        if n.key == "elsif" {
+            if !n.children.first().is_some_and(|&t| provably_false(ast, t))
+                && reachable_may_end_in(ast, n.children.get(1..).unwrap_or(&[]))
+            {
+                return true;
+            }
+        } else if reachable_may_end_in(ast, &n.children) {
+            return true;
+        }
+        idx += 1;
+    }
+    false
+}
 /// The halt a block of a script is, if it may end the script.
-fn halt(ast: &Script, root: usize, vars: bool) -> Option<Halt> {
+fn halt(ast: &Script, root: usize, vars: bool, outlook: bool) -> Option<Halt> {
     let n = &ast.nodes[root];
     if n.key == "if" && spam_guard(ast, n) {
         return Some(Halt {
@@ -1643,16 +1705,28 @@ fn halt(ast: &Script, root: usize, vars: bool) -> Option<Halt> {
             spam: true,
         });
     }
-    if !may_end(ast, root) {
+    let body = match n.key.as_str() {
+        "if" | "elsif" => n.children.get(1..).unwrap_or(&[]),
+        "else" => n.children.as_slice(),
+        _ => &[],
+    };
+    let ends = if outlook {
+        reachable_may_end_in(ast, body)
+    } else {
+        may_end(ast, root)
+    };
+    if !ends {
         return None;
     }
-    // Only a plain `if` that ends the script itself ends it for all the
-    // mail its test matches, and no other.
+    // Only a plain `if` that ends the script itself (or unconditionally halts
+    // on every path of its body on Outlook) ends it for all the mail its test
+    // matches, and no other.
     let direct = n
         .children
         .iter()
         .skip(1)
-        .any(|&c| ends_script(&ast.nodes[c].key));
+        .any(|&c| ends_script(&ast.nodes[c].key))
+        || (outlook && unconditionally_halts_in(ast, body));
     let when = (n.key == "if" && direct)
         .then(|| n.children.first().copied())
         .flatten()
@@ -1988,9 +2062,12 @@ fn same_sieve_test(ast: &Script, a: usize, b: usize) -> bool {
             .zip(&nb.children)
             .all(|(&ca, &cb)| same_sieve_test(ast, ca, cb))
 }
-/// Exact lowercase literal values tested by `header :is "subject" [...]` (or
-/// default `:is`). Because RFC 5322 messages have at most one unstructured
-/// `Subject` header, two such tests with disjoint value sets cannot both match.
+/// Exact Unicode case-folded literal values tested by
+/// `header :is "subject" [...]` (or default `:is`), matching both Sieve
+/// `i;unicode-casemap` and Bareed runtime (`Cond::new`/`Cond::hit`) folding so
+/// pairs like `"Straße"` and `"STRASSE"` are never misclassified as disjoint.
+/// Because RFC 5322 messages have at most one unstructured `Subject` header,
+/// two such tests with disjoint folded value sets cannot both match.
 fn single_subject_is_values(ast: &Script, id: usize, vars: bool) -> Option<Vec<String>> {
     let n = &ast.nodes[id];
     if n.key != "header" {
@@ -2016,7 +2093,15 @@ fn single_subject_is_values(ast: &Script, id: usize, vars: bool) -> Option<Vec<S
     {
         return None;
     }
-    Some(o.lists[1].iter().map(|s| s.to_lowercase()).collect())
+    let mut folded = Vec::with_capacity(o.lists[1].len());
+    for s in &o.lists[1] {
+        let f: String = s.trim().case_fold().collect();
+        if f.is_empty() {
+            return None;
+        }
+        folded.push(f);
+    }
+    Some(folded)
 }
 /// Conservative proof that no message can satisfy both Sieve tests `a` and `b`.
 fn provably_disjoint(ast: &Script, a: usize, b: usize, vars: bool) -> bool {
@@ -2504,7 +2589,7 @@ fn sieve(r: &Value, name: &str, cx: &Context) -> Vec<Copy> {
                     print.push('\n');
                 }
                 print.push_str(text);
-                let branch_halt = halt(&ast, root, vars);
+                let branch_halt = halt(&ast, root, vars, cx.outlook);
                 if !(n.key == "if" && spam_guard(&ast, n)) {
                     let mut d = sieve_block(&ast, root, &chain, &halts, vars, cx);
                     if cx.outlook && d.moved {

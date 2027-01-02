@@ -3,7 +3,12 @@ use super::*;
 use crate::server_rules::to_local::{self, interchange};
 
 /// What a rule matches and does, whatever it is called.
+/// Malformed rules and legacy unmigrated `sweep` rules are never considered
+/// duplicates of valid rules because runtime skips them.
 fn same(a: &Value, b: &Value) -> bool {
+    if crate::rules::has_malformed_folder_spec(a) || crate::rules::has_malformed_folder_spec(b) {
+        return false;
+    }
     [
         "conditions",
         "exceptions",
@@ -12,6 +17,7 @@ fn same(a: &Value, b: &Value) -> bool {
         "stop",
         "folder",
         "includeSubfolders",
+        "sweep",
     ]
     .iter()
     .all(|key| {
@@ -20,6 +26,13 @@ fn same(a: &Value, b: &Value) -> bool {
         };
         a[*key] == b[*key] || (empty(&a[*key]) && empty(&b[*key]))
     })
+}
+/// True when `rule` is eligible to execute and enforce `stop` at runtime
+/// (matches `Prepared::rules_before` in `src/rules.rs`).
+fn can_execute_stop(rule: &Value) -> bool {
+    rule["enabled"] == true
+        && !rule["sweep"].is_object()
+        && !crate::rules::has_malformed_folder_spec(rule)
 }
 /// A rule that sends or deletes mail, or that trusts a sender, waits for the
 /// reader to turn it on.
@@ -83,7 +96,7 @@ pub(crate) fn import(s: &Store, account: &str, bytes: &[u8], now: DateTime<Utc>)
             if wanted_active_stop
                 && !existing
                     .iter()
-                    .any(|e| same(e, &rule) && e["enabled"] == true)
+                    .any(|e| same(e, &rule) && can_execute_stop(e))
             {
                 lost_stop = true;
             }

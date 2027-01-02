@@ -313,6 +313,7 @@ pub fn export_json(
     let mut replies = json!({});
     let mut out = vec![];
     let mut left = vec![];
+    let mut lost_stop = false;
     for raw in rules {
         let malformed_scope = crate::rules::has_malformed_scope(raw);
         let malformed_action = if outlook {
@@ -357,8 +358,21 @@ pub fn export_json(
             }
         }
         if !gaps.is_empty() {
+            // An omitted enabled stopping rule that can execute at runtime
+            // (not malformed) leaves later exported rules without its stop
+            // guard, so subsequent enabled rules must be exported turned off.
+            if rule["enabled"] == true
+                && rule["stop"] == true
+                && !(malformed_scope || malformed_action)
+            {
+                lost_stop = true;
+            }
             left.push((display_name, gaps));
             continue;
+        }
+        if lost_stop && rule["enabled"] == true {
+            rule["enabled"] = json!(false);
+            left.push((display_name, vec![gap("stopped", "", "", "")]));
         }
         for a in rule["actions"].as_array().into_iter().flatten() {
             let value = val(a, "/value");
@@ -1102,6 +1116,7 @@ pub fn to_sieve(
 ) -> (String, Vec<(String, Vec<Value>)>) {
     let mut needs = std::collections::BTreeSet::new();
     let (mut code, mut left) = (String::new(), vec![]);
+    let mut lost_stop = false;
     for raw in rules {
         let malformed_scope = crate::rules::has_malformed_scope(raw);
         let malformed_action = if outlook {
@@ -1114,6 +1129,8 @@ pub fn to_sieve(
         let mut gaps = vec![];
         if rule["enabled"] != true {
             gaps.push(gap("off", "", "", ""));
+        } else if lost_stop {
+            gaps.push(gap("stopped", "", "", ""));
         }
         if malformed_scope || malformed_action {
             gaps.push(gap("folder_ambiguous", "", "", ""));
@@ -1144,6 +1161,7 @@ pub fn to_sieve(
                 gaps.push(gap("scope", "", "", ""));
             }
         }
+        let mut emitted = false;
         if !(malformed_scope || malformed_action) {
             let mut wanted = needs.clone();
             let mut tests = |part: &str| -> Vec<String> {
@@ -1161,6 +1179,7 @@ pub fn to_sieve(
             // Nothing runs of a rule that a script can say only in part.
             let whole = gaps.is_empty() && !when.is_empty() && !then.is_empty();
             if whole {
+                emitted = true;
                 needs = wanted;
                 if rule["mode"] == "any" && when.len() > 1 {
                     when = vec![format!("anyof (\r\n    {}\r\n  )", when.join(",\r\n    "))];
@@ -1177,6 +1196,37 @@ pub fn to_sieve(
                     line(&name),
                     then.join("\r\n  ")
                 ));
+            }
+        }
+        if !emitted
+            && rule["enabled"] == true
+            && rule["stop"] == true
+            && !(malformed_scope || malformed_action)
+        {
+            let scope_can_hit_inbox = if outlook {
+                let scope = val(&rule, "/folder");
+                if scope.is_empty() || scope == "*" {
+                    true
+                } else {
+                    match check_outlook_tree(folders, &scope) {
+                        TreeCheck::Unique(f) => {
+                            (is_own_folder(f) && f.role == "inbox")
+                                || rule["includeSubfolders"] == true
+                        }
+                        TreeCheck::DuplicateOrCycle | TreeCheck::Missing => true,
+                    }
+                }
+            } else {
+                let scope = crate::rules::rule_folder_scope(&rule);
+                scope.is_empty()
+                    || scope == "*"
+                    || rule["includeSubfolders"] == true
+                    || folders
+                        .iter()
+                        .any(|f| f.id == scope && f.role == "inbox")
+            };
+            if scope_can_hit_inbox {
+                lost_stop = true;
             }
         }
         if !gaps.is_empty() {

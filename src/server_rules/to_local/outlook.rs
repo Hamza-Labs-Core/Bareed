@@ -443,19 +443,28 @@ pub fn read(file: &[u8], own: &str, cx: &Context) -> Option<Vec<Copy>> {
     bytes.blob()?;
     let count = bytes.count()?;
     let mut out = vec![];
+    let mut lost_stop = false;
     for _ in 0..count.min(LONGEST) {
-        let Some(rule) = rule(&mut bytes, own, cx) else {
+        let Some((mut c, wanted_active_stop)) = rule(&mut bytes, own, cx) else {
             // The rules after it can't be found either.
             let mut d = Draft::default();
             d.gaps.push(gap("file", "", "", ""));
             out.push(d.finish("", false, String::new(), String::new(), cx));
             break;
         };
-        out.push(rule);
+        if lost_stop && c.rule.is_object() && c.rule["enabled"] == true {
+            c.add_gap(gap("stopped", "", "", ""));
+        }
+        if wanted_active_stop
+            && (c.rule.is_null() || !c.gaps.is_empty() || c.rule["enabled"] != true)
+        {
+            lost_stop = true;
+        }
+        out.push(c);
     }
     Some(out)
 }
-fn rule(bytes: &mut Bytes, own: &str, cx: &Context) -> Option<Copy> {
+fn rule(bytes: &mut Bytes, own: &str, cx: &Context) -> Option<(Copy, bool)> {
     if bytes.u32()? & 0x00FF_FFFF < UNICODE {
         return None;
     }
@@ -466,11 +475,13 @@ fn rule(bytes: &mut Bytes, own: &str, cx: &Context) -> Option<Copy> {
     }
     let mut body = Bytes(bytes.blob()?);
     let mut d = Draft::default();
+    let mut truncated = false;
     if !body.0.is_empty() {
         let count = body.count()?;
         for n in 1..=count {
             if part(&mut body, own, cx, &mut d).is_none() {
-                // The parts after it are not read.
+                // The parts after it are not read (and could contain 0x142 Stop).
+                truncated = true;
                 if n < count || d.gaps.is_empty() {
                     d.lossy = true;
                     d.gaps.push(gap("unavailable", "", label(0), ""));
@@ -479,5 +490,9 @@ fn rule(bytes: &mut Bytes, own: &str, cx: &Context) -> Option<Copy> {
             }
         }
     }
-    Some(d.finish(name.trim(), on, String::new(), String::new(), cx))
+    let wanted_active_stop = on && (d.stop || truncated);
+    Some((
+        d.finish(name.trim(), on, String::new(), String::new(), cx),
+        wanted_active_stop,
+    ))
 }
