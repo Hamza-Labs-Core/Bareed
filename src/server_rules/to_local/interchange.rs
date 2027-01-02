@@ -955,7 +955,11 @@ fn matching(op: &str, value: &str) -> Option<(&'static str, String)> {
     Some(match op {
         "contains" => (":contains", value.to_owned()),
         "equals" => (":is", value.to_owned()),
-        "wildcard" => (":matches", value.replace('\\', "\\\\")),
+        // Bareed's glob matches `?` against one Unicode scalar value while
+        // Sieve `:matches` matches `?` against one octet (RFC 5228 §2.7.1),
+        // which can both miss stops/exceptions (`?1` vs `é1`) and broaden
+        // positive conditions (`??1` vs `é1`).
+        "wildcard" if !value.contains('?') => (":matches", value.replace('\\', "\\\\")),
         "starts with" => (":matches", format!("{}*", literal(value))),
         "ends with" => (":matches", format!("*{}", literal(value))),
         _ => return None,
@@ -1010,15 +1014,34 @@ fn ascii_casemap_exact_for_unicode_fold(op: &str, value: &str) -> bool {
     }
     true
 }
+/// True when Sieve's default `i;ascii-casemap` comparator is strictly
+/// equivalent to Bareed's `fold_address_raw` (`src/rules.rs`) for `(op, value)`.
+///
+/// `fold_address_raw` preserves confusable singletons (including `U+212A`
+/// Kelvin and `U+017F` long s) and uses `char::to_lowercase()` for other
+/// non-ASCII chars. Under Unicode `SpecialCasing.txt`, `U+0130` (`İ`)
+/// lowercases to `"i\u{0307}"`, so pure-ASCII equality, domain, and `ends with`
+/// are exact, while `starts with`/`contains` ending in `'i'` or wildcards
+/// containing `'i'` can under-match `İ` under `i;ascii-casemap`.
+fn ascii_casemap_exact_for_address_fold(op: &str, value: &str) -> bool {
+    if !value.is_ascii() {
+        return false;
+    }
+    let lower = value.to_ascii_lowercase();
+    match op {
+        "equals" | "domain" | "ends with" => true,
+        "starts with" | "contains" => !lower.ends_with('i'),
+        "wildcard" => !lower.contains('i'),
+        _ => false,
+    }
+}
 /// A Bareed condition as a Sieve test, plus whether default `i;ascii-casemap`
 /// is strictly equivalent to Bareed runtime matching (required for exceptions
 /// and for stopping rules that protect later executable rules).
-fn test(
-    c: &Value,
-    needs: &mut std::collections::BTreeSet<&'static str>,
-) -> Option<(String, bool)> {
+fn test(c: &Value) -> Option<(String, bool)> {
     let (field, op) = (c["field"].as_str()?, c["op"].as_str().unwrap_or_default());
-    let value = c["value"].as_str()?.trim();
+    let raw_value = c["value"].as_str()?;
+    let value = raw_value.trim();
     if value.is_empty() {
         return None;
     }
@@ -1031,62 +1054,72 @@ fn test(
         }
         "sender" | "to" | "cc" | "bcc" => {
             // Bareed folds address fields via `fold_address_raw` (ASCII folded,
-            // non-ASCII lowercased without confusable or `ß`->`ss` folding),
-            // which agrees with Sieve's default `i;ascii-casemap` only when the
-            // pattern has no non-ASCII cased characters.
-            if value
-                .chars()
-                .any(|ch| !ch.is_ascii() && (ch.is_lowercase() || ch.is_uppercase()))
-            {
+            // non-ASCII lowercased without confusable or `ß`->`ss` folding) and
+            // `address_matches_domain` rejects confusable characters outright.
+            // Reject confusable/control chars and any non-ASCII char with case
+            // mappings (including Unicode titlecase) so executable Sieve neither
+            // broadens domain matches nor diverges on Unicode casing.
+            if value.chars().any(|ch| {
+                crate::avatar::is_confusable_email_char(ch)
+                    || (!ch.is_ascii()
+                        && (ch.is_lowercase()
+                            || ch.is_uppercase()
+                            || ch.to_lowercase().ne(std::iter::once(ch))
+                            || ch.to_uppercase().ne(std::iter::once(ch))))
+            }) {
                 return None;
             }
             let header = if field == "sender" { "from" } else { field };
             if op == "domain" {
                 let domain = value.trim_start_matches('@');
+                if domain.is_empty()
+                    || domain.contains('@')
+                    || domain.chars().any(char::is_whitespace)
+                {
+                    return None;
+                }
                 return Some((
                     format!("address :domain :is \"{header}\" {}", quote(domain)),
-                    true,
+                    ascii_casemap_exact_for_address_fold("domain", domain),
                 ));
             }
             let (how, text) = matching(op, value)?;
-            Some((format!("address {how} \"{header}\" {}", quote(&text)), true))
+            let exact = ascii_casemap_exact_for_address_fold(op, value);
+            Some((format!("address {how} \"{header}\" {}", quote(&text)), exact))
         }
-        "body" if op == "contains" => {
-            needs.insert("body");
-            let exact = ascii_casemap_exact_for_unicode_fold("contains", value);
-            Some((format!("body :text :contains {}", quote(value)), exact))
-        }
+        // `body :text` (RFC 5173 §5.3) permits HTML tag stripping and searches
+        // decoded MIME parts, which can both miss raw-HTML stops (e.g. `<b>`)
+        // and broaden positive conditions relative to Bareed's stored body text.
+        // `reference` compares exact parsed Message-IDs in Bareed (`rules.rs`),
+        // whereas Sieve substring `:contains` would broaden `42@example.org`
+        // to `<142@example.org>`. Both stay in embedded JSON only.
+        "body" | "reference" => None,
         "header" => {
             let (name, value) = match c["header"].as_str() {
                 Some(name) => (name, value),
                 None => value.split_once(':')?,
             };
             let (name, value) = (name.trim(), value.trim());
-            if name.is_empty() || value.is_empty() || !name.bytes().all(|b| b.is_ascii_graphic()) {
+            if name.is_empty()
+                || value.is_empty()
+                || name.contains(':')
+                || !name.bytes().all(|b| b.is_ascii_graphic())
+            {
                 return None;
             }
             let (how, text) = matching(op, value)?;
             let exact = ascii_casemap_exact_for_unicode_fold(op, value);
             Some((format!("header {how} {} {}", quote(name), quote(&text)), exact))
         }
-        "reference" => {
-            let exact = ascii_casemap_exact_for_unicode_fold("contains", value);
-            Some((
-                format!(
-                    "header :contains [\"references\", \"in-reply-to\"] {}",
-                    quote(value)
-                ),
-                exact,
-            ))
-        }
-        // Sieve's are "more than" and "less than".
+        // Sieve's are "more than" and "less than". `rules::unreadable_exception`
+        // parses size values without trimming, so padded strings are not exact.
         "size at least" => Some((
             format!("size :over {}", value.parse::<u64>().ok()?.checked_sub(1)?),
-            true,
+            raw_value == value,
         )),
         "size at most" => Some((
             format!("size :under {}", value.parse::<u64>().ok()?.checked_add(1)?),
-            true,
+            raw_value == value,
         )),
         _ => None,
     }
@@ -1241,7 +1274,7 @@ pub fn to_sieve(
             let mut wanted = needs.clone();
             let mut when = vec![];
             for c in rule["conditions"].as_array().into_iter().flatten() {
-                match test(c, &mut wanted) {
+                match test(c) {
                     Some((t, exact)) => {
                         when.push(t);
                         all_conditions_exact &= exact;
@@ -1254,7 +1287,7 @@ pub fn to_sieve(
             }
             let mut unless = vec![];
             for c in rule["exceptions"].as_array().into_iter().flatten() {
-                match test(c, &mut wanted) {
+                match test(c) {
                     Some((t, true)) => unless.push(t),
                     // An exception that under-matches under `i;ascii-casemap`
                     // (e.g. `STRASSE` missing `Straße`) would broaden the rule.

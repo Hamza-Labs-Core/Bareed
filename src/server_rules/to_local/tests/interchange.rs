@@ -4733,11 +4733,426 @@ fn atomic_rule_publish_mixed_order_conflict_and_unicode_sieve_export_guards() {
         "exceptions": [],
         "actions": [{"type": "mark read"}],
     });
-    let (sieve_exact_subj, exact_left) =
-        to_sieve(&[exact_subj_stop, x_purge], &folders, &json!({}), false, true);
+    let overlapping_order_purge = json!({
+        "name": "ORDER purge",
+        "enabled": true,
+        "folder": "d-in",
+        "mode": "all",
+        "stop": false,
+        "conditions": [{"field": "subject", "op": "contains", "value": "ORDER"}],
+        "exceptions": [],
+        "actions": [{"type": "move", "value": "d-trash", "purgeAfterMove": true}],
+    });
+    // Confirm overlapping Bareed runtime behavior: `ORDER-42` stops at Rule 1 while `ORDER-99`
+    // reaches Rule 2; and exported executable Sieve preserves both cleanly.
+    let order_pair = [exact_subj_stop.clone(), overlapping_order_purge.clone()];
+    let prep_order = crate::rules::Prepared::new(&cfg, &order_pair);
+    let msg_order_42 = json!({
+        "folder": "d-in",
+        "subject": "ORDER-42",
+        "from": {"emailAddress": {"address": "a@example.test"}},
+    });
+    let msg_order_99 = json!({
+        "folder": "d-in",
+        "subject": "ORDER-99",
+        "from": {"emailAddress": {"address": "a@example.test"}},
+    });
+    let (m42, s42) = prep_order.rules_for(&msg_order_42, now, &past);
+    assert!(s42 && m42.len() == 1 && m42[0].rule["name"] == "ORDER-42 stop");
+    let (m99, s99) = prep_order.rules_for(&msg_order_99, now, &past);
+    assert!(!s99 && m99.len() == 1 && m99[0].rule["name"] == "ORDER purge");
+    let (sieve_exact_subj, exact_left) = to_sieve(
+        &[exact_subj_stop, overlapping_order_purge],
+        &folders,
+        &json!({}),
+        false,
+        true,
+    );
     assert!(exact_left.is_empty(), "{exact_left:?}");
     let exec_exact_subj = code(&sieve_exact_subj);
     assert!(exec_exact_subj.contains("header :is \"subject\" \"ORDER-42\""), "{exec_exact_subj}");
+    assert!(exec_exact_subj.contains("header :contains \"subject\" \"ORDER\""), "{exec_exact_subj}");
     assert!(exec_exact_subj.contains("stop;"), "{exec_exact_subj}");
     assert!(exec_exact_subj.contains("discard;"), "{exec_exact_subj}");
+}
+
+#[test]
+fn executable_sieve_rejects_wildcard_qmark_specialcasing_addr_reference_and_body_widening() {
+    let now = 1_800_000_000_000_000i64;
+    let past = crate::rules::PastKept::new();
+    let folders = vec![
+        outlook_folder("d-in", "Inbox", "inbox", ""),
+        outlook_folder("d-ship", "Shipping", "", ""),
+        outlook_folder("d-trash", "Deleted Items", "trash", ""),
+    ];
+    let cfg = json!({
+        "id": "out",
+        "email": "me@outlook.test",
+        "provider": "outlook",
+        "folders": [
+            {"id": "d-in", "name": "Inbox", "role": "inbox", "parentFolderId": ""},
+            {"id": "d-ship", "name": "Shipping", "role": "", "parentFolderId": ""},
+            {"id": "d-trash", "name": "Deleted Items", "role": "trash", "parentFolderId": ""},
+        ]
+    });
+    let msg_e1 = json!({
+        "folder": "d-in",
+        "subject": "\u{00e9}1",
+        "from": {"emailAddress": {"address": "a@example.test"}},
+    });
+
+    // 1. Wildcard `?` (UTF-8 char vs RFC 5228 octet): all three table cases for `é1`, plus
+    // header and address wildcards with `?`, must never emit unsafe `discard;` in executable
+    // Sieve, while embedded JSON still preserves the rules for Bareed round-trip.
+    let stop_q1 = json!({
+        "name": "Stop ?1",
+        "enabled": true,
+        "folder": "d-in",
+        "mode": "all",
+        "stop": true,
+        "conditions": [{"field": "subject", "op": "wildcard", "value": "?1"}],
+        "exceptions": [],
+        "actions": [{"type": "mark read"}],
+    });
+    let purge_contains_1 = json!({
+        "name": "Purge contains 1",
+        "enabled": true,
+        "folder": "d-in",
+        "mode": "all",
+        "stop": false,
+        "conditions": [{"field": "subject", "op": "contains", "value": "1"}],
+        "exceptions": [],
+        "actions": [{"type": "move", "value": "d-trash", "purgeAfterMove": true}],
+    });
+    let rt_q1 = [stop_q1.clone(), purge_contains_1.clone()];
+    let (m_q1, s_q1) = crate::rules::Prepared::new(&cfg, &rt_q1).rules_for(&msg_e1, now, &past);
+    assert!(s_q1 && m_q1.len() == 1 && m_q1[0].rule["name"] == "Stop ?1");
+
+    let (sieve_q1, left_q1) = to_sieve(
+        &[stop_q1, purge_contains_1.clone()],
+        &folders,
+        &json!({}),
+        false,
+        true,
+    );
+    assert!(!code(&sieve_q1).contains("discard;"), "{sieve_q1}");
+    assert_eq!(left_q1.len(), 2, "{left_q1:?}");
+    assert_eq!(left_q1[0].1[0]["t"], "sieve");
+    assert_eq!(left_q1[1].1[0]["t"], "stopped");
+    let (_, rt_back) =
+        with_outlook(&folders, |cx| read(sieve_q1.as_bytes(), "me@outlook.test", cx)).unwrap();
+    assert_eq!(rt_back.len(), 2);
+
+    // Case 2: Purge on `contains 1`, except `?1`.
+    let purge_except_q1 = json!({
+        "name": "Purge 1 except ?1",
+        "enabled": true,
+        "folder": "d-in",
+        "mode": "all",
+        "stop": false,
+        "conditions": [{"field": "subject", "op": "contains", "value": "1"}],
+        "exceptions": [{"field": "subject", "op": "wildcard", "value": "?1"}],
+        "actions": [{"type": "move", "value": "d-trash", "purgeAfterMove": true}],
+    });
+    assert!(crate::rules::Prepared::new(&cfg, std::slice::from_ref(&purge_except_q1))
+        .rules_for(&msg_e1, now, &past)
+        .0
+        .is_empty());
+    let (sieve_exc_q1, left_exc_q1) =
+        to_sieve(&[purge_except_q1], &folders, &json!({}), false, true);
+    assert!(!code(&sieve_exc_q1).contains("discard;"), "{sieve_exc_q1}");
+    assert_eq!(left_exc_q1.len(), 1, "{left_exc_q1:?}");
+    assert_eq!(left_exc_q1[0].1[0]["t"], "sieve");
+
+    // Case 3: Positive purge on `??1` (Bareed does NOT match `é1`; Sieve would match 2 octets + `1`).
+    let purge_qq1 = json!({
+        "name": "Purge ??1",
+        "enabled": true,
+        "folder": "d-in",
+        "mode": "all",
+        "stop": false,
+        "conditions": [{"field": "subject", "op": "wildcard", "value": "??1"}],
+        "exceptions": [],
+        "actions": [{"type": "move", "value": "d-trash", "purgeAfterMove": true}],
+    });
+    assert!(crate::rules::Prepared::new(&cfg, std::slice::from_ref(&purge_qq1))
+        .rules_for(&msg_e1, now, &past)
+        .0
+        .is_empty());
+    let (sieve_qq1, left_qq1) = to_sieve(&[purge_qq1], &folders, &json!({}), false, true);
+    assert!(!code(&sieve_qq1).contains("discard;"), "{sieve_qq1}");
+    assert_eq!(left_qq1.len(), 1, "{left_qq1:?}");
+    assert_eq!(left_qq1[0].1[0]["t"], "sieve");
+
+    // Header and address `?` wildcards are also rejected in executable Sieve.
+    for cond_json in [
+        json!({"field": "header", "header": "X-Tag", "op": "wildcard", "value": "??1"}),
+        json!({"field": "sender", "op": "wildcard", "value": "??@example.test"}),
+    ] {
+        let r = json!({
+            "name": "Qmark rule",
+            "enabled": true,
+            "folder": "d-in",
+            "mode": "all",
+            "stop": false,
+            "conditions": [cond_json],
+            "exceptions": [],
+            "actions": [{"type": "move", "value": "d-trash", "purgeAfterMove": true}],
+        });
+        let (s, l) = to_sieve(&[r], &folders, &json!({}), false, true);
+        assert!(!code(&s).contains("discard;"), "{s}");
+        assert_eq!(l.len(), 1, "{l:?}");
+    }
+
+    // Positive control: `*`-only wildcard without `?` (e.g. `*42*`) still exports cleanly.
+    let star_only = json!({
+        "name": "Star only",
+        "enabled": true,
+        "folder": "d-in",
+        "mode": "all",
+        "stop": false,
+        "conditions": [{"field": "subject", "op": "wildcard", "value": "*42*"}],
+        "exceptions": [],
+        "actions": [{"type": "move", "value": "d-ship"}],
+    });
+    let (sieve_star, left_star) = to_sieve(&[star_only], &folders, &json!({}), false, true);
+    assert!(left_star.is_empty(), "{left_star:?}");
+    assert!(code(&sieve_star).contains("header :matches \"subject\" \"*42*\""), "{sieve_star}");
+
+    // 2. Address exactness under Unicode SpecialCasing (`İ` -> `i\u{0307}`):
+    // `sender starts with "i"` matches `İ@x.test` in Bareed, so it is NOT exact under Sieve
+    // `i;ascii-casemap` -> suppresses dependent `discard;` and rejects exception usage.
+    let msg_dotted_i = json!({
+        "folder": "d-in",
+        "subject": "x",
+        "from": {"emailAddress": {"address": "\u{0130}@x.test"}},
+    });
+    let stop_starts_i = json!({
+        "name": "Stop sender starts with i",
+        "enabled": true,
+        "folder": "d-in",
+        "mode": "all",
+        "stop": true,
+        "conditions": [{"field": "sender", "op": "starts with", "value": "i"}],
+        "exceptions": [],
+        "actions": [{"type": "mark read"}],
+    });
+    let purge_x = json!({
+        "name": "Purge x",
+        "enabled": true,
+        "folder": "d-in",
+        "mode": "all",
+        "stop": false,
+        "conditions": [{"field": "subject", "op": "contains", "value": "x"}],
+        "exceptions": [],
+        "actions": [{"type": "move", "value": "d-trash", "purgeAfterMove": true}],
+    });
+    let rt_i = [stop_starts_i.clone(), purge_x.clone()];
+    let (m_i, s_i) = crate::rules::Prepared::new(&cfg, &rt_i).rules_for(&msg_dotted_i, now, &past);
+    assert!(s_i && m_i.len() == 1 && m_i[0].rule["name"] == "Stop sender starts with i");
+
+    let (sieve_starts_i, left_starts_i) = to_sieve(
+        &[stop_starts_i, purge_x.clone()],
+        &folders,
+        &json!({}),
+        false,
+        true,
+    );
+    assert!(!code(&sieve_starts_i).contains("discard;"), "{sieve_starts_i}");
+    assert_eq!(left_starts_i.len(), 1, "{left_starts_i:?}");
+    assert_eq!(left_starts_i[0].1[0]["t"], "stopped");
+
+    let purge_exc_starts_i = json!({
+        "name": "Purge x except starts i",
+        "enabled": true,
+        "folder": "d-in",
+        "mode": "all",
+        "stop": false,
+        "conditions": [{"field": "subject", "op": "contains", "value": "x"}],
+        "exceptions": [{"field": "sender", "op": "starts with", "value": "i"}],
+        "actions": [{"type": "move", "value": "d-trash", "purgeAfterMove": true}],
+    });
+    let (sieve_exc_i, left_exc_i) =
+        to_sieve(&[purge_exc_starts_i], &folders, &json!({}), false, true);
+    assert!(!code(&sieve_exc_i).contains("discard;"), "{sieve_exc_i}");
+    assert_eq!(left_exc_i.len(), 1, "{left_exc_i:?}");
+    assert_eq!(left_exc_i[0].1[0]["t"], "sieve");
+
+    // `contains "i"` and `wildcard "i*"` share the same `İ -> i\u{0307}` SpecialCasing risk.
+    for (op, value) in [("contains", "i"), ("wildcard", "i*")] {
+        let stop_i = json!({
+            "name": format!("Stop sender {op} {value}"),
+            "enabled": true,
+            "folder": "d-in",
+            "mode": "all",
+            "stop": true,
+            "conditions": [{"field": "sender", "op": op, "value": value}],
+            "exceptions": [],
+            "actions": [{"type": "mark read"}],
+        });
+        let (s, l) = to_sieve(&[stop_i, purge_x.clone()], &folders, &json!({}), false, true);
+        assert!(!code(&s).contains("discard;"), "{op}: {s}");
+        assert_eq!(l.len(), 1, "{op}: {l:?}");
+        assert_eq!(l[0].1[0]["t"], "stopped");
+
+        let exc_i = json!({
+            "name": format!("Purge x except {op} {value}"),
+            "enabled": true,
+            "folder": "d-in",
+            "mode": "all",
+            "stop": false,
+            "conditions": [{"field": "subject", "op": "contains", "value": "x"}],
+            "exceptions": [{"field": "sender", "op": op, "value": value}],
+            "actions": [{"type": "move", "value": "d-trash", "purgeAfterMove": true}],
+        });
+        let (s_exc, l_exc) = to_sieve(&[exc_i], &folders, &json!({}), false, true);
+        assert!(!code(&s_exc).contains("discard;"), "{op}: {s_exc}");
+        assert_eq!(l_exc.len(), 1, "{op}: {l_exc:?}");
+        assert_eq!(l_exc[0].1[0]["t"], "sieve");
+    }
+
+    // Confusable domain pattern (e.g. ZWSP) is rejected by `address_matches_domain` at runtime,
+    // so executable Sieve must not emit `discard;` for it; padded size exceptions are unreadable
+    // in `rules::unreadable_exception` and must likewise be omitted.
+    let confusable_domain_purge = json!({
+        "name": "Confusable domain purge",
+        "enabled": true,
+        "folder": "d-in",
+        "mode": "all",
+        "stop": false,
+        "conditions": [{"field": "sender", "op": "domain", "value": "foo\u{200b}.test"}],
+        "exceptions": [],
+        "actions": [{"type": "move", "value": "d-trash", "purgeAfterMove": true}],
+    });
+    let (s_conf, l_conf) = to_sieve(&[confusable_domain_purge], &folders, &json!({}), false, true);
+    assert!(!code(&s_conf).contains("discard;"), "{s_conf}");
+    assert_eq!(l_conf.len(), 1, "{l_conf:?}");
+    assert_eq!(l_conf[0].1[0]["t"], "sieve");
+
+    let padded_size_exc = json!({
+        "name": "Padded size exception purge",
+        "enabled": true,
+        "folder": "d-in",
+        "mode": "all",
+        "stop": false,
+        "conditions": [{"field": "subject", "op": "contains", "value": "x"}],
+        "exceptions": [{"field": "size at least", "op": "equals", "value": " 100 "}],
+        "actions": [{"type": "move", "value": "d-trash", "purgeAfterMove": true}],
+    });
+    let (s_sz, l_sz) = to_sieve(&[padded_size_exc], &folders, &json!({}), false, true);
+    assert!(!code(&s_sz).contains("discard;"), "{s_sz}");
+    assert_eq!(l_sz.len(), 1, "{l_sz:?}");
+    assert_eq!(l_sz[0].1[0]["t"], "sieve");
+
+    // Positive address controls: ASCII `domain`, `ends with`, and `starts with` not ending in `i`
+    // stay exact and allow dependent purge.
+    for (op, value) in [
+        ("domain", "example.test"),
+        ("ends with", "@example.test"),
+        ("starts with", "vip"),
+    ] {
+        let stop_addr = json!({
+            "name": "Exact addr stop",
+            "enabled": true,
+            "folder": "d-in",
+            "mode": "all",
+            "stop": true,
+            "conditions": [{"field": "sender", "op": op, "value": value}],
+            "exceptions": [],
+            "actions": [{"type": "mark read"}],
+        });
+        let (s, l) = to_sieve(&[stop_addr, purge_x.clone()], &folders, &json!({}), false, true);
+        assert!(l.is_empty(), "{op}: {l:?}");
+        assert!(code(&s).contains("stop;"), "{op}: {s}");
+        assert!(code(&s).contains("discard;"), "{op}: {s}");
+    }
+
+    // 3. `reference` (exact parsed Message-IDs in Bareed) must not widen via Sieve `:contains`,
+    // and `body` (raw stored content in Bareed vs RFC 5173 §5.3 tag-stripping `:text`) must not
+    // bypass raw-HTML stops or broaden positive purges.
+    let ignore_conv = json!({
+        "name": "Ignore thread 42",
+        "enabled": true,
+        "folder": "d-in",
+        "mode": "all",
+        "stop": true,
+        "conditions": [{"field": "reference", "op": "equals", "value": "42@example.org"}],
+        "exceptions": [],
+        "actions": [{"type": "move", "value": "d-trash"}],
+    });
+    let msg_142 = json!({
+        "folder": "d-in",
+        "subject": "unrelated",
+        "references": "<142@example.org>",
+        "from": {"emailAddress": {"address": "a@example.test"}},
+    });
+    assert!(crate::rules::Prepared::new(&cfg, std::slice::from_ref(&ignore_conv))
+        .rules_for(&msg_142, now, &past)
+        .0
+        .is_empty());
+    let (sieve_ref, left_ref) = to_sieve(
+        &[ignore_conv, purge_x.clone()],
+        &folders,
+        &json!({}),
+        false,
+        true,
+    );
+    let exec_ref = code(&sieve_ref);
+    assert!(!exec_ref.contains("fileinto"), "{exec_ref}");
+    assert!(!exec_ref.contains("discard;"), "{exec_ref}");
+    assert_eq!(left_ref.len(), 2, "{left_ref:?}");
+    assert_eq!(left_ref[0].1[0]["t"], "sieve");
+    assert_eq!(left_ref[1].1[0]["t"], "stopped");
+    let (_, ref_back) =
+        with_outlook(&folders, |cx| read(sieve_ref.as_bytes(), "me@outlook.test", cx)).unwrap();
+    assert_eq!(ref_back.len(), 2);
+
+    let body_html_stop = json!({
+        "name": "Stop raw HTML <b>",
+        "enabled": true,
+        "folder": "d-in",
+        "mode": "all",
+        "stop": true,
+        "conditions": [{"field": "body", "op": "contains", "value": "<b>"}],
+        "exceptions": [],
+        "actions": [{"type": "mark read"}],
+    });
+    let msg_html = json!({
+        "folder": "d-in",
+        "subject": "x",
+        "body": {"contentType": "html", "content": "<b>keep me</b>"},
+        "from": {"emailAddress": {"address": "a@example.test"}},
+    });
+    let rt_body = [body_html_stop.clone(), purge_x.clone()];
+    let (m_body, s_body) = crate::rules::Prepared::new(&cfg, &rt_body).rules_for(&msg_html, now, &past);
+    assert!(s_body && m_body.len() == 1 && m_body[0].rule["name"] == "Stop raw HTML <b>");
+
+    let (sieve_body, left_body) =
+        to_sieve(&[body_html_stop, purge_x], &folders, &json!({}), false, true);
+    let exec_body = code(&sieve_body);
+    assert!(!exec_body.contains("body "), "{exec_body}");
+    assert!(!exec_body.contains("discard;"), "{exec_body}");
+    assert_eq!(left_body.len(), 2, "{left_body:?}");
+    assert_eq!(left_body[0].1[0]["t"], "sieve");
+    assert_eq!(left_body[1].1[0]["t"], "stopped");
+    let (_, body_back) =
+        with_outlook(&folders, |cx| read(sieve_body.as_bytes(), "me@outlook.test", cx)).unwrap();
+    assert_eq!(body_back.len(), 2);
+
+    // Standalone `body` purge is also omitted so RFC 5173 tag-stripping cannot broaden matches.
+    let body_purge = json!({
+        "name": "Body ab purge",
+        "enabled": true,
+        "folder": "d-in",
+        "mode": "all",
+        "stop": false,
+        "conditions": [{"field": "body", "op": "contains", "value": "ab"}],
+        "exceptions": [],
+        "actions": [{"type": "move", "value": "d-trash", "purgeAfterMove": true}],
+    });
+    let (sieve_body_purge, left_body_purge) =
+        to_sieve(&[body_purge], &folders, &json!({}), false, true);
+    assert!(!code(&sieve_body_purge).contains("discard;"), "{sieve_body_purge}");
+    assert_eq!(left_body_purge.len(), 1, "{left_body_purge:?}");
+    assert_eq!(left_body_purge[0].1[0]["t"], "sieve");
 }
