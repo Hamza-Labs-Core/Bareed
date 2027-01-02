@@ -72,12 +72,22 @@ function without(
       left.set(id, { ...b, items: b.items.filter((f) => !ids.has(f.id)) });
   return left;
 }
-/** A folder that is now top-level leaves the folder it was in before. */
-function settle(tree: Tree, top: Folder[]): Tree {
+/**
+ * A folder that is now top-level leaves the folder it was in before. One that
+ * no longer holds others loses the list it had, and with it every path there.
+ */
+function settle(old: Tree, top: Folder[]): Tree {
   const ids = new Set(top.map((f) => f.id));
-  return everyFolder([], tree).some((f) => ids.has(f.id))
-    ? { ...tree, branches: without(tree.branches, ids) }
-    : tree;
+  const tree = everyFolder([], old).some((f) => ids.has(f.id))
+    ? { ...old, branches: without(old.branches, ids) }
+    : old;
+  const leaves = everyFolder(top, tree).filter(
+    (f) => !canOpen(f) && tree.branches.has(f.id),
+  );
+  if (!leaves.length) return tree;
+  const branches = new Map(tree.branches);
+  for (const f of leaves) branches.delete(f.id);
+  return { ...tree, branches };
 }
 /** Visits each open folder on screen once. `visit` says whether to go in. */
 function walk(
@@ -100,7 +110,8 @@ function walk(
 function accept(old: Tree, action: Action & { kind: "loaded" }): Tree {
   const { id, page, top, keep } = action;
   const tree = settle(old, top);
-  const branch = tree.branches.get(id)!;
+  const branch = tree.branches.get(id);
+  if (!branch) return tree;
   const { reload } = branch;
   const all = everyFolder(top, tree);
   const parent = all.find((f) => f.id === id);
@@ -273,6 +284,10 @@ export function useFolderTree(
   const [raw, dispatch] = useReducer(reduce, empty);
   const tree = useMemo(() => settle(raw, top), [raw, top]);
   const requests = useRef(0);
+  // Requests without an answer yet, also those a refresh has replaced. Each
+  // answer, even one that changes nothing, lets the next request go.
+  const waiting = useRef(0);
+  const [answers, answered] = useReducer((n: number) => n + 1, 0);
   const [located, setLocated] = useState<{
     id: string;
     top: Folder[];
@@ -307,16 +322,22 @@ export function useFolderTree(
 
   useEffect(() => dispatch({ kind: "refresh", top }), [top]);
   useEffect(() => {
-    let room = atOnce;
-    for (const b of tree.branches.values()) if (b.status === "loading") room--;
+    const finish = (action: Action) => {
+      waiting.current--;
+      answered();
+      dispatch(action);
+    };
     walk(top, tree, ({ id }, branch) => {
-      if ((!branch || branch.status === "stale") && room > 0) {
-        room--;
+      if (
+        (!branch || branch.status === "stale") &&
+        waiting.current < atOnce
+      ) {
+        waiting.current++;
         const request = ++requests.current;
         dispatch({ kind: "start", id, request, from: branch?.from });
         graph.childFolders(id, branch?.from).then(
           (page) =>
-            dispatch({
+            finish({
               kind: "loaded",
               id,
               request,
@@ -324,7 +345,7 @@ export function useFolderTree(
               top,
               keep: new Set(last.current?.path.map((f) => f.id)),
             }),
-          (error) => dispatch({ kind: "failed", id, request, error }),
+          (error) => finish({ kind: "failed", id, request, error }),
         );
       }
       // Read a changed list before the ones inside it, which may have moved.
@@ -334,7 +355,7 @@ export function useFolderTree(
         branch.status === "error"
       );
     });
-  }, [graph, top, tree]);
+  }, [graph, top, tree, answers]);
 
   const lost = follow && !!top.length && settled && !listed.length && !answer;
   useEffect(() => {

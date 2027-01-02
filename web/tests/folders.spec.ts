@@ -531,3 +531,115 @@ test("a nested folder's message opens, and search gives the folder back", async 
   await expect(page.getByText("Trip plans").first()).toBeVisible();
   expect(provider.unexpected).toEqual([]);
 });
+
+for (const change of ["deleted", "deleted during a search", "moved"] as const)
+  test(`one refresh is enough when the only folder inside another is ${change}`, async ({
+    page,
+  }) => {
+    const provider = await start(page, years());
+    await button(page, "Folders in Projects").click();
+    await button(page, "Folders in 2027").click();
+    await button(page, "Trips").click();
+    await expect(page.getByText("Mail in Trips")).toBeVisible();
+    await expect(title(page)).toHaveText("Projects › 2027 › Trips");
+    const searching = change === "deleted during a search";
+    if (searching) {
+      await page.getByRole("searchbox").fill("summer");
+      await page.getByRole("searchbox").press("Enter");
+      await expect(title(page)).toHaveText("Search results");
+    }
+
+    if (change === "moved") provider.nested.Trips.parent = "archive";
+    else {
+      delete provider.nested.Trips;
+      provider.gone = ["Trips"];
+    }
+    const before = opened(provider).length;
+    await refresh(page);
+    // 2027 stays, with nothing left to open.
+    await expect(button(page, "Folders in 2027")).toHaveCount(0);
+    await expect(button(page, "Trips")).toHaveCount(0);
+    await expect(button(page, "2027")).toBeVisible();
+    if (change === "moved") {
+      await expect(title(page)).toHaveText("Archive › Trips");
+      await expect(page.getByText("Mail in Trips")).toBeVisible();
+      await expect(button(page, "Folders in Archive")).toHaveAttribute(
+        "aria-expanded",
+        "false",
+      );
+    } else {
+      if (searching) {
+        await expect(title(page)).toHaveText("Search results");
+        await expect(
+          page.getByText("Search result", { exact: true }),
+        ).toBeVisible();
+        await button(page, "Clear search").click();
+      }
+      await expect(title(page)).toHaveText("Inbox");
+      await expect(page.getByText("Trip plans").first()).toBeVisible();
+      await expect(
+        page.locator('.folder-list .folder-item[aria-current="true"]'),
+      ).toHaveText(/Inbox/);
+    }
+    expect(opened(provider).slice(before)).toEqual(["Projects"]);
+    expect(provider.unexpected).toEqual([]);
+  });
+
+test("refreshes never have more than three folder lists on the way", async ({
+  page,
+}) => {
+  const letters = ["A", "B", "C", "D", "E"];
+  const contents = (age: string) =>
+    Object.fromEntries(
+      letters.map((c) => ["In" + c, { parent: c, name: `${age} ${c}` }]),
+    );
+  const provider = await start(
+    page,
+    contents("Old"),
+    Object.fromEntries(letters.map((c) => [c, "Team " + c])),
+  );
+  const release: Record<string, () => void> = {};
+  for (const c of ["A", "B", "C"])
+    provider.holdChildren[c] = new Promise((resolve) => {
+      release[c] = () => resolve();
+    });
+  provider.childAnswers.A = 500;
+  for (const c of letters) await button(page, "Folders in Team " + c).click();
+  await expect.poll(() => opened(provider)).toEqual(["A", "B", "C"]);
+
+  // From here on answers are new and quick, but for one that fails.
+  provider.holdChildren = {};
+  provider.childAnswers = { D: 500 };
+  provider.nested = contents("New");
+  for (const name of ["Once", "Twice"]) {
+    provider.projectName = name;
+    await button(page, "Refresh").click();
+    await expect(button(page, name)).toBeVisible();
+  }
+  expect(opened(provider)).toEqual(["A", "B", "C"]);
+  expect(provider.childrenWaiting).toBe(3);
+
+  // One old answer, a failure nobody waits for, makes room for the whole queue.
+  release.A();
+  const alert = rail(page).getByRole("alert");
+  for (const c of ["A", "B", "C", "E"])
+    await expect(names(page, "Team " + c)).toHaveText(["New " + c]);
+  await expect(alert).toHaveCount(1);
+  expect(opened(provider).slice(3)).toEqual(letters);
+  expect(provider.childrenWaiting).toBe(2);
+
+  const late = ["B", "C"].map((c) =>
+    page.waitForResponse((r) => r.url().includes(`f-${c}/childFolders`)),
+  );
+  release.B();
+  release.C();
+  for (const response of late) await (await response).finished();
+  provider.childAnswers = {};
+  await alert.getByRole("button", { name: "Retry" }).click();
+  for (const c of letters)
+    await expect(names(page, "Team " + c)).toHaveText(["New " + c]);
+  await expect(alert).toHaveCount(0);
+  expect(provider.childrenPeak).toBe(3);
+  expect(provider.childrenWaiting).toBe(0);
+  expect(provider.unexpected).toEqual([]);
+});
