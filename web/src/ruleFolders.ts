@@ -1,4 +1,4 @@
-import { isFolderId, sameFolder, type Cursor, type Folder, type Graph, type Role } from "./graph";
+import { isFolderId, sameFolder, type Attempts, type Cursor, type Folder, type Graph, type Role } from "./graph";
 import { ruleLabels } from "./rules-labels";
 
 export const text = (s: unknown): s is string =>
@@ -101,25 +101,26 @@ const places = new WeakMap<Graph, Places>();
 /**
  * Waits in line for a place and resolves to the function that gives it back. A
  * walk that is ended by `signal` leaves the line at once. A place is only ever
- * held during one request, which has a time limit, so the line always moves.
+ * held during one request and its retry, which have time limits, so the line
+ * always moves.
  */
-async function takePlace(graph: Graph, signal?: AbortSignal) {
-  signal?.throwIfAborted();
+async function takePlace(graph: Graph, signal: AbortSignal) {
+  signal.throwIfAborted();
   const shared = places.get(graph) ?? { free: atOnce, queue: [] };
   places.set(graph, shared);
   if (shared.free > 0) shared.free--;
   else
     await new Promise<void>((resolve, reject) => {
       const enter = () => {
-        signal?.removeEventListener("abort", leave);
+        signal.removeEventListener("abort", leave);
         resolve();
       };
       const leave = () => {
         shared.queue.splice(shared.queue.indexOf(enter), 1);
-        reject(signal?.reason);
+        reject(signal.reason);
       };
       shared.queue.push(enter);
-      signal?.addEventListener("abort", leave, { once: true });
+      signal.addEventListener("abort", leave, { once: true });
     });
   return () => {
     const next = shared.queue.shift();
@@ -180,24 +181,33 @@ export async function withNested(
   const wanted = (f: Folder) => opens(f) && (!through || through.has(f.id));
   let requests = 0;
   let nested = 0;
-  let ended = false;
+  // Ends this walk from inside, at a limit or after an error.
+  const halt = new Error("Folder walk ended");
+  const ended = new AbortController();
+  const live = AbortSignal.any(
+    signal ? [signal, ended.signal] : [ended.signal],
+  );
+  const attempts: Attempts = {
+    signal: live,
+    before() {
+      live.throwIfAborted();
+      if (requests >= maxRequests) {
+        ended.abort(halt);
+        throw halt;
+      }
+      requests++;
+    },
+  };
   // Undefined once a limit is reached or another list has failed.
   const list = async (parent: Folder) => {
     const found: unknown[] = [];
     let cursor: Cursor | undefined;
     try {
       do {
-        const leavePlace = await takePlace(graph, signal);
+        const leavePlace = await takePlace(graph, live);
         let page: Awaited<ReturnType<Graph["childFolders"]>>;
         try {
-          // All of this can have changed while waiting.
-          signal?.throwIfAborted();
-          if (ended || requests >= maxRequests) {
-            ended = true;
-            return;
-          }
-          requests++;
-          page = await graph.childFolders(parent.id, cursor);
+          page = await graph.childFolders(parent.id, cursor, attempts);
         } finally {
           leavePlace();
         }
@@ -205,13 +215,14 @@ export async function withNested(
         found.push(...page.value);
         nested += page.value.length;
         if (nested > maxNested) {
-          ended = true;
+          ended.abort(halt);
           return;
         }
         cursor = page.next;
       } while (cursor);
     } catch (error) {
-      ended = true;
+      if (error === halt) return;
+      ended.abort(halt);
       throw error;
     }
     return found;

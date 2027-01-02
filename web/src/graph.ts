@@ -13,7 +13,19 @@ export function normalizeSearch(input: string) {
   return input.replace(/["\\\s]+/g, " ").trim();
 }
 
-const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+const wait = (ms: number, signal?: AbortSignal) =>
+  new Promise<void>((resolve, reject) => {
+    signal?.throwIfAborted();
+    const stop = () => {
+      clearTimeout(timer);
+      reject(signal?.reason);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", stop);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", stop, { once: true });
+  });
 function retryDelay(response: Response) {
   if (![429, 503, 504].includes(response.status)) return null;
   const header = response.headers.get("Retry-After");
@@ -25,6 +37,13 @@ function retryDelay(response: Response) {
   return Number.isFinite(ms) && ms <= 5000 ? Math.max(0, ms) : null;
 }
 
+/** For a caller that limits what it sends, automatic retries included. */
+export interface Attempts {
+  // Runs right before each request leaves. Nothing is sent if it throws.
+  before: () => void;
+  // Ends the wait before a retry. A request on its way still gets its answer.
+  signal: AbortSignal;
+}
 export interface Cursor {
   url: string;
   seen: ReadonlySet<string>;
@@ -208,11 +227,17 @@ export class GraphError extends Error {
 
 export class Graph {
   constructor(private readonly token: () => Promise<string>) {}
-  protected async request(path: string, method = "GET", body?: unknown) {
+  protected async request(
+    path: string,
+    method = "GET",
+    body?: unknown,
+    attempts?: Attempts,
+  ) {
     const url = graphUrl(path.startsWith("/") ? root + path : path);
     const token = await this.token();
-    const sendRequest = () =>
-      fetch(url, {
+    const sendRequest = () => {
+      attempts?.before();
+      return fetch(url, {
         method,
         cache: "no-store",
         redirect: "error",
@@ -226,20 +251,21 @@ export class Graph {
         },
         body: JSON.stringify(body),
       });
+    };
     let response = await sendRequest();
     const delay = method === "GET" ? retryDelay(response) : null;
     if (delay !== null) {
       await response.body?.cancel();
-      await wait(delay);
+      await wait(delay, attempts?.signal);
       response = await sendRequest();
     }
     if (!response.ok) throw new GraphError(response.status);
     return response;
   }
-  private async get<T>(path: string): Promise<T> {
-    return (await this.request(path)).json();
+  private async get<T>(path: string, attempts?: Attempts): Promise<T> {
+    return (await this.request(path, "GET", undefined, attempts)).json();
   }
-  private async page<T>(path: string, cursor?: Cursor) {
+  private async page<T>(path: string, cursor?: Cursor, attempts?: Attempts) {
     // Preserve the opaque query and keep history local to this traversal.
     // Copy it so retrying a failed page doesn't count as a cycle.
     const url = graphUrl(cursor ? cursor.url : root + path);
@@ -247,7 +273,7 @@ export class Graph {
     if (seen.has(url.href) || seen.size >= 1000)
       throw new Error("Invalid Graph pagination");
     seen.add(url.href);
-    const page = await this.get<Page<T>>(url.href);
+    const page = await this.get<Page<T>>(url.href, attempts);
     const next = page["@odata.nextLink"];
     if (next && seen.has(next)) throw new Error("Repeated Graph page");
     return { value: page.value, next: next ? { url: next, seen } : undefined };
@@ -299,11 +325,12 @@ export class Graph {
     );
   }
   /** One page of the folders directly inside another, hidden ones included. */
-  childFolders(id: string, cursor?: Cursor) {
+  childFolders(id: string, cursor?: Cursor, attempts?: Attempts) {
     return this.page<unknown>(
       "/mailFolders/" + quote(id) + "/childFolders" + folderSelect +
         "&$top=100&includeHiddenFolders=true",
       cursor,
+      attempts,
     );
   }
   messages(folder: string, search: string, cursor?: Cursor) {
