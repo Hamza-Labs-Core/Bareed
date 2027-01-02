@@ -12751,3 +12751,9 @@ msgstr "يبحث Proton على خادمه في المرسلين والمستلم
 
 msgid "Bareed couldn't read its conditions or exceptions"
 msgstr "تعذّر على بريد قراءة شروطها أو استثناءاتها"
+
+msgid "The folder {} couldn't be matched unambiguously on this account"
+msgstr "تعذّر مطابقة المجلد {} دون التباس في هذا الحساب"
+
+msgid "The folder it names couldn't be matched unambiguously on this account"
+msgstr "تعذّر مطابقة المجلد المذكور دون التباس في هذا الحساب"

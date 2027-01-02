@@ -15,10 +15,14 @@ pub mod interchange;
 mod outlook;
 
 /// A folder of the account the rules are copied in.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Folder {
     pub id: String,
     pub name: String,
     pub role: String,
+    /// The parent folder's ID from the provider tree (`Some("")` at top level,
+    /// `Some(id)` when nested, `None` when stored without tree metadata).
+    pub parent_id: Option<String>,
 }
 /// The account's folders, from its stored settings.
 pub fn folders(config: &Value) -> Vec<Folder> {
@@ -31,6 +35,10 @@ pub fn folders(config: &Value) -> Vec<Folder> {
             id: val(f, "/id"),
             name: val(f, "/name"),
             role: val(f, "/role"),
+            parent_id: f
+                .get("parentFolderId")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
         })
         .filter(|f| !f.id.is_empty())
         .collect()
@@ -39,6 +47,9 @@ pub struct Context<'a> {
     pub account: &'a str,
     /// An IMAP mailbox archives to All Mail with a move that says so.
     pub imap: bool,
+    /// An Outlook (Microsoft Graph) mailbox keeps folders in a tree whose
+    /// display names may themselves contain `" / "`.
+    pub outlook: bool,
     pub folders: &'a [Folder],
     /// Gmail's label names, by label ID.
     pub labels: &'a Value,
@@ -225,6 +236,12 @@ pub fn gap_template(kind: &str, named: bool) -> &'static str {
     match (kind, named) {
         ("folder", true) => "The folder {} wasn't found on this account",
         ("folder", false) => "The folder it moves mail to wasn't found on this account",
+        ("folder_ambiguous", true) => {
+            "The folder {} couldn't be matched unambiguously on this account"
+        }
+        ("folder_ambiguous", false) => {
+            "The folder it names couldn't be matched unambiguously on this account"
+        }
         ("combine", _) => "{} can't be combined with the other conditions in Bareed rules",
         ("branch", _) => {
             "It runs only when an earlier part of the script doesn't match, which Bareed rules can't keep"
@@ -265,9 +282,11 @@ pub fn server_forwards_gap() -> Value {
 }
 /// Every sentence `gap_template` can give.
 #[cfg(test)]
-pub const GAP_TEMPLATES: [&str; 20] = [
+pub const GAP_TEMPLATES: [&str; 22] = [
     "The folder {} wasn't found on this account",
     "The folder it moves mail to wasn't found on this account",
+    "The folder {} couldn't be matched unambiguously on this account",
+    "The folder it names couldn't be matched unambiguously on this account",
     "{} can't be combined with the other conditions in Bareed rules",
     "It runs only when an earlier part of the script doesn't match, which Bareed rules can't keep",
     "It runs on every message, and Bareed rules need a condition",

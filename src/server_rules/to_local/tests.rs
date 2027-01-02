@@ -17,6 +17,7 @@ pub(crate) fn folders() -> Vec<Folder> {
         id: id.into(),
         name: name.into(),
         role: role.into(),
+        parent_id: None,
     })
     .collect()
 }
@@ -34,6 +35,7 @@ fn all(rule: Value) -> Vec<Copy> {
     let cx = Context {
         account: "a",
         imap: false,
+        outlook: false,
         folders: &folders,
         labels: &labels,
     };
@@ -622,6 +624,7 @@ pub(crate) fn copy_into(rules: &[Value], names: &[String], stored: &mut Vec<Valu
     let cx = Context {
         account: "a",
         imap: false,
+        outlook: false,
         folders: &folders,
         labels: &labels,
     };
@@ -778,6 +781,7 @@ fn a_copy_that_cannot_be_stored_is_told_and_the_rest_go_on() {
     let cx = Context {
         account: "a",
         imap: false,
+        outlook: false,
         folders: &folders,
         labels: &labels,
     };
@@ -811,6 +815,7 @@ fn arabic_names_and_what_was_left_out_are_told_in_arabic() {
     let cx = Context {
         account: "a",
         imap: false,
+        outlook: false,
         folders: &folders,
         labels: &labels,
     };
@@ -853,6 +858,7 @@ fn arabic_names_and_what_was_left_out_are_told_in_arabic() {
 fn gap_template_known(template: &str) -> bool {
     [
         "folder",
+        "folder_ambiguous",
         "combine",
         "branch",
         "always",
@@ -882,6 +888,7 @@ pub(crate) fn context<'a>(folders: &'a [Folder], labels: &'a Value) -> Context<'
     Context {
         account: "a",
         imap: false,
+        outlook: false,
         folders,
         labels,
     }

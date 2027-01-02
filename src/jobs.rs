@@ -2289,6 +2289,7 @@ pub(crate) fn link_server_rules(
             let cx = to_local::Context {
                 account,
                 imap: config["provider"] == "imap",
+                outlook: config["provider"] == "outlook",
                 folders: &folders,
                 labels: &result["capabilities"]["labels"],
             };
@@ -7494,6 +7495,7 @@ pub(crate) fn run_with_clock(
             let cx = to_local::Context {
                 account,
                 imap: config["provider"] == "imap",
+                outlook: config["provider"] == "outlook",
                 folders: &folders,
                 labels: &req["labels"],
             };
@@ -7756,6 +7758,7 @@ pub(crate) fn run_with_clock(
             let cx = to_local::Context {
                 account,
                 imap: config["provider"] == "imap",
+                outlook: config["provider"] == "outlook",
                 folders: &folders,
                 labels: &labels,
             };

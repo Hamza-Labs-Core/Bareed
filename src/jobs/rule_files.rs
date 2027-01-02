@@ -42,6 +42,7 @@ pub(crate) fn import(s: &Store, account: &str, bytes: &[u8], now: DateTime<Utc>)
     let cx = to_local::Context {
         account,
         imap: config["provider"] == "imap",
+        outlook: config["provider"] == "outlook",
         folders: &folders,
         labels: &Value::Null,
     };
@@ -53,7 +54,7 @@ pub(crate) fn import(s: &Store, account: &str, bytes: &[u8], now: DateTime<Utc>)
         }
     };
     let mut existing = s.rules(account)?;
-    let (mut added, mut off, mut already) = (0usize, 0usize, 0usize);
+    let (mut added, mut off, mut already, mut skipped) = (0usize, 0usize, 0usize, 0usize);
     let (mut left, mut last) = (vec![], String::new());
     let total = brought.len();
     for one in brought {
@@ -62,6 +63,7 @@ pub(crate) fn import(s: &Store, account: &str, bytes: &[u8], now: DateTime<Utc>)
             left.push(json!({"label":one.name,"gaps":one.gaps}));
         }
         if rule.is_null() {
+            skipped += 1;
             continue;
         }
         if val(&rule, "/name").is_empty() {
@@ -107,6 +109,7 @@ pub(crate) fn import(s: &Store, account: &str, bytes: &[u8], now: DateTime<Utc>)
         added,
         off,
         already,
+        skipped,
         incomplete = left.len(),
         milliseconds = started.elapsed().as_millis() as u64,
         "Read a rules file"
@@ -139,11 +142,12 @@ pub(crate) fn export(
             templates[&id] = template;
         }
     }
+    let outlook = config["provider"] == "outlook";
     let (text, left) = if sieve {
         let imap = config["provider"] == "imap";
-        interchange::to_sieve(&rules, &folders, &templates, imap)
+        interchange::to_sieve(&rules, &folders, &templates, imap, outlook)
     } else {
-        let file = interchange::to_json(&rules, &folders, &templates);
+        let file = interchange::to_json(&rules, &folders, &templates, outlook);
         (serde_json::to_string_pretty(&file)?, vec![])
     };
     tracing::info!(

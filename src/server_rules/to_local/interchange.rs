@@ -151,9 +151,95 @@ fn brought(copy: Copy) -> Brought {
 
 // JSON.
 
-/// The rules with what they name: folders by their name and role, and reply
-/// templates (`templates`, by ID) whole.
-pub fn to_json(rules: &[Value], folders: &[Folder], templates: &Value) -> Value {
+/// Exact Outlook folder identity in the `bareed-rules` v1 interchange format:
+/// ordered raw segment names from top-level down to the folder (`path`) and
+/// the role of the top-level folder (`topRole`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OutlookIdentity {
+    path: Vec<String>,
+    top_role: String,
+}
+
+/// Whether a folder name could be read as a path (Outlook `" / "`, IMAP `"/"`
+/// or `"INBOX."`), matching web #308's `readsAsPath`.
+fn reads_as_path(name: &str) -> bool {
+    name.contains('/')
+        || name
+            .as_bytes()
+            .get(..6)
+            .is_some_and(|head| head.eq_ignore_ascii_case(b"inbox."))
+}
+
+fn valid_top_role(role: &str) -> bool {
+    matches!(
+        role,
+        "" | "inbox" | "archive" | "trash" | "junk" | "sent" | "drafts" | "outbox"
+    )
+}
+
+fn is_own_folder(f: &Folder) -> bool {
+    crate::store::mailboxes::split(&f.id).is_none()
+}
+
+/// Exact segment lineage for an Outlook folder from its stored tree metadata
+/// (`parentFolderId` and flattened `name` built as `"{parent} / {displayName}"`).
+/// Returns `None` when tree metadata is missing, orphaned, cyclic, duplicated,
+/// or inconsistent with `name`.
+fn outlook_identity(folders: &[Folder], folder: &Folder) -> Option<OutlookIdentity> {
+    let mut chain = vec![folder];
+    loop {
+        let cur = *chain.last()?;
+        match cur.parent_id.as_deref() {
+            None => return None,
+            Some("") => break,
+            Some(pid) => {
+                if chain.iter().any(|seen| seen.id == pid) {
+                    return None;
+                }
+                let mut parents = folders.iter().filter(|p| p.id == pid);
+                let parent = parents.next()?;
+                if parents.next().is_some() {
+                    return None;
+                }
+                chain.push(parent);
+            }
+        }
+    }
+    chain.reverse();
+    let mut path = Vec::with_capacity(chain.len());
+    path.push(chain[0].name.clone());
+    for pair in chain.windows(2) {
+        let (parent, child) = (pair[0], pair[1]);
+        let segment = child
+            .name
+            .strip_prefix(parent.name.as_str())?
+            .strip_prefix(" / ")?;
+        path.push(segment.to_owned());
+    }
+    Some(OutlookIdentity {
+        path,
+        top_role: chain[0].role.clone(),
+    })
+}
+
+fn folder_record(folders: &[Folder], f: &Folder, outlook: bool) -> Value {
+    let mut record = json!({"name": f.name, "role": f.role});
+    if outlook {
+        if let Some(identity) = outlook_identity(folders, f) {
+            if identity.path.len() > 1 || reads_as_path(&f.name) {
+                record["path"] = json!(identity.path);
+                record["topRole"] = json!(identity.top_role);
+            }
+        }
+    }
+    record
+}
+
+/// The rules with what they name: folders by their name and role (plus optional
+/// exact `path` segments and `topRole` metadata for Outlook folders whose path
+/// or name could otherwise be ambiguous), and reply templates (`templates`, by
+/// ID) whole.
+pub fn to_json(rules: &[Value], folders: &[Folder], templates: &Value, outlook: bool) -> Value {
     let mut named = json!({});
     let mut replies = json!({});
     let mut out = vec![];
@@ -178,23 +264,160 @@ pub fn to_json(rules: &[Value], folders: &[Folder], templates: &Value) -> Value 
             }
         }
         for id in ids {
-            if let Some(f) = folders.iter().find(|f| f.id == id) {
-                named[&id] = json!({"name":f.name,"role":f.role});
+            if !id.is_empty() {
+                if let Some(f) = folders.iter().find(|f| f.id == id) {
+                    named[&id] = folder_record(folders, f, outlook);
+                }
             }
         }
         out.push(rule);
     }
     json!({"format":FORMAT,"version":1,"folders":named,"templates":replies,"rules":out})
 }
+
+enum Placed<'a> {
+    Found(&'a Folder),
+    Missing,
+    Ambiguous,
+}
+
 /// This account's folder for `id` in the file.
-fn place<'a>(named: &Value, id: &str, cx: &'a Context) -> Option<&'a Folder> {
+fn place<'a>(named: &Value, id: &str, cx: &'a Context) -> Placed<'a> {
+    if cx.outlook {
+        return place_outlook(named, id, cx);
+    }
     let known = &named[id];
     let (name, role) = (val(known, "/name"), val(known, "/role"));
-    cx.folders
+    match cx
+        .folders
         .iter()
         .find(|f| f.id == id && (known.is_null() || f.name == name))
         .or_else(|| by_role(cx, &role).filter(|_| !role.is_empty()))
         .or_else(|| by_path(cx, &name).filter(|_| !name.is_empty()))
+    {
+        Some(f) => Placed::Found(f),
+        None => Placed::Missing,
+    }
+}
+
+fn place_outlook<'a>(named: &Value, id: &str, cx: &'a Context) -> Placed<'a> {
+    if id.is_empty() {
+        return Placed::Missing;
+    }
+    let mut same_iter = cx.folders.iter().filter(|f| f.id == id);
+    let same = match (same_iter.next(), same_iter.next()) {
+        (Some(_), Some(_)) => return Placed::Ambiguous,
+        (first, None) => first,
+        (None, Some(_)) => unreachable!(),
+    };
+    let known = named.as_object().and_then(|o| o.get(id));
+    let Some(known) = known else {
+        return match same {
+            Some(f) => Placed::Found(f),
+            None => Placed::Missing,
+        };
+    };
+    let Some(known_obj) = known.as_object() else {
+        return Placed::Ambiguous;
+    };
+    let Some(name) = known_obj.get("name").and_then(Value::as_str) else {
+        return Placed::Ambiguous;
+    };
+    let role = match known_obj.get("role") {
+        None | Some(Value::Null) => "",
+        Some(Value::String(s)) => s.as_str(),
+        Some(_) => return Placed::Ambiguous,
+    };
+    let has_path = known_obj.contains_key("path");
+    let has_top_role = known_obj.contains_key("topRole");
+    let parts = if has_path || has_top_role {
+        let Some(raw_path) = known_obj.get("path").and_then(Value::as_array) else {
+            return Placed::Ambiguous;
+        };
+        if raw_path.is_empty() {
+            return Placed::Ambiguous;
+        }
+        let Some(segments) = raw_path
+            .iter()
+            .map(|p| p.as_str().map(str::to_owned))
+            .collect::<Option<Vec<String>>>()
+        else {
+            return Placed::Ambiguous;
+        };
+        if segments.join(" / ") != name {
+            return Placed::Ambiguous;
+        }
+        let Some(top_role) = known_obj.get("topRole").and_then(Value::as_str) else {
+            return Placed::Ambiguous;
+        };
+        if !valid_top_role(top_role) {
+            return Placed::Ambiguous;
+        }
+        if !role.is_empty() && (segments.len() != 1 || top_role != role) {
+            return Placed::Ambiguous;
+        }
+        Some(OutlookIdentity {
+            path: segments,
+            top_role: top_role.to_owned(),
+        })
+    } else {
+        None
+    };
+    let fits = |f: &Folder| -> bool {
+        if f.name != name {
+            return false;
+        }
+        match &parts {
+            Some(expected) => outlook_identity(cx.folders, f).as_ref() == Some(expected),
+            None => true,
+        }
+    };
+    if let Some(f) = same {
+        return if f.role == role && fits(f) {
+            Placed::Found(f)
+        } else {
+            Placed::Ambiguous
+        };
+    }
+    if !role.is_empty() {
+        let mut matches = cx
+            .folders
+            .iter()
+            .filter(|f| is_own_folder(*f) && f.role == role);
+        return match (matches.next(), matches.next()) {
+            (Some(f), None) => Placed::Found(f),
+            (Some(_), Some(_)) => Placed::Ambiguous,
+            (None, _) => Placed::Missing,
+        };
+    }
+    if name.is_empty() {
+        return Placed::Missing;
+    }
+    // Without segment metadata, a path-like name could refer to either a
+    // top-level folder with that literal name or a nested path.
+    if parts.is_none() && reads_as_path(name) {
+        return Placed::Ambiguous;
+    }
+    let mut matches = cx.folders.iter().filter(|f| {
+        is_own_folder(*f)
+            && f.role.is_empty()
+            && fits(*f)
+            && (parts.is_some() || f.parent_id.as_deref().is_none_or(str::is_empty))
+    });
+    match (matches.next(), matches.next()) {
+        (Some(f), None) => Placed::Found(f),
+        (Some(_), Some(_)) => Placed::Ambiguous,
+        (None, _) => Placed::Missing,
+    }
+}
+
+fn folder_label(folders: &Value, id: &str) -> String {
+    let name = val(&folders[id], "/name");
+    if name.is_empty() {
+        id.to_owned()
+    } else {
+        name
+    }
 }
 fn condition(c: &Value) -> bool {
     let (Some(field), Some(value)) = (c["field"].as_str(), c["value"].as_str()) else {
@@ -222,6 +445,9 @@ pub fn from_json(file: &Value, cx: &Context) -> crate::Result<Vec<Brought>> {
     }
     if file["version"].as_u64() != Some(1) {
         return Err(tr("This file comes from a newer version of Bareed.").into());
+    }
+    if !file["folders"].is_null() && !file["folders"].is_object() {
+        return Err(unreadable());
     }
     let rules = file["rules"].as_array().ok_or_else(unreadable)?;
     if rules.len() > MAX_RULES {
@@ -284,6 +510,12 @@ fn one(written: &Value, file: &Value, cx: &Context) -> Brought {
         }
         o.insert(part.into(), json!(kept));
     }
+    let push_gap = |gaps: &mut Vec<Value>, g: Value| {
+        if !gaps.contains(&g) {
+            gaps.push(g);
+        }
+    };
+    let mut refused = false;
     let mut actions = vec![];
     let written = o.get("actions").and_then(Value::as_array).cloned();
     for mut a in written.unwrap_or_default() {
@@ -291,7 +523,7 @@ fn one(written: &Value, file: &Value, cx: &Context) -> Brought {
         match kind.as_str() {
             "move" | "copy" => match place(&file["folders"], &value, cx) {
                 // Only what is in Trash is ever deleted for good.
-                Some(f) if a["purgeAfterMove"] != true || f.role == "trash" => {
+                Placed::Found(f) if a["purgeAfterMove"] != true || f.role == "trash" => {
                     a["value"] = json!(f.id);
                     if let Some(o) = a.as_object_mut() {
                         o.remove("archiveAll");
@@ -300,14 +532,15 @@ fn one(written: &Value, file: &Value, cx: &Context) -> Brought {
                         a["archiveAll"] = json!(true);
                     }
                 }
+                Placed::Ambiguous => {
+                    let label = folder_label(&file["folders"], &value);
+                    push_gap(&mut gaps, gap("folder_ambiguous", "", "", &label));
+                    refused = true;
+                    continue;
+                }
                 _ => {
-                    let name = val(&file["folders"][&value], "/name");
-                    gaps.push(gap(
-                        "folder",
-                        "",
-                        "",
-                        if name.is_empty() { &value } else { &name },
-                    ));
+                    let label = folder_label(&file["folders"], &value);
+                    push_gap(&mut gaps, gap("folder", "", "", &label));
                     continue;
                 }
             },
@@ -330,20 +563,25 @@ fn one(written: &Value, file: &Value, cx: &Context) -> Brought {
     let folder = val(&rule, "/folder");
     if !matches!(folder.as_str(), "" | "*") {
         match place(&file["folders"], &folder, cx) {
-            Some(f) => rule["folder"] = json!(f.id),
-            None => {
-                let name = val(&file["folders"][&folder], "/name");
-                gaps.push(gap(
-                    "folder",
-                    "",
-                    "",
-                    if name.is_empty() { &folder } else { &name },
-                ));
-                rule["folder"] = json!("");
+            Placed::Found(f) => rule["folder"] = json!(f.id),
+            Placed::Ambiguous => {
+                let label = folder_label(&file["folders"], &folder);
+                push_gap(&mut gaps, gap("folder_ambiguous", "", "", &label));
+                refused = true;
+            }
+            Placed::Missing => {
+                let label = folder_label(&file["folders"], &folder);
+                push_gap(&mut gaps, gap("folder", "", "", &label));
+                if cx.outlook {
+                    refused = true;
+                } else {
+                    rule["folder"] = json!("");
+                }
             }
         }
     }
-    let nothing = actions.is_empty() || rule["conditions"].as_array().is_none_or(Vec::is_empty);
+    let nothing =
+        refused || actions.is_empty() || rule["conditions"].as_array().is_none_or(Vec::is_empty);
     if nothing && gaps.is_empty() {
         gaps.push(gap("nothing", "", "", ""));
     }
@@ -497,6 +735,7 @@ pub fn to_sieve(
     folders: &[Folder],
     templates: &Value,
     imap: bool,
+    outlook: bool,
 ) -> (String, Vec<(String, Vec<Value>)>) {
     let mut needs = std::collections::BTreeSet::new();
     let (mut code, mut left) = (String::new(), vec![]);
@@ -554,7 +793,7 @@ pub fn to_sieve(
         let needs: Vec<String> = needs.iter().map(|n| format!("\"{n}\"")).collect();
         code.insert_str(0, &format!("require [{}];\r\n", needs.join(", ")));
     }
-    let kept = STANDARD.encode(to_json(rules, folders, templates).to_string());
+    let kept = STANDARD.encode(to_json(rules, folders, templates, outlook).to_string());
     let mut script = format!("{MARK}{}\r\n", mark(&code));
     for piece in kept.as_bytes().chunks(76) {
         script.push_str(KEPT);

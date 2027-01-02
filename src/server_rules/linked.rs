@@ -46,6 +46,7 @@ pub fn listed(rules: &[Value]) -> Listed {
     let cx = Context {
         account: "",
         imap: false,
+        outlook: false,
         folders: &[],
         labels: &labels,
     };
