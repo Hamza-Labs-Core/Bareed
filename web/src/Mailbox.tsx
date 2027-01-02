@@ -62,7 +62,12 @@ export function Mailbox({
   login,
   logo,
 }: Props) {
-  const graph = useMemo(() => mailbox(client, account), [client, account]);
+  // MSAL describes the same account with a new object each time it is asked. A
+  // new language, for one, must not load the mailbox again.
+  const graph = useMemo(
+    () => mailbox(client, account),
+    [client, account.homeAccountId],
+  );
   const key = "bareed.draft.v1." + account.homeAccountId;
   const [draft, setDraft] = useState(() => recover(key));
   const [initialDraft, setInitialDraft] = useState<Draft>();
@@ -479,7 +484,7 @@ export function Mailbox({
       {rulesOpen && (
         <Rules
           {...{ graph, t, lang, login, folders, folderName }}
-          {...{ setBusy, setFolders }}
+          {...{ setBusy, setFolders, folderError }}
           r={ruleText}
           storageKey={rules}
           lockName={"bareed.rules." + account.homeAccountId}

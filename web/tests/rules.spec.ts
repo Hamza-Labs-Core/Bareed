@@ -81,6 +81,14 @@ async function mailbox(page: Page, mails: Mail[], rules?: unknown) {
     opened: [] as string[],
     inside: {} as Record<string, unknown>,
     childPageSize: 100,
+    // Answers that wait: the root listing, and what is inside a folder.
+    holdList: undefined as Promise<void> | undefined,
+    // Fails the next root listing.
+    failList: false,
+    holdInside: {} as Record<string, Promise<void>>,
+    // Requests for what is inside a folder: unanswered now, and the most ever.
+    insideWaiting: 0,
+    insidePeak: 0,
     pageSize: 50,
     writes: [] as string[],
     patch: {} as { status?: number; change?: Record<string, unknown> },
@@ -116,18 +124,28 @@ async function mailbox(page: Page, mails: Mail[], rules?: unknown) {
         childFolderCount: inside(f.id).length,
         ...f,
       });
-      if (part === "/mailFolders")
+      if (part === "/mailFolders") {
+        await state.holdList;
+        if (state.failList) {
+          state.failList = false;
+          return reply({}, 500);
+        }
         return reply({
           value: inside("root").map((f) => ({
             ...counted(f),
             ...state.listed[f.id],
           })),
         });
+      }
       const parent = /^\/mailFolders\/([^/]+)\/childFolders$/.exec(part)?.[1];
       if (parent) {
         expect(request.method()).toBe("GET");
         expect(url.searchParams.get("includeHiddenFolders")).toBe("true");
         state.opened.push(parent);
+        state.insidePeak = Math.max(state.insidePeak, ++state.insideWaiting);
+        await state.holdInside[parent];
+        // Before the answer leaves, as the page may ask again at once.
+        state.insideWaiting--;
         const answer = state.inside[parent];
         if (typeof answer === "number") return reply({}, answer);
         if (answer) return reply(answer);
@@ -2531,10 +2549,9 @@ async function nestedMailbox(
   rules?: unknown,
 ) {
   const state = await mailbox(page, mails, rules);
-  state.folders.push(...folders);
-  await button(page, "Refresh").click();
-  // The new counts are in the sidebar's list once this folder shows.
-  state.folders.push(sub("f-Ready", "root", "Ready"));
+  // One refresh, after every change. Once this folder shows, the counts are in
+  // the sidebar's list and no other answer is on its way to replace it.
+  state.folders.push(...folders, sub("f-Ready", "root", "Ready"));
   await button(page, "Refresh").click();
   await expect(page.locator(".rail").getByText("Ready")).toBeAttached();
   return state;
@@ -2828,7 +2845,8 @@ for (const [name, answer] of [
     "a page that repeats",
     {
       value: [sub("f-P27", "f-Projects", "2027")],
-      "@odata.nextLink": childUrl + "?$skiptoken=again",
+      "@odata.nextLink":
+        childUrl + "?includeHiddenFolders=true&$skiptoken=again",
     },
   ],
   [
@@ -2853,6 +2871,10 @@ for (const [name, answer] of [
     await open(page);
     await expect(alert).toContainText("nested Outlook folders");
     await expect(button(page, "Preview")).toHaveCount(0);
+    // The repeated page is asked for once and never followed again.
+    expect(state.opened.filter((id) => id === "f-Projects")).toHaveLength(
+      name === "a page that repeats" ? 2 : 1,
+    );
     delete state.inside["f-Projects"];
     await button(page, "Retry").click();
     await preview(page);
@@ -3133,6 +3155,118 @@ for (const [name, folders, pageSize, requests, last] of [
       await expect(note).toBeVisible();
     }
   });
+
+const pause = () => {
+  let release = () => {};
+  const wait = new Promise<void>((resolve) => {
+    release = () => resolve();
+  });
+  return [wait, () => release()] as const;
+};
+for (const listing of ["the same", "another"] as const)
+  test(`a mailbox refresh that ends with ${listing} list while rules read folders`, async ({
+    page,
+  }) => {
+    const state = await nestedMailbox(
+      page,
+      [
+        sub("f-P27", "f-Projects", "2027"),
+        ...many(30, (i) => [sub("f-Many" + i, "f-Clients", "Client " + i)]),
+      ],
+      [],
+    );
+    state.childPageSize = 10;
+    const [list, releaseList] = pause();
+    const [inside, releaseInside] = pause();
+    state.holdList = list;
+    state.holdInside = { "f-Projects": inside, "f-Clients": inside };
+    // New mail alone changes nothing for rules.
+    state.folders.find((f) => f.id === "f-inbox")!.unreadItemCount = 7;
+    await button(page, "Refresh").click();
+    await open(page);
+    await expect.poll(() => state.opened.length).toBe(2);
+    if (listing === "another")
+      change("f-Projects", { displayName: "Plans" })(state);
+    releaseList();
+    await expect(page.locator(".rail .folder-count")).toHaveText("7");
+    state.holdInside = {};
+    releaseInside();
+
+    await expect(button(page, "Preview")).toBeEnabled();
+    const options = await optionsOf(page, "Folder to check");
+    expect(options).toHaveProperty("f-Many29");
+    expect(options["f-Projects"]).toBe(
+      listing === "another" ? "Plans" : "Projects",
+    );
+    // A replaced walk ends with the two requests it had sent. The new one
+    // starts after them, so together they stay within the limit.
+    const whole = ["f-Clients", "f-Clients", "f-Clients", "f-Projects"];
+    expect([...state.opened].sort()).toEqual(
+      (listing === "another"
+        ? ["f-Clients", "f-Projects", ...whole]
+        : whole
+      ).sort(),
+    );
+    expect(state.insidePeak).toBe(2);
+    expect(state.insideWaiting).toBe(0);
+  });
+
+for (const ending of ["ends", "fails"] as const)
+  test(`rules unlock once after a run, when its mailbox refresh ${ending}`, async ({
+    page,
+  }) => {
+    const state = await nestedMailbox(
+      page,
+      years(),
+      [mail("a")],
+      [rule("r", { actions: { move: "f-C27" } })],
+    );
+    await open(page);
+    await preview(page);
+    await expect(rows(page)).toHaveCount(1);
+    const [list, releaseList] = pause();
+    // The run has read its folders by now. Only the refresh is left to wait.
+    state.written = () => {
+      state.holdList = list;
+    };
+    await apply(page, 1);
+    await expect(panel(page)).toContainText("Finished.");
+    await expect(button(page, "Preview")).toBeDisabled();
+    await expect(button(page, "New rule")).toBeDisabled();
+    if (ending === "fails") state.failList = true;
+    state.holdList = undefined;
+    releaseList();
+    await preview(page);
+    // That one click was enough. The moved message is gone from the preview.
+    await expect(panel(page)).toContainText("Checked 0 messages.");
+    expect(state.writes).toEqual(['POST a {"destinationId":"f-C27"}']);
+  });
+
+test("a failed list ends the walk beside it", async ({ page }) => {
+  const state = await nestedMailbox(
+    page,
+    [
+      sub("f-P27", "f-Projects", "2027"),
+      ...many(30, (i) => [sub("f-Many" + i, "f-Clients", "Client " + i)]),
+    ],
+    [],
+  );
+  state.childPageSize = 10;
+  // One folder fails while the other, with two more pages, is on its way.
+  const [inside, release] = pause();
+  state.holdInside["f-Clients"] = inside;
+  state.inside["f-Projects"] = { value: null };
+  const failed = page.waitForResponse((r) =>
+    r.url().includes("f-Projects/childFolders"),
+  );
+  await open(page);
+  await (await failed).finished();
+  release();
+  await expect(panel(page).getByRole("alert")).toContainText(
+    "nested Outlook folders",
+  );
+  expect([...state.opened].sort()).toEqual(["f-Clients", "f-Projects"]);
+});
 
 for (const levels of [10, 11])
   test(`a folder tree ${levels} levels deep`, async ({ page }) => {
