@@ -475,7 +475,7 @@ fn a_sieve_script_is_one_rule_for_each_block() {
     assert_eq!(first.rule["stop"], true);
     assert_eq!(
         first.rule["conditions"],
-        json!([{"field": "subject", "op": "contains", "value": "invoice"}])
+        json!([{"field": "subject", "op": "contains", "value": "invoice", "asciiCase": true}])
     );
     assert_eq!(
         first.rule["actions"],
@@ -491,10 +491,17 @@ fn a_sieve_script_is_one_rule_for_each_block() {
     );
     assert_eq!(
         second.rule["exceptions"],
-        json!([{"field": "subject", "op": "contains", "value": "invoice"}])
+        json!([{"field": "subject", "op": "contains", "value": "invoice", "asciiCase": true}])
     );
     assert_eq!(second.rule["actions"], json!([{"type": "flag"}]));
     assert_ne!(first.fingerprint, second.fingerprint);
+    // `asciiCase: true` preserves RFC 5228 `i;ascii-casemap`: matches "Monthly Invoice"
+    // without broadening onto the ligature form "\u{fb01}nvoice".
+    assert_eq!(
+        done(&copies, &mail("Shop", "shop@x.test", "Monthly Invoice")),
+        [json!({"type": "move", "value": "f-ship"})]
+    );
+    assert!(done(&copies, &mail("Shop", "shop@x.test", "\u{fb01}nvoice")).is_empty());
 }
 
 #[test]
@@ -1041,15 +1048,18 @@ fn a_server_rule_is_turned_off_only_for_copies_that_are_on_whole_and_exact() {
     assert!(copy_into(&rules, &names, &mut stored).whole.is_empty());
     // A copy that matches less mail than the server rule is made and on,
     // and the server rule is left on to catch the rest.
-    let script = sieve(
+    for script_text in [
         "require \"fileinto\";\nif header :contains \"from\" \"shop\" {\n    fileinto \"Work\";\n}\n",
-    );
-    let mut stored = vec![];
-    let outcome = copy_into(&[script.clone()], &["Shop".to_owned()], &mut stored);
-    assert_eq!(outcome.report["copied"], 1);
-    assert_eq!(stored[0]["enabled"], true);
-    assert!(outcome.whole.is_empty());
-    assert!(!turn_off_ok(&script, &map(&script, "Shop", &cx), &[]));
+        "require \"fileinto\";\nif address :is \"from\" \"shop@x.test\" {\n    fileinto \"Work\";\n}\n",
+    ] {
+        let script = sieve(script_text);
+        let mut stored = vec![];
+        let outcome = copy_into(&[script.clone()], &["Shop".to_owned()], &mut stored);
+        assert_eq!(outcome.report["copied"], 1, "{script_text}");
+        assert_eq!(stored[0]["enabled"], true, "{script_text}");
+        assert!(outcome.whole.is_empty(), "inexact From copy must not qualify for auto-off: {script_text}");
+        assert!(!turn_off_ok(&script, &map(&script, "Shop", &cx), &[]), "{script_text}");
+    }
 }
 
 #[test]

@@ -1420,9 +1420,31 @@ fn same_value(value: &str, ascii: bool) -> bool {
     !value.trim().is_empty()
         && value.trim().len() == value.len()
         && !(ascii
-            && value
-                .chars()
-                .any(|c| !c.is_ascii() && (c.is_lowercase() || c.is_uppercase())))
+            && value.chars().any(|c| {
+                !c.is_ascii()
+                    && (c.is_lowercase()
+                        || c.is_uppercase()
+                        || c.to_lowercase().ne(std::iter::once(c))
+                        || c.to_uppercase().ne(std::iter::once(c)))
+            }))
+}
+/// Builds a local condition for a Sieve leaf, preserving RFC 4790
+/// `i;ascii-casemap` semantics (`asciiCase: true`) whenever default Unicode /
+/// SpecialCasing folding would broaden matching (e.g. `*STRASSE*` vs `Straße`,
+/// `STRASSE` vs `Straße`, `invoice` vs `ﬁnvoice`, or address `*i*` vs `İ`).
+fn sieve_cond(field: &str, op: &str, text: &str, ascii: bool) -> Value {
+    let mut c = cond(field, op, text);
+    if ascii {
+        let same_as_default_fold = match field {
+            "subject" | "body" => interchange::ascii_casemap_exact_for_unicode_fold(op, text),
+            "sender" | "to" | "cc" => interchange::ascii_casemap_exact_for_address_fold(op, text),
+            _ => true,
+        };
+        if !same_as_default_fold {
+            c["asciiCase"] = json!(true);
+        }
+    }
+    c
 }
 /// The conditions a Sieve test is in Bareed rules: any of them holding is
 /// the test holding. None when Bareed rules can't make the same match. With
@@ -1525,7 +1547,7 @@ fn sieve_leaf(ast: &Script, n: &Node, vars: bool) -> Option<(Vec<Value>, bool)> 
                             _ => return None,
                         }
                     };
-                    out.push(cond(field, op, &text));
+                    out.push(sieve_cond(field, op, &text, ascii));
                 }
             }
         }
@@ -1537,7 +1559,7 @@ fn sieve_leaf(ast: &Script, n: &Node, vars: bool) -> Option<(Vec<Value>, bool)> 
                 if !same_value(value, ascii) {
                     return None;
                 }
-                out.push(cond("body", "contains", value));
+                out.push(sieve_cond("body", "contains", value, ascii));
             }
         }
         _ => return None,

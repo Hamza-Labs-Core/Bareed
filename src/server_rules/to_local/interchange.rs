@@ -717,6 +717,13 @@ fn condition(c: &Value) -> bool {
             value.trim().parse::<u64>().is_ok()
         }
         _ if TEXT.contains(&field) => {
+            if let Some(v) = c.get("asciiCase") {
+                match v.as_bool() {
+                    Some(true) if op == "regex" => return false,
+                    Some(_) => {}
+                    None => return false,
+                }
+            }
             OPS.contains(&op) && (op != "regex" || crate::rules::validate_regex(value).is_ok())
         }
         _ => FIXED.contains(&field),
@@ -979,7 +986,7 @@ fn matching(op: &str, value: &str) -> Option<(&'static str, String)> {
 /// a subset nor a superset of Bareed's folding. Default `i;ascii-casemap`
 /// never decomposes (always a subset on positive conditions) and is exact when
 /// no non-ASCII `CaseFolding.txt` (C+F) entry can match any part of `value`.
-fn ascii_casemap_exact_for_unicode_fold(op: &str, value: &str) -> bool {
+pub(super) fn ascii_casemap_exact_for_unicode_fold(op: &str, value: &str) -> bool {
     if !value.is_ascii() {
         return false;
     }
@@ -1027,7 +1034,7 @@ fn ascii_casemap_exact_for_unicode_fold(op: &str, value: &str) -> bool {
 /// lowercases to `"i\u{0307}"`, so pure-ASCII equality, domain, and `ends with`
 /// are exact, while `starts with`/`contains` ending in `'i'` or wildcards
 /// containing `'i'` can under-match `İ` under `i;ascii-casemap`.
-fn ascii_casemap_exact_for_address_fold(op: &str, value: &str) -> bool {
+pub(super) fn ascii_casemap_exact_for_address_fold(op: &str, value: &str) -> bool {
     if !value.is_ascii() {
         return false;
     }
@@ -1066,6 +1073,7 @@ fn test(c: &Value, imap: bool, outlook: bool) -> Option<SieveTest> {
     if value.is_empty() {
         return None;
     }
+    let ascii_case = c["asciiCase"] == true;
     let quote = super::super::quote;
     let same = |expr: String, exact: bool| {
         let broad = exact.then(|| expr.clone());
@@ -1079,19 +1087,20 @@ fn test(c: &Value, imap: bool, outlook: bool) -> Option<SieveTest> {
     match field {
         "subject" => {
             let (how, text) = matching(op, value)?;
-            let exact = ascii_casemap_exact_for_unicode_fold(op, value);
+            let exact = ascii_case || ascii_casemap_exact_for_unicode_fold(op, value);
             Some(same(format!("header {how} \"subject\" {}", quote(&text)), exact))
         }
         "sender" | "to" | "cc" | "bcc" => {
             // Bareed folds address fields via `fold_address_raw` (ASCII folded,
             // non-ASCII lowercased without confusable or `ß`->`ss` folding) and
             // `address_matches_domain` rejects confusable characters outright.
-            // Reject confusable/control chars and any non-ASCII char with case
-            // mappings (including Unicode titlecase) so executable Sieve neither
-            // broadens domain matches nor diverges on Unicode casing.
+            // Reject confusable/control chars and (unless `asciiCase: true`,
+            // which already runs RFC 4790 `i;ascii-casemap`) any non-ASCII char
+            // with case mappings (including Unicode titlecase).
             if value.chars().any(|ch| {
                 crate::avatar::is_confusable_email_char(ch)
-                    || (!ch.is_ascii()
+                    || (!ascii_case
+                        && !ch.is_ascii()
                         && (ch.is_lowercase()
                             || ch.is_uppercase()
                             || ch.to_lowercase().ne(std::iter::once(ch))
@@ -1110,13 +1119,13 @@ fn test(c: &Value, imap: bool, outlook: bool) -> Option<SieveTest> {
                 }
                 (
                     format!("address :domain :is \"{header}\" {}", quote(domain)),
-                    ascii_casemap_exact_for_address_fold("domain", domain),
+                    ascii_case || ascii_casemap_exact_for_address_fold("domain", domain),
                 )
             } else {
                 let (how, text) = matching(op, value)?;
                 (
                     format!("address {how} \"{header}\" {}", quote(&text)),
-                    ascii_casemap_exact_for_address_fold(op, value),
+                    ascii_case || ascii_casemap_exact_for_address_fold(op, value),
                 )
             };
             if field == "sender" {
@@ -1157,7 +1166,7 @@ fn test(c: &Value, imap: bool, outlook: bool) -> Option<SieveTest> {
                 return None;
             }
             let (how, text) = matching(op, value)?;
-            let exact = ascii_casemap_exact_for_unicode_fold(op, value);
+            let exact = ascii_case || ascii_casemap_exact_for_unicode_fold(op, value);
             Some(same(
                 format!("header {how} {} {}", quote(name), quote(&text)),
                 exact,

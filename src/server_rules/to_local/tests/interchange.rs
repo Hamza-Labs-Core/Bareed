@@ -5860,18 +5860,147 @@ fn edited_sieve_fallback_guards_multi_from_exceptions_stops_and_all_star_matches
         assert!(res[0].gaps.iter().any(|g| g["t"] == "unavailable"), "{script}: {:?}", res[0].gaps);
     }
 
-    // 4. Positive controls preserved in edited fallback import:
-    // - Editing `*42*` -> `*99*` stays enabled and skips messages without Subject.
+    // 4. Positive controls & RFC 5228 `i;ascii-casemap` preservation in edited fallback import:
+    // - Editing `*42*` -> `*99*` stays enabled (without needing `asciiCase`) and skips absent Subject.
     let edited_star99 = s_star42.replace("\"*42*\"", "\"*99*\"");
     let ok_star99 = run_outlook(&edited_star99);
     assert_eq!(ok_star99.len(), 1);
     assert!(ok_star99[0].gaps.is_empty(), "{:?}", ok_star99[0]);
     assert_eq!(ok_star99[0].rule["enabled"], true);
+    assert!(
+        ok_star99[0].rule["conditions"][0].get("asciiCase").is_none(),
+        "already-exact *99* needs no asciiCase flag: {:?}",
+        ok_star99[0].rule["conditions"]
+    );
     let prep_99 = crate::rules::Prepared::new(&cfg, std::slice::from_ref(&ok_star99[0].rule));
     let no_subj = json!({"folder": "d-in", "from": {"emailAddress": {"address": "a@example.test"}}});
     let subj_99 = json!({"folder": "d-in", "subject": "Order 99", "from": {"emailAddress": {"address": "a@example.test"}}});
     assert!(prep_99.rules_for(&no_subj, now, &past).0.is_empty());
     assert_eq!(prep_99.rules_for(&subj_99, now, &past).0.len(), 1);
+
+    // - Editing `*42*` -> `*STRASSE*` preserves RFC 5228 `i;ascii-casemap` via `asciiCase: true`:
+    //   moves `"My Strasse 1"` to Shipping, and does NOT broaden onto `"Straße"`.
+    let edited_strasse = s_star42.replace("\"*42*\"", "\"*STRASSE*\"");
+    let ok_strasse = run_outlook(&edited_strasse);
+    assert_eq!(ok_strasse.len(), 1);
+    assert!(ok_strasse[0].gaps.is_empty(), "{:?}", ok_strasse[0]);
+    assert_eq!(ok_strasse[0].rule["enabled"], true);
+    assert_eq!(ok_strasse[0].rule["conditions"][0]["asciiCase"], true);
+    let prep_strasse = crate::rules::Prepared::new(&cfg, std::slice::from_ref(&ok_strasse[0].rule));
+    let msg_strasse_ascii = json!({
+        "folder": "d-in",
+        "subject": "My Strasse 1",
+        "from": {"emailAddress": {"address": "a@example.test"}},
+    });
+    let msg_sharp_s = json!({
+        "folder": "d-in",
+        "subject": "Straße",
+        "from": {"emailAddress": {"address": "a@example.test"}},
+    });
+    assert_eq!(prep_strasse.rules_for(&msg_strasse_ascii, now, &past).0.len(), 1);
+    assert!(
+        prep_strasse.rules_for(&msg_sharp_s, now, &past).0.is_empty(),
+        "edited *STRASSE* must not broaden onto Straße"
+    );
+    // Unchanged embedded JSON export of a user-authored `*STRASSE*` rule keeps it verbatim without
+    // injecting `asciiCase`.
+    let native_strasse = json!({
+        "name": "Native STRASSE",
+        "enabled": true,
+        "folder": "d-in",
+        "mode": "all",
+        "stop": false,
+        "conditions": [{"field": "subject", "op": "wildcard", "value": "*STRASSE*"}],
+        "exceptions": [],
+        "actions": [{"type": "move", "value": "d-ship"}],
+    });
+    let (s_native_strasse, _) =
+        to_sieve(&[native_strasse.clone()], &folders, &json!({}), false, true);
+    let unchanged_strasse = run_outlook(&s_native_strasse);
+    assert_eq!(unchanged_strasse[0].rule["conditions"], native_strasse["conditions"]);
+
+    // - Equivalent non-wildcard positive predicates (`:contains "STRASSE"`, `:is "STRASSE"`):
+    //   also preserve `i;ascii-casemap` so `"Straße"` is never moved.
+    for script in [
+        "require [\"fileinto\"];\r\nif header :contains \"subject\" \"STRASSE\" { fileinto \"Shipping\"; }\r\n",
+        "require [\"fileinto\"];\r\nif header :is \"subject\" \"STRASSE\" { fileinto \"Shipping\"; }\r\n",
+    ] {
+        let res = run_outlook(script);
+        assert!(res[0].gaps.is_empty() && res[0].rule["enabled"] == true, "{script} => {res:?}");
+        assert_eq!(res[0].rule["conditions"][0]["asciiCase"], true, "{script}");
+        let prep = crate::rules::Prepared::new(&cfg, std::slice::from_ref(&res[0].rule));
+        let exact_ascii = json!({
+            "folder": "d-in",
+            "subject": "STRASSE",
+            "from": {"emailAddress": {"address": "a@example.test"}},
+        });
+        assert_eq!(prep.rules_for(&exact_ascii, now, &past).0.len(), 1, "{script}");
+        assert!(
+            prep.rules_for(&msg_sharp_s, now, &past).0.is_empty(),
+            "non-wildcard ASCII predicate must not broaden onto Straße: {script}"
+        );
+    }
+
+    // - Address wildcard (`*i*` vs `İ`) and non-wildcard (`:contains "i"` vs `İ`):
+    //   preserve `i;ascii-casemap` so `İ@x.test` (`U+0130`) is never matched.
+    for (script, msg_match, msg_dotted_i) in [
+        (
+            "require [\"fileinto\"];\r\nif address :matches \"to\" \"*i*\" { fileinto \"Shipping\"; }\r\n",
+            json!({
+                "folder": "d-in",
+                "subject": "hi",
+                "from": {"emailAddress": {"address": "a@example.test"}},
+                "toRecipients": [
+                    {"emailAddress": {"address": "other@x.test"}},
+                    {"emailAddress": {"address": "vip@x.test"}},
+                ],
+            }),
+            json!({
+                "folder": "d-in",
+                "subject": "hi",
+                "from": {"emailAddress": {"address": "a@example.test"}},
+                "toRecipients": [{"emailAddress": {"address": "\u{0130}@x.test"}}],
+            }),
+        ),
+        (
+            "require [\"fileinto\"];\r\nif address :matches \"from\" \"*i*\" { fileinto \"Shipping\"; }\r\n",
+            json!({
+                "folder": "d-in",
+                "subject": "hi",
+                "from": {"emailAddress": {"address": "vip@x.test"}},
+            }),
+            json!({
+                "folder": "d-in",
+                "subject": "hi",
+                "from": {"emailAddress": {"address": "\u{0130}@x.test"}},
+            }),
+        ),
+        (
+            "require [\"fileinto\"];\r\nif address :contains \"to\" \"i\" { fileinto \"Shipping\"; }\r\n",
+            json!({
+                "folder": "d-in",
+                "subject": "hi",
+                "from": {"emailAddress": {"address": "a@example.test"}},
+                "toRecipients": [{"emailAddress": {"address": "vip@x.test"}}],
+            }),
+            json!({
+                "folder": "d-in",
+                "subject": "hi",
+                "from": {"emailAddress": {"address": "a@example.test"}},
+                "toRecipients": [{"emailAddress": {"address": "\u{0130}@x.test"}}],
+            }),
+        ),
+    ] {
+        let res = run_outlook(script);
+        assert!(res[0].gaps.is_empty() && res[0].rule["enabled"] == true, "{script} => {res:?}");
+        assert_eq!(res[0].rule["conditions"][0]["asciiCase"], true, "{script}");
+        let prep = crate::rules::Prepared::new(&cfg, std::slice::from_ref(&res[0].rule));
+        assert_eq!(prep.rules_for(&msg_match, now, &past).0.len(), 1, "{script}");
+        assert!(
+            prep.rules_for(&msg_dotted_i, now, &past).0.is_empty(),
+            "address predicate must not broaden onto dotted-I: {script}"
+        );
+    }
 
     // - Standalone positive `address :is "from"` move stays enabled (subset, never broadens).
     let ok_from_pos = run_outlook(
@@ -5881,7 +6010,8 @@ fn edited_sieve_fallback_guards_multi_from_exceptions_stops_and_all_star_matches
     assert_eq!(ok_from_pos[0].rule["enabled"], true);
     assert_eq!(ok_from_pos[0].rule["actions"][0]["value"], "d-ship");
 
-    // - Edited rule with exact `to` exception stays enabled with its exception intact.
+    // - Edited rule with exact `to` exception stays enabled with its exception intact, and
+    //   excludes multi-recipient mail even when the excepted address is the second recipient.
     let move_order_exc_to = json!({
         "name": "Move ORDER except To list",
         "enabled": true,
@@ -5902,4 +6032,50 @@ fn edited_sieve_fallback_guards_multi_from_exceptions_stops_and_all_star_matches
         ok_to_exc[0].rule["exceptions"],
         json!([{"field": "to", "op": "equals", "value": "list@example.test"}])
     );
+    let prep_to_exc = crate::rules::Prepared::new(&cfg, std::slice::from_ref(&ok_to_exc[0].rule));
+    let multi_to_excepted = json!({
+        "folder": "d-in",
+        "subject": "INVOICE 42",
+        "from": {"emailAddress": {"address": "a@example.test"}},
+        "toRecipients": [
+            {"emailAddress": {"address": "other@example.test"}},
+            {"emailAddress": {"address": "list@example.test"}},
+        ],
+    });
+    let multi_to_moved = json!({
+        "folder": "d-in",
+        "subject": "INVOICE 42",
+        "from": {"emailAddress": {"address": "a@example.test"}},
+        "toRecipients": [
+            {"emailAddress": {"address": "other@example.test"}},
+            {"emailAddress": {"address": "second@example.test"}},
+        ],
+    });
+    assert!(prep_to_exc.rules_for(&multi_to_excepted, now, &past).0.is_empty());
+    assert_eq!(prep_to_exc.rules_for(&multi_to_moved, now, &past).0.len(), 1);
+
+    // - Desktop JSON round-trip preserves `asciiCase: true` and rejects invalid `asciiCase` values.
+    let ascii_json = to_json(std::slice::from_ref(&ok_strasse[0].rule), &folders, &json!({}), true);
+    let rt_ascii = with_outlook(&folders, |cx| from_json(&ascii_json, cx)).unwrap();
+    assert!(rt_ascii[0].gaps.is_empty(), "{:?}", rt_ascii[0]);
+    assert_eq!(rt_ascii[0].rule["conditions"][0]["asciiCase"], true);
+    let bad_ascii_json = json!({
+        "format": "bareed-rules",
+        "version": 1,
+        "folders": {"d-in": {"name": "Inbox", "role": "inbox"}, "d-ship": {"name": "Shipping", "role": ""}},
+        "templates": {},
+        "rules": [{
+            "name": "Bad asciiCase regex",
+            "enabled": true,
+            "folder": "d-in",
+            "mode": "all",
+            "stop": false,
+            "conditions": [{"field": "subject", "op": "regex", "value": "foo", "asciiCase": true}],
+            "exceptions": [],
+            "actions": [{"type": "move", "value": "d-ship"}],
+        }]
+    });
+    let bad_rt = with_outlook(&folders, |cx| from_json(&bad_ascii_json, cx)).unwrap();
+    assert!(bad_rt[0].rule.is_null(), "{:?}", bad_rt[0]);
+    assert_eq!(bad_rt[0].gaps[0]["t"], "unavailable");
 }

@@ -570,6 +570,21 @@ pub fn address_matches_domain(address: &str, domain: &str) -> bool {
     !a.is_empty() && a == d
 }
 
+fn address_matches_domain_ascii(address: &str, domain: &str) -> bool {
+    let target = domain.trim().trim_start_matches('@');
+    if target.is_empty() {
+        return false;
+    }
+    let Some((_, addr_domain)) = address.trim().rsplit_once('@') else {
+        return false;
+    };
+    let raw_domain = addr_domain.trim();
+    if raw_domain.is_empty() || raw_domain.chars().any(crate::avatar::is_confusable_email_char) {
+        return false;
+    }
+    raw_domain.to_ascii_lowercase() == target.to_ascii_lowercase()
+}
+
 /// One condition or exception, with its text read and its pattern compiled
 /// once for all the mail it is checked against.
 struct Cond {
@@ -577,6 +592,10 @@ struct Cond {
     raw_pattern: String,
     pattern: String,
     addr_pattern: String,
+    /// When `true` (set on Sieve `i;ascii-casemap` imports whose pattern would
+    /// otherwise broaden under full Unicode / SpecialCasing folding), fold only
+    /// ASCII `A-Z` to `a-z` per RFC 4790 §9.2.1.
+    ascii_case: bool,
     re: Option<regex::Regex>,
 }
 
@@ -598,14 +617,24 @@ impl Cond {
         }
         let c = &condition;
         let raw_pattern = c["value"].as_str().unwrap_or("").trim().to_owned();
-        let pattern: String = raw_pattern.case_fold().collect();
-        let addr_pattern = fold_address_raw(&raw_pattern);
+        let ascii_case = c["asciiCase"] == true;
+        let pattern: String = if ascii_case {
+            raw_pattern.to_ascii_lowercase()
+        } else {
+            raw_pattern.case_fold().collect()
+        };
+        let addr_pattern = if ascii_case {
+            raw_pattern.to_ascii_lowercase()
+        } else {
+            fold_address_raw(&raw_pattern)
+        };
         let re = (c["op"] == "regex").then(|| validate_regex(&raw_pattern).ok()).flatten();
         Cond {
             c: condition,
             raw_pattern,
             pattern,
             addr_pattern,
+            ascii_case,
             re,
         }
     }
@@ -617,14 +646,24 @@ impl Cond {
             if pattern.is_empty() {
                 return false;
             }
-            let s: String = s.case_fold().collect();
+            let s: String = if self.ascii_case {
+                s.to_ascii_lowercase()
+            } else {
+                s.case_fold().collect()
+            };
             match c["op"].as_str() {
                 Some("wildcard") => glob(pattern, &s),
                 Some("equals") => s == *pattern,
                 Some("starts with") => s.starts_with(pattern.as_str()),
                 Some("ends with") => s.ends_with(pattern.as_str()),
                 Some("contains") => s.contains(pattern.as_str()),
-                Some("domain") => address_matches_domain(&s, pattern),
+                Some("domain") => {
+                    if self.ascii_case {
+                        address_matches_domain_ascii(&s, pattern)
+                    } else {
+                        address_matches_domain(&s, pattern)
+                    }
+                }
                 Some("regex") => self.re.as_ref().is_some_and(|re| re.is_match(&s)),
                 _ => false,
             }
@@ -640,14 +679,24 @@ impl Cond {
             if trust_granting && raw_addr.chars().any(crate::avatar::is_confusable_email_char) {
                 return false;
             }
-            let folded = fold_address_raw(raw_addr);
+            let folded = if self.ascii_case {
+                raw_addr.to_ascii_lowercase()
+            } else {
+                fold_address_raw(raw_addr)
+            };
             match c["op"].as_str() {
                 Some("wildcard") => glob(&self.addr_pattern, &folded),
                 Some("equals") => folded == self.addr_pattern,
                 Some("starts with") => folded.starts_with(self.addr_pattern.as_str()),
                 Some("ends with") => folded.ends_with(self.addr_pattern.as_str()),
                 Some("contains") => folded.contains(self.addr_pattern.as_str()),
-                Some("domain") => address_matches_domain(raw_addr, &self.raw_pattern),
+                Some("domain") => {
+                    if self.ascii_case {
+                        address_matches_domain_ascii(raw_addr, &self.raw_pattern)
+                    } else {
+                        address_matches_domain(raw_addr, &self.raw_pattern)
+                    }
+                }
                 Some("regex") => self.re.as_ref().is_some_and(|re| {
                     // Prevent Rust regex Unicode case-folding from folding confusables (e.g.
                     // U+212A Kelvin -> 'k', U+017F long s -> 's') into ASCII pattern letters.
