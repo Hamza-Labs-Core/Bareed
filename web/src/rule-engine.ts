@@ -357,10 +357,25 @@ export function mayReplace(old: Rule[], next: Rule[]) {
     off(old) === off(next) && next.every((r, i) => !r.enabled || old[i].enabled)
   );
 }
-/** The file, or undefined when it couldn't be imported here again. */
-export function exportRules(rules: Rule[], folders: Folder[]) {
+/**
+ * The file, or why there is none: it couldn't be imported here again, or a rule
+ * uses a folder whose ID, or that of a folder above it, is listed twice. Either
+ * name could be wrong, and an import elsewhere goes by name.
+ */
+export function exportRules(
+  rules: Rule[],
+  folders: Folder[],
+): { text?: string; problem?: "exportLarge" | "exportFolders" } {
+  const used = rules.flatMap((r) => [r.folder, r.actions.move ?? r.folder]);
+  const places = placesOf(folders, used);
+  const ids = new Set([...used, ...places.map((f) => f.id)]);
+  const listed = folders.filter((f) => ids.has(f.id));
+  if (new Set(listed.map((f) => f.id)).size !== listed.length)
+    return { problem: "exportFolders" };
   const text = interchange(rules, folders);
-  return tooLarge(rules) || bytes(text) > maxFile ? undefined : text;
+  return tooLarge(rules) || bytes(text) > maxFile
+    ? { problem: "exportLarge" }
+    : { text };
 }
 function importOne(raw: unknown, place: (id: unknown) => string | undefined) {
   if (
