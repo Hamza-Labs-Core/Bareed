@@ -201,8 +201,7 @@ pub(crate) fn build_server_sweep_change(
 /// `cache` is the server's rules list.
 pub(crate) fn sieve_sweep_change(sender: &str, dest_id: &str, cache: Option<&Value>) -> Result<(Value, bool)> {
     let sender = server_rule_sender(sender)?;
-    let dest_id = dest_id.trim();
-    if sender.is_empty() || dest_id.is_empty() {
+    if sender.is_empty() || dest_id.trim().is_empty() {
         return Err(crate::i18n::tr("Choose a sender in this folder.").into());
     }
     let block = format!(

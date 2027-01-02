@@ -384,17 +384,32 @@ impl Workspace {
             }
         }
         let repaired_from_malformed = crate::rules::has_malformed_folder_spec(&shown.rule);
+        let prior_scope = crate::rules::rule_folder_scope(&shown.rule);
+        let implicit_inbox_missing = crate::rules::needs_sweep_pass(&shown.rule)
+            && prior_scope.is_empty()
+            && self.role("inbox").is_none();
+        let prior_effective_scope =
+            if prior_scope.is_empty() && crate::rules::needs_sweep_pass(&shown.rule) {
+                self.role("inbox").unwrap_or_default()
+            } else {
+                prior_scope
+            };
+        let scope_changed = shown.rule.is_object()
+            && (implicit_inbox_missing || prior_effective_scope != scope);
         let actions = &rule["actions"];
         if !test
             && (*actions != shown.rule["actions"]
                 || ui.get_rule_run_now()
-                || repaired_from_malformed)
+                || repaired_from_malformed
+                || scope_changed)
         {
             let scope_trash = self.role_for_scope(scope, "trash");
             if actions.as_array().into_iter().flatten().any(|a| {
                 a["type"] == "move"
                     && (a["purgeAfterMove"] == true
-                        || ((*actions != shown.rule["actions"] || repaired_from_malformed)
+                        || ((*actions != shown.rule["actions"]
+                            || repaired_from_malformed
+                            || scope_changed)
                             && (a["value"].as_str().is_some_and(|v| self.is_trash_folder(v))
                                 || scope_trash.as_deref().is_some_and(|t| a["value"] == t))))
             }) && self.rule_field_value(CONFIRM) != "Yes"
