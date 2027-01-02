@@ -1,4 +1,4 @@
-import { isFolderId, sameFolder, type Cursor, type Folder, type Graph, type Role } from "./graph";
+import { isFolderId, sameFolder, type Attempts, type Cursor, type Folder, type Graph, type Role } from "./graph";
 import { ruleLabels } from "./rules-labels";
 
 export const text = (s: unknown): s is string =>
@@ -91,6 +91,43 @@ const atOnce = 3;
 const maxDepth = 10;
 const maxRequests = 100;
 const maxNested = 1000;
+// Every walk of a mailbox shares these places, whichever window, preview,
+// import, run or change started it. The sidebar has its own.
+interface Places {
+  free: number;
+  queue: (() => void)[];
+}
+const places = new WeakMap<Graph, Places>();
+/**
+ * Waits in line for a place and resolves to the function that gives it back. A
+ * walk that is ended by `signal` leaves the line at once. A place is only ever
+ * held during one request and its retry, which have time limits, so the line
+ * always moves.
+ */
+async function takePlace(graph: Graph, signal: AbortSignal) {
+  signal.throwIfAborted();
+  const shared = places.get(graph) ?? { free: atOnce, queue: [] };
+  places.set(graph, shared);
+  if (shared.free > 0) shared.free--;
+  else
+    await new Promise<void>((resolve, reject) => {
+      const enter = () => {
+        signal.removeEventListener("abort", leave);
+        resolve();
+      };
+      const leave = () => {
+        shared.queue.splice(shared.queue.indexOf(enter), 1);
+        reject(signal.reason);
+      };
+      shared.queue.push(enter);
+      signal.addEventListener("abort", leave, { once: true });
+    });
+  return () => {
+    const next = shared.queue.shift();
+    if (next) next();
+    else shared.free++;
+  };
+}
 // Whether a folder has others inside that a rule could use.
 const opens = (f: Folder) =>
   isFolderId(f.id) && (f.childFolderCount ?? 0) > 0 && f.isHidden !== true &&
@@ -117,31 +154,48 @@ export async function withNested(
   const wanted = (f: Folder) => opens(f) && (!through || through.has(f.id));
   let requests = 0;
   let nested = 0;
-  let ended = false;
+  // Ends this walk from inside, at a limit or after an error.
+  const halt = new Error("Folder walk ended");
+  const ended = new AbortController();
+  const live = AbortSignal.any(
+    signal ? [signal, ended.signal] : [ended.signal],
+  );
+  const attempts: Attempts = {
+    signal: live,
+    before() {
+      live.throwIfAborted();
+      if (requests >= maxRequests) {
+        ended.abort(halt);
+        throw halt;
+      }
+      requests++;
+    },
+  };
   // Undefined once a limit is reached or another list has failed.
   const list = async (parent: Folder) => {
     const found: unknown[] = [];
     let cursor: Cursor | undefined;
     try {
       do {
-        signal?.throwIfAborted();
-        if (ended || requests >= maxRequests) {
-          ended = true;
-          return;
+        const leavePlace = await takePlace(graph, live);
+        let page: Awaited<ReturnType<Graph["childFolders"]>>;
+        try {
+          page = await graph.childFolders(parent.id, cursor, attempts);
+        } finally {
+          leavePlace();
         }
-        requests++;
-        const page = await graph.childFolders(parent.id, cursor);
         if (!Array.isArray(page.value)) throw new Error("Invalid folder list");
         found.push(...page.value);
         nested += page.value.length;
         if (nested > maxNested) {
-          ended = true;
+          ended.abort(halt);
           return;
         }
         cursor = page.next;
       } while (cursor);
     } catch (error) {
-      ended = true;
+      if (error === halt) return;
+      ended.abort(halt);
       throw error;
     }
     return found as (Folder | null)[];

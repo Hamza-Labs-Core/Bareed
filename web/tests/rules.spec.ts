@@ -80,14 +80,17 @@ async function mailbox(page: Page, mails: Mail[], rules?: unknown) {
     // Folders whose inside was listed, in order, and answers that replace one.
     opened: [] as string[],
     inside: {} as Record<string, unknown>,
+    // Which of the requests in `opened`, from 1, get a 429, and its Retry-After.
+    throttled: {} as Record<number, string>,
     childPageSize: 100,
-    // Answers that wait: the root listing, and what is inside a folder.
-    holdList: undefined as Promise<void> | undefined,
+    // Answers that wait: the root listing, and what is inside a folder. If the
+    // latter resolves to something, that is the answer.
+    holdList: undefined as Promise<unknown> | undefined,
     // Root listings asked for.
     lists: 0,
     // Fails the next root listing.
     failList: false,
-    holdInside: {} as Record<string, Promise<void>>,
+    holdInside: {} as Record<string, Promise<unknown>>,
     // Requests for what is inside a folder: unanswered now, and the most ever.
     insideWaiting: 0,
     insidePeak: 0,
@@ -113,11 +116,11 @@ async function mailbox(page: Page, mails: Mail[], rules?: unknown) {
       const request = route.request();
       const url = new URL(request.url());
       const part = decodeURIComponent(url.pathname).replace("/v1.0/me", "");
-      const reply = (json: unknown, status = 200) =>
+      const reply = (json: unknown, status = 200, headers = {}) =>
         route.fulfill({
           json,
           status,
-          headers: { "access-control-allow-origin": "*" },
+          headers: { "access-control-allow-origin": "*", ...headers },
         });
       const wanted = url.searchParams.get("$select")?.includes("changeKey");
       const inside = (id: string) =>
@@ -145,11 +148,17 @@ async function mailbox(page: Page, mails: Mail[], rules?: unknown) {
         expect(request.method()).toBe("GET");
         expect(url.searchParams.get("includeHiddenFolders")).toBe("true");
         state.opened.push(parent);
+        const retryAfter = state.throttled[state.opened.length];
         state.insidePeak = Math.max(state.insidePeak, ++state.insideWaiting);
-        await state.holdInside[parent];
+        const instead = await state.holdInside[parent];
         // Before the answer leaves, as the page may ask again at once.
         state.insideWaiting--;
-        const answer = state.inside[parent];
+        if (retryAfter !== undefined)
+          return reply({}, 429, {
+            "Retry-After": retryAfter,
+            "Access-Control-Expose-Headers": "Retry-After",
+          });
+        const answer = instead ?? state.inside[parent];
         if (typeof answer === "number") return reply({}, answer);
         if (answer) return reply(answer);
         const start = Number(url.searchParams.get("$skiptoken") ?? 0);
@@ -3159,12 +3168,81 @@ for (const [name, folders, pageSize, requests, last] of [
     }
   });
 
-const pause = () => {
-  let release = () => {};
-  const wait = new Promise<void>((resolve) => {
-    release = () => resolve();
+const pages = (count: number) =>
+  many(count * 10, (i) => [sub("f-Many" + i, "f-Clients", "Client " + i)]);
+for (const [count, at] of [
+  // A retry makes 100 requests of 99 pages, the last one allowed among them.
+  [99, 1],
+  [99, 50],
+  [99, 99],
+  // And 101 of 100 pages, which is one too many.
+  [100, 1],
+  [100, 50],
+  [100, 100],
+] as const)
+  test(`a retry of page ${at} of ${count} counts towards the 100 requests`, async ({
+    page,
+  }) => {
+    const state = await nestedMailbox(page, pages(count), []);
+    state.childPageSize = 10;
+    state.throttled = { [at]: "0" };
+    await open(page);
+    await expect(button(page, "Preview")).toBeEnabled({ timeout: 20000 });
+    expect(state.opened).toHaveLength(100);
+    const options = await optionsOf(page, "Folder to check");
+    const nested = Object.keys(options).filter((id) => id.startsWith("f-Many"));
+    expect(nested).toHaveLength(count === 99 ? 990 : 0);
+    expect(options).toHaveProperty("f-Clients");
+    await expect(
+      panel(page).getByText("Some nested folders couldn’t be"),
+    ).toHaveCount(count === 99 ? 0 : 1);
+    await expect(panel(page).getByRole("alert")).toHaveCount(0);
   });
-  return [wait, () => release()] as const;
+
+test("a run stops unwritten when a retry takes its check past 100 requests", async ({
+  page,
+}) => {
+  const state = await nestedMailbox(
+    page,
+    [...pages(100).slice(1), sub("f-Target", "f-Clients", "Target")],
+    [mail("a")],
+    [rule("r", { actions: { read: true, move: "f-Target" } })],
+  );
+  state.childPageSize = 10;
+  await open(page);
+  await expect(button(page, "Preview")).toBeEnabled({ timeout: 20000 });
+  await preview(page);
+  await expect(rows(page)).toHaveCount(1, { timeout: 20000 });
+  state.opened = [];
+  state.throttled = { 100: "0" };
+  // Hold the refresh that follows, to count only what the check reads.
+  const [list, releaseList] = pause();
+  const lists = state.lists;
+  await apply(page, 1);
+  await expect.poll(() => state.lists).toBe(lists + 1);
+  state.holdList = list;
+  await expect(panel(page)).toContainText("something changed in Outlook", {
+    timeout: 20000,
+  });
+  expect(state.opened).toHaveLength(100);
+  await expect(panel(page)).toContainText("Not attempted: 1");
+  expect(state.writes).toEqual([]);
+  expect(state.mails).toEqual([mail("a")]);
+  // The places are free again for that refresh.
+  state.throttled = {};
+  state.holdList = undefined;
+  releaseList();
+  await expect(button(page, "Preview")).toBeEnabled({ timeout: 20000 });
+  expect(state.opened).toHaveLength(200);
+  expect(state.insideWaiting).toBe(0);
+});
+
+const pause = () => {
+  let release = (_answer?: unknown) => {};
+  const wait = new Promise<unknown>((resolve) => {
+    release = resolve;
+  });
+  return [wait, (answer?: unknown) => release(answer)] as const;
 };
 for (const listing of ["the same", "another"] as const)
   test(`a mailbox refresh that ends with ${listing} list while rules read folders`, async ({
@@ -3319,7 +3397,7 @@ for (const act of ["preview", "import"] as const)
       page,
     }) => {
       const { state, releaseList } = await heldRefresh(page);
-      const both = (wait: Promise<void>) => ({
+      const both = (wait: Promise<unknown>) => ({
         "f-Projects": wait,
         "f-Clients": wait,
       });
@@ -3328,16 +3406,27 @@ for (const act of ["preview", "import"] as const)
       if (act === "preview") await preview(page);
       else await bringOne(page);
       await expect.poll(() => state.opened.length).toBe(2);
-      // The refresh ends now, and its list starts a walk of its own.
+      // The refresh ends now, and its list starts a walk of its own. Only one
+      // of its two requests finds a place. The other waits in line.
       const [older, releaseOlder] = pause();
       state.holdInside = both(older);
       releaseList();
-      await expect.poll(() => state.opened.length).toBe(4);
-      state.holdInside = {};
+      await expect.poll(() => state.opened.length).toBe(3);
+      expect(state.insideWaiting).toBe(3);
+      // Two places come free: one for that request, one to finish the newer.
       releaseNewer();
       await finished(page);
-      // Nothing waits for the walk that was overtaken.
+      // Nothing waits for the walk that was overtaken, with both still out.
       await expect(button(page, "Preview")).toBeEnabled();
+      expect([...state.opened].sort()).toEqual([
+        "f-C27",
+        "f-Clients",
+        "f-Clients",
+        "f-Projects",
+        "f-Projects",
+      ]);
+      expect(state.insideWaiting).toBe(2);
+      state.holdInside = {};
       const calls = state.opened.length;
       state.inside["f-Clients"] =
         outcome === "failure"
@@ -3352,7 +3441,10 @@ for (const act of ["preview", "import"] as const)
       // It stopped there, and never opened what Clients holds.
       expect(state.opened).toHaveLength(calls);
       state.inside = {};
+      // Every place is free again.
       await intact(page);
+      expect(state.insidePeak).toBe(3);
+      expect(state.insideWaiting).toBe(0);
       expect(state.writes).toEqual([]);
     });
 
@@ -3378,6 +3470,149 @@ for (const act of ["preview", "import"] as const)
       expect(state.writes).toEqual([]);
     });
   }
+
+for (const outcome of ["success", "failure"] as const)
+  test(`closed rules windows leave the line, and their late ${outcome} lets the next one read`, async ({
+    page,
+  }) => {
+    const state = await nestedMailbox(
+      page,
+      years(),
+      [mail("a")],
+      [rule("r", { actions: { move: "f-C27" } })],
+    );
+    const [inside, release] = pause();
+    state.holdInside = { "f-Projects": inside, "f-Clients": inside };
+    await open(page);
+    await expect.poll(() => state.opened.length).toBe(2);
+    await button(page, "Close").click();
+    // The second window gets the last place. Its other request never leaves.
+    await open(page);
+    await expect.poll(() => state.opened.length).toBe(3);
+    await button(page, "Close").click();
+    await open(page);
+    await expect(panel(page)).toContainText("Checking nested folders");
+    expect(state.opened).toHaveLength(3);
+
+    state.holdInside = {};
+    release(outcome === "failure" ? 500 : undefined);
+    await preview(page);
+    await expect(rows(page)).toHaveCount(1);
+    await expect(panel(page).getByRole("alert")).toHaveCount(0);
+    // Two closed windows, then the third and its preview, each in full.
+    const whole = ["f-C27", "f-Clients", "f-Projects"];
+    expect([...state.opened].sort()).toEqual(
+      ["f-Clients", "f-Projects", "f-Projects", ...whole, ...whole].sort(),
+    );
+    expect(state.insidePeak).toBe(3);
+    expect(state.insideWaiting).toBe(0);
+    expect(state.writes).toEqual([]);
+  });
+
+// Follows the page's own timers, as Bareed drops the body of a 429 and its
+// response may never count as finished. Nothing else in Bareed waits 4 seconds.
+// Needs the clock installed before the page loads.
+const retryAfter = "4";
+async function retryDelays(page: Page) {
+  await page.evaluate((length) => {
+    const seen = { started: 0, cancelled: 0 };
+    const waiting = new Set<unknown>();
+    const start = window.setTimeout as (...args: unknown[]) => number;
+    const cancel = window.clearTimeout;
+    Object.assign(window, {
+      retryDelays: seen,
+      setTimeout: (run: () => void, ms?: number, ...args: unknown[]) => {
+        if (ms !== length) return start(run, ms, ...args);
+        const timer: number = start(() => {
+          waiting.delete(timer);
+          run();
+        }, ms);
+        waiting.add(timer);
+        seen.started++;
+        return timer;
+      },
+      clearTimeout: (timer?: number) => {
+        if (waiting.delete(timer)) seen.cancelled++;
+        cancel(timer);
+      },
+    });
+  }, Number(retryAfter) * 1000);
+  return (started: number, cancelled: number) =>
+    expect
+      .poll(() => page.evaluate(() => Reflect.get(window, "retryDelays")))
+      .toEqual({ started, cancelled });
+}
+// Runs every timer that is left from a retry delay.
+const outlastRetry = (page: Page) =>
+  page.clock.fastForward(Number(retryAfter) * 1000 + 500);
+
+test("rules windows closed during a retry delay never send the retry", async ({
+  page,
+}) => {
+  await page.clock.install();
+  const state = await nestedMailbox(
+    page,
+    years(),
+    [mail("a")],
+    [rule("r", { actions: { move: "f-C27" } })],
+  );
+  const delays = await retryDelays(page);
+  // One request of each window. Together they would hold all three places.
+  state.throttled = { 1: retryAfter, 3: retryAfter, 5: retryAfter };
+  for (const window of [1, 2, 3]) {
+    await open(page);
+    await delays(window, window - 1);
+    await expect.poll(() => state.opened.length).toBe(window * 2);
+    await button(page, "Close").click();
+    await delays(window, window);
+  }
+  await open(page);
+  await preview(page);
+  await expect(rows(page)).toHaveCount(1);
+  // The fourth window and its preview, each in full, and no retry.
+  expect(state.opened).toHaveLength(12);
+  await outlastRetry(page);
+  // A retry would be counted before this preview's three.
+  await preview(page);
+  await expect(rows(page)).toHaveCount(1);
+  expect(state.opened).toHaveLength(15);
+  await delays(3, 3);
+  await expect(panel(page).getByRole("alert")).toHaveCount(0);
+  expect(state.insidePeak).toBeLessThanOrEqual(3);
+  expect(state.insideWaiting).toBe(0);
+});
+
+test("a walk replaced by a preview during a retry delay never sends the retry", async ({
+  page,
+}) => {
+  await page.clock.install();
+  const { state, releaseList } = await heldRefresh(page);
+  const delays = await retryDelays(page);
+  const [newer, releaseNewer] = pause();
+  state.holdInside = { "f-Projects": newer, "f-Clients": newer };
+  await preview(page);
+  await expect.poll(() => state.opened.length).toBe(2);
+  state.holdInside = {};
+  state.throttled = { 3: retryAfter };
+  // The refresh starts a walk whose first request is told to wait.
+  releaseList();
+  await delays(1, 0);
+  releaseNewer();
+  await expect(rows(page)).toHaveCount(1);
+  await expect(button(page, "Preview")).toBeEnabled();
+  await delays(1, 1);
+  // Its other request had its turn, as had the rest of the preview.
+  await expect.poll(() => state.opened.length).toBe(5);
+  await outlastRetry(page);
+  await expect(panel(page).getByRole("alert")).toHaveCount(0);
+  // A retry would be counted before this preview's three.
+  await preview(page);
+  await expect(rows(page)).toHaveCount(1);
+  expect(state.opened).toHaveLength(8);
+  await delays(1, 1);
+  expect(state.insidePeak).toBe(3);
+  expect(state.writes).toEqual([]);
+});
 
 for (const [use, change, name] of [
   ["reads from", { folder: "f-X" }, "Reports"],

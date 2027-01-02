@@ -4,7 +4,7 @@ A standalone English and Arabic browser client for a personal Microsoft account 
 
 ## Run the browser tests
 
-Use Node 24 and npm from this directory in a full checkout. The Web mailbox workflow runs these commands on Linux.
+Use Node 24 and npm from this directory in a full checkout. The Web mailbox workflow runs these commands on Linux, with one job per browser.
 
 ```sh
 npm ci
@@ -18,7 +18,7 @@ CI packs [wrangler.jsonc](wrangler.jsonc) and the production `dist/` into one ar
 
 Leave the committed [config.json](public/config.json) empty for this run. The unconfigured test checks that build as shipped. Other tests intercept the configuration request to supply a synthetic client ID. Playwright routes the Microsoft identity pages, token exchange and Graph calls inside each browser context. It blocks unexpected external requests and service workers. The real MSAL client and redirect bridge run in Chromium, Firefox and WebKit. No cloud account, credentials or registration are required. Test code stays outside the Vite entries.
 
-CI saves screenshots of synthetic mail as the **synthetic-mailbox** artifact. The tests cover consent denial, opening and paging Inbox, custom folders, search, text rendering, downloads, recoverable errors, mobile navigation in both directions, composing and replying with Cc and Bcc, recipient changes on the Outlook draft, attachment upload, reload recovery, failed uploads, quota limits, uncertain submission and sign-out. These checks cannot verify a tenant's registration, actual Outlook behavior or delivery.
+CI saves screenshots of synthetic mail in one **synthetic-mailbox** artifact per browser. The tests cover consent denial, opening and paging Inbox, custom folders, search, text rendering, downloads, recoverable errors, mobile navigation in both directions, composing and replying with Cc and Bcc, recipient changes on the Outlook draft, attachment upload, reload recovery, failed uploads, quota limits, uncertain submission and sign-out. These checks cannot verify a tenant's registration, actual Outlook behavior or delivery.
 
 ## Run against a registered client
 
@@ -66,7 +66,7 @@ Both kinds of rules can use folders inside other folders. The sidebar lists only
 - Graph [lists only the folders directly under the root](https://learn.microsoft.com/en-us/graph/api/user-list-mailfolders?view=graph-rest-1.0), so Bareed opens each folder that holds others through [childFolders](https://learn.microsoft.com/en-us/graph/api/mailfolder-list-childfolders?view=graph-rest-1.0). It does this when a rules window opens, on refresh, and for a preview or import. Before a write it opens only the folders above the source and destination. This uses the mail sign-in's existing `Mail.ReadWrite`. There are no new permissions.
 - A nested folder is shown with the folders that hold it, such as **Clients › 2027**, in the page's direction. A **›** or **‹** inside a name is doubled. If two paths, or a path and a top-level name, look the same, none of them is offered. Slashes, arrows and angle brackets count as the same sign for this check. Rules keep the folder's ID.
 - A nested folder needs a usable name itself and in every folder above it. Hidden folders, search folders and whatever they hold aren't offered, at the top level either. Excluded folders are never opened. If a folder on the path is renamed, moved, deleted or hidden, the change or run stops.
-- At most 100 requests, three at a time, 1,000 nested folders and ten levels are read. Above 100 requests or 1,000 folders, only top-level folders are offered. Deeper levels are left out. If Outlook lists fewer folders than it counted, that folder's contents are left out. The rules window says when something is missing. An answer that repeats a folder, names another parent or can't be read stops the rules window, preview, import or write.
+- At most 100 requests, automatic retries included, 1,000 nested folders and ten levels are read. Closing the window or a newer reading also stops a retry that is waiting. At most three of these requests are on the way at a time for a mailbox, even if a refresh, preview, import or check before a write overlap. The others wait in line. Above 100 requests or 1,000 folders, only top-level folders are offered. Deeper levels are left out. If Outlook lists fewer folders than it counted, that folder's contents are left out. The rules window says when something is missing. An answer that repeats a folder, names another parent or can't be read stops the rules window, preview, import or write.
 - A file names a nested folder by its path, such as `Clients / 2027`, as the desktop does for Outlook. A top-level folder can have that same text as its name, so the record of any folder whose name reads like a path also holds its parts and whether it starts in Inbox or Archive. The desktop ignores these. An import needs the same parts, whether it finds the folder by ID or by name. A file without them, from the desktop or an older version, works for such a folder only in the mailbox that has its ID. In another mailbox the rule is left out.
 
 ## Folder rules
