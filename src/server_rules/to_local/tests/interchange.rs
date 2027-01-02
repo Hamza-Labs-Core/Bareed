@@ -3068,8 +3068,14 @@ fn outlook_cross_block_and_nested_keep_respects_reachability_and_stop() {
         "require [\"fileinto\"];\r\nif false { keep; }\r\nif header :contains \"subject\" \"f1\" { fileinto \"Shipping\"; }\r\n",
         "require [\"fileinto\", \"copy\"];\r\nif false { fileinto :copy \"Archive\"; }\r\nif header :contains \"subject\" \"f2\" { fileinto \"Shipping\"; }\r\n",
         "require [\"fileinto\", \"imap4flags\"];\r\nif true { addflag \"\\\\Seen\"; } else { keep; }\r\nif header :contains \"subject\" \"f3\" { fileinto \"Shipping\"; }\r\n",
-        // Nested unconditional halt (`if true { stop; }`) makes later nested `fileinto :copy` unreachable.
+        // Nested unconditional halt (`if true { stop; }`, or dead `if false` followed by
+        // `elsif true { stop; }` / `else { stop; }`) makes later nested `fileinto :copy` unreachable.
         "require [\"fileinto\", \"copy\"];\r\nif header :contains \"subject\" \"f5\" { fileinto \"Shipping\"; if true { stop; } fileinto :copy \"Archive\"; }\r\n",
+        "require [\"fileinto\", \"copy\"];\r\nif header :contains \"subject\" \"f6\" { fileinto \"Shipping\"; if false { keep; } elsif true { stop; } fileinto :copy \"Archive\"; }\r\n",
+        "require [\"fileinto\", \"copy\"];\r\nif header :contains \"subject\" \"f7\" { fileinto \"Shipping\"; if false { keep; } else { stop; } fileinto :copy \"Archive\"; }\r\n",
+        // Top-level dead `if false` followed by `elsif true { stop; }` / `else { stop; }` is truly unconditional.
+        "require [\"fileinto\", \"copy\"];\r\nif header :contains \"subject\" \"f8\" { fileinto \"Shipping\"; }\r\nif false { keep; } elsif true { stop; }\r\nfileinto :copy \"Archive\";\r\n",
+        "require [\"fileinto\", \"copy\"];\r\nif header :contains \"subject\" \"f9\" { fileinto \"Shipping\"; }\r\nif false { keep; } else { stop; }\r\nfileinto :copy \"Archive\";\r\n",
     ] {
         let res = run_outlook(script);
         let move_draft = res.last().unwrap();
@@ -3085,12 +3091,32 @@ fn outlook_cross_block_and_nested_keep_respects_reachability_and_stop() {
     assert!(false_after[0].gaps.is_empty() && false_after[0].rule["enabled"] == true);
     assert_eq!(false_after[0].rule["actions"][0]["value"], "d-ship");
 
+    // Conditional `elsif true { stop; }` / `else { stop; }` after a reachable `if` MUST
+    // retain its halt (never broaden a later move into an enabled rule for all subjects).
+    for script in [
+        "require [\"fileinto\", \"imap4flags\"];\r\nif address :is \"from\" \"vip@example.test\" { addflag \"\\\\Seen\"; } elsif true { stop; }\r\nif header :contains \"subject\" \"x\" { fileinto \"Shipping\"; }\r\n",
+        "require [\"fileinto\", \"imap4flags\"];\r\nif address :is \"from\" \"vip@example.test\" { addflag \"\\\\Seen\"; } else { stop; }\r\nif header :contains \"subject\" \"x\" { fileinto \"Shipping\"; }\r\n",
+    ] {
+        let res = run_outlook(script);
+        let move_draft = res.last().unwrap();
+        assert!(
+            move_draft.rule["enabled"] != true,
+            "conditional elsif/else stop must not broaden later move: {script} => {move_draft:?}"
+        );
+        assert!(
+            move_draft.gaps.iter().any(|g| g["t"] == "branch"),
+            "expected branch gap for conditional halt: {script} => {move_draft:?}"
+        );
+    }
+
     // Negative controls: reachable `keep; stop;` inside `if true`, conditional `stop;`
-    // before `fileinto :copy`, and reachable nested `elsif true { fileinto ... }` STILL refuse.
+    // before `fileinto :copy`, nested conditional `elsif true { stop; }` before `fileinto :copy`
+    // (or `addflag`), and reachable nested `elsif true { fileinto ... }` STILL refuse / stay disabled.
     for script in [
         "require [\"fileinto\", \"copy\"];\r\nif header :contains \"subject\" \"x\" { fileinto \"Shipping\"; }\r\nif true { keep; stop; }\r\nfileinto :copy \"Archive\";\r\n",
         "require [\"fileinto\", \"copy\"];\r\nif header :contains \"subject\" \"x\" { fileinto \"Shipping\"; }\r\nif header :contains \"subject\" \"y\" { stop; }\r\nfileinto :copy \"Archive\";\r\n",
         "require [\"fileinto\"];\r\nif header :contains \"subject\" \"x\" { if false { fileinto \"Nowhere\"; } elsif true { fileinto \"Archive\"; } fileinto \"Shipping\"; }\r\n",
+        "require [\"fileinto\", \"copy\", \"imap4flags\"];\r\nif header :contains \"subject\" \"x\" { fileinto \"Shipping\"; if address :is \"from\" \"vip@example.test\" { addflag \"\\\\Seen\"; } elsif true { stop; } fileinto :copy \"Archive\"; }\r\n",
     ] {
         let res = run_outlook(script);
         assert!(
@@ -3099,6 +3125,11 @@ fn outlook_cross_block_and_nested_keep_respects_reachability_and_stop() {
             res[0]
         );
     }
+    let nested_cond_elsif = run_outlook(
+        "require [\"fileinto\", \"imap4flags\"];\r\nif header :contains \"subject\" \"x\" { fileinto \"Shipping\"; if address :is \"from\" \"vip@example.test\" { addflag \"\\\\Seen\"; } elsif true { stop; } addflag \"\\\\Flagged\"; }\r\n",
+    );
+    assert_eq!(nested_cond_elsif[0].rule["enabled"], false, "{:?}", nested_cond_elsif[0]);
+    assert_eq!(nested_cond_elsif[0].rule["stop"], false, "{:?}", nested_cond_elsif[0]);
 
     // 12. Genuine IMAP mappings stay intact for top-level `keep` and `fileinto :copy`.
     let imap_folders = vec![

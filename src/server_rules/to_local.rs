@@ -1666,6 +1666,7 @@ fn halt(ast: &Script, root: usize, vars: bool) -> Option<Halt> {
 fn sieve_commands(ast: &Script, ids: &[usize], vars: bool, cx: &Context, d: &mut Draft) {
     let mut kept_snippet: Option<String> = None;
     let mut branch_taken = false;
+    let mut prior_reachable_in_chain = false;
     let mut chain_start: Option<usize> = None;
     for (pos, &id) in ids.iter().enumerate() {
         let n = &ast.nodes[id];
@@ -1675,6 +1676,7 @@ fn sieve_commands(ast: &Script, ids: &[usize], vars: bool, cx: &Context, d: &mut
             match n.key.as_str() {
                 "if" => {
                     branch_taken = false;
+                    prior_reachable_in_chain = false;
                     chain_start = Some(pos);
                     let test = n.children.first().copied();
                     if test.is_some_and(|t| provably_false(ast, t)) {
@@ -1688,6 +1690,7 @@ fn sieve_commands(ast: &Script, ids: &[usize], vars: bool, cx: &Context, d: &mut
                             break;
                         }
                     }
+                    prior_reachable_in_chain = true;
                 }
                 "elsif" => {
                     let test = n.children.first().copied();
@@ -1697,19 +1700,25 @@ fn sieve_commands(ast: &Script, ids: &[usize], vars: bool, cx: &Context, d: &mut
                     if test.is_some_and(|t| provably_true(ast, t)) {
                         branch_taken = true;
                         let body = n.children.get(1..).unwrap_or(&[]);
-                        if pure_stop_body(ast, body) {
+                        if !prior_reachable_in_chain && pure_stop_body(ast, body) {
                             d.stop = true;
                             break;
                         }
                     }
+                    prior_reachable_in_chain = true;
                 }
                 "else" => {
                     if branch_taken {
                         continue;
                     }
+                    if !prior_reachable_in_chain && pure_stop_body(ast, &n.children) {
+                        d.stop = true;
+                        break;
+                    }
                 }
                 _ => {
                     branch_taken = false;
+                    prior_reachable_in_chain = false;
                     chain_start = None;
                 }
             }
@@ -2389,11 +2398,19 @@ fn sieve(r: &Value, name: &str, cx: &Context) -> Vec<Copy> {
                     continue;
                 }
                 if cx.outlook
-                    && matches!(n.key.as_str(), "if" | "elsif")
-                    && n.children.first().is_some_and(|&t| provably_true(&ast, t))
-                    && pure_stop_body(&ast, n.children.get(1..).unwrap_or(&[]))
+                    && chain.is_empty()
+                    && match n.key.as_str() {
+                        "if" | "elsif" => {
+                            n.children.first().is_some_and(|&t| provably_true(&ast, t))
+                                && pure_stop_body(&ast, n.children.get(1..).unwrap_or(&[]))
+                        }
+                        "else" => pure_stop_body(&ast, &n.children),
+                        _ => false,
+                    }
                 {
-                    // Pure unconditional stop (`if true { stop; }`) acts like
+                    // Pure unconditional stop (`if true { stop; }`, or
+                    // `if false { ... } elsif true/else { stop; }` with no
+                    // earlier reachable branch in this chain) acts like
                     // top-level `stop;` without emitting a spurious draft.
                     continue;
                 }
