@@ -2876,3 +2876,116 @@ fn outlook_explicit_keep_with_fileinto_fails_closed_while_imap_is_preserved() {
     assert_eq!(imap_report["added"], 2, "{imap_report}");
     assert_eq!(store.rules("imap1").unwrap().len(), 2);
 }
+
+#[test]
+fn outlook_cross_block_and_nested_keep_respects_reachability_and_stop() {
+    let folders = vec![
+        outlook_folder("d-in", "Inbox", "inbox", ""),
+        outlook_folder("d-ship", "Shipping", "", ""),
+    ];
+    let run_outlook = |script: &str| {
+        with_outlook(&folders, |cx| {
+            read(script.as_bytes(), "me@outlook.test", cx)
+        })
+        .unwrap()
+        .1
+    };
+
+    // 1. Unconditional top-level `keep;` BEFORE conditional `fileinto`: refused whole.
+    let before = run_outlook(
+        "require [\"fileinto\"];\r\nkeep;\r\nif header :contains \"subject\" \"s1\" { fileinto \"Shipping\"; }\r\n",
+    );
+    assert_eq!(before.len(), 1);
+    assert!(before[0].rule.is_null(), "{:?}", before[0]);
+    assert_eq!(before[0].gaps[0]["t"], "unavailable");
+
+    // 2. Unconditional top-level `keep;` AFTER conditional `fileinto` WITHOUT `stop;`: refused whole.
+    let after_no_stop = run_outlook(
+        "require [\"fileinto\"];\r\nif header :contains \"subject\" \"s2\" { fileinto \"Shipping\"; }\r\nkeep;\r\n",
+    );
+    assert_eq!(after_no_stop.len(), 1);
+    assert!(after_no_stop[0].rule.is_null(), "{:?}", after_no_stop[0]);
+    assert_eq!(after_no_stop[0].gaps[0]["t"], "unavailable");
+
+    // 3. Conditional `fileinto; stop;` BEFORE top-level `keep;`: `keep` is unreachable -> accepted move.
+    let after_with_stop = run_outlook(
+        "require [\"fileinto\"];\r\nif header :contains \"subject\" \"s3\" { fileinto \"Shipping\"; stop; }\r\nkeep;\r\n",
+    );
+    assert_eq!(after_with_stop.len(), 1);
+    assert!(after_with_stop[0].gaps.is_empty(), "{:?}", after_with_stop[0]);
+    assert_eq!(after_with_stop[0].rule["enabled"], true);
+    assert_eq!(after_with_stop[0].rule["stop"], true);
+    assert_eq!(after_with_stop[0].rule["actions"][0]["value"], "d-ship");
+
+    // 4. Top-level `stop;` before top-level `keep;`: `keep` is unreachable -> accepted move.
+    let top_stop = run_outlook(
+        "require [\"fileinto\"];\r\nif header :contains \"subject\" \"s4\" { fileinto \"Shipping\"; }\r\nstop;\r\nkeep;\r\n",
+    );
+    assert_eq!(top_stop.len(), 1);
+    assert!(top_stop[0].gaps.is_empty(), "{:?}", top_stop[0]);
+    assert_eq!(top_stop[0].rule["actions"][0]["value"], "d-ship");
+
+    // 5. Top-level `keep;` BEFORE non-moving `addflag`: unaffected representable rule stays enabled.
+    let keep_then_flag = run_outlook(
+        "require [\"imap4flags\"];\r\nkeep;\r\nif header :contains \"subject\" \"s5\" { addflag \"\\\\Seen\"; }\r\n",
+    );
+    assert_eq!(keep_then_flag.len(), 1);
+    assert!(keep_then_flag[0].gaps.is_empty(), "{:?}", keep_then_flag[0]);
+    assert_eq!(keep_then_flag[0].rule["enabled"], true);
+    assert_eq!(keep_then_flag[0].rule["actions"], json!([{"type": "mark read"}]));
+
+    // 6. Mutually exclusive `if ... { fileinto; } else { keep; }`: `if` branch is unaffected move.
+    let if_else_keep = run_outlook(
+        "require [\"fileinto\"];\r\nif header :contains \"subject\" \"s6\" { fileinto \"Shipping\"; } else { keep; }\r\n",
+    );
+    assert!(if_else_keep[0].gaps.is_empty(), "{:?}", if_else_keep[0]);
+    assert_eq!(if_else_keep[0].rule["enabled"], true);
+    assert_eq!(if_else_keep[0].rule["actions"][0]["value"], "d-ship");
+
+    // 7. Earlier non-stopping conditional `keep` leaks into later `fileinto` -> refused whole;
+    // earlier exact `keep; stop;` excludes those messages via exceptions -> accepted move.
+    let leak_keep = run_outlook(
+        "require [\"fileinto\"];\r\nif header :contains \"from\" \"vip\" { keep; }\r\nif header :contains \"subject\" \"s7\" { fileinto \"Shipping\"; }\r\n",
+    );
+    assert!(leak_keep[1].rule.is_null(), "{:?}", leak_keep[1]);
+    let halted_keep = run_outlook(
+        "require [\"fileinto\"];\r\nif header :contains \"from\" \"vip\" { keep; stop; }\r\nif header :contains \"subject\" \"s8\" { fileinto \"Shipping\"; }\r\n",
+    );
+    assert!(halted_keep[1].gaps.is_empty(), "{:?}", halted_keep[1]);
+    assert_eq!(halted_keep[1].rule["actions"][0]["value"], "d-ship");
+
+    // 8. Nested `if true { keep; }` alongside flat `fileinto` (before or after, with or without
+    // `addflag`): refused whole, NEVER saved as a disabled partial move or partial flag rule.
+    for script in [
+        "require [\"fileinto\"];\r\nif header :contains \"subject\" \"n1\" { fileinto \"Shipping\"; if true { keep; } }\r\n",
+        "require [\"fileinto\"];\r\nif header :contains \"subject\" \"n2\" { if true { keep; } fileinto \"Shipping\"; }\r\n",
+        "require [\"fileinto\", \"imap4flags\"];\r\nif header :contains \"subject\" \"n3\" { addflag \"\\\\Seen\"; fileinto \"Shipping\"; if true { keep; } }\r\n",
+    ] {
+        let res = run_outlook(script);
+        assert_eq!(res.len(), 1);
+        assert!(res[0].rule.is_null(), "must refuse nested keep: {script} => {:?}", res[0]);
+    }
+
+    // 9. Nested `if true { keep; }` AFTER `stop;` is unreachable -> accepted move.
+    let nested_after_stop = run_outlook(
+        "require [\"fileinto\"];\r\nif header :contains \"subject\" \"n4\" { fileinto \"Shipping\"; stop; if true { keep; } }\r\n",
+    );
+    assert!(nested_after_stop[0].gaps.is_empty(), "{:?}", nested_after_stop[0]);
+    assert_eq!(nested_after_stop[0].rule["actions"][0]["value"], "d-ship");
+
+    // 10. Genuine IMAP mappings stay intact for top-level and nested `keep`.
+    let imap_folders = vec![
+        Folder { id: "INBOX".into(), name: "INBOX".into(), role: "inbox".into(), parent_id: None },
+        Folder { id: "Shipping".into(), name: "Shipping".into(), role: "".into(), parent_id: None },
+    ];
+    let imap_top = with(&imap_folders, true, |cx| {
+        read(
+            b"require [\"fileinto\"];\r\nkeep;\r\nif header :contains \"subject\" \"im\" { fileinto \"Shipping\"; }\r\n",
+            "me@imap.test",
+            cx,
+        )
+    })
+    .unwrap()
+    .1;
+    assert_eq!(imap_top[0].rule["actions"][0]["value"], "Shipping");
+}

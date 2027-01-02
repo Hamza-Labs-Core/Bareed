@@ -12771,7 +12771,7 @@ msgid "Choose a valid folder in Apply to before previewing or saving this rule."
 msgstr "اختر مجلدًا صالحًا في «تطبيق على» قبل معاينة هذه القاعدة أو حفظها."
 
 msgid "Repairing this rule will enable deletion. Set Confirm deletion by this rule to Yes before saving."
-msgstr "سيؤدي إصلاح هذه القاعدة إلى تفعيل الحذف. اضبط «تأكيد الحذف بهذه القاعدة» على «نعم» قبل الحفظ."
+msgstr "سيؤدي إصلاح هذه القاعدة إلى تفعيل الحذف. اضبط «تأكيد الحذف بواسطة هذه القاعدة» على «نعم» قبل الحفظ."
 
 msgid "This legacy sweep rule has invalid folder data and can't be edited safely. Delete it and create a new rule."
 msgstr "تحتوي قاعدة التنظيف القديمة هذه على بيانات مجلد غير صالحة ولا يمكن تعديلها بأمان. احذفها وأنشئ قاعدة جديدة."

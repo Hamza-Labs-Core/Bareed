@@ -17813,6 +17813,12 @@ impl Store {
                 .get_for_update(&rk, true)?
                 .ok_or(crate::i18n::tr("Item no longer exists"))?;
             let mut rule = self.unpack(&raw)?;
+            if crate::rules::has_malformed_folder_spec(&rule) {
+                return Err(crate::i18n::tr(
+                    "This rule has an invalid folder setting. Edit it to choose a valid folder first.",
+                )
+                .into());
+            }
             rule["enabled"] = json!(true);
             rule["activeSince"] = json!(now);
             if let Some(obj) = rule.as_object_mut() {

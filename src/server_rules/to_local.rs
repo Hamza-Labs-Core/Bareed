@@ -1685,7 +1685,7 @@ fn sieve_commands(ast: &Script, ids: &[usize], vars: bool, cx: &Context, d: &mut
                     }
                 }
             }
-            "stop" => {
+            "stop" if n.children.is_empty() => {
                 d.stop = true;
                 break;
             }
@@ -1785,11 +1785,13 @@ fn sieve_commands(ast: &Script, ids: &[usize], vars: bool, cx: &Context, d: &mut
                 }
             }
             _ => {
-                if cx.outlook && n.key == "keep" {
-                    if d.moved {
-                        d.refused = true;
-                    } else if kept_snippet.is_none() {
-                        kept_snippet = Some(snippet(ast, n));
+                if cx.outlook {
+                    if let Some(found) = reachable_keep(ast, id) {
+                        if d.moved {
+                            d.refused = true;
+                        } else if kept_snippet.is_none() {
+                            kept_snippet = Some(found);
+                        }
                     }
                 }
                 d.gaps.push(gap("unavailable", "", "", &snippet(ast, n)));
@@ -1884,6 +1886,29 @@ fn has(ast: &Script, id: usize, key: &str) -> bool {
     let n = &ast.nodes[id];
     n.key == key || n.children.iter().any(|&child| has(ast, child, key))
 }
+/// First reachable `keep` command inside `id` (stopping at any direct `stop`
+/// or `return` within a command list).
+fn reachable_keep(ast: &Script, id: usize) -> Option<String> {
+    let n = &ast.nodes[id];
+    match n.key.as_str() {
+        "keep" => Some(snippet(ast, n)),
+        "stop" | "return" if n.children.is_empty() => None,
+        "if" | "elsif" => reachable_keep_in(ast, n.children.get(1..).unwrap_or(&[])),
+        _ => reachable_keep_in(ast, &n.children),
+    }
+}
+fn reachable_keep_in(ast: &Script, ids: &[usize]) -> Option<String> {
+    for &id in ids {
+        let n = &ast.nodes[id];
+        if ends_script(&n.key) && n.children.is_empty() {
+            break;
+        }
+        if let Some(found) = reachable_keep(ast, id) {
+            return Some(found);
+        }
+    }
+    None
+}
 /// What a Proton filter stops the filters after it for (see `stopper`).
 /// Each filter is its own script, run as an included one: `return` ends
 /// the filter, and `stop` ends filtering.
@@ -1962,19 +1987,59 @@ fn sieve(r: &Value, name: &str, cx: &Context) -> Vec<Copy> {
         .required()
         .iter()
         .any(|s| s.eq_ignore_ascii_case("variables"));
-    // Each draft with the text its fingerprint is taken from.
-    let mut drafts: Vec<(Draft, String)> = vec![];
+    // Partition reachable top-level statements (before top-level `stop`/`return`)
+    // into mutually exclusive control-flow groups (`if`/`elsif`/`else` chains
+    // share a group; each standalone statement gets its own group).
+    let mut grouped_roots: Vec<(usize, usize)> = vec![];
+    let mut group_id = 0usize;
+    let mut in_branch = false;
+    for &root in &ast.roots {
+        let n = &ast.nodes[root];
+        if matches!(n.key.as_str(), "stop" | "return") && n.children.is_empty() {
+            break;
+        }
+        match n.key.as_str() {
+            "if" => {
+                group_id += 1;
+                in_branch = true;
+            }
+            "elsif" | "else" if in_branch => {}
+            _ => {
+                group_id += 1;
+                in_branch = false;
+            }
+        }
+        grouped_roots.push((root, group_id));
+    }
+    // Each draft with the text its fingerprint is taken from and its group.
+    let mut drafts: Vec<(Draft, String, usize)> = vec![];
     let mut chain: Vec<usize> = vec![];
     let mut halts: Vec<Halt> = vec![];
     let mut loose = false;
-    for &root in &ast.roots {
+    let mut prior_keep: Option<String> = None;
+    let mut pending_group_keep: Option<String> = None;
+    let mut last_group = 0usize;
+    for &(root, grp) in &grouped_roots {
+        if grp != last_group {
+            if prior_keep.is_none() {
+                prior_keep = pending_group_keep.take();
+            } else {
+                pending_group_keep = None;
+            }
+            last_group = grp;
+        }
         let n = &ast.nodes[root];
         let text = &ast.source[n.span.clone()];
         match n.key.as_str() {
-            "require" | "keep" => {}
+            "require" => {}
+            "keep" => {
+                if cx.outlook && pending_group_keep.is_none() {
+                    pending_group_keep = Some(snippet(&ast, n));
+                }
+            }
             "set" if dollar_helper(&ast, n) => {}
             // Nothing after it runs.
-            "stop" | "return" => break,
+            "stop" | "return" if n.children.is_empty() => break,
             "if" | "elsif" | "else" => {
                 loose = false;
                 if n.key == "if" {
@@ -1992,20 +2057,61 @@ fn sieve(r: &Value, name: &str, cx: &Context) -> Vec<Copy> {
                     print.push('\n');
                 }
                 print.push_str(text);
+                let branch_halt = halt(&ast, root, vars);
                 if !(n.key == "if" && spam_guard(&ast, n)) {
-                    drafts.push((sieve_block(&ast, root, &chain, &halts, vars, cx), print));
+                    let mut d = sieve_block(&ast, root, &chain, &halts, vars, cx);
+                    if cx.outlook && d.moved {
+                        if let Some(snip) = &prior_keep {
+                            let g = gap("unavailable", "", "", snip);
+                            if !d.gaps.contains(&g) {
+                                d.gaps.push(g);
+                            }
+                            d.refused = true;
+                        }
+                    }
+                    drafts.push((d, print, grp));
+                }
+                if cx.outlook && pending_group_keep.is_none() {
+                    if let Some(snip) = reachable_keep(&ast, root) {
+                        let exact_stop = branch_halt
+                            .as_ref()
+                            .is_some_and(|h| h.spam || h.when.is_some());
+                        if !exact_stop {
+                            pending_group_keep = Some(snip);
+                        }
+                    }
                 }
                 chain.push(root);
-                halts.extend(halt(&ast, root, vars));
+                halts.extend(branch_halt);
             }
             // A command outside any `if` runs on every message.
             _ => {
                 chain.clear();
+                if cx.outlook && pending_group_keep.is_none() {
+                    pending_group_keep = reachable_keep(&ast, root);
+                }
                 if !loose {
                     loose = true;
                     let mut d = Draft::default();
                     d.gaps.push(gap("always", "", "", ""));
-                    drafts.push((d, text.to_owned()));
+                    drafts.push((d, text.to_owned(), grp));
+                }
+            }
+        }
+    }
+    if cx.outlook {
+        for (d, _, grp) in &mut drafts {
+            if d.moved && !d.stop {
+                if let Some(snip) = grouped_roots
+                    .iter()
+                    .filter(|&&(_, r_grp)| r_grp > *grp)
+                    .find_map(|&(r, _)| reachable_keep(&ast, r))
+                {
+                    let g = gap("unavailable", "", "", &snip);
+                    if !d.gaps.contains(&g) {
+                        d.gaps.push(g);
+                    }
+                    d.refused = true;
                 }
             }
         }
@@ -2019,7 +2125,7 @@ fn sieve(r: &Value, name: &str, cx: &Context) -> Vec<Copy> {
     drafts
         .into_iter()
         .enumerate()
-        .map(|(i, (d, text))| {
+        .map(|(i, (d, text, _))| {
             if several {
                 // Every block is a copy of the one script: they are told
                 // apart by what they say, so a block that moves stays itself.
