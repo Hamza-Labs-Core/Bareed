@@ -154,7 +154,8 @@ fn a_sieve_script_says_the_rule_and_brings_it_back() {
     assert!(gaps.is_empty(), "{gaps:?}");
     let written = code(&script);
     for part in [
-        "require [\"fileinto\", \"imap4flags\"];",
+        "require [\"comparator-i;ascii-numeric\", \"fileinto\", \"imap4flags\", \"relational\"];",
+        "address :count \"eq\" :comparator \"i;ascii-numeric\" \"from\" \"1\"",
         "address :contains \"from\" \"fedex.com\"",
         // A star in the text is no pattern.
         "header :matches \"subject\" \"Track\\\\**\"",
@@ -4588,8 +4589,13 @@ fn atomic_rule_publish_mixed_order_conflict_and_unicode_sieve_export_guards() {
     let (m_rt, stopped_rt) = prep_rt.rules_for(&msg_strasse, now, &past);
     assert!(stopped_rt && m_rt.len() == 1 && m_rt[0].rule["name"] == "STRASSE stop");
 
-    let (sieve_text, sieve_left) =
-        to_sieve(&[strasse_stop, stra_purge.clone()], &folders, &json!({}), false, true);
+    let (sieve_text, sieve_left) = to_sieve(
+        &[strasse_stop.clone(), stra_purge.clone()],
+        &folders,
+        &json!({}),
+        false,
+        true,
+    );
     let exec = code(&sieve_text);
     assert!(Script::parse(&exec).is_ok(), "{exec}");
     assert!(
@@ -4607,6 +4613,11 @@ fn atomic_rule_publish_mixed_order_conflict_and_unicode_sieve_export_guards() {
     let (_, roundtrip) =
         with_outlook(&folders, |cx| read(sieve_text.as_bytes(), "me@outlook.test", cx)).unwrap();
     assert_eq!(roundtrip.len(), 2, "{roundtrip:?}");
+    for (got, want) in roundtrip.iter().zip([&strasse_stop, &stra_purge]) {
+        for field in ["name", "enabled", "stop", "folder", "conditions", "exceptions", "actions"] {
+            assert_eq!(got.rule[field], want[field], "{field}");
+        }
+    }
 
     // Decomposed `Cafe\u{0301}` vs precomposed `Café`: Bareed does NOT match `Cafe\u{0301}`
     // against `Café`. Exported Sieve uses `i;ascii-casemap` (NO RFC 5051 decomposition), so
@@ -4716,11 +4727,22 @@ fn atomic_rule_publish_mixed_order_conflict_and_unicode_sieve_export_guards() {
         "actions": [{"type": "move", "value": "d-trash", "purgeAfterMove": true}],
     });
     let (sieve_ascii, ascii_left) =
-        to_sieve(&[ascii_addr_stop, x_purge.clone()], &folders, &json!({}), false, true);
+        to_sieve(&[ascii_addr_stop, x_purge], &folders, &json!({}), false, true);
     assert!(ascii_left.is_empty(), "{ascii_left:?}");
     let exec_ascii = code(&sieve_ascii);
+    assert!(Script::parse(&exec_ascii).is_ok(), "{exec_ascii}");
     assert!(!exec_ascii.contains("comparator-i;unicode-casemap"), "{exec_ascii}");
+    assert!(exec_ascii.contains("comparator-i;ascii-numeric"), "{exec_ascii}");
+    assert!(exec_ascii.contains("\"relational\""), "{exec_ascii}");
+    assert!(
+        exec_ascii.contains("address :count \"eq\" :comparator \"i;ascii-numeric\" \"from\" \"1\""),
+        "{exec_ascii}"
+    );
     assert!(exec_ascii.contains("address :is \"from\" \"vip@example.test\""), "{exec_ascii}");
+    assert!(
+        exec_ascii.contains("} elsif address :is \"from\" \"vip@example.test\" {"),
+        "{exec_ascii}"
+    );
     assert!(exec_ascii.contains("discard;"), "{exec_ascii}");
 
     let exact_subj_stop = json!({
@@ -4829,7 +4851,7 @@ fn executable_sieve_rejects_wildcard_qmark_specialcasing_addr_reference_and_body
     assert!(s_q1 && m_q1.len() == 1 && m_q1[0].rule["name"] == "Stop ?1");
 
     let (sieve_q1, left_q1) = to_sieve(
-        &[stop_q1, purge_contains_1.clone()],
+        &[stop_q1.clone(), purge_contains_1.clone()],
         &folders,
         &json!({}),
         false,
@@ -4842,6 +4864,11 @@ fn executable_sieve_rejects_wildcard_qmark_specialcasing_addr_reference_and_body
     let (_, rt_back) =
         with_outlook(&folders, |cx| read(sieve_q1.as_bytes(), "me@outlook.test", cx)).unwrap();
     assert_eq!(rt_back.len(), 2);
+    for (got, want) in rt_back.iter().zip([&stop_q1, &purge_contains_1]) {
+        for field in ["name", "enabled", "stop", "folder", "conditions", "exceptions", "actions"] {
+            assert_eq!(got.rule[field], want[field], "{field}");
+        }
+    }
 
     // Case 2: Purge on `contains 1`, except `?1`.
     let purge_except_q1 = json!({
@@ -5091,7 +5118,7 @@ fn executable_sieve_rejects_wildcard_qmark_specialcasing_addr_reference_and_body
         .0
         .is_empty());
     let (sieve_ref, left_ref) = to_sieve(
-        &[ignore_conv, purge_x.clone()],
+        &[ignore_conv.clone(), purge_x.clone()],
         &folders,
         &json!({}),
         false,
@@ -5106,6 +5133,11 @@ fn executable_sieve_rejects_wildcard_qmark_specialcasing_addr_reference_and_body
     let (_, ref_back) =
         with_outlook(&folders, |cx| read(sieve_ref.as_bytes(), "me@outlook.test", cx)).unwrap();
     assert_eq!(ref_back.len(), 2);
+    for (got, want) in ref_back.iter().zip([&ignore_conv, &purge_x]) {
+        for field in ["name", "enabled", "stop", "folder", "conditions", "exceptions", "actions"] {
+            assert_eq!(got.rule[field], want[field], "{field}");
+        }
+    }
 
     let body_html_stop = json!({
         "name": "Stop raw HTML <b>",
@@ -5128,7 +5160,7 @@ fn executable_sieve_rejects_wildcard_qmark_specialcasing_addr_reference_and_body
     assert!(s_body && m_body.len() == 1 && m_body[0].rule["name"] == "Stop raw HTML <b>");
 
     let (sieve_body, left_body) =
-        to_sieve(&[body_html_stop, purge_x], &folders, &json!({}), false, true);
+        to_sieve(&[body_html_stop.clone(), purge_x.clone()], &folders, &json!({}), false, true);
     let exec_body = code(&sieve_body);
     assert!(!exec_body.contains("body "), "{exec_body}");
     assert!(!exec_body.contains("discard;"), "{exec_body}");
@@ -5138,6 +5170,11 @@ fn executable_sieve_rejects_wildcard_qmark_specialcasing_addr_reference_and_body
     let (_, body_back) =
         with_outlook(&folders, |cx| read(sieve_body.as_bytes(), "me@outlook.test", cx)).unwrap();
     assert_eq!(body_back.len(), 2);
+    for (got, want) in body_back.iter().zip([&body_html_stop, &purge_x]) {
+        for field in ["name", "enabled", "stop", "folder", "conditions", "exceptions", "actions"] {
+            assert_eq!(got.rule[field], want[field], "{field}");
+        }
+    }
 
     // Standalone `body` purge is also omitted so RFC 5173 tag-stripping cannot broaden matches.
     let body_purge = json!({
@@ -5151,8 +5188,470 @@ fn executable_sieve_rejects_wildcard_qmark_specialcasing_addr_reference_and_body
         "actions": [{"type": "move", "value": "d-trash", "purgeAfterMove": true}],
     });
     let (sieve_body_purge, left_body_purge) =
-        to_sieve(&[body_purge], &folders, &json!({}), false, true);
+        to_sieve(&[body_purge.clone()], &folders, &json!({}), false, true);
     assert!(!code(&sieve_body_purge).contains("discard;"), "{sieve_body_purge}");
     assert_eq!(left_body_purge.len(), 1, "{left_body_purge:?}");
     assert_eq!(left_body_purge[0].1[0]["t"], "sieve");
+    let (_, body_purge_back) =
+        with_outlook(&folders, |cx| read(sieve_body_purge.as_bytes(), "me@outlook.test", cx))
+            .unwrap();
+    assert_eq!(body_purge_back.len(), 1);
+    for field in ["name", "enabled", "stop", "folder", "conditions", "exceptions", "actions"] {
+        assert_eq!(body_purge_back[0].rule[field], body_purge[field], "{field}");
+    }
+}
+
+#[test]
+fn executable_sieve_guards_all_star_wildcards_multi_from_and_outlook_sizes() {
+    let now = 1_800_000_000_000_000i64;
+    let past = crate::rules::PastKept::new();
+    let folders = vec![
+        outlook_folder("d-in", "Inbox", "inbox", ""),
+        outlook_folder("d-ship", "Shipping", "", ""),
+        outlook_folder("d-trash", "Deleted Items", "trash", ""),
+    ];
+    let imap_folders = vec![
+        Folder { id: "INBOX".into(), name: "Inbox".into(), role: "inbox".into(), parent_id: None },
+        Folder { id: "Trash".into(), name: "Trash".into(), role: "trash".into(), parent_id: None },
+    ];
+    let cfg = json!({
+        "id": "out",
+        "email": "me@outlook.test",
+        "provider": "outlook",
+        "folders": [
+            {"id": "d-in", "name": "Inbox", "role": "inbox", "parentFolderId": ""},
+            {"id": "d-ship", "name": "Shipping", "role": "", "parentFolderId": ""},
+            {"id": "d-trash", "name": "Deleted Items", "role": "trash", "parentFolderId": ""},
+        ]
+    });
+    let assert_rt_eq = |got: &[Brought], want: &[&Value]| {
+        assert_eq!(got.len(), want.len());
+        for (g, w) in got.iter().zip(want.iter()) {
+            for field in [
+                "name",
+                "enabled",
+                "stop",
+                "folder",
+                "conditions",
+                "exceptions",
+                "actions",
+            ] {
+                assert_eq!(g.rule[field], w[field], "round-trip mismatch on {field}");
+            }
+        }
+    };
+
+    // 1. All-star wildcard patterns (`*`, `**`):
+    // - Absent Subject matches `*` locally (`rules.rs` supplies `""`) but fails Sieve `header`,
+    //   so a `subject wildcard "*"` stop must NOT allow a subsequent purge to emit `discard;`,
+    //   and a `subject wildcard "*"` exception must not emit `discard;`.
+    // - Empty custom header `X-Tag:   ` is ignored locally (`header_values`) but matches `*` in
+    //   Sieve, so a positive custom-header `*` purge must not emit `discard;`.
+    let stop_star_subject = json!({
+        "name": "Stop star subject",
+        "enabled": true,
+        "folder": "d-in",
+        "mode": "all",
+        "stop": true,
+        "conditions": [{"field": "subject", "op": "wildcard", "value": "*"}],
+        "exceptions": [],
+        "actions": [{"type": "mark read"}],
+    });
+    let purge_from_a = json!({
+        "name": "Purge from a",
+        "enabled": true,
+        "folder": "d-in",
+        "mode": "all",
+        "stop": false,
+        "conditions": [{"field": "sender", "op": "equals", "value": "a@example.test"}],
+        "exceptions": [],
+        "actions": [{"type": "move", "value": "d-trash", "purgeAfterMove": true}],
+    });
+    let msg_no_subject = json!({
+        "folder": "d-in",
+        "from": {"emailAddress": {"address": "a@example.test"}},
+    });
+    let pair_star = [stop_star_subject.clone(), purge_from_a.clone()];
+    let (m_star, s_star) =
+        crate::rules::Prepared::new(&cfg, &pair_star).rules_for(&msg_no_subject, now, &past);
+    assert!(s_star && m_star.len() == 1 && m_star[0].rule["name"] == "Stop star subject");
+
+    let (sieve_star_stop, left_star_stop) = to_sieve(
+        &[stop_star_subject.clone(), purge_from_a.clone()],
+        &folders,
+        &json!({}),
+        false,
+        true,
+    );
+    assert!(!code(&sieve_star_stop).contains("discard;"), "{sieve_star_stop}");
+    assert_eq!(left_star_stop.len(), 2, "{left_star_stop:?}");
+    assert_eq!(left_star_stop[0].1[0]["t"], "sieve");
+    assert_eq!(left_star_stop[1].1[0]["t"], "stopped");
+    let (_, rt_star_stop) = with_outlook(&folders, |cx| {
+        read(sieve_star_stop.as_bytes(), "me@outlook.test", cx)
+    })
+    .unwrap();
+    assert_rt_eq(&rt_star_stop, &[&stop_star_subject, &purge_from_a]);
+
+    for stars in ["*", "**"] {
+        let purge_exc_star = json!({
+            "name": "Purge except star subject",
+            "enabled": true,
+            "folder": "d-in",
+            "mode": "all",
+            "stop": false,
+            "conditions": [{"field": "sender", "op": "equals", "value": "a@example.test"}],
+            "exceptions": [{"field": "subject", "op": "wildcard", "value": stars}],
+            "actions": [{"type": "move", "value": "d-trash", "purgeAfterMove": true}],
+        });
+        assert!(crate::rules::Prepared::new(&cfg, std::slice::from_ref(&purge_exc_star))
+            .rules_for(&msg_no_subject, now, &past)
+            .0
+            .is_empty());
+        let (s_exc, l_exc) =
+            to_sieve(&[purge_exc_star.clone()], &folders, &json!({}), false, true);
+        assert!(!code(&s_exc).contains("discard;"), "{stars}: {s_exc}");
+        assert_eq!(l_exc.len(), 1, "{stars}: {l_exc:?}");
+        assert_eq!(l_exc[0].1[0]["t"], "sieve");
+        let (_, rt_exc) =
+            with_outlook(&folders, |cx| read(s_exc.as_bytes(), "me@outlook.test", cx)).unwrap();
+        assert_rt_eq(&rt_exc, &[&purge_exc_star]);
+    }
+
+    let empty_hdr_msg = json!({
+        "folder": "d-in",
+        "subject": "hello",
+        "internetMessageHeaders": [{"name": "X-Tag", "value": "   "}],
+        "from": {"emailAddress": {"address": "a@example.test"}},
+    });
+    let hdr_star_purge = json!({
+        "name": "Header star purge",
+        "enabled": true,
+        "folder": "d-in",
+        "mode": "all",
+        "stop": false,
+        "conditions": [{"field": "header", "header": "X-Tag", "op": "wildcard", "value": "*"}],
+        "exceptions": [],
+        "actions": [{"type": "move", "value": "d-trash", "purgeAfterMove": true}],
+    });
+    assert!(crate::rules::Prepared::new(&cfg, std::slice::from_ref(&hdr_star_purge))
+        .rules_for(&empty_hdr_msg, now, &past)
+        .0
+        .is_empty());
+    let (s_hdr_star, l_hdr_star) =
+        to_sieve(&[hdr_star_purge.clone()], &folders, &json!({}), false, true);
+    assert!(!code(&s_hdr_star).contains("discard;"), "{s_hdr_star}");
+    assert_eq!(l_hdr_star.len(), 1, "{l_hdr_star:?}");
+    assert_eq!(l_hdr_star[0].1[0]["t"], "sieve");
+    let (_, rt_hdr_star) =
+        with_outlook(&folders, |cx| read(s_hdr_star.as_bytes(), "me@outlook.test", cx)).unwrap();
+    assert_rt_eq(&rt_hdr_star, &[&hdr_star_purge]);
+
+    // Positive control: `*42*` still exports as both a stop and an overlapping purge.
+    let stop_star42 = json!({
+        "name": "Stop *42*",
+        "enabled": true,
+        "folder": "d-in",
+        "mode": "all",
+        "stop": true,
+        "conditions": [{"field": "subject", "op": "wildcard", "value": "*42*"}],
+        "exceptions": [],
+        "actions": [{"type": "mark read"}],
+    });
+    let purge_contains_4 = json!({
+        "name": "Purge 4",
+        "enabled": true,
+        "folder": "d-in",
+        "mode": "all",
+        "stop": false,
+        "conditions": [{"field": "subject", "op": "contains", "value": "4"}],
+        "exceptions": [],
+        "actions": [{"type": "move", "value": "d-trash", "purgeAfterMove": true}],
+    });
+    let (s_star42, l_star42) = to_sieve(
+        &[stop_star42, purge_contains_4],
+        &folders,
+        &json!({}),
+        false,
+        true,
+    );
+    assert!(l_star42.is_empty(), "{l_star42:?}");
+    let exec_star42 = code(&s_star42);
+    assert!(Script::parse(&exec_star42).is_ok(), "{exec_star42}");
+    assert!(exec_star42.contains("header :matches \"subject\" \"*42*\""), "{exec_star42}");
+    assert!(exec_star42.contains("stop;"), "{exec_star42}");
+    assert!(exec_star42.contains("discard;"), "{exec_star42}");
+
+    // 2. Multi-address `From:` (`sender`) guards:
+    // Bareed projects only the first address (`mime.rs`) into `from`, while RFC 5228 `address`
+    // matches any address in `From:`. Positive `sender` conditions must include RFC 5231
+    // `address :count "eq" :comparator "i;ascii-numeric" "from" "1"` (with required capabilities),
+    // and `stop: true` rules must emit an `elsif <upper> { stop; }` guard so multi-From mail
+    // neither broadens Rule 1's actions nor falls through to a subsequent `discard;`.
+    let purge_domain = json!({
+        "name": "Purge domain example.test",
+        "enabled": true,
+        "folder": "d-in",
+        "mode": "all",
+        "stop": false,
+        "conditions": [{"field": "sender", "op": "domain", "value": "example.test"}],
+        "exceptions": [],
+        "actions": [{"type": "move", "value": "d-trash", "purgeAfterMove": true}],
+    });
+    // Locally, `From: first@other.test, second@example.test` projects only `first@other.test`.
+    let msg_multi_from_first_other = json!({
+        "folder": "d-in",
+        "subject": "hello",
+        "from": {"emailAddress": {"address": "first@other.test"}},
+    });
+    assert!(crate::rules::Prepared::new(&cfg, std::slice::from_ref(&purge_domain))
+        .rules_for(&msg_multi_from_first_other, now, &past)
+        .0
+        .is_empty());
+    let (s_dom, l_dom) = to_sieve(&[purge_domain.clone()], &folders, &json!({}), false, true);
+    assert!(l_dom.is_empty(), "{l_dom:?}");
+    let exec_dom = code(&s_dom);
+    assert!(Script::parse(&exec_dom).is_ok(), "{exec_dom}");
+    assert!(
+        exec_dom.contains("require [\"comparator-i;ascii-numeric\", \"relational\"];"),
+        "{exec_dom}"
+    );
+    assert!(
+        exec_dom.contains(
+            "allof (address :count \"eq\" :comparator \"i;ascii-numeric\" \"from\" \"1\", address :domain :is \"from\" \"example.test\")"
+        ),
+        "{exec_dom}"
+    );
+    assert!(!exec_dom.contains("elsif"), "non-stop rule must not emit elsif: {exec_dom}");
+    let (_, rt_dom) =
+        with_outlook(&folders, |cx| read(s_dom.as_bytes(), "me@outlook.test", cx)).unwrap();
+    assert_rt_eq(&rt_dom, &[&purge_domain]);
+
+    // `stop: true` rule with `sender` exception: `if` uses broad `not anyof (address ...)` (never
+    // broadens Rule 1), while `elsif` uses narrow `not anyof (allof (:count "1", address ...))`
+    // so `From: other@x.test, vip@example.test` cannot fall through to the later `discard;`.
+    let stop_order_exc_vip = json!({
+        "name": "Stop ORDER except VIP",
+        "enabled": true,
+        "folder": "d-in",
+        "mode": "all",
+        "stop": true,
+        "conditions": [{"field": "subject", "op": "contains", "value": "ORDER"}],
+        "exceptions": [{"field": "sender", "op": "equals", "value": "vip@example.test"}],
+        "actions": [{"type": "mark read"}],
+    });
+    let purge_order = json!({
+        "name": "Purge ORDER",
+        "enabled": true,
+        "folder": "d-in",
+        "mode": "all",
+        "stop": false,
+        "conditions": [{"field": "subject", "op": "contains", "value": "ORDER"}],
+        "exceptions": [],
+        "actions": [{"type": "move", "value": "d-trash", "purgeAfterMove": true}],
+    });
+    let (s_exc_stop, l_exc_stop) = to_sieve(
+        &[stop_order_exc_vip.clone(), purge_order.clone()],
+        &folders,
+        &json!({}),
+        false,
+        true,
+    );
+    assert!(l_exc_stop.is_empty(), "{l_exc_stop:?}");
+    let exec_exc_stop = code(&s_exc_stop);
+    assert!(Script::parse(&exec_exc_stop).is_ok(), "{exec_exc_stop}");
+    assert!(exec_exc_stop.contains("\"relational\""), "{exec_exc_stop}");
+    assert!(exec_exc_stop.contains("comparator-i;ascii-numeric"), "{exec_exc_stop}");
+    assert!(
+        exec_exc_stop.contains("not anyof (address :is \"from\" \"vip@example.test\")"),
+        "{exec_exc_stop}"
+    );
+    assert!(
+        exec_exc_stop.contains(
+            "elsif allof (\n  header :contains \"subject\" \"ORDER\",\n  not anyof (allof (address :count \"eq\" :comparator \"i;ascii-numeric\" \"from\" \"1\", address :is \"from\" \"vip@example.test\"))\n) {\n  stop;\n}"
+        ),
+        "{exec_exc_stop}"
+    );
+    assert!(exec_exc_stop.contains("discard;"), "{exec_exc_stop}");
+    let (_, rt_exc_stop) = with_outlook(&folders, |cx| {
+        read(s_exc_stop.as_bytes(), "me@outlook.test", cx)
+    })
+    .unwrap();
+    assert_rt_eq(&rt_exc_stop, &[&stop_order_exc_vip, &purge_order]);
+
+    // Non-stop purge with `sender` exception uses plain `not anyof (address ...)` without
+    // requiring `relational` (so multi-From VIP mail stays protected).
+    let purge_exc_vip = json!({
+        "name": "Purge ORDER except VIP",
+        "enabled": true,
+        "folder": "d-in",
+        "mode": "all",
+        "stop": false,
+        "conditions": [{"field": "subject", "op": "contains", "value": "ORDER"}],
+        "exceptions": [{"field": "sender", "op": "equals", "value": "vip@example.test"}],
+        "actions": [{"type": "move", "value": "d-trash", "purgeAfterMove": true}],
+    });
+    let (s_pe, l_pe) = to_sieve(&[purge_exc_vip], &folders, &json!({}), false, true);
+    assert!(l_pe.is_empty(), "{l_pe:?}");
+    let exec_pe = code(&s_pe);
+    assert!(Script::parse(&exec_pe).is_ok(), "{exec_pe}");
+    assert!(!exec_pe.contains(":count"), "{exec_pe}");
+    assert!(exec_pe.contains("not anyof (address :is \"from\" \"vip@example.test\")"), "{exec_pe}");
+    assert!(exec_pe.contains("discard;"), "{exec_pe}");
+
+    // Positive control: `to` evaluates `.any(...)` locally just like RFC 5228 `address`, so it
+    // does NOT emit `:count` or require `relational`.
+    let to_move = json!({
+        "name": "To list",
+        "enabled": true,
+        "folder": "d-in",
+        "mode": "all",
+        "stop": true,
+        "conditions": [{"field": "to", "op": "equals", "value": "list@example.test"}],
+        "exceptions": [],
+        "actions": [{"type": "move", "value": "d-ship"}],
+    });
+    let (s_to, l_to) = to_sieve(&[to_move], &folders, &json!({}), false, true);
+    assert!(l_to.is_empty(), "{l_to:?}");
+    let exec_to = code(&s_to);
+    assert!(Script::parse(&exec_to).is_ok(), "{exec_to}");
+    assert!(!exec_to.contains(":count"), "{exec_to}");
+    assert!(!exec_to.contains("relational"), "{exec_to}");
+    assert!(exec_to.contains("address :is \"to\" \"list@example.test\""), "{exec_to}");
+
+    // 3. Outlook size thresholds vs IMAP RFC 5228 wire octets:
+    // Outlook stores MAPI `PidTagMessageSize` (0x0E08), which differs from RFC 5228 wire size.
+    // Omit Outlook size predicates (stops, exceptions, and positive purges) from executable Sieve
+    // while preserving exact embedded JSON round-trip and IMAP wire-size positive controls.
+    let size_stop = json!({
+        "name": "Stop large mail",
+        "enabled": true,
+        "folder": "d-in",
+        "mode": "all",
+        "stop": true,
+        "conditions": [{"field": "size at least", "op": "equals", "value": "1000"}],
+        "exceptions": [],
+        "actions": [{"type": "mark read"}],
+    });
+    let purge_subj_x = json!({
+        "name": "Purge x",
+        "enabled": true,
+        "folder": "d-in",
+        "mode": "all",
+        "stop": false,
+        "conditions": [{"field": "subject", "op": "contains", "value": "x"}],
+        "exceptions": [],
+        "actions": [{"type": "move", "value": "d-trash", "purgeAfterMove": true}],
+    });
+    let msg_mapi_1200 = json!({
+        "folder": "d-in",
+        "subject": "x",
+        "size": 1200,
+        "from": {"emailAddress": {"address": "a@example.test"}},
+    });
+    let size_pair = [size_stop.clone(), purge_subj_x.clone()];
+    let (m_sz, s_sz) =
+        crate::rules::Prepared::new(&cfg, &size_pair).rules_for(&msg_mapi_1200, now, &past);
+    assert!(s_sz && m_sz.len() == 1 && m_sz[0].rule["name"] == "Stop large mail");
+
+    let (s_out_sz, l_out_sz) = to_sieve(
+        &[size_stop.clone(), purge_subj_x.clone()],
+        &folders,
+        &json!({}),
+        false,
+        true,
+    );
+    let exec_out_sz = code(&s_out_sz);
+    assert!(!exec_out_sz.contains("size :over"), "{exec_out_sz}");
+    assert!(!exec_out_sz.contains("discard;"), "{exec_out_sz}");
+    assert_eq!(l_out_sz.len(), 2, "{l_out_sz:?}");
+    assert_eq!(l_out_sz[0].1[0]["t"], "sieve");
+    assert_eq!(l_out_sz[1].1[0]["t"], "stopped");
+    let (_, rt_out_sz) =
+        with_outlook(&folders, |cx| read(s_out_sz.as_bytes(), "me@outlook.test", cx)).unwrap();
+    assert_rt_eq(&rt_out_sz, &[&size_stop, &purge_subj_x]);
+
+    for out_size_rule in [
+        json!({
+            "name": "Purge x except large",
+            "enabled": true,
+            "folder": "d-in",
+            "mode": "all",
+            "stop": false,
+            "conditions": [{"field": "subject", "op": "contains", "value": "x"}],
+            "exceptions": [{"field": "size at least", "op": "equals", "value": "1000"}],
+            "actions": [{"type": "move", "value": "d-trash", "purgeAfterMove": true}],
+        }),
+        json!({
+            "name": "Purge small Outlook",
+            "enabled": true,
+            "folder": "d-in",
+            "mode": "all",
+            "stop": false,
+            "conditions": [{"field": "size at most", "op": "equals", "value": "1000"}],
+            "exceptions": [],
+            "actions": [{"type": "move", "value": "d-trash", "purgeAfterMove": true}],
+        }),
+    ] {
+        let (s, l) = to_sieve(&[out_size_rule.clone()], &folders, &json!({}), false, true);
+        assert!(!code(&s).contains("discard;"), "{s}");
+        assert!(!code(&s).contains("size :"), "{s}");
+        assert_eq!(l.len(), 1, "{l:?}");
+        assert_eq!(l[0].1[0]["t"], "sieve");
+        let (_, rt) =
+            with_outlook(&folders, |cx| read(s.as_bytes(), "me@outlook.test", cx)).unwrap();
+        assert_rt_eq(&rt, &[&out_size_rule]);
+    }
+
+    // IMAP positive control: IMAP stores RFC822.SIZE wire octets, so exact unpadded size stops
+    // export cleanly, while padded size exceptions remain blocked.
+    let imap_size_stop = json!({
+        "name": "IMAP large stop",
+        "enabled": true,
+        "folder": "INBOX",
+        "mode": "all",
+        "stop": true,
+        "conditions": [{"field": "size at least", "op": "equals", "value": "1000"}],
+        "exceptions": [],
+        "actions": [{"type": "mark read"}],
+    });
+    let imap_purge_x = json!({
+        "name": "IMAP purge x",
+        "enabled": true,
+        "folder": "INBOX",
+        "mode": "all",
+        "stop": false,
+        "conditions": [{"field": "subject", "op": "contains", "value": "x"}],
+        "exceptions": [],
+        "actions": [{"type": "move", "value": "Trash", "purgeAfterMove": true}],
+    });
+    let (s_imap_sz, l_imap_sz) = to_sieve(
+        &[imap_size_stop, imap_purge_x],
+        &imap_folders,
+        &json!({}),
+        true,
+        false,
+    );
+    assert!(l_imap_sz.is_empty(), "{l_imap_sz:?}");
+    let exec_imap_sz = code(&s_imap_sz);
+    assert!(Script::parse(&exec_imap_sz).is_ok(), "{exec_imap_sz}");
+    assert!(exec_imap_sz.contains("size :over 999"), "{exec_imap_sz}");
+    assert!(exec_imap_sz.contains("stop;"), "{exec_imap_sz}");
+    assert!(exec_imap_sz.contains("discard;"), "{exec_imap_sz}");
+
+    let imap_padded_sz_exc = json!({
+        "name": "IMAP padded size exc",
+        "enabled": true,
+        "folder": "INBOX",
+        "mode": "all",
+        "stop": false,
+        "conditions": [{"field": "subject", "op": "contains", "value": "x"}],
+        "exceptions": [{"field": "size at least", "op": "equals", "value": " 100 "}],
+        "actions": [{"type": "move", "value": "Trash", "purgeAfterMove": true}],
+    });
+    let (s_imap_pad, l_imap_pad) =
+        to_sieve(&[imap_padded_sz_exc], &imap_folders, &json!({}), true, false);
+    assert!(!code(&s_imap_pad).contains("discard;"), "{s_imap_pad}");
+    assert_eq!(l_imap_pad.len(), 1, "{l_imap_pad:?}");
+    assert_eq!(l_imap_pad[0].1[0]["t"], "sieve");
 }

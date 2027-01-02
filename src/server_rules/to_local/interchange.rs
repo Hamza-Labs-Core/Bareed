@@ -957,9 +957,13 @@ fn matching(op: &str, value: &str) -> Option<(&'static str, String)> {
         "equals" => (":is", value.to_owned()),
         // Bareed's glob matches `?` against one Unicode scalar value while
         // Sieve `:matches` matches `?` against one octet (RFC 5228 §2.7.1),
-        // which can both miss stops/exceptions (`?1` vs `é1`) and broaden
-        // positive conditions (`??1` vs `é1`).
-        "wildcard" if !value.contains('?') => (":matches", value.replace('\\', "\\\\")),
+        // and all-`*` wildcards (`*`, `**`) diverge on empty/missing values
+        // (RFC 5228 §5.7): absent Subject/From matches `*` locally but not in
+        // Sieve, while empty custom headers match `*` in Sieve but are ignored
+        // locally.
+        "wildcard" if !value.contains('?') && !value.bytes().all(|b| b == b'*') => {
+            (":matches", value.replace('\\', "\\\\"))
+        }
         "starts with" => (":matches", format!("{}*", literal(value))),
         "ends with" => (":matches", format!("*{}", literal(value))),
         _ => return None,
@@ -1035,10 +1039,27 @@ fn ascii_casemap_exact_for_address_fold(op: &str, value: &str) -> bool {
         _ => false,
     }
 }
-/// A Bareed condition as a Sieve test, plus whether default `i;ascii-casemap`
-/// is strictly equivalent to Bareed runtime matching (required for exceptions
-/// and for stopping rules that protect later executable rules).
-fn test(c: &Value) -> Option<(String, bool)> {
+/// RFC 5231 single-address guard for `From:` so executable Sieve never broadens
+/// Bareed's first-address-only `sender` predicate across multi-address `From:`
+/// headers.
+const SINGLE_FROM_GUARD: &str =
+    "address :count \"eq\" :comparator \"i;ascii-numeric\" \"from\" \"1\"";
+const RELATIONAL_NEEDS: &[&str] = &["relational", "comparator-i;ascii-numeric"];
+
+/// A Bareed leaf condition translated into sound executable Sieve bounds:
+/// - `narrow`: guaranteed subset of Bareed runtime matching (`narrow => bareed`),
+///   safe for positive conditions and safe to negate in `stop` upper bounds.
+/// - `broad`: optional guaranteed superset (`bareed => broad`), required for
+///   negated exceptions (`not anyof (broad)`) and for `stop: true` upper bounds
+///   so protected mail can never fall through to later rules.
+struct SieveTest {
+    narrow: String,
+    broad: Option<String>,
+    needs_narrow: &'static [&'static str],
+    needs_broad: &'static [&'static str],
+}
+
+fn test(c: &Value, imap: bool, outlook: bool) -> Option<SieveTest> {
     let (field, op) = (c["field"].as_str()?, c["op"].as_str().unwrap_or_default());
     let raw_value = c["value"].as_str()?;
     let value = raw_value.trim();
@@ -1046,11 +1067,20 @@ fn test(c: &Value) -> Option<(String, bool)> {
         return None;
     }
     let quote = super::super::quote;
+    let same = |expr: String, exact: bool| {
+        let broad = exact.then(|| expr.clone());
+        SieveTest {
+            narrow: expr,
+            broad,
+            needs_narrow: &[],
+            needs_broad: &[],
+        }
+    };
     match field {
         "subject" => {
             let (how, text) = matching(op, value)?;
             let exact = ascii_casemap_exact_for_unicode_fold(op, value);
-            Some((format!("header {how} \"subject\" {}", quote(&text)), exact))
+            Some(same(format!("header {how} \"subject\" {}", quote(&text)), exact))
         }
         "sender" | "to" | "cc" | "bcc" => {
             // Bareed folds address fields via `fold_address_raw` (ASCII folded,
@@ -1070,7 +1100,7 @@ fn test(c: &Value) -> Option<(String, bool)> {
                 return None;
             }
             let header = if field == "sender" { "from" } else { field };
-            if op == "domain" {
+            let (plain, exact) = if op == "domain" {
                 let domain = value.trim_start_matches('@');
                 if domain.is_empty()
                     || domain.contains('@')
@@ -1078,14 +1108,33 @@ fn test(c: &Value) -> Option<(String, bool)> {
                 {
                     return None;
                 }
-                return Some((
+                (
                     format!("address :domain :is \"{header}\" {}", quote(domain)),
                     ascii_casemap_exact_for_address_fold("domain", domain),
-                ));
+                )
+            } else {
+                let (how, text) = matching(op, value)?;
+                (
+                    format!("address {how} \"{header}\" {}", quote(&text)),
+                    ascii_casemap_exact_for_address_fold(op, value),
+                )
+            };
+            if field == "sender" {
+                // Bareed checks only the first address in `From:` while RFC 5228
+                // `address ... "from"` matches any address in `From:`. Guard
+                // positive matches with RFC 5231 `:count "eq" "1"` so multi-From
+                // messages can never broaden actions, while retaining plain
+                // `address` as the sound upper bound for exceptions and stop
+                // fall-through guards whenever ASCII casemap is exact.
+                Some(SieveTest {
+                    narrow: format!("allof ({SINGLE_FROM_GUARD}, {plain})"),
+                    broad: exact.then_some(plain),
+                    needs_narrow: RELATIONAL_NEEDS,
+                    needs_broad: &[],
+                })
+            } else {
+                Some(same(plain, exact))
             }
-            let (how, text) = matching(op, value)?;
-            let exact = ascii_casemap_exact_for_address_fold(op, value);
-            Some((format!("address {how} \"{header}\" {}", quote(&text)), exact))
         }
         // `body :text` (RFC 5173 §5.3) permits HTML tag stripping and searches
         // decoded MIME parts, which can both miss raw-HTML stops (e.g. `<b>`)
@@ -1109,19 +1158,39 @@ fn test(c: &Value) -> Option<(String, bool)> {
             }
             let (how, text) = matching(op, value)?;
             let exact = ascii_casemap_exact_for_unicode_fold(op, value);
-            Some((format!("header {how} {} {}", quote(name), quote(&text)), exact))
+            Some(same(
+                format!("header {how} {} {}", quote(name), quote(&text)),
+                exact,
+            ))
         }
-        // Sieve's are "more than" and "less than". `rules::unreadable_exception`
-        // parses size values without trimming, so padded strings are not exact.
-        "size at least" => Some((
+        // Sieve `size` measures RFC 5322 wire octets (RFC 5228 §5.9). Only IMAP
+        // stores RFC822.SIZE / raw wire length; Outlook stores MAPI
+        // `PidTagMessageSize` (0x0E08) and other API providers store estimates
+        // or server-side sizes, which can neither bound stops nor prevent
+        // broadening. `rules::unreadable_exception` also parses size values
+        // without trimming, so padded strings are not exact.
+        "size at least" if imap && !outlook => Some(same(
             format!("size :over {}", value.parse::<u64>().ok()?.checked_sub(1)?),
             raw_value == value,
         )),
-        "size at most" => Some((
+        "size at most" if imap && !outlook => Some(same(
             format!("size :under {}", value.parse::<u64>().ok()?.checked_add(1)?),
             raw_value == value,
         )),
         _ => None,
+    }
+}
+
+fn combine_sieve_clause(any: bool, mut when: Vec<String>, unless: &[String]) -> String {
+    if any && when.len() > 1 {
+        when = vec![format!("anyof (\r\n    {}\r\n  )", when.join(",\r\n    "))];
+    }
+    if !unless.is_empty() {
+        when.push(format!("not anyof ({})", unless.join(", ")));
+    }
+    match when.as_slice() {
+        [one] => one.clone(),
+        _ => format!("allof (\r\n  {}\r\n)", when.join(",\r\n  ")),
     }
 }
 fn commands(
@@ -1269,29 +1338,51 @@ pub fn to_sieve(
             }
         }
         let mut emitted = false;
-        let mut all_conditions_exact = true;
+        let mut stop_covered = false;
         if !(malformed_scope || malformed_action) {
             let mut wanted = needs.clone();
             let mut when = vec![];
+            let mut stop_when = vec![];
+            let mut stop_when_needs: Vec<&'static str> = vec![];
+            let mut all_conditions_have_broad = true;
             for c in rule["conditions"].as_array().into_iter().flatten() {
-                match test(c) {
-                    Some((t, exact)) => {
-                        when.push(t);
-                        all_conditions_exact &= exact;
+                match test(c, imap, outlook) {
+                    Some(t) => {
+                        wanted.extend(t.needs_narrow.iter().copied());
+                        when.push(t.narrow);
+                        match t.broad {
+                            Some(b) => {
+                                stop_when.push(b);
+                                stop_when_needs.extend(t.needs_broad.iter().copied());
+                            }
+                            None => all_conditions_have_broad = false,
+                        }
                     }
                     None => {
-                        all_conditions_exact = false;
+                        all_conditions_have_broad = false;
                         gaps.push(gap("sieve", "", named(&val(c, "/field")), ""));
                     }
                 }
             }
             let mut unless = vec![];
+            let mut stop_unless = vec![];
+            let mut stop_unless_needs: Vec<&'static str> = vec![];
             for c in rule["exceptions"].as_array().into_iter().flatten() {
-                match test(c) {
-                    Some((t, true)) => unless.push(t),
-                    // An exception that under-matches under `i;ascii-casemap`
-                    // (e.g. `STRASSE` missing `Straße`) would broaden the rule.
-                    Some((_, false)) | None => {
+                match test(c, imap, outlook) {
+                    Some(SieveTest {
+                        narrow,
+                        broad: Some(broad),
+                        needs_narrow,
+                        needs_broad,
+                    }) => {
+                        wanted.extend(needs_broad.iter().copied());
+                        unless.push(broad);
+                        stop_unless.push(narrow);
+                        stop_unless_needs.extend(needs_narrow.iter().copied());
+                    }
+                    // An exception without a guaranteed superset (e.g. `STRASSE`
+                    // missing `Straße`, or `?1` missing `é1`) would broaden the rule.
+                    Some(SieveTest { broad: None, .. }) | None => {
                         gaps.push(gap("sieve", "", named(&val(c, "/field")), ""));
                     }
                 }
@@ -1301,25 +1392,34 @@ pub fn to_sieve(
             let whole = gaps.is_empty() && !when.is_empty() && !then.is_empty();
             if whole {
                 emitted = true;
-                needs = wanted;
-                if rule["mode"] == "any" && when.len() > 1 {
-                    when = vec![format!("anyof (\r\n    {}\r\n  )", when.join(",\r\n    "))];
-                }
-                if !unless.is_empty() {
-                    when.push(format!("not anyof ({})", unless.join(", ")));
-                }
-                let when = match when.as_slice() {
-                    [one] => one.clone(),
-                    _ => format!("allof (\r\n  {}\r\n)", when.join(",\r\n  ")),
+                let any = rule["mode"] == "any";
+                let action_clause = combine_sieve_clause(any, when, &unless);
+                let stop_guard = if rule["stop"] == true && all_conditions_have_broad {
+                    let upper_clause = combine_sieve_clause(any, stop_when, &stop_unless);
+                    stop_covered = true;
+                    if upper_clause != action_clause {
+                        wanted.extend(stop_when_needs);
+                        wanted.extend(stop_unless_needs);
+                        Some(upper_clause)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
                 };
+                needs = wanted;
                 code.push_str(&format!(
-                    "\r\n# {}\r\nif {when} {{\r\n  {}\r\n}}\r\n",
+                    "\r\n# {}\r\nif {action_clause} {{\r\n  {}\r\n}}",
                     line(&name),
                     then.join("\r\n  ")
                 ));
+                if let Some(upper_clause) = stop_guard {
+                    code.push_str(&format!(" elsif {upper_clause} {{\r\n  stop;\r\n}}"));
+                }
+                code.push_str("\r\n");
             }
         }
-        if (!emitted || !all_conditions_exact)
+        if (!emitted || !stop_covered)
             && rule["enabled"] == true
             && rule["stop"] == true
             && !crate::rules::has_malformed_folder_spec(raw)

@@ -2218,6 +2218,47 @@ fn unconditionally_halts_in(ast: &Script, ids: &[usize]) -> bool {
     }
     false
 }
+/// True when `id` (or a nested test inside it) is Bareed's RFC 5231
+/// single-address `From:` guard (`address :count "eq" :comparator
+/// "i;ascii-numeric" "from" "1"`).
+fn has_single_from_guard(ast: &Script, id: usize) -> bool {
+    let n = &ast.nodes[id];
+    if n.key == "address" {
+        let o = operands(ast, n);
+        if o.tags.iter().any(|t| t == ":count")
+            && o.comparator == "i;ascii-numeric"
+            && o.lists.len() == 3
+            && o.lists[0].len() == 1
+            && o.lists[0][0].eq_ignore_ascii_case("eq")
+            && o.lists[1].len() == 1
+            && o.lists[1][0].eq_ignore_ascii_case("from")
+            && o.lists[2].len() == 1
+            && o.lists[2][0] == "1"
+        {
+            return true;
+        }
+    }
+    n.children.iter().any(|&c| has_single_from_guard(ast, c))
+}
+
+/// True when `root` is Bareed's trailing pure-stop `elsif <upper> { stop; }`
+/// guard paired with an earlier `if` carrying `has_single_from_guard`. It still
+/// records its halt in `halts`, without emitting a phantom empty rule draft.
+fn sender_count_stop_guard(ast: &Script, root: usize, chain: &[usize]) -> bool {
+    let n = &ast.nodes[root];
+    n.key == "elsif"
+        && pure_stop_body(ast, n.children.get(1..).unwrap_or(&[]))
+        && (chain.first().is_some_and(|&head| {
+            ast.nodes[head]
+                .children
+                .first()
+                .is_some_and(|&test_id| has_single_from_guard(ast, test_id))
+        }) || n
+            .children
+            .first()
+            .is_some_and(|&test_id| has_single_from_guard(ast, test_id)))
+}
+
 /// True when `ids` consists solely of a direct `stop`/`return` (after skipping
 /// any provably dead `if false` guards), with no other reachable actions.
 fn pure_stop_body(ast: &Script, ids: &[usize]) -> bool {
@@ -2599,7 +2640,9 @@ fn sieve(r: &Value, name: &str, cx: &Context) -> Vec<Copy> {
                 }
                 print.push_str(text);
                 let branch_halt = halt(&ast, root, vars, cx.outlook);
-                if !(n.key == "if" && spam_guard(&ast, n)) {
+                if !(n.key == "if" && spam_guard(&ast, n))
+                    && !sender_count_stop_guard(&ast, root, &chain)
+                {
                     let mut d = sieve_block(&ast, root, &chain, &halts, vars, cx);
                     if cx.outlook && d.moved {
                         if let Some((_, snip)) = prior_deliveries
