@@ -2992,29 +2992,33 @@ fn outlook_cross_block_and_nested_keep_respects_reachability_and_stop() {
     assert_eq!(if_else_keep[0].rule["enabled"], true);
     assert_eq!(if_else_keep[0].rule["actions"][0]["value"], "d-ship");
 
-    // 7. Earlier non-stopping OR inexact-stopping conditional `keep` leaks into later
-    // `fileinto` -> refused whole; earlier exact `keep; stop;` (`address :is "from"`)
-    // excludes those messages via exceptions -> accepted move.
+    // 7. Earlier non-stopping OR inexact-stopping conditional `keep` (including
+    // unguarded `address :is "from"`, which misses multi-From mail locally)
+    // leaks into later `fileinto` -> refused whole; earlier exact `keep; stop;`
+    // (`address :is "to"`) excludes those messages via exceptions -> accepted move.
     let leak_keep = run_outlook(
         "require [\"fileinto\"];\r\nif address :is \"from\" \"vip@example.test\" { keep; }\r\nif header :contains \"subject\" \"s7\" { fileinto \"Shipping\"; }\r\n",
     );
     assert!(leak_keep[1].rule.is_null(), "{:?}", leak_keep[1]);
-    let inexact_halt_keep = run_outlook(
+    for inexact_script in [
         "require [\"fileinto\"];\r\nif header :contains \"from\" \"vip\" { keep; stop; }\r\nif header :contains \"subject\" \"s7b\" { fileinto \"Shipping\"; }\r\n",
-    );
-    assert!(
-        inexact_halt_keep[1].rule.is_null(),
-        "inexact header :contains from halt must conservatively refuse: {:?}",
-        inexact_halt_keep[1]
-    );
+        "require [\"fileinto\"];\r\nif address :is \"from\" \"vip@example.test\" { keep; stop; }\r\nif header :contains \"subject\" \"s7c\" { fileinto \"Shipping\"; }\r\n",
+    ] {
+        let inexact_halt_keep = run_outlook(inexact_script);
+        assert!(
+            inexact_halt_keep[1].rule.is_null(),
+            "inexact from halt must conservatively refuse: {inexact_script} => {:?}",
+            inexact_halt_keep[1]
+        );
+    }
     let halted_keep = run_outlook(
-        "require [\"fileinto\"];\r\nif address :is \"from\" \"vip@example.test\" { keep; stop; }\r\nif header :contains \"subject\" \"s8\" { fileinto \"Shipping\"; }\r\n",
+        "require [\"fileinto\"];\r\nif address :is \"to\" \"vip@example.test\" { keep; stop; }\r\nif header :contains \"subject\" \"s8\" { fileinto \"Shipping\"; }\r\n",
     );
     assert!(halted_keep[1].gaps.is_empty(), "{:?}", halted_keep[1]);
     assert_eq!(halted_keep[1].rule["actions"][0]["value"], "d-ship");
     assert_eq!(
         halted_keep[1].rule["exceptions"],
-        json!([{"field": "sender", "op": "equals", "value": "vip@example.test"}])
+        json!([{"field": "to", "op": "equals", "value": "vip@example.test"}])
     );
 
     // 8. Nested `if true { keep; }` alongside flat `fileinto` (before or after, with or without
@@ -3055,8 +3059,12 @@ fn outlook_cross_block_and_nested_keep_respects_reachability_and_stop() {
     );
     assert!(copy_after_with_stop[0].gaps.is_empty(), "{:?}", copy_after_with_stop[0]);
     assert_eq!(copy_after_with_stop[0].rule["actions"][0]["value"], "d-ship");
+    let copy_from_halted = run_outlook(
+        "require [\"fileinto\", \"copy\"];\r\nif address :is \"from\" \"vip@example.test\" { fileinto :copy \"Archive\"; stop; }\r\nif header :contains \"subject\" \"c5a\" { fileinto \"Shipping\"; }\r\n",
+    );
+    assert!(copy_from_halted[1].rule.is_null(), "{:?}", copy_from_halted[1]);
     let copy_exact_halted = run_outlook(
-        "require [\"fileinto\", \"copy\"];\r\nif address :is \"from\" \"vip@example.test\" { fileinto :copy \"Archive\"; stop; }\r\nif header :contains \"subject\" \"c5\" { fileinto \"Shipping\"; }\r\n",
+        "require [\"fileinto\", \"copy\"];\r\nif address :is \"to\" \"vip@example.test\" { fileinto :copy \"Archive\"; stop; }\r\nif header :contains \"subject\" \"c5\" { fileinto \"Shipping\"; }\r\n",
     );
     assert!(copy_exact_halted[1].gaps.is_empty(), "{:?}", copy_exact_halted[1]);
     assert_eq!(copy_exact_halted[1].rule["actions"][0]["value"], "d-ship");
@@ -3498,23 +3506,23 @@ fn outlook_independent_overlapping_plain_fileinto_is_refused_while_disjoint_and_
 
     // 2. Positive controls on Outlook: representable and provably disjoint scripts stay enabled.
     let positive_cases = [
-        // Exact `stop;` on first block excludes VIP from second block.
+        // Exact `stop;` on first block (`to` matches all recipients) excludes VIP from second block.
         concat!(
             "require [\"fileinto\"];\r\n",
-            "if address :is \"from\" \"vip@example.test\" { fileinto \"INBOX\"; stop; }\r\n",
+            "if address :is \"to\" \"vip@example.test\" { fileinto \"INBOX\"; stop; }\r\n",
             "if header :contains \"subject\" \"x\" { fileinto \"Shipping\"; }\r\n",
         ),
-        // Mutually exclusive `if` / `elsif` chain.
+        // Mutually exclusive `if` / `elsif` chain on exact `to` predicate.
         concat!(
             "require [\"fileinto\"];\r\n",
-            "if address :is \"from\" \"vip@example.test\" { fileinto \"INBOX\"; }\r\n",
+            "if address :is \"to\" \"vip@example.test\" { fileinto \"INBOX\"; }\r\n",
             "elsif header :contains \"subject\" \"x\" { fileinto \"Shipping\"; }\r\n",
         ),
-        // Provably disjoint via explicit `not(...)`.
+        // Provably disjoint via explicit `not(...)` on exact `to` predicate.
         concat!(
             "require [\"fileinto\"];\r\n",
-            "if address :is \"from\" \"vip@example.test\" { fileinto \"INBOX\"; }\r\n",
-            "if allof(not address :is \"from\" \"vip@example.test\", header :contains \"subject\" \"x\") { fileinto \"Shipping\"; }\r\n",
+            "if address :is \"to\" \"vip@example.test\" { fileinto \"INBOX\"; }\r\n",
+            "if allof(not address :is \"to\" \"vip@example.test\", header :contains \"subject\" \"x\") { fileinto \"Shipping\"; }\r\n",
         ),
         // Provably disjoint exact `Subject` `:is` values.
         concat!(
@@ -3638,23 +3646,33 @@ fn unicode_sieve_folding_unreachable_nested_stop_and_prepared_rules_for() {
     assert_eq!(m2.len(), 1);
     assert_eq!(m2[0].actions[0]["value"], "d-ship");
 
-    // Verify `Prepared::rules_for` on exact-stop Sieve exclusion: VIP+x hits only rule 1 (stops),
-    // non-VIP+x hits only rule 2.
+    // Verify `Prepared::rules_for` on exact-stop Sieve exclusion (`to` evaluates all recipients):
+    // VIP+x hits only rule 1 (stops), non-VIP+x hits only rule 2.
     let stop_script = concat!(
         "require [\"fileinto\"];\r\n",
-        "if address :is \"from\" \"vip@example.test\" { fileinto \"INBOX\"; stop; }\r\n",
+        "if address :is \"to\" \"vip@example.test\" { fileinto \"INBOX\"; stop; }\r\n",
         "if header :contains \"subject\" \"x\" { fileinto \"Shipping\"; }\r\n",
     );
     let ok_stop = run_outlook(stop_script);
     assert!(ok_stop.iter().all(|b| b.gaps.is_empty() && b.rule["enabled"] == true));
     let rules_stop: Vec<Value> = ok_stop.into_iter().map(|b| b.rule).collect();
     let prep_stop = crate::rules::Prepared::new(&config, &rules_stop);
-    let vip_x = json!({"folder": "d-in", "subject": "x", "from": {"emailAddress": {"address": "vip@example.test"}}});
+    let vip_x = json!({
+        "folder": "d-in",
+        "subject": "x",
+        "from": {"emailAddress": {"address": "a@example.test"}},
+        "toRecipients": [{"emailAddress": {"address": "vip@example.test"}}],
+    });
     let (m_vip, stopped) = prep_stop.rules_for(&vip_x, now, &past);
     assert!(stopped);
     assert_eq!(m_vip.len(), 1);
     assert_eq!(m_vip[0].actions[0]["value"], "d-in");
-    let other_x = json!({"folder": "d-in", "subject": "x", "from": {"emailAddress": {"address": "other@example.test"}}});
+    let other_x = json!({
+        "folder": "d-in",
+        "subject": "x",
+        "from": {"emailAddress": {"address": "a@example.test"}},
+        "toRecipients": [{"emailAddress": {"address": "other@example.test"}}],
+    });
     let (m_other, _) = prep_stop.rules_for(&other_x, now, &past);
     assert_eq!(m_other.len(), 1);
     assert_eq!(m_other[0].actions[0]["value"], "d-ship");
@@ -4200,6 +4218,8 @@ fn malformed_action_stop_execution_order_dedup_and_unicode_address_stop_guards()
     for script in [
         "require [\"fileinto\", \"comparator-i;unicode-casemap\"];\r\nif address :comparator \"i;unicode-casemap\" :is \"from\" \"straße@example.test\" { keep; if true { stop; } }\r\nif header :contains \"subject\" \"x\" { fileinto \"Shipping\"; }\r\n",
         "require [\"fileinto\", \"comparator-i;unicode-casemap\"];\r\nif address :comparator \"i;unicode-casemap\" :is \"from\" \"straße@example.test\" { keep; stop; }\r\nif header :contains \"subject\" \"x\" { fileinto \"Shipping\"; }\r\n",
+        "require [\"fileinto\", \"comparator-i;unicode-casemap\"];\r\nif address :comparator \"i;unicode-casemap\" :is \"to\" \"straße@example.test\" { keep; if true { stop; } }\r\nif header :contains \"subject\" \"x\" { fileinto \"Shipping\"; }\r\n",
+        "require [\"fileinto\", \"comparator-i;unicode-casemap\"];\r\nif address :comparator \"i;unicode-casemap\" :is \"to\" \"straße@example.test\" { keep; stop; }\r\nif header :contains \"subject\" \"x\" { fileinto \"Shipping\"; }\r\n",
     ] {
         let out = run_outlook(script);
         assert!(
@@ -4209,19 +4229,32 @@ fn malformed_action_stop_execution_order_dedup_and_unicode_address_stop_guards()
         );
     }
 
-    // Positive control: ASCII `address :is "from"` with nested unconditional `if true { stop; }`
-    // agrees with `fold_address_raw` and still excludes VIP mail accurately in `Prepared::rules_for`.
+    // Positive control: ASCII `address :is "to"` (which evaluates all recipients) with nested
+    // unconditional `if true { stop; }` agrees with `fold_address_raw` and excludes VIP mail
+    // accurately in `Prepared::rules_for`.
     let ascii_nested_stop = concat!(
         "require [\"fileinto\"];\r\n",
-        "if address :is \"from\" \"vip@example.test\" { keep; if true { stop; } }\r\n",
+        "if address :is \"to\" \"vip@example.test\" { keep; if true { stop; } }\r\n",
         "if header :contains \"subject\" \"x\" { fileinto \"Shipping\"; }\r\n",
     );
     let ok_ascii = run_outlook(ascii_nested_stop);
     assert!(ok_ascii[1].gaps.is_empty() && ok_ascii[1].rule["enabled"] == true, "{:?}", ok_ascii[1]);
     let ascii_rules = [ok_ascii[1].rule.clone()];
     let prep_ascii = crate::rules::Prepared::new(&cfg, &ascii_rules);
-    assert!(prep_ascii.rules_for(&vip_x, now, &past).0.is_empty());
-    assert_eq!(prep_ascii.rules_for(&non_vip_x, now, &past).0.len(), 1);
+    let to_vip_x = json!({
+        "folder": "d-in",
+        "subject": "x",
+        "from": {"emailAddress": {"address": "a@example.test"}},
+        "toRecipients": [{"emailAddress": {"address": "vip@example.test"}}],
+    });
+    let to_other_x = json!({
+        "folder": "d-in",
+        "subject": "x",
+        "from": {"emailAddress": {"address": "a@example.test"}},
+        "toRecipients": [{"emailAddress": {"address": "other@example.test"}}],
+    });
+    assert!(prep_ascii.rules_for(&to_vip_x, now, &past).0.is_empty());
+    assert_eq!(prep_ascii.rules_for(&to_other_x, now, &past).0.len(), 1);
 }
 
 #[test]
@@ -5654,4 +5687,219 @@ fn executable_sieve_guards_all_star_wildcards_multi_from_and_outlook_sizes() {
     assert!(!code(&s_imap_pad).contains("discard;"), "{s_imap_pad}");
     assert_eq!(l_imap_pad.len(), 1, "{l_imap_pad:?}");
     assert_eq!(l_imap_pad[0].1[0]["t"], "sieve");
+}
+
+#[test]
+fn edited_sieve_fallback_guards_multi_from_exceptions_stops_and_all_star_matches() {
+    let now = 1_800_000_000_000_000i64;
+    let past = crate::rules::PastKept::new();
+    let folders = vec![
+        outlook_folder("d-in", "Inbox", "inbox", ""),
+        outlook_folder("d-ship", "Shipping", "", ""),
+    ];
+    let cfg = json!({
+        "id": "out",
+        "email": "me@outlook.test",
+        "provider": "outlook",
+        "folders": [
+            {"id": "d-in", "name": "Inbox", "role": "inbox", "parentFolderId": ""},
+            {"id": "d-ship", "name": "Shipping", "role": "", "parentFolderId": ""},
+        ]
+    });
+    let run_outlook = |script: &str| {
+        with_outlook(&folders, |cx| {
+            read(script.as_bytes(), "me@outlook.test", cx)
+        })
+        .unwrap()
+        .1
+    };
+
+    // 1. Edited-script multi-From exception:
+    // Export `ORDER -> Shipping except From: vip@example.test`, then edit `"ORDER"` -> `"INVOICE"`.
+    // Unchanged export preserves exact embedded JSON (`enabled: true`); edited fallback MUST NOT
+    // import an enabled rule with a first-address-only VIP exception (which would move
+    // `From: other@example.test, vip@example.test`).
+    let move_order_exc_vip = json!({
+        "name": "Move ORDER except VIP",
+        "enabled": true,
+        "folder": "d-in",
+        "mode": "all",
+        "stop": false,
+        "conditions": [{"field": "subject", "op": "contains", "value": "ORDER"}],
+        "exceptions": [{"field": "sender", "op": "equals", "value": "vip@example.test"}],
+        "actions": [{"type": "move", "value": "d-ship"}],
+    });
+    let (s_exc, l_exc) = to_sieve(&[move_order_exc_vip.clone()], &folders, &json!({}), false, true);
+    assert!(l_exc.is_empty(), "{l_exc:?}");
+    let unchanged = run_outlook(&s_exc);
+    assert_eq!(unchanged.len(), 1);
+    assert_eq!(unchanged[0].rule["enabled"], true);
+    assert_eq!(unchanged[0].rule["exceptions"], move_order_exc_vip["exceptions"]);
+
+    let edited_exc = s_exc.replace("\"ORDER\"", "\"INVOICE\"");
+    assert_ne!(edited_exc, s_exc);
+    let fallback_exc = run_outlook(&edited_exc);
+    assert_eq!(fallback_exc.len(), 1, "{fallback_exc:?}");
+    assert_eq!(
+        fallback_exc[0].rule["enabled"], false,
+        "edited multi-From exception must not produce an enabled rule: {:?}",
+        fallback_exc[0]
+    );
+    assert_eq!(fallback_exc[0].rule["exceptions"], json!([]));
+    assert!(
+        fallback_exc[0].gaps.iter().any(|g| g["t"] == "unavailable"),
+        "expected actionable unavailable gap: {:?}",
+        fallback_exc[0].gaps
+    );
+    // Disabled imported rule does not move mail at runtime.
+    let multi_from_invoice = json!({
+        "folder": "d-in",
+        "subject": "INVOICE 42",
+        "from": {"emailAddress": {"address": "other@example.test"}},
+    });
+    assert!(
+        crate::rules::Prepared::new(&cfg, std::slice::from_ref(&fallback_exc[0].rule))
+            .rules_for(&multi_from_invoice, now, &past)
+            .0
+            .is_empty()
+    );
+
+    // 2. Edited-script stop/halt exclusion with multi-From guard:
+    // Export `[VIP stop, ORDER -> Shipping]`, then edit `"ORDER"` -> `"INVOICE"`.
+    // The trailing `elsif` guard suppresses a phantom draft while retaining its halt; the later
+    // Shipping rule MUST stay disabled with a `branch` gap (no unsafe fallthrough).
+    let vip_stop = json!({
+        "name": "VIP stop",
+        "enabled": true,
+        "folder": "d-in",
+        "mode": "all",
+        "stop": true,
+        "conditions": [{"field": "sender", "op": "equals", "value": "vip@example.test"}],
+        "exceptions": [],
+        "actions": [{"type": "mark read"}],
+    });
+    let order_move = json!({
+        "name": "ORDER move",
+        "enabled": true,
+        "folder": "d-in",
+        "mode": "all",
+        "stop": false,
+        "conditions": [{"field": "subject", "op": "contains", "value": "ORDER"}],
+        "exceptions": [],
+        "actions": [{"type": "move", "value": "d-ship"}],
+    });
+    let (s_stop, l_stop) = to_sieve(&[vip_stop, order_move], &folders, &json!({}), false, true);
+    assert!(l_stop.is_empty(), "{l_stop:?}");
+    let edited_stop = s_stop.replace("\"ORDER\"", "\"INVOICE\"");
+    let fallback_stop = run_outlook(&edited_stop);
+    assert_eq!(fallback_stop.len(), 2, "{fallback_stop:?}");
+    assert_eq!(fallback_stop[1].rule["enabled"], false, "{:?}", fallback_stop[1]);
+    assert!(
+        fallback_stop[1].gaps.iter().any(|g| g["t"] == "branch"),
+        "expected branch gap preventing fallthrough: {:?}",
+        fallback_stop[1].gaps
+    );
+
+    // 3. Edited all-star wildcard & missing/empty header cases in fallback import:
+    // Export `*42* -> Shipping`; editing `*42*` -> `*` (or `**`, `?1`, `""`) must NOT enable a
+    // move that matches messages with an absent Subject header.
+    let star42_move = json!({
+        "name": "Star 42 move",
+        "enabled": true,
+        "folder": "d-in",
+        "mode": "all",
+        "stop": false,
+        "conditions": [{"field": "subject", "op": "wildcard", "value": "*42*"}],
+        "exceptions": [],
+        "actions": [{"type": "move", "value": "d-ship"}],
+    });
+    let (s_star42, l_star42) = to_sieve(&[star42_move], &folders, &json!({}), false, true);
+    assert!(l_star42.is_empty(), "{l_star42:?}");
+
+    for bad_pat in ["*", "**", "?1", ""] {
+        let edited_bad = s_star42.replace("\"*42*\"", &format!("\"{bad_pat}\""));
+        assert_ne!(edited_bad, s_star42);
+        let res = run_outlook(&edited_bad);
+        assert_eq!(res.len(), 1, "{bad_pat}: {res:?}");
+        assert!(
+            res[0].rule.is_null(),
+            "unsupported pattern {bad_pat:?} must not produce an enabled rule: {:?}",
+            res[0]
+        );
+        assert!(
+            res[0].gaps.iter().any(|g| g["t"] == "unavailable"),
+            "expected actionable unavailable gap for {bad_pat:?}: {:?}",
+            res[0].gaps
+        );
+    }
+
+    // Combined with another condition, all-star wildcard produces a disabled draft with gap.
+    let combined_star = concat!(
+        "require [\"fileinto\"];\r\n",
+        "if allof (header :matches \"subject\" \"*\", header :contains \"subject\" \"x\") { fileinto \"Shipping\"; }\r\n",
+    );
+    let combined_res = run_outlook(combined_star);
+    assert_eq!(combined_res.len(), 1);
+    assert_eq!(combined_res[0].rule["enabled"], false, "{:?}", combined_res[0]);
+    assert!(
+        combined_res[0].gaps.iter().any(|g| g["t"] == "unavailable"),
+        "{:?}",
+        combined_res[0].gaps
+    );
+
+    // Related missing/empty header cases (`address :matches "from"/"to" "*"`, empty `:is`/`:contains`).
+    for script in [
+        "require [\"fileinto\"];\r\nif address :matches \"from\" \"*\" { fileinto \"Shipping\"; }\r\n",
+        "require [\"fileinto\"];\r\nif address :matches \"to\" \"*\" { fileinto \"Shipping\"; }\r\n",
+        "require [\"fileinto\"];\r\nif header :is \"subject\" \"\" { fileinto \"Shipping\"; }\r\n",
+        "require [\"fileinto\"];\r\nif header :contains \"subject\" \"\" { fileinto \"Shipping\"; }\r\n",
+    ] {
+        let res = run_outlook(script);
+        assert_eq!(res.len(), 1, "{script} => {res:?}");
+        assert!(res[0].rule.is_null(), "must reject {script}: {:?}", res[0]);
+        assert!(res[0].gaps.iter().any(|g| g["t"] == "unavailable"), "{script}: {:?}", res[0].gaps);
+    }
+
+    // 4. Positive controls preserved in edited fallback import:
+    // - Editing `*42*` -> `*99*` stays enabled and skips messages without Subject.
+    let edited_star99 = s_star42.replace("\"*42*\"", "\"*99*\"");
+    let ok_star99 = run_outlook(&edited_star99);
+    assert_eq!(ok_star99.len(), 1);
+    assert!(ok_star99[0].gaps.is_empty(), "{:?}", ok_star99[0]);
+    assert_eq!(ok_star99[0].rule["enabled"], true);
+    let prep_99 = crate::rules::Prepared::new(&cfg, std::slice::from_ref(&ok_star99[0].rule));
+    let no_subj = json!({"folder": "d-in", "from": {"emailAddress": {"address": "a@example.test"}}});
+    let subj_99 = json!({"folder": "d-in", "subject": "Order 99", "from": {"emailAddress": {"address": "a@example.test"}}});
+    assert!(prep_99.rules_for(&no_subj, now, &past).0.is_empty());
+    assert_eq!(prep_99.rules_for(&subj_99, now, &past).0.len(), 1);
+
+    // - Standalone positive `address :is "from"` move stays enabled (subset, never broadens).
+    let ok_from_pos = run_outlook(
+        "require [\"fileinto\"];\r\nif address :is \"from\" \"vip@example.test\" { fileinto \"Shipping\"; }\r\n",
+    );
+    assert!(ok_from_pos[0].gaps.is_empty(), "{:?}", ok_from_pos[0]);
+    assert_eq!(ok_from_pos[0].rule["enabled"], true);
+    assert_eq!(ok_from_pos[0].rule["actions"][0]["value"], "d-ship");
+
+    // - Edited rule with exact `to` exception stays enabled with its exception intact.
+    let move_order_exc_to = json!({
+        "name": "Move ORDER except To list",
+        "enabled": true,
+        "folder": "d-in",
+        "mode": "all",
+        "stop": false,
+        "conditions": [{"field": "subject", "op": "contains", "value": "ORDER"}],
+        "exceptions": [{"field": "to", "op": "equals", "value": "list@example.test"}],
+        "actions": [{"type": "move", "value": "d-ship"}],
+    });
+    let (s_to_exc, l_to_exc) = to_sieve(&[move_order_exc_to], &folders, &json!({}), false, true);
+    assert!(l_to_exc.is_empty(), "{l_to_exc:?}");
+    let edited_to_exc = s_to_exc.replace("\"ORDER\"", "\"INVOICE\"");
+    let ok_to_exc = run_outlook(&edited_to_exc);
+    assert!(ok_to_exc[0].gaps.is_empty(), "{:?}", ok_to_exc[0]);
+    assert_eq!(ok_to_exc[0].rule["enabled"], true);
+    assert_eq!(
+        ok_to_exc[0].rule["exceptions"],
+        json!([{"field": "to", "op": "equals", "value": "list@example.test"}])
+    );
 }

@@ -922,22 +922,42 @@ fn a_block_after_one_that_stops_the_script_leaves_its_mail_alone() {
     assert_eq!(copies[1].rule["enabled"], false);
     assert_eq!(told(&copies[1]), [BRANCH]);
     assert!(done(&copies, &mail("The Boss", "boss@x.test", "invoice 7")).is_empty());
-    // A test Bareed rules can make exactly is the later block's exception.
+    // A test Bareed rules can make exactly (`to` checks all recipients just
+    // like RFC 5228 `address`) is the later block's exception.
     let copies = all(sieve(
-        "require \"fileinto\";\nif address :is \"from\" \"boss@x.test\" {\n    stop;\n}\nif header :contains \"subject\" \"invoice\" {\n    fileinto \"Trash\";\n}\n",
+        "require \"fileinto\";\nif address :is \"to\" \"boss@x.test\" {\n    stop;\n}\nif header :contains \"subject\" \"invoice\" {\n    fileinto \"Trash\";\n}\n",
     ));
     assert_eq!(copies.len(), 2, "{copies:?}");
     assert_eq!(copies[1].fit, Fit::Full, "{:?}", told(&copies[1]));
     assert_eq!(copies[1].rule["enabled"], true);
     assert_eq!(
         copies[1].rule["exceptions"],
-        json!([{"field": "sender", "op": "equals", "value": "boss@x.test"}])
+        json!([{"field": "to", "op": "equals", "value": "boss@x.test"}])
     );
-    assert!(done(&copies, &mail("The Boss", "boss@x.test", "invoice 7")).is_empty());
+    let to_boss = json!({
+        "from": {"emailAddress": {"name": "A Shop", "address": "shop@x.test"}},
+        "toRecipients": [{"emailAddress": {"address": "boss@x.test"}}],
+        "subject": "invoice 7",
+    });
+    let to_other = json!({
+        "from": {"emailAddress": {"name": "A Shop", "address": "shop@x.test"}},
+        "toRecipients": [{"emailAddress": {"address": "me@x.test"}}],
+        "subject": "invoice 7",
+    });
+    assert!(done(&copies, &to_boss).is_empty());
     assert_eq!(
-        done(&copies, &mail("A Shop", "shop@x.test", "invoice 7")),
+        done(&copies, &to_other),
         [json!({"type": "move", "value": "trash-id"})]
     );
+    // An unguarded `address :is "from"` stop can match any address in a
+    // multi-From header while Bareed checks only the first address, so the
+    // later block stays disabled with a branch gap.
+    let from_stop = all(sieve(
+        "require \"fileinto\";\nif address :is \"from\" \"boss@x.test\" {\n    stop;\n}\nif header :contains \"subject\" \"invoice\" {\n    fileinto \"Trash\";\n}\n",
+    ));
+    assert_eq!(from_stop[1].fit, Fit::Partial, "{:?}", told(&from_stop[1]));
+    assert_eq!(from_stop[1].rule["enabled"], false);
+    assert_eq!(told(&from_stop[1]), [BRANCH]);
     // A stop inside an `elsif` ends the script for mail no test here names.
     let copies = all(sieve(
         "require \"fileinto\";\nif header :contains \"subject\" \"a\" {\n    fileinto \"Work\";\n}\nelsif header :contains \"subject\" \"b\" {\n    stop;\n}\nif header :contains \"subject\" \"invoice\" {\n    fileinto \"Trash\";\n}\n",
@@ -976,14 +996,23 @@ fn a_match_that_finds_less_mail_is_never_an_exception() {
     assert_eq!(c.fit, Fit::Partial, "{:?}", told(&c));
     assert_eq!(c.rule["enabled"], false);
     assert_eq!(c.rule["exceptions"], json!([]));
-    // An exact one is kept as the exception it is.
-    let c = one(sieve(
+    // Unguarded `not address :is "from"` also finds less mail in Bareed on
+    // multi-From headers, so it is never kept as an enabled exception.
+    let c_from = one(sieve(
         "require \"fileinto\";\nif allof (header :contains \"subject\" \"x\", not address :is \"from\" \"boss@x.test\") {\n    fileinto \"Work\";\n}\n",
+    ));
+    assert_eq!(c_from.fit, Fit::Partial, "{:?}", told(&c_from));
+    assert_eq!(c_from.rule["enabled"], false);
+    assert_eq!(c_from.rule["exceptions"], json!([]));
+    // An exact one (`to`, which evaluates all recipients) is kept as the
+    // exception it is.
+    let c = one(sieve(
+        "require \"fileinto\";\nif allof (header :contains \"subject\" \"x\", not address :is \"to\" \"boss@x.test\") {\n    fileinto \"Work\";\n}\n",
     ));
     assert_eq!(c.fit, Fit::Full, "{:?}", told(&c));
     assert_eq!(
         c.rule["exceptions"],
-        json!([{"field": "sender", "op": "equals", "value": "boss@x.test"}])
+        json!([{"field": "to", "op": "equals", "value": "boss@x.test"}])
     );
 }
 
@@ -1485,7 +1514,7 @@ fn a_proton_filter_that_stops_keeps_its_mail_from_the_filters_after_it() {
     let names = ["A".to_owned(), "B".to_owned()];
     let a = proton(
         "p-a",
-        "require \"fileinto\";\nif address :is \"from\" \"boss@x.test\" {\n    fileinto \"Work\";\n    stop;\n}\n",
+        "require \"fileinto\";\nif address :is \"to\" \"boss@x.test\" {\n    fileinto \"Work\";\n    stop;\n}\n",
     );
     let b = proton(
         "p-b",
@@ -1496,14 +1525,22 @@ fn a_proton_filter_that_stops_keeps_its_mail_from_the_filters_after_it() {
     assert_eq!(outcome.report["copied"], 2, "{:?}", outcome.report);
     assert_eq!(
         stored[1]["exceptions"],
-        json!([{"field": "sender", "op": "equals", "value": "boss@x.test"}])
+        json!([{"field": "to", "op": "equals", "value": "boss@x.test"}])
     );
     // B's copy alone leaves the boss's invoices be, as B does on the server.
-    assert!(
-        crate::rules::actions(&stored[1..], &mail("Boss", "boss@x.test", "invoice")).is_empty()
-    );
+    let to_boss = json!({
+        "from": {"emailAddress": {"name": "Shop", "address": "shop@x.test"}},
+        "toRecipients": [{"emailAddress": {"address": "boss@x.test"}}],
+        "subject": "invoice",
+    });
+    let to_shop = json!({
+        "from": {"emailAddress": {"name": "Shop", "address": "shop@x.test"}},
+        "toRecipients": [{"emailAddress": {"address": "me@x.test"}}],
+        "subject": "invoice",
+    });
+    assert!(crate::rules::actions(&stored[1..], &to_boss).is_empty());
     assert_eq!(
-        crate::rules::actions(&stored[1..], &mail("Shop", "shop@x.test", "invoice")),
+        crate::rules::actions(&stored[1..], &to_shop),
         [json!({"type": "move", "value": "trash-id"})]
     );
     // Both go off together, and A never without B.
@@ -1512,7 +1549,7 @@ fn a_proton_filter_that_stops_keeps_its_mail_from_the_filters_after_it() {
     // A filter that stops for every message it gets: B can't tell that mail.
     let top = proton(
         "p-a",
-        "require \"fileinto\";\nif address :is \"from\" \"boss@x.test\" {\n    fileinto \"Work\";\n}\nstop;\n",
+        "require \"fileinto\";\nif address :is \"to\" \"boss@x.test\" {\n    fileinto \"Work\";\n}\nstop;\n",
     );
     let copies = plan(&[top, b], &names, &[], &cx);
     assert_eq!(copies[1][0].fit, Fit::Partial);
@@ -1624,9 +1661,9 @@ fn a_proton_filter_that_may_return_before_it_stops_does_not_stop_for_all_its_mai
     );
     for script in [
         // An earlier part returns: the filters after this one still run.
-        "require [\"fileinto\", \"include\"];\nif header :contains \"subject\" \"keep\" {\n    return;\n}\nif address :is \"from\" \"boss@x.test\" {\n    fileinto \"Work\";\n    stop;\n}\n",
+        "require [\"fileinto\", \"include\"];\nif header :contains \"subject\" \"keep\" {\n    return;\n}\nif address :is \"to\" \"boss@x.test\" {\n    fileinto \"Work\";\n    stop;\n}\n",
         // The same from inside the part that stops.
-        "require [\"fileinto\", \"include\"];\nif address :is \"from\" \"boss@x.test\" {\n    if header :contains \"subject\" \"keep\" {\n        return;\n    }\n    fileinto \"Work\";\n    stop;\n}\n",
+        "require [\"fileinto\", \"include\"];\nif address :is \"to\" \"boss@x.test\" {\n    if header :contains \"subject\" \"keep\" {\n        return;\n    }\n    fileinto \"Work\";\n    stop;\n}\n",
     ] {
         let a = proton("p-a", script);
         let mut stored = vec![];

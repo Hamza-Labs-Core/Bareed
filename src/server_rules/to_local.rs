@@ -1482,13 +1482,16 @@ fn sieve_leaf(ast: &Script, n: &Node, vars: bool) -> Option<(Vec<Value>, bool)> 
                     if !same_value(value, ascii) {
                         return None;
                     }
-                    // Bareed evaluates address fields (`sender`, `to`, `cc`)
-                    // with `fold_address_raw` (preserving `ß` and confusable
-                    // characters rather than full Unicode case-folding), so
-                    // `i;unicode-casemap` on address fields can match less mail
-                    // than the server and must never be treated as an exact
-                    // exception or exact-stop guard.
-                    if !ascii && field != "subject" {
+                    // Bareed evaluates `sender` against the first address in
+                    // `From:` only, whereas RFC 5228 `address ... "from"`
+                    // matches any address in `From:`. Likewise `fold_address_raw`
+                    // preserves `ß` and confusable characters rather than full
+                    // Unicode case-folding. As a positive condition Bareed
+                    // finds less mail (never broadens), so it stays importable;
+                    // as an exception (`not`), branch exclusion (`elsif`), or
+                    // halt exclusion (`stop;`) it would under-exclude mail and
+                    // broaden the protected rule.
+                    if field == "sender" || (!ascii && field != "subject") {
                         exact = false;
                     }
                     let (op, text) = if !address && field != "subject" {
@@ -1504,7 +1507,17 @@ fn sieve_leaf(ast: &Script, n: &Node, vars: bool) -> Option<(Vec<Value>, bool)> 
                         match (part, kind) {
                             (":all", ":is") => ("equals", value.clone()),
                             (":all", ":contains") => ("contains", value.clone()),
-                            (":all", ":matches") if !value.contains('\\') => {
+                            // Bareed `glob` matches `?` against one Unicode
+                            // scalar value (vs one octet in RFC 5228 §2.7.1)
+                            // and matches all-`*` patterns against empty/absent
+                            // `Subject`/`From` values where Sieve fails on
+                            // absent headers. Reject both so fallback import
+                            // never broadens moves.
+                            (":all", ":matches")
+                                if !value.contains('\\')
+                                    && !value.contains('?')
+                                    && !value.bytes().all(|b| b == b'*') =>
+                            {
                                 ("wildcard", value.clone())
                             }
                             (":domain", ":is") => ("ends with", format!("@{value}")),
