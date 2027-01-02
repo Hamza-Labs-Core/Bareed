@@ -74,11 +74,16 @@ export function Mailbox({
   const [retry, setRetry] = useState(0);
   const folderName = (item: Folder) =>
     item.role ? t[item.role] : item.displayName;
-  const { tree, dispatch, pathTo } = useFolderTree(graph, folders);
-  // The chosen folder stays open and named while the list around it reloads.
+  // The chosen folder keeps its name while Bareed looks for its place.
   const [picked, setPicked] = useState<Folder>();
-  const found = pathTo(folder);
-  const path = found.length ? found : picked?.id === folder ? [picked] : [];
+  const chosen = picked?.id === folder ? picked : undefined;
+  const {
+    tree,
+    dispatch,
+    path: found,
+    gone,
+  } = useFolderTree(graph, folders, folder, !!chosen);
+  const path = found.length ? found : chosen ? [chosen] : [];
   const current = path.at(-1);
   const sentFolderId = folders.find((f) => f.role === "sentitems")?.id;
   const name = account.name || account.username;
@@ -139,6 +144,13 @@ export function Mailbox({
     setInput(query);
     if (target === folder && query === search) refresh((n) => n + 1);
   }
+  // Outlook no longer has the chosen folder. Search results can stay.
+  useEffect(() => {
+    if (!gone) return;
+    setPicked(undefined);
+    if (search) setFolder("inbox");
+    else navigate("inbox");
+  }, [gone]);
   function save(value: Draft | null) {
     setDraft(value);
     try {

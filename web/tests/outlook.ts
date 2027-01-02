@@ -86,6 +86,8 @@ export async function outlook(page: Page, configured = true) {
       string,
       { parent: string; name: string; [key: string]: unknown }
     >,
+    // Folders Outlook no longer has, by ID without "f-".
+    gone: [] as string[],
     // Replaces the listing inside one folder. A number is a status.
     childAnswers: {} as Record<string, unknown>,
     childPageSize: 100,
@@ -334,6 +336,7 @@ export async function outlook(page: Page, configured = true) {
       return json(data).catch(() => {});
     }
     const deep = /^\/mailFolders\/f-([^/]+)$/.exec(part)?.[1];
+    if (deep && state.gone.includes(deep)) return json({}, 404);
     if (deep && Object.hasOwn(state.nested, deep))
       return json(nestedFolder(deep));
     if (/^\/mailFolders\/[^/]+$/.test(part))
@@ -406,6 +409,7 @@ export async function outlook(page: Page, configured = true) {
       if (url.searchParams.has("$search"))
         return json({ value: [{ ...message, subject: "Search result" }] });
       const box = /^\/mailFolders\/f-([^/]+)\/messages$/.exec(part)?.[1];
+      if (box && state.gone.includes(box)) return json({}, 404);
       if (box && Object.hasOwn(state.nested, box))
         return json({ value: [{ ...message, subject: "Mail in " + box }] });
       if (part.includes("Projects"))

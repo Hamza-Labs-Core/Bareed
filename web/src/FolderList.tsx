@@ -76,12 +76,16 @@ export function FolderList({ folders, ...props }: Props & { folders: Folder[] })
   return (
     <ul className="folder-list">
       {folders.map((folder) => (
-        <FolderRow key={folder.id} {...props} folder={folder} />
+        <FolderRow key={folder.id} {...props} folder={folder} above={[]} />
       ))}
     </ul>
   );
 }
-function FolderRow({ folder, ...props }: Props & { folder: Folder }) {
+function FolderRow({
+  folder,
+  above,
+  ...props
+}: Props & { folder: Folder; above: string[] }) {
   const { tree, dispatch, t, rtl, current, folderName, select, login } = props;
   const inside = useId();
   const { id } = folder;
@@ -90,6 +94,9 @@ function FolderRow({ folder, ...props }: Props & { folder: Folder }) {
   const active = id === current;
   const isOpen = canOpen(folder) ? tree.open.has(id) : undefined;
   const branch = tree.branches.get(id);
+  // A folder can't hold itself. Never draw one below its own row.
+  const line = [...above, id];
+  const items = branch?.items.filter((f) => !line.includes(f.id)) ?? [];
   const label = t.foldersIn.replace("{0}", () => name);
   const toggle = () => dispatch({ kind: "toggle", id });
   const onKeyDown = (e: KeyboardEvent<HTMLElement>) => {
@@ -128,10 +135,15 @@ function FolderRow({ folder, ...props }: Props & { folder: Folder }) {
       </div>
       {isOpen && (
         <div className="folder-children" id={inside}>
-          {!!branch?.items.length && (
+          {!!items.length && (
             <ul aria-label={label}>
-              {branch.items.map((child) => (
-                <FolderRow key={child.id} {...props} folder={child} />
+              {items.map((child) => (
+                <FolderRow
+                  key={child.id}
+                  {...props}
+                  folder={child}
+                  above={line}
+                />
               ))}
             </ul>
           )}
@@ -154,7 +166,7 @@ function FolderRow({ folder, ...props }: Props & { folder: Folder }) {
               {t.moreFolders}
             </button>
           ) : (
-            !branch.items.length && (
+            !items.length && (
               <p className="folder-note">{t.noFolders}</p>
             )
           )}

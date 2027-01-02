@@ -14,8 +14,13 @@ const opened = (provider: Provider) =>
   provider.calls
     .map((r) => /mailFolders\/f-([^/]+)\/childFolders/.exec(r.url())?.[1])
     .filter((id) => id !== undefined);
-async function start(page: Page, nested: Provider["nested"]) {
+async function start(
+  page: Page,
+  nested: Provider["nested"],
+  extra: Record<string, string> = {},
+) {
   const provider = await outlook(page);
+  provider.extraFolders = extra;
   provider.nested = nested;
   await login(page);
   await expect(button(page, "Projects")).toBeVisible();
@@ -274,4 +279,255 @@ test("folders that can be browsed are still refused by rules", async ({
   await expect(page.getByText("Mail in P27")).toBeVisible();
   await button(page, "Rules").click();
   await expect(source).toHaveValue("f-P27");
+});
+
+const inside = (page: Page, name: string) =>
+  page.getByRole("list", { name: "Folders in " + name, exact: true });
+// The names directly inside one open folder, in order.
+const names = (page: Page, name: string) =>
+  inside(page, name).locator(":scope > li > .folder-row bdi");
+const title = (page: Page) => page.locator(".list-title");
+// A refresh that has finished reading every open folder.
+async function refresh(page: Page) {
+  const listed = page.waitForResponse((r) =>
+    /\/mailFolders\?.*skip=/.test(r.url()),
+  );
+  await button(page, "Refresh").click();
+  await (await listed).finished();
+  await expect(rail(page).getByRole("status")).toHaveCount(0);
+}
+const teams = (letters: string) =>
+  Object.fromEntries(
+    [...letters].map((c) => [
+      "Sub" + c,
+      { parent: "Projects", name: "Team " + c },
+    ]),
+  );
+
+test("open folders that trade places never hold each other", async ({
+  page,
+}) => {
+  const errors: Error[] = [];
+  page.on("pageerror", (error) => errors.push(error));
+  const own = {
+    InA: { parent: "A", name: "Alpha notes" },
+    InB: { parent: "B", name: "Beta notes" },
+  };
+  const provider = await start(
+    page,
+    { ...own, B: { parent: "A", name: "Beta" } },
+    { A: "Alpha" },
+  );
+  await button(page, "Folders in Alpha").click();
+  await button(page, "Folders in Beta").click();
+  await expect(names(page, "Alpha")).toHaveText(["Alpha notes", "Beta"]);
+  await expect(names(page, "Beta")).toHaveText(["Beta notes"]);
+  await button(page, "Beta notes").click();
+  await expect(title(page)).toHaveText("Alpha › Beta › Beta notes");
+
+  // Beta goes to the top and takes Alpha in. Both stay open.
+  const before = opened(provider).length;
+  provider.extraFolders = { B: "Beta" };
+  provider.nested = { ...own, A: { parent: "B", name: "Alpha" } };
+  await refresh(page);
+  await expect(names(page, "Beta")).toHaveText(["Beta notes", "Alpha"]);
+  await expect(names(page, "Alpha")).toHaveText(["Alpha notes"]);
+  await expect(button(page, "Alpha")).toHaveCount(1);
+  await expect(button(page, "Beta")).toHaveCount(1);
+  await expect(title(page)).toHaveText("Beta › Beta notes");
+  expect(opened(provider).slice(before)).toEqual(["B", "A"]);
+
+  // Then both go into Projects and trade places there.
+  provider.extraFolders = {};
+  provider.nested = {
+    ...own,
+    A: { parent: "Projects", name: "Alpha" },
+    B: { parent: "A", name: "Beta" },
+  };
+  await refresh(page);
+  await button(page, "Folders in Projects").click();
+  await expect(names(page, "Alpha")).toHaveText(["Alpha notes", "Beta"]);
+  await expect(names(page, "Beta")).toHaveText(["Beta notes"]);
+  provider.nested = {
+    ...own,
+    B: { parent: "Projects", name: "Beta" },
+    A: { parent: "B", name: "Alpha" },
+  };
+  await refresh(page);
+  await expect(names(page, "Projects")).toHaveText(["Beta"]);
+  await expect(names(page, "Beta")).toHaveText(["Beta notes", "Alpha"]);
+  await expect(names(page, "Alpha")).toHaveText(["Alpha notes"]);
+  await expect(title(page)).toHaveText("Projects › Beta › Beta notes");
+  await expect(rail(page).getByRole("alert")).toHaveCount(0);
+  expect(errors).toEqual([]);
+  expect(provider.unexpected).toEqual([]);
+});
+
+test("a folder chosen on a later page keeps its row and path after a refresh", async ({
+  page,
+}) => {
+  const provider = await start(page, teams("ABCDEFGH"));
+  provider.childPageSize = 2;
+  const list = inside(page, "Projects").getByRole("listitem");
+  const chosen = button(page, "Team E");
+  await button(page, "Folders in Projects").click();
+  for (const count of [2, 4]) {
+    await expect(list).toHaveCount(count);
+    await button(page, "More folders").click();
+  }
+  await expect(list).toHaveCount(6);
+  await chosen.click();
+  await expect(page.getByText("Mail in SubE")).toBeVisible();
+
+  // As many pages as before, and no more.
+  let before = opened(provider).length;
+  await refresh(page);
+  await expect(title(page)).toHaveText("Projects › Team E");
+  await expect(chosen).toHaveAttribute("aria-current", "true");
+  await expect(list).toHaveCount(6);
+  await expect.poll(() => opened(provider).length).toBe(before + 3);
+  await expect(button(page, "More folders")).toBeVisible();
+  expect(opened(provider)).toHaveLength(before + 3);
+
+  // New folders push it one page further.
+  provider.nested = teams("XYABCDEFGH");
+  before = opened(provider).length;
+  await refresh(page);
+  await expect(list).toHaveCount(8);
+  await expect(chosen).toHaveAttribute("aria-current", "true");
+  await expect(title(page)).toHaveText("Projects › Team E");
+  expect(opened(provider)).toHaveLength(before + 4);
+
+  // Closed, nothing inside is read, and the path still comes from Outlook.
+  await button(page, "Folders in Projects").click();
+  provider.nested.SubE.name = "Team Echo";
+  before = opened(provider).length;
+  await refresh(page);
+  await expect(title(page)).toHaveText("Projects › Team Echo");
+  expect(opened(provider)).toHaveLength(before);
+});
+
+test("a refresh reads at most ten pages and still names the chosen folder", async ({
+  page,
+}) => {
+  const provider = await start(page, teams("ABCDEFGHIJKL"));
+  provider.childPageSize = 1;
+  const list = inside(page, "Projects").getByRole("listitem");
+  await button(page, "Folders in Projects").click();
+  for (let count = 1; count < 12; count++) {
+    await expect(list).toHaveCount(count);
+    await button(page, "More folders").click();
+  }
+  await button(page, "Team L").click();
+  await expect(page.getByText("Mail in SubL")).toBeVisible();
+  let before = opened(provider).length;
+  await refresh(page);
+  await expect(list).toHaveCount(10);
+  await expect(title(page)).toHaveText("Projects › Team L");
+  expect(opened(provider)).toHaveLength(before + 10);
+  // Its row returns with the pages that hold it.
+  await button(page, "More folders").click();
+  await expect(list).toHaveCount(11);
+  await button(page, "More folders").click();
+  await expect(button(page, "Team L")).toHaveAttribute("aria-current", "true");
+
+  // Looking for a folder that has gone stops at the same limit.
+  delete provider.nested.SubL;
+  provider.gone = ["SubL"];
+  before = opened(provider).length;
+  await refresh(page);
+  await expect(title(page)).toHaveText("Inbox");
+  expect(opened(provider)).toHaveLength(before + 10);
+  await expect(button(page, "Team L")).toHaveCount(0);
+});
+
+test("a chosen folder is followed where it moves and left when it is gone", async ({
+  page,
+}) => {
+  const provider = await start(page, {
+    ...teams("AB"),
+    Deep: { parent: "SubB", name: "Deep" },
+  });
+  await button(page, "Folders in Projects").click();
+  await button(page, "Folders in Team B").click();
+  await button(page, "Deep").click();
+  await expect(title(page)).toHaveText("Projects › Team B › Deep");
+
+  // The folder above it moves into one that is closed.
+  provider.nested.SubB.parent = "archive";
+  await refresh(page);
+  await expect(title(page)).toHaveText("Archive › Team B › Deep");
+  await expect(names(page, "Projects")).toHaveText(["Team A"]);
+  await expect(button(page, "Deep")).toHaveCount(0);
+  await expect(page.getByText("Mail in Deep")).toBeVisible();
+  // Outlook keeps the ID of a folder in Deleted Items.
+  provider.nested.Deep.parent = "deleteditems";
+  await refresh(page);
+  await expect(title(page)).toHaveText("Deleted › Deep");
+
+  // Without an answer, only the name is certain.
+  await page.context().route(
+    /\/mailFolders\/f-Deep\?/,
+    (route) =>
+      route.fulfill({
+        status: 500,
+        json: {},
+        headers: { "access-control-allow-origin": "*" },
+      }),
+    { times: 1 },
+  );
+  await refresh(page);
+  await expect(title(page)).toHaveText("Deep");
+
+  delete provider.nested.Deep;
+  provider.gone = ["Deep"];
+  await refresh(page);
+  await expect(title(page)).toHaveText("Inbox");
+  await expect(page.getByText("Trip plans").first()).toBeVisible();
+  await expect(
+    rail(page).locator('.folder-item[aria-current="true"]'),
+  ).toHaveText(/Inbox/);
+});
+
+test("a nested folder's message opens, and search gives the folder back", async ({
+  page,
+}) => {
+  const provider = await start(page, years());
+  const nested = button(page, "2027");
+  const search = page.getByRole("searchbox");
+  const results = async () => {
+    await search.fill("summer");
+    await search.press("Enter");
+    await expect(page.getByText("Search result", { exact: true })).toBeVisible();
+    await expect(title(page)).toHaveText("Search results");
+    await expect(nested).toHaveAttribute("aria-current", "false");
+  };
+  await button(page, "Folders in Projects").click();
+  await nested.click();
+  await page.getByText("Mail in P27").click();
+  await expect(page.getByText(/Travel notes/)).toBeVisible();
+  await expect(title(page)).toHaveText("Projects › 2027");
+
+  await results();
+  await expect(page.getByText(/Travel notes/)).toHaveCount(0);
+  await button(page, "Clear search").click();
+  await expect(page.getByText("Mail in P27")).toBeVisible();
+  await expect(title(page)).toHaveText("Projects › 2027");
+  await expect(nested).toHaveAttribute("aria-current", "true");
+  await page.locator(".folder-list .folder-item", { hasText: "Inbox" }).click();
+  await expect(page.getByText("Trip plans").first()).toBeVisible();
+  await nested.click();
+  await expect(page.getByText("Mail in P27")).toBeVisible();
+
+  // Gone during a search: the results stay, and Inbox is behind them.
+  await results();
+  delete provider.nested.P27;
+  provider.gone = ["P27"];
+  await refresh(page);
+  await expect(nested).toHaveCount(0);
+  await expect(title(page)).toHaveText("Search results");
+  await button(page, "Clear search").click();
+  await expect(title(page)).toHaveText("Inbox");
+  await expect(page.getByText("Trip plans").first()).toBeVisible();
+  expect(provider.unexpected).toEqual([]);
 });
