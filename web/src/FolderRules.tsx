@@ -215,6 +215,7 @@ export function Rules({
     | "importFailed"
     | "listLarge"
     | "exportLarge"
+    | "exportFolders"
   >();
   const [imported, setImported] = useState<{
     count: number;
@@ -265,7 +266,11 @@ export function Rules({
     const old = walking.current;
     // A mailbox refresh can end while these are being read. If it says the
     // same, don't read them all again.
-    if (old?.graph === graph && sameListing(old.top, mailFolders)) {
+    if (
+      old?.graph === graph &&
+      !old.stop.signal.aborted &&
+      sameListing(old.top, mailFolders)
+    ) {
       old.top = mailFolders;
       return;
     }
@@ -313,6 +318,11 @@ export function Rules({
   );
   function remember(all: Folder[]) {
     const top = all.filter((f) => !f.listedIn);
+    // These are newer than what any walk still on its way will find. It stays
+    // in `walking`, so that the next one waits for its last requests.
+    walking.current?.stop.abort();
+    setLoading(false);
+    setTreeError(undefined);
     walked.current = top;
     setTree(all);
     setFolders(top);
@@ -411,11 +421,9 @@ export function Rules({
       setImported({ count: found.rules.length, rejected: found.rejected });
   }
   function save() {
-    const text = exportRules(rules, allFolders);
-    if (text === undefined) {
-      setProblem("exportLarge");
-      return;
-    }
+    const { text, problem } = exportRules(rules, allFolders);
+    setProblem(problem);
+    if (text === undefined) return;
     const a = document.createElement("a");
     a.download = "bareed-rules.json";
     a.href = URL.createObjectURL(

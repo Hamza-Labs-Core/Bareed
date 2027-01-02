@@ -83,6 +83,8 @@ async function mailbox(page: Page, mails: Mail[], rules?: unknown) {
     childPageSize: 100,
     // Answers that wait: the root listing, and what is inside a folder.
     holdList: undefined as Promise<void> | undefined,
+    // Root listings asked for.
+    lists: 0,
     // Fails the next root listing.
     failList: false,
     holdInside: {} as Record<string, Promise<void>>,
@@ -125,6 +127,7 @@ async function mailbox(page: Page, mails: Mail[], rules?: unknown) {
         ...f,
       });
       if (part === "/mailFolders") {
+        state.lists++;
         await state.holdList;
         if (state.failList) {
           state.failList = false;
@@ -3241,6 +3244,201 @@ for (const ending of ["ends", "fails"] as const)
     await expect(panel(page)).toContainText("Checked 0 messages.");
     expect(state.writes).toEqual(['POST a {"destinationId":"f-C27"}']);
   });
+
+const late = async (page: Page, act: () => void, ...parents: string[]) => {
+  const answers = parents.map((id) =>
+    page.waitForResponse((r) => r.url().includes(id)),
+  );
+  act();
+  for (const answer of answers) await (await answer).finished();
+  // Time for the page to act on them, if it still would.
+  await page.evaluate(() => new Promise((done) => setTimeout(done, 100)));
+};
+// One refresh of the mailbox starts before the rules window opens and is held.
+async function heldRefresh(page: Page) {
+  const state = await nestedMailbox(
+    page,
+    years(),
+    [mail("a")],
+    [rule("r", { actions: { move: "f-C27" } })],
+  );
+  const [list, releaseList] = pause();
+  state.holdList = list;
+  const before = state.lists;
+  await button(page, "Refresh").click();
+  await expect.poll(() => state.lists).toBe(before + 1);
+  state.holdList = undefined;
+  await open(page);
+  await expect(button(page, "Preview")).toBeEnabled();
+  state.opened = [];
+  return { state, releaseList };
+}
+const bringOne = (page: Page) =>
+  panel(page)
+    .locator('input[type="file"]')
+    .setInputFiles({
+      name: "r.json",
+      mimeType: "application/json",
+      buffer: Buffer.from(
+        JSON.stringify({
+          format: "bareed-rules",
+          version: 1,
+          folders: { "f-inbox": { name: "inbox", role: "inbox" } },
+          templates: {},
+          rules: [
+            {
+              name: "Brought",
+              folder: "f-inbox",
+              conditions: [
+                { field: "subject", op: "contains", value: "invoice" },
+              ],
+              actions: [{ type: "mark read" }],
+            },
+          ],
+        }),
+      ),
+    });
+for (const act of ["preview", "import"] as const)
+  for (const outcome of ["success", "failure"] as const) {
+    const finished = (page: Page) =>
+      act === "preview"
+        ? expect(rows(page)).toHaveCount(1)
+        : expect(panel(page)).toContainText("Imported 1 rules.");
+    // The window is as the newer reading left it, and can read again.
+    const intact = async (page: Page) => {
+      await expect(panel(page).getByRole("alert")).toHaveCount(0);
+      await expect(panel(page).locator(".rule-summary").first()).toContainText(
+        path("English", "Clients", "2027"),
+      );
+      await finished(page);
+      await preview(page);
+      await expect(rows(page)).toHaveCount(1);
+    };
+
+    test(`a walk overtaken by ${act === "preview" ? "a preview" : "an import"} can't undo it with a late ${outcome}`, async ({
+      page,
+    }) => {
+      const { state, releaseList } = await heldRefresh(page);
+      const both = (wait: Promise<void>) => ({
+        "f-Projects": wait,
+        "f-Clients": wait,
+      });
+      const [newer, releaseNewer] = pause();
+      state.holdInside = both(newer);
+      if (act === "preview") await preview(page);
+      else await bringOne(page);
+      await expect.poll(() => state.opened.length).toBe(2);
+      // The refresh ends now, and its list starts a walk of its own.
+      const [older, releaseOlder] = pause();
+      state.holdInside = both(older);
+      releaseList();
+      await expect.poll(() => state.opened.length).toBe(4);
+      state.holdInside = {};
+      releaseNewer();
+      await finished(page);
+      // Nothing waits for the walk that was overtaken.
+      await expect(button(page, "Preview")).toBeEnabled();
+      const calls = state.opened.length;
+      state.inside["f-Clients"] =
+        outcome === "failure"
+          ? 500
+          : { value: [sub("f-C27", "f-Clients", "Older")] };
+      await late(
+        page,
+        releaseOlder,
+        "f-Clients/childFolders",
+        "f-Projects/childFolders",
+      );
+      // It stopped there, and never opened what Clients holds.
+      expect(state.opened).toHaveLength(calls);
+      state.inside = {};
+      await intact(page);
+      expect(state.writes).toEqual([]);
+    });
+
+    test(`a mailbox refresh overtaken by ${act === "preview" ? "a preview" : "an import"} can't undo it with a late ${outcome}`, async ({
+      page,
+    }) => {
+      const { state, releaseList } = await heldRefresh(page);
+      if (act === "preview") await preview(page);
+      else await bringOne(page);
+      await finished(page);
+      await expect(button(page, "Preview")).toBeEnabled();
+      const calls = state.opened.length;
+      if (outcome === "failure") state.failList = true;
+      else state.listed["f-Clients"] = { displayName: "Older" };
+      await late(page, releaseList, "/mailFolders?");
+      state.listed = {};
+      expect(state.opened).toHaveLength(calls);
+      const rail = page.locator(".rail");
+      await expect(rail.getByText("Clients")).toBeAttached();
+      await expect(rail.getByText("Older")).toHaveCount(0);
+      await expect(rail.locator('[role="alert"]')).toHaveCount(0);
+      await intact(page);
+      expect(state.writes).toEqual([]);
+    });
+  }
+
+for (const [use, change, name] of [
+  ["reads from", { folder: "f-X" }, "Reports"],
+  ["moves to", { actions: { move: "f-X" } }, "Reports"],
+  ["moves below", { actions: { move: "f-Y" } }, "Reports / 2027"],
+] as const)
+  for (const order of ["first", "last"] as const)
+    test(`no export when a rule ${use} one of two folders with one ID, the real one ${order}`, async ({
+      page,
+    }) => {
+      const real = sub("f-X", "root", "Reports");
+      const other = sub("f-X", "root", "Plans", { childFolderCount: 0 });
+      const rules = [
+        rule("plain"),
+        rule("r", change),
+        rule("off", { ...change, enabled: false }),
+      ];
+      const state = await nestedMailbox(
+        page,
+        [
+          ...(order === "first" ? [real, other] : [other, real]),
+          ...(use === "moves below" ? [sub("f-Y", "f-X", "2027")] : []),
+        ],
+        [],
+        rules,
+      );
+      const files: string[] = [];
+      page.on("download", (file) => files.push(file.suggestedFilename()));
+      const stored = () =>
+        page.evaluate((k) => sessionStorage.getItem(k), key);
+      const before = await stored();
+      await open(page);
+      await button(page, "Export").click();
+      await expect(panel(page).getByRole("alert")).toContainText(
+        "Outlook lists two folders with the same ID",
+      );
+      await button(page, "Close").click();
+      await button(page, "العربية").click();
+      await button(page, "القواعد").click();
+      const arabic = page.getByRole("dialog", { name: "القواعد", exact: true });
+      await arabic.getByRole("button", { name: "تصدير", exact: true }).click();
+      await expect(arabic.getByRole("alert")).toContainText(
+        "يعرض Outlook مجلدين بالمعرّف نفسه",
+      );
+      await arabic.getByRole("button", { name: "إغلاق", exact: true }).click();
+      await button(page, "English").click();
+      expect(files).toEqual([]);
+      expect(await stored()).toBe(before);
+
+      // Once only one folder has the ID, the whole list is exported.
+      state.folders = state.folders.filter((f) => f !== other);
+      await button(page, "Refresh").click();
+      await expect(page.locator(".rail").getByText("Plans")).toHaveCount(0);
+      await open(page);
+      const file = JSON.parse(await readFile(await download(page), "utf8"));
+      const id = use === "moves below" ? "f-Y" : "f-X";
+      expect(file.folders[id].name).toBe(name);
+      expect(file.rules).toHaveLength(3);
+      await expect(panel(page).getByRole("alert")).toHaveCount(0);
+      expect(state.writes).toEqual([]);
+    });
 
 test("a failed list ends the walk beside it", async ({ page }) => {
   const state = await nestedMailbox(
