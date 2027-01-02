@@ -71,6 +71,8 @@ async function mailbox(page: Page, mails: Mail[], rules?: unknown) {
       unreadItemCount: 0,
       isHidden: false,
     })),
+    // Changes to folders in the root listing only.
+    listed: {} as Record<string, object>,
     // Replaces the answer for one folder name or ID. A number is a status.
     special: {} as Record<string, unknown>,
     scans: 0,
@@ -115,7 +117,12 @@ async function mailbox(page: Page, mails: Mail[], rules?: unknown) {
         ...f,
       });
       if (part === "/mailFolders")
-        return reply({ value: inside("root").map(counted) });
+        return reply({
+          value: inside("root").map((f) => ({
+            ...counted(f),
+            ...state.listed[f.id],
+          })),
+        });
       const parent = /^\/mailFolders\/([^/]+)\/childFolders$/.exec(part)?.[1];
       if (parent) {
         expect(request.method()).toBe("GET");
@@ -3291,3 +3298,81 @@ test("damaged parts and another kind of top folder are refused", async ({
   ]);
   expect(state.writes).toEqual([]);
 });
+
+const ordinaryType = { "@odata.type": "#microsoft.graph.mailFolder" };
+const archiveNow = (change: object = {}) => ({
+  ...sub("f-archive", "root", "archive"),
+  childFolderCount: 1,
+  ...change,
+});
+for (const [name, lookup, listing] of [
+  ["a search folder only in the list", {}, searchType],
+  ["a search folder only by its name", searchType, {}],
+  ["an unknown type in the list", ordinaryType, { "@odata.type": "#other" }],
+  ["hidden only in the list", {}, { isHidden: true }],
+  ["named differently in the list", {}, { displayName: "Old" }],
+] as const)
+  test(`Archive that is ${name} stops a move into it or below it`, async ({
+    page,
+  }) => {
+    const state = await nestedMailbox(
+      page,
+      [sub("f-A27", "f-archive", "2027")],
+      [mail("a")],
+      [rule("r", { actions: { read: true, move: "f-A27" } })],
+    );
+    const contradict = () => {
+      state.special.archive = archiveNow(lookup);
+      state.listed["f-archive"] = listing;
+    };
+    const noFolders = panel(page).getByText("Rules need your Outlook folders");
+    await open(page);
+    await preview(page);
+    await expect(rows(page)).toHaveCount(1);
+    // Right before the run.
+    contradict();
+    await apply(page, 1);
+    await expect(panel(page)).toContainText("something changed in Outlook");
+    await expect(panel(page)).toContainText("Not attempted: 1");
+    await expect(noFolders).toBeVisible();
+
+    // Before a preview, in a window that opened while all was well.
+    delete state.special.archive;
+    state.listed = {};
+    await button(page, "Close").click();
+    await button(page, "Refresh").click();
+    await open(page);
+    await expect(button(page, "Preview")).toBeEnabled();
+    contradict();
+    await preview(page);
+    await expect(noFolders).toBeVisible();
+    await expect(rows(page)).toHaveCount(0);
+    expect(state.scans).toBe(1);
+    expect(state.writes).toEqual([]);
+    // The sidebar still shows the mailbox.
+    await expect(
+      page.locator(".rail").getByText("Archive", { exact: true }),
+    ).toBeAttached();
+  });
+
+for (const [name, lookup, listing] of [
+  ["by its name", ordinaryType, {}],
+  ["in the list", {}, ordinaryType],
+] as const)
+  test(`an ordinary type given only ${name} is no contradiction`, async ({
+    page,
+  }) => {
+    const state = await nestedMailbox(
+      page,
+      [sub("f-A27", "f-archive", "2027")],
+      [mail("a")],
+      [rule("r", { actions: { move: "f-A27" } })],
+    );
+    state.special.archive = archiveNow(lookup);
+    state.listed["f-archive"] = listing;
+    await open(page);
+    await preview(page);
+    await apply(page, 1);
+    await expect(panel(page)).toContainText("Finished.");
+    expect(state.writes).toEqual(['POST a {"destinationId":"f-A27"}']);
+  });

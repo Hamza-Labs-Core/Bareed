@@ -80,6 +80,8 @@ export interface Folder {
   childFolderCount?: number;
   // Set by Bareed on nested folders: the folder whose listing held this one.
   listedIn?: string;
+  // Set by Bareed when Outlook described a well-known folder in two ways.
+  unclear?: boolean;
   "@odata.type"?: string;
 }
 const folderSelect =
@@ -187,6 +189,17 @@ export function isFolderId(id: unknown): id is string {
   );
 }
 
+// Graph leaves the type out where a folder is an ordinary one.
+const folderType = (f: Folder) =>
+  f["@odata.type"] ?? "#microsoft.graph.mailFolder";
+/** Whether two answers describe one folder in the same way. */
+export const sameFolder = (a: Folder, b: Folder) =>
+  a.id === b.id &&
+  a.displayName === b.displayName &&
+  a.parentFolderId === b.parentFolderId &&
+  a.isHidden === b.isHidden &&
+  folderType(a) === folderType(b);
+
 export class GraphError extends Error {
   constructor(readonly status: number) {
     super("Graph request failed");
@@ -270,15 +283,16 @@ export class Graph {
       }
     }
     const all = await this.all<Folder>("/mailFolders" + folderSelect);
-    // The normal sidebar merges well-known lookups with root pages. Do
-    // not hide duplicate or conflicting identities from a rules preflight.
+    // The sidebar merges well-known lookups with root pages. Rules must not
+    // lose a duplicate or conflicting identity that way, so mark it.
+    for (const f of named) {
+      const listed = all.filter((item) => item.id === f.id);
+      if (listed.length > 1 || listed.some((item) => !sameFolder(item, f)))
+        f.unclear = true;
+    }
     if (requireUniqueListing && (
       new Set(all.map((f) => f.id)).size !== all.length ||
-      named.some((f) => {
-        const listed = all.find((item) => item.id === f.id);
-        return listed && (listed.displayName !== f.displayName ||
-          listed.parentFolderId !== f.parentFolderId || listed.isHidden !== f.isHidden);
-      })
+      named.some((f) => f.unclear)
     )) return [];
     return named.concat(
       all.filter((item) => !named.some((f) => f.id === item.id)),

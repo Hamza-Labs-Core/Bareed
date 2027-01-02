@@ -1,4 +1,4 @@
-import { isFolderId, type Cursor, type Folder, type Graph, type Role } from "./graph";
+import { isFolderId, sameFolder, type Cursor, type Folder, type Graph, type Role } from "./graph";
 import { ruleLabels } from "./rules-labels";
 
 export const text = (s: unknown): s is string =>
@@ -40,14 +40,15 @@ export function normalFolder(f: Folder) {
 
 /**
  * The mailbox root, or undefined unless Outlook identified Inbox and every
- * excluded folder. Otherwise one of them could look like an ordinary folder.
+ * excluded folder, and described each well-known folder in one way. Otherwise
+ * one of them could look like an ordinary folder.
  */
 export function mailRoot(folders: Folder[]) {
   const special = folders.filter((f) => f.role);
   const root = special.find((f) => f.role === "inbox")?.parentFolderId;
   return isFolderId(root) &&
     excluded.every((role) => special.some((f) => f.role === role)) &&
-    special.every((f) => isFolderId(f.id) && f.id !== root) &&
+    special.every((f) => isFolderId(f.id) && f.id !== root && !f.unclear) &&
     new Set(special.map((f) => f.id)).size === special.length
     ? root
     : undefined;
@@ -142,10 +143,7 @@ export async function withNested(
           // The top level already holds well-known and search folders, wherever
           // they are. Both answers must describe one folder. Any other repeat is
           // a cycle, a contradiction or a folder on the move.
-          if (same && !same.listedIn && isSearch(same) === isSearch(child) &&
-              same.displayName === child.displayName &&
-              same.parentFolderId === child.parentFolderId &&
-              same.isHidden === child.isHidden &&
+          if (same && !same.listedIn && sameFolder(same, child) &&
               (isSearch(child) || (same.role && child.parentFolderId === parent.id)))
             continue;
           if (same || (!isSearch(child) && child.parentFolderId !== parent.id))
