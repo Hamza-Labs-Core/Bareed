@@ -1,0 +1,2472 @@
+import { readFile } from "node:fs/promises";
+import { expect, type Page } from "@playwright/test";
+import { login, outlook, test } from "./outlook";
+
+const key = "bareed.rules.v1.alex.9188040d-6c67-4c5b-b112-36a304b66dad";
+const button = (page: Page, name: string) =>
+  page.getByRole("button", { name, exact: true });
+const panel = (page: Page) =>
+  page.getByRole("dialog", { name: "Rules", exact: true });
+const person = (address: string) => ({ emailAddress: { address } });
+interface Mail {
+  id: string;
+  changeKey: string;
+  parentFolderId: string;
+  [key: string]: unknown;
+}
+const mail = (id: string, change: Record<string, unknown> = {}): Mail => ({
+  id,
+  changeKey: id + "-1",
+  parentFolderId: "f-inbox",
+  subject: "Invoice " + id,
+  from: person("maya@example.test"),
+  toRecipients: [person("alex@example.test")],
+  receivedDateTime: "2026-12-31T19:00:00Z",
+  isRead: false,
+  hasAttachments: false,
+  isDraft: false,
+  flag: { flagStatus: "notFlagged" },
+  ...change,
+});
+interface Rule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  [key: string]: unknown;
+}
+const rule = (id: string, change: Record<string, unknown> = {}): Rule => ({
+  id,
+  name: "Rule " + id,
+  enabled: true,
+  folder: "f-inbox",
+  mode: "all",
+  conditions: [{ field: "subject", op: "contains", value: "INVOICE" }],
+  exceptions: [],
+  actions: { read: true, move: "f-Projects" },
+  stop: false,
+  ...change,
+});
+
+const roles = [
+  "inbox",
+  "drafts",
+  "sentitems",
+  "archive",
+  "junkemail",
+  "deleteditems",
+  "outbox",
+];
+
+// A small mailbox in front of the shared fixture. Only requests that rules make
+// are answered here. Everything else falls back to outlook().
+async function mailbox(page: Page, mails: Mail[], rules?: unknown) {
+  const provider = await outlook(page);
+  const state = {
+    provider,
+    mails,
+    folders: [...roles, "Projects", "Clients"].map((name) => ({
+      id: "f-" + name,
+      displayName: name,
+      parentFolderId: "root",
+      unreadItemCount: 0,
+      isHidden: false,
+    })),
+    // Replaces the answer for one folder name or ID. A number is a status.
+    special: {} as Record<string, unknown>,
+    scans: 0,
+    folderReads: [] as string[],
+    pageSize: 50,
+    writes: [] as string[],
+    patch: {} as { status?: number; change?: Record<string, unknown> },
+    move: {} as { status?: number; change?: Record<string, unknown> },
+    // Runs after each successful write, before Outlook's answer leaves.
+    written: () => {},
+    gate: Promise.resolve(),
+    // Writes are recorded on arrival, then wait here for their answer.
+    hold(): () => void {
+      let release = () => {};
+      state.gate = new Promise<void>((resolve) => {
+        release = () => resolve();
+      });
+      return release;
+    },
+  };
+  await page
+    .context()
+    .route("https://graph.microsoft.com/**", async (route) => {
+      const request = route.request();
+      const url = new URL(request.url());
+      const part = decodeURIComponent(url.pathname).replace("/v1.0/me", "");
+      const reply = (json: unknown, status = 200) =>
+        route.fulfill({
+          json,
+          status,
+          headers: { "access-control-allow-origin": "*" },
+        });
+      const wanted = url.searchParams.get("$select")?.includes("changeKey");
+      if (part === "/mailFolders")
+        return reply({
+          value: state.folders.filter((f) => f.parentFolderId === "root"),
+        });
+      const name = /^\/mailFolders\/([^/]+)$/.exec(part)?.[1];
+      if (name) {
+        state.folderReads.push(name);
+        // Well-known names work in any case.
+        const role = name.toLowerCase();
+        const id = roles.includes(role) ? "f-" + role : name;
+        const answer =
+          state.special[name] ?? state.folders.find((f) => f.id === id);
+        if (typeof answer === "number") return reply({}, answer);
+        return answer ? reply(answer) : reply({}, 404);
+      }
+      const scanned = /^\/mailFolders\/(f-[^/]+)\/messages$/.exec(part)?.[1];
+      if (scanned && wanted) {
+        expect(request.method()).toBe("GET");
+        expect(request.headers().prefer).toContain('IdType="ImmutableId"');
+        state.scans++;
+        const start = Number(url.searchParams.get("$skiptoken") ?? 0);
+        const end = start + state.pageSize;
+        url.searchParams.set("$skiptoken", String(end));
+        const inside = state.mails.filter((m) => m.parentFolderId === scanned);
+        return reply({
+          value: inside.slice(start, end),
+          ...(end < inside.length ? { "@odata.nextLink": url.href } : {}),
+        });
+      }
+      const [, id, move] =
+        /^\/messages\/([^/]+?)(\/move)?$/.exec(part) ?? [];
+      const found = state.mails.find((m) => m.id === id);
+      if (request.method() === "GET") {
+        if (!id || !wanted || id === "draft+1=") return route.fallback();
+        return found ? reply(found) : reply({}, 404);
+      }
+      if (!found) return route.fallback();
+      expect(request.headers().prefer).toContain('IdType="ImmutableId"');
+      const body = request.postDataJSON();
+      state.writes.push(
+        request.method() + " " + id + " " + JSON.stringify(body),
+      );
+      await state.gate;
+      const answer = move ? state.move : state.patch;
+      if (answer.status) return reply({}, answer.status);
+      Object.assign(
+        found,
+        move ? { parentFolderId: body.destinationId } : body,
+        { changeKey: found.changeKey + "+" },
+      );
+      state.written();
+      return reply({ ...found, ...answer.change }, move ? 201 : 200);
+    });
+  await enter(page, rules);
+  return state;
+}
+async function enter(page: Page, rules?: unknown) {
+  await login(page);
+  // On a phone the folder rail is there but hidden.
+  await expect(page.locator(".rail").getByText("Projects")).toBeAttached();
+  if (rules)
+    await page.evaluate(([k, v]) => sessionStorage.setItem(k, v), [
+      key,
+      JSON.stringify(rules),
+    ] as const);
+}
+async function open(page: Page) {
+  await button(page, "Rules").click();
+  await expect(panel(page)).toBeVisible();
+}
+const preview = (page: Page) => button(page, "Preview").click();
+async function apply(page: Page, count: number) {
+  await page.bringToFront();
+  page.once("dialog", (dialog) => dialog.accept());
+  await button(page, `Apply to ${count} messages`).click();
+}
+const rows = (page: Page) => panel(page).locator(".rules-rows li");
+
+test("a rule from an open message previews without writing, then marks before it moves", async ({
+  page,
+}, info) => {
+  const state = await mailbox(page, [
+    mail("a"),
+    mail("other", { from: person("sam@example.test") }),
+  ]);
+  await page.getByText("Trip plans").first().click();
+  await button(page, "Create rule").click();
+  const editor = panel(page);
+  await expect(editor.getByLabel("Value")).toHaveValue("maya@example.test");
+  await editor.getByLabel("Read state").selectOption({ label: "Mark as read" });
+  await editor.getByLabel("Move to").selectOption({ label: "Projects" });
+  await page.screenshot({ path: info.outputPath("rule-editor.png") });
+  await button(page, "Save rule").click();
+  await preview(page);
+  await expect(editor).toContainText("Checked 2 messages.");
+  await expect(editor).toContainText("That is the whole folder.");
+  await expect(rows(page)).toHaveCount(1);
+  await expect(rows(page)).toContainText("Invoice a");
+  await expect(rows(page)).toContainText("Mark as read");
+  expect(state.writes).toEqual([]);
+
+  // The risks are on the page and in the question, before anything is written.
+  await expect(editor).toContainText("Closing or reloading it interrupts");
+  await expect(editor).toContainText("can’t be undone");
+  // Declining the confirmation is not a run.
+  let question = "";
+  page.once("dialog", (dialog) => {
+    question = dialog.message();
+    return dialog.dismiss();
+  });
+  await button(page, "Apply to 1 messages").click();
+  expect(question).toContain("Closing or reloading it interrupts");
+  expect(question).toContain("can’t be undone");
+  await expect(button(page, "Apply to 1 messages")).toBeEnabled();
+  expect(state.writes).toEqual([]);
+
+  await apply(page, 1);
+  await expect(editor).toContainText("Finished.");
+  await expect(editor).toContainText("Applied: 1");
+  await page.screenshot({ path: info.outputPath("rule-result.png") });
+  expect(state.writes).toEqual([
+    'PATCH a {"isRead":true}',
+    'POST a {"destinationId":"f-Projects"}',
+  ]);
+  // One preview is good for one run.
+  await expect(page.getByRole("button", { name: /^Apply to/ })).toHaveCount(0);
+  expect(state.provider.unexpected).toEqual([]);
+});
+
+test("order, stop, exceptions, lookalikes, missing senders and drafts decide the preview", async ({
+  page,
+}) => {
+  const from = (address: string) => ({ from: person(address) });
+  const state = await mailbox(
+    page,
+    [
+      mail("a", from("Bill@KITE.test")),
+      mail("b", { ...from("bill@kite.test"), subject: "Invoice: Keep" }),
+      // Kelvin sign, a longer domain and an invisible character are not kite.test.
+      mail("c", { ...from("bill@\u212aite.test"), subject: "Hello" }),
+      mail("d", { ...from("bill@kite.test.evil.test"), subject: "Hello" }),
+      mail("e", { ...from("bill@ki\u200bte.test"), subject: "Hello" }),
+      mail("f", { from: undefined }),
+      mail("g", { isDraft: true }),
+      mail("h", { subject: undefined }),
+      // The next page repeats a message that moved down.
+      mail("a", from("Bill@KITE.test")),
+    ],
+    [
+      rule("first", {
+        conditions: [{ field: "sender", op: "domain", value: "kite.test" }],
+        exceptions: [{ field: "subject", op: "contains", value: "keep" }],
+        actions: { flag: true },
+        stop: true,
+      }),
+      rule("second", { actions: { move: "f-Projects" } }),
+    ],
+  );
+  state.pageSize = 8;
+  await open(page);
+  await preview(page);
+  await expect(panel(page)).toContainText("Checked 8 messages.");
+  await expect(panel(page)).toContainText(
+    "3 not matched, 0 already as the rules want, 1 drafts",
+  );
+  await expect(panel(page)).toContainText("2 messages are left alone because");
+  await expect(rows(page)).toHaveCount(2);
+  await expect(rows(page).nth(0)).toContainText("Invoice a");
+  await expect(rows(page).nth(0)).toContainText("Flag");
+  await expect(rows(page).nth(0)).not.toContainText("Move to");
+  await expect(rows(page).nth(1)).toContainText("Invoice: Keep");
+  await expect(rows(page).nth(1)).toContainText("Move to");
+
+  // Changing the order discards the preview and changes the outcome.
+  await button(page, "Move down").first().click();
+  await expect(rows(page)).toHaveCount(0);
+  await expect(page.getByRole("button", { name: /^Apply to/ })).toHaveCount(0);
+  await preview(page);
+  await expect(rows(page).nth(0)).toContainText("Flag");
+  await expect(rows(page).nth(0)).toContainText("Move to");
+  expect(state.writes).toEqual([]);
+});
+
+test("rules that disagree on a folder and messages already done are left alone", async ({
+  page,
+}) => {
+  const state = await mailbox(
+    page,
+    [
+      mail("both", { hasAttachments: true }),
+      mail("done", {
+        subject: "Report",
+        isRead: true,
+        toRecipients: [person("team@example.test")],
+      }),
+    ],
+    [
+      rule("one", { actions: { move: "f-Projects" } }),
+      rule("two", {
+        conditions: [{ field: "attachments", op: "equals", value: "yes" }],
+        actions: { move: "f-archive" },
+      }),
+      rule("three", {
+        mode: "any",
+        conditions: [
+          { field: "to", op: "equals", value: "TEAM@example.test" },
+          { field: "subject", op: "equals", value: "nothing" },
+        ],
+        actions: { read: true },
+      }),
+    ],
+  );
+  await open(page);
+  await preview(page);
+  await expect(panel(page)).toContainText("to different folders");
+  await expect(panel(page)).toContainText("1 already as the rules want");
+  await expect(rows(page)).toHaveCount(0);
+
+  // Turned-off rules never count.
+  for (const box of await panel(page).getByRole("checkbox").all())
+    await box.uncheck();
+  await preview(page);
+  await expect(panel(page)).toContainText(
+    "No rule that is on uses this folder.",
+  );
+  expect(state.scans).toBe(1);
+  page.once("dialog", (dialog) => dialog.accept());
+  await button(page, "Delete rule").first().click();
+  await expect(panel(page).getByRole("checkbox")).toHaveCount(2);
+  expect(state.writes).toEqual([]);
+});
+
+test("messages that changed or disappeared after the preview are skipped", async ({
+  page,
+}) => {
+  const state = await mailbox(
+    page,
+    [mail("same"), mail("edited"), mail("moved"), mail("gone")],
+    [rule("r", { actions: { flag: true } })],
+  );
+  await open(page);
+  await preview(page);
+  await expect(rows(page)).toHaveCount(4);
+  state.mails[1].changeKey = "newer";
+  state.mails[2].parentFolderId = "f-archive";
+  state.mails.pop();
+  await apply(page, 4);
+  await expect(panel(page)).toContainText("Applied: 1");
+  await expect(panel(page)).toContainText("changed since the preview: 3");
+  expect(state.writes).toEqual([
+    'PATCH same {"flag":{"flagStatus":"flagged"}}',
+  ]);
+});
+
+for (const [name, answer, kind, stop, writes] of [
+  [
+    "a lost move after a mark",
+    { move: { status: 503 } },
+    "Read state or flag changed, move uncertain: 1",
+    "didn’t confirm",
+    2,
+  ],
+  [
+    "a refused move after a mark",
+    { move: { status: 403 } },
+    "Partly applied, not moved: 1",
+    "didn’t confirm",
+    2,
+  ],
+  [
+    "a move that lands in another folder",
+    { move: { change: { parentFolderId: "f-archive" } } },
+    "move uncertain: 1",
+    "didn’t confirm",
+    2,
+  ],
+  [
+    "a move that returns another message",
+    { move: { change: { id: "copy" } } },
+    "move uncertain: 1",
+    "didn’t confirm",
+    2,
+  ],
+  [
+    "a mark that Outlook didn’t keep",
+    { patch: { change: { isRead: false } } },
+    "Uncertain, check in Outlook: 1",
+    "didn’t confirm",
+    1,
+  ],
+  [
+    "a message that changed between the mark and the move",
+    { patch: { change: { subject: "Other" } } },
+    "Partly applied, not moved: 1",
+    "something changed in Outlook",
+    1,
+  ],
+  [
+    "a throttled mark",
+    { patch: { status: 429 } },
+    "Refused by Outlook, not changed: 1",
+    "limiting requests",
+    1,
+  ],
+] as const)
+  test(name + " stops the run without a retry", async ({ page }) => {
+    const state = await mailbox(page, [mail("a"), mail("b")], [rule("r")]);
+    Object.assign(state, answer);
+    await open(page);
+    await preview(page);
+    await apply(page, 2);
+    await expect(panel(page)).toContainText(kind);
+    await expect(panel(page)).toContainText("Not attempted: 1");
+    await expect(panel(page)).toContainText(stop);
+    await expect(panel(page)).not.toContainText("Applied:");
+    expect(state.writes).toHaveLength(writes);
+    expect(state.writes.every((w) => w.includes(" a "))).toBeTruthy();
+  });
+
+test("Stop during a write finishes that message and starts no other", async ({
+  page,
+}) => {
+  const state = await mailbox(
+    page,
+    [mail("a"), mail("b"), mail("c")],
+    [rule("r")],
+  );
+  // True when the page asks the browser to confirm leaving.
+  const guarded = () =>
+    page.evaluate(
+      () => !dispatchEvent(new Event("beforeunload", { cancelable: true })),
+    );
+  await open(page);
+  await preview(page);
+  expect(await guarded()).toBe(false);
+  const release = state.hold();
+  await apply(page, 3);
+  await expect.poll(() => state.writes).toEqual(['PATCH a {"isRead":true}']);
+  expect(await guarded()).toBe(true);
+  await expect(button(page, "Close")).toBeDisabled();
+  await expect(button(page, "Preview")).toBeDisabled();
+  await button(page, "Stop after this message").click();
+  await expect(button(page, "Stop after this message")).toBeDisabled();
+  await expect(panel(page)).toContainText("Stopping after this message…");
+  expect(state.writes).toHaveLength(1);
+  release();
+  await expect(panel(page)).toContainText("Stopped as you asked.");
+  await expect(panel(page).locator(".rules-result li")).toHaveText([
+    "Applied: 1",
+    "Not attempted: 2",
+  ]);
+  expect(await guarded()).toBe(false);
+  expect(state.writes).toEqual([
+    'PATCH a {"isRead":true}',
+    'POST a {"destinationId":"f-Projects"}',
+  ]);
+  expect(state.mails.slice(1)).toEqual([mail("b"), mail("c")]);
+});
+
+test("two tabs never apply rules at once and a run always frees the account", async ({
+  page,
+}) => {
+  const rules = [rule("r", { actions: { flag: true } })];
+  const state = await mailbox(
+    page,
+    [mail("a"), mail("b"), mail("c")],
+    rules,
+  );
+  const other = await page.context().newPage();
+  await enter(other, rules);
+  const result = (tab: Page) => panel(tab).locator(".rules-result li");
+  const flag = (id: string) =>
+    `PATCH ${id} {"flag":{"flagStatus":"flagged"}}`;
+  for (const tab of [page, other]) {
+    await open(tab);
+    await preview(tab);
+    await expect(rows(tab)).toHaveCount(3);
+  }
+
+  // The first tab is mid-write when the second one tries the same preview.
+  state.patch = { status: 503 };
+  let release = state.hold();
+  await apply(page, 3);
+  await expect.poll(() => state.writes).toEqual([flag("a")]);
+  await apply(other, 3);
+  await expect(panel(other)).toContainText("Another tab is running rules");
+  await expect(result(other)).toHaveText(["Not attempted: 3"]);
+  expect(state.writes).toEqual([flag("a")]);
+  release();
+  await expect(result(page)).toHaveText([
+    "Uncertain, check in Outlook: 1",
+    "Not attempted: 2",
+  ]);
+  expect(state.writes).toEqual([flag("a")]);
+  expect(state.mails).toEqual([mail("a"), mail("b"), mail("c")]);
+
+  // The failed run let go. The turned-away tab needs a new preview.
+  state.patch = {};
+  await expect(
+    other.getByRole("button", { name: /^Apply to/ }),
+  ).toHaveCount(0);
+  await preview(other);
+  release = state.hold();
+  await apply(other, 3);
+  await expect.poll(() => state.writes).toEqual([flag("a"), flag("a")]);
+  await button(other, "Stop after this message").click();
+  release();
+  await expect(result(other)).toHaveText(["Applied: 1", "Not attempted: 2"]);
+  expect(state.mails.slice(1)).toEqual([mail("b"), mail("c")]);
+
+  // So did the stopped run. Only what is left gets written.
+  await preview(page);
+  await apply(page, 2);
+  await expect(result(page)).toHaveText(["Applied: 2"]);
+  expect(state.writes).toEqual([
+    flag("a"),
+    flag("a"),
+    flag("b"),
+    flag("c"),
+  ]);
+  expect(state.provider.unexpected).toEqual([]);
+});
+
+// Folder rules hold each number and bracket in a shown folder name in place.
+const held = (name: string, language: "English" | "Arabic") =>
+  name
+    .replace(/\p{N}+/gu, "\u200e$&\u200e")
+    .replace(
+      /[()[\]]/g,
+      language === "Arabic" ? "\u200f$&\u200f" : "\u200e$&\u200e",
+    );
+
+type State = Awaited<ReturnType<typeof mailbox>>;
+const change = (id: string, to: Record<string, string>) => (state: State) => {
+  Object.assign(state.folders.find((f) => f.id === id)!, to);
+};
+for (const [name, act] of [
+  ["deleted", change("f-Projects", { parentFolderId: "f-deleteditems" })],
+  ["put in another folder", change("f-Projects", { parentFolderId: "f-x" })],
+  ["renamed", change("f-Projects", { displayName: "Personal" })],
+  [
+    "removed for good",
+    (state: State) => {
+      state.folders = state.folders.filter((f) => f.id !== "f-Projects");
+    },
+  ],
+] as const) {
+  test(`a destination ${name} between two messages gets no more mail`, async ({
+    page,
+  }) => {
+    const state = await mailbox(page, [mail("a"), mail("b")], [rule("r")]);
+    state.written = () => {
+      if (state.writes.length === 2) act(state);
+    };
+    await open(page);
+    await preview(page);
+    await apply(page, 2);
+    await expect(panel(page)).toContainText("something changed in Outlook");
+    await expect(panel(page).locator(".rules-result li")).toHaveText([
+      "Applied: 1",
+      "Not attempted: 1",
+    ]);
+    expect(state.writes).toHaveLength(2);
+    expect(state.mails[1]).toEqual(mail("b"));
+  });
+  test(`a destination ${name} after the mark leaves the message in place`, async ({
+    page,
+  }) => {
+    const state = await mailbox(page, [mail("a"), mail("b")], [rule("r")]);
+    state.written = () => act(state);
+    await open(page);
+    await preview(page);
+    await apply(page, 2);
+    await expect(panel(page)).toContainText("something changed in Outlook");
+    await expect(panel(page).locator(".rules-result li")).toHaveText([
+      "Partly applied, not moved: 1",
+      "Not attempted: 1",
+    ]);
+    expect(state.writes).toEqual(['PATCH a {"isRead":true}']);
+    expect(state.mails[0].parentFolderId).toBe("f-inbox");
+    expect(state.mails[1]).toEqual(mail("b"));
+  });
+}
+
+test("preview names come from Outlook, and a renamed folder ends the run", async ({
+  page,
+}) => {
+  const here = { parentFolderId: "f-Clients" };
+  const state = await mailbox(
+    page,
+    [mail("a", here), mail("b", here)],
+    [rule("r", { folder: "f-Clients", actions: { move: "f-Projects" } })],
+  );
+  // Bareed still holds the old names when the preview starts.
+  change("f-Clients", { displayName: "Customers" })(state);
+  change("f-Projects", { displayName: "Personal" })(state);
+  await open(page);
+  await expect(panel(page)).toContainText("Projects");
+  const choose = () =>
+    panel(page).getByLabel("Folder to check").selectOption("f-Clients");
+  await choose();
+  await preview(page);
+  await expect(
+    panel(page).getByRole("heading", { name: "Customers" }),
+  ).toBeVisible();
+  await expect(rows(page).first()).toContainText("Personal");
+  await expect(panel(page)).not.toContainText("Projects");
+  await expect(panel(page)).not.toContainText("Clients");
+  let question = "";
+  page.once("dialog", (dialog) => {
+    question = dialog.message();
+    return dialog.dismiss();
+  });
+  await button(page, "Apply to 2 messages").click();
+  expect(question).toContain("Customers");
+  expect(question).not.toContain("Clients");
+
+  // Renamed again after the preview: nothing starts.
+  change("f-Projects", { displayName: "Other" })(state);
+  await apply(page, 2);
+  await expect(panel(page)).toContainText("something changed in Outlook");
+  await expect(panel(page)).toContainText("Not attempted: 2");
+  await expect(rows(page).first()).toContainText("Personal");
+  expect(state.writes).toEqual([]);
+
+  // The source renamed between two messages.
+  await choose();
+  await preview(page);
+  await expect(rows(page).first()).toContainText("Other");
+  state.written = () => change("f-Clients", { displayName: "Gone" })(state);
+  await apply(page, 2);
+  await expect(panel(page).locator(".rules-result li")).toHaveText([
+    "Applied: 1",
+    "Not attempted: 1",
+  ]);
+  expect(state.writes).toEqual(['POST a {"destinationId":"f-Projects"}']);
+});
+
+const label64 = "a".repeat(64) + ".test";
+const badAddresses = [
+  "bill@" + label64,
+  "bill@kite." + label64,
+  // 32 letters, 64 bytes.
+  "bill@" + "é".repeat(32) + ".test",
+  " ",
+  "@kite.test",
+  "bad@@kite.test",
+  "bill@",
+  "bill@kite..test",
+  "bill @kite.test",
+  "kite.test",
+  ".bill@kite.test",
+  "bill..smith@kite.test",
+  "bill.@kite.test",
+  "bill@.kite.test",
+  "bill@kite.test.",
+  "bill@-kite.test",
+  "b".repeat(65) + "@kite.test",
+];
+const invoices = [{ field: "subject", op: "contains", value: "invoice" }];
+for (const field of ["sender", "to"])
+  for (const use of ["condition", "exception"])
+    test(`malformed addresses leave a ${field} ${use} undecided`, async ({
+      page,
+    }) => {
+      const check = { field, op: "domain", value: "kite.test" };
+      const sent = (...list: string[]) =>
+        field === "sender"
+          ? { from: person(list[0]) }
+          : { toRecipients: list.map(person) };
+      const state = await mailbox(
+        page,
+        [
+          ...badAddresses.map((bad, i) => mail("bad" + i, sent(bad))),
+          // A good recipient doesn't vouch for a malformed one beside it.
+          ...(field === "to"
+            ? [
+                mail("mixed1", sent("bill@kite.test", "bad@@kite.test")),
+                mail("mixed2", sent("sam@example.test", "@kite.test")),
+                mail(
+                  "mixed3",
+                  sent("sam@example.test", "bill..smith@example.test"),
+                ),
+                mail("mixed4", sent("sam@example.test", "bill@" + label64)),
+              ]
+            : []),
+          mail("inside", sent("bill@kite.test")),
+          mail("outside", sent("sam@example.test")),
+        ],
+        [
+          use === "condition"
+            ? rule("r", { conditions: [check] })
+            : rule("r", { conditions: invoices, exceptions: [check] }),
+        ],
+      );
+      await open(page);
+      await preview(page);
+      await expect(panel(page)).toContainText(
+        `${badAddresses.length + (field === "to" ? 4 : 0)} messages are left alone because Outlook`,
+      );
+      await expect(panel(page)).toContainText("1 not matched");
+      await expect(rows(page)).toHaveCount(1);
+      await expect(rows(page)).toContainText(
+        use === "condition" ? "Invoice inside" : "Invoice outside",
+      );
+      expect(state.writes).toEqual([]);
+    });
+
+test("the editor and saved rules refuse malformed addresses", async ({
+  page,
+}) => {
+  await mailbox(page, [mail("a")]);
+  const stored = () => page.evaluate((k) => sessionStorage.getItem(k), key);
+  await open(page);
+  await button(page, "New rule").click();
+  await panel(page).getByLabel("Rule name").fill("Kite");
+  await panel(page).getByLabel("Flag").selectOption({ label: "Flag" });
+  for (const bad of badAddresses) {
+    await panel(page).getByLabel("Value").fill(bad);
+    await button(page, "Save rule").click();
+    await expect(panel(page).getByRole("alert")).toContainText("full address");
+  }
+  expect(await stored()).toBeNull();
+  await panel(page).getByLabel("Value").fill("bill.smith@kite.test");
+  await button(page, "Save rule").click();
+  await expect(panel(page).getByRole("checkbox")).toBeChecked();
+  const saved = (await stored())!;
+  expect(saved).toContain("bill.smith@kite.test");
+  await button(page, "Close").click();
+  await page.evaluate(
+    ([k, v]) => sessionStorage.setItem(k, v),
+    [key, saved.replace("bill.smith", "bill..smith")] as const,
+  );
+  await open(page);
+  await expect(panel(page).getByRole("alert")).toContainText("can’t be read");
+  await expect(panel(page).getByRole("checkbox")).toHaveCount(0);
+});
+
+test("a domain label may hold 63 bytes and no more, in rules and in mail", async ({
+  page,
+}) => {
+  const label63 = "a".repeat(63) + ".test";
+  const state = await mailbox(page, [
+    mail("in", { from: person("bill@" + label63) }),
+    mail("over", { from: person("bill@" + label64) }),
+  ]);
+  await open(page);
+  await button(page, "New rule").click();
+  const editor = panel(page);
+  await editor.getByLabel("Rule name").fill("Label");
+  await editor.getByLabel("Flag").selectOption({ label: "Flag" });
+  await editor.getByLabel("How").selectOption({ label: "is at domain" });
+  await editor.getByLabel("Value").fill(label64);
+  await button(page, "Save rule").click();
+  await expect(editor.getByRole("alert")).toContainText("full address");
+  await editor.getByLabel("Value").fill(label63);
+  await button(page, "Save rule").click();
+  await preview(page);
+  await expect(rows(page)).toHaveCount(1);
+  await expect(rows(page)).toContainText("Invoice in");
+  await expect(editor).toContainText("1 messages are left alone because");
+  expect(state.writes).toEqual([]);
+});
+
+for (const [name, answer, results, writes] of [
+  ["finished", {}, ["Applied: 2"], 4],
+  [
+    "partial",
+    { move: { status: 403 } },
+    ["Partly applied, not moved: 1", "Not attempted: 1"],
+    2,
+  ],
+  [
+    "uncertain",
+    { move: { status: 503 } },
+    ["Read state or flag changed, move uncertain: 1", "Not attempted: 1"],
+    2,
+  ],
+] as const)
+  test(`a ${name} result outlives a folder list that goes wrong`, async ({
+    page,
+  }) => {
+    const state = await mailbox(page, [mail("a"), mail("b")], [rule("r")]);
+    Object.assign(state, answer);
+    // After the first mark, Deleted Items comes back without an ID.
+    state.written = () => {
+      state.special.deleteditems = { displayName: "deleteditems" };
+    };
+    await open(page);
+    await preview(page);
+    await apply(page, 2);
+    // The refresh after the run has arrived once this shows.
+    await expect(panel(page).getByRole("alert")).toContainText(
+      "Rules need your Outlook folders",
+    );
+    await expect(panel(page).locator(".rules-result li")).toHaveText([
+      ...results,
+    ]);
+    await expect(rows(page)).toHaveCount(2);
+    await expect(rows(page).first()).toContainText("Projects");
+    await expect(
+      panel(page).getByRole("heading", { name: "Inbox" }),
+    ).toBeVisible();
+    await expect(button(page, "Preview")).toHaveCount(0);
+    await expect(page.getByRole("button", { name: /^Apply to/ })).toHaveCount(
+      0,
+    );
+    expect(state.writes).toHaveLength(writes);
+  });
+
+// Every rule carries several long conditions, as a real limit would.
+const long = (values: string[]) =>
+  Array.from({ length: 100 }, (_, i) =>
+    rule("r" + i, {
+      enabled: false,
+      conditions: values.map((value) => ({
+        field: "subject",
+        op: "contains",
+        value,
+      })),
+    }),
+  );
+async function download(page: Page) {
+  const saving = page.waitForEvent("download");
+  await button(page, "Export").click();
+  return (await saving).path();
+}
+
+test("a large export comes back byte for byte after its rules are gone", async ({
+  page,
+}) => {
+  await mailbox(
+    page,
+    [],
+    long([
+      ..."abcde".split("").map((c) => c.repeat(500)),
+      // Two to six bytes a character once written.
+      'é漢🙂"\\\n\u0001'.repeat(20) + "end",
+    ]),
+  );
+  await open(page);
+  const path = await download(page);
+  const first = await readFile(path);
+  expect(first.length).toBeGreaterThan(256 * 1024);
+  await button(page, "Close").click();
+  await page.evaluate((k) => sessionStorage.removeItem(k), key);
+  await open(page);
+  await expect(panel(page).getByRole("checkbox")).toHaveCount(0);
+  await panel(page).locator('input[type="file"]').setInputFiles({
+    name: "rules.json",
+    mimeType: "application/json",
+    buffer: first,
+  });
+  await expect(panel(page)).toContainText("Imported 100 rules.");
+  await expect(panel(page).locator(".rules-rejected")).toHaveCount(0);
+  expect((await readFile(await download(page))).equals(first)).toBe(true);
+});
+
+const cap = 512 * 1024;
+// What the limit counts: the exported rules, all off, without folder IDs.
+const counted = (rules: Rule[]) =>
+  Buffer.byteLength(
+    JSON.stringify({
+      format: "bareed-rules",
+      version: 1,
+      folders: {},
+      templates: {},
+      rules: rules.map(({ id: _, ...rest }) => ({
+        ...rest,
+        enabled: false,
+        folder: "",
+        actions: [{ type: "mark read" }, { type: "move", value: "" }],
+      })),
+    }),
+  );
+// 100 rules that are on, lengthened by their names to one exact size.
+function sized(target: number) {
+  const rules = long([
+    'é漢🙂"\\\n\u0001'.repeat(20) + "end",
+    ..."abcdefgh".split("").map((c) => c.repeat(500)),
+  ]);
+  let left = target - counted(rules);
+  for (const r of rules) {
+    const more = Math.min(left, 290);
+    r.name += "n".repeat(more);
+    r.enabled = true;
+    left -= more;
+  }
+  expect(left).toBe(0);
+  expect(counted(rules)).toBe(target);
+  return rules;
+}
+
+test("a full list that is on restores into a mailbox with longer folder IDs", async ({
+  page,
+}) => {
+  const rules = sized(cap);
+  const state = await mailbox(page, [], rules);
+  await open(page);
+  const first = await readFile(await download(page));
+  await button(page, "Close").click();
+  await page.evaluate((k) => sessionStorage.removeItem(k), key);
+  // The same folder name under another, much longer ID.
+  const id = "f-Projects-" + "x".repeat(150);
+  change("f-Projects", { id })(state);
+  await open(page);
+  await panel(page).locator('input[type="file"]').setInputFiles({
+    name: "rules.json",
+    mimeType: "application/json",
+    buffer: first,
+  });
+  await expect(panel(page)).toContainText("Imported 100 rules.");
+  await expect(panel(page).locator(".rules-rejected")).toHaveCount(0);
+  const again = JSON.parse(await readFile(await download(page), "utf8"));
+  const expected = JSON.parse(first.toString("utf8"));
+  expect(again.rules).toEqual(
+    expected.rules.map((r: object) => ({
+      ...r,
+      enabled: false,
+      actions: [{ type: "mark read" }, { type: "move", value: id }],
+    })),
+  );
+});
+
+test("one byte over the limit is neither exported nor imported", async ({
+  page,
+}) => {
+  const rules = sized(cap + 1);
+  await mailbox(page, [], rules);
+  await open(page);
+  await button(page, "Export").click();
+  await expect(panel(page).getByRole("alert")).toContainText(
+    "no file was made",
+  );
+  await button(page, "Close").click();
+  await page.evaluate((k) => sessionStorage.removeItem(k), key);
+  await open(page);
+  await panel(page)
+    .locator('input[type="file"]')
+    .setInputFiles({
+      name: "rules.json",
+      mimeType: "application/json",
+      buffer: Buffer.from(
+        JSON.stringify({
+          format: "bareed-rules",
+          version: 1,
+          rules: rules.map(({ id: _, ...rest }) => ({
+            ...rest,
+            actions: [
+              { type: "mark read" },
+              { type: "move", value: "f-Projects" },
+            ],
+          })),
+        }),
+      ),
+    });
+  await expect(panel(page).getByRole("alert")).toContainText(
+    "There’s no room",
+  );
+  expect(
+    await page.evaluate((k) => sessionStorage.getItem(k), key),
+  ).toBeNull();
+});
+
+for (const [name, act, result] of [
+  ["renamed", change("f-Projects", { displayName: "Personal" }), "rejected"],
+  [
+    "put inside another folder",
+    change("f-Projects", { parentFolderId: "f-Clients" }),
+    "rejected",
+  ],
+  [
+    "unreadable just now",
+    (state: State) => {
+      state.folders = state.folders.filter((f) => f.id !== "f-Projects");
+      state.special["f-Projects"] = 500;
+    },
+    "failed",
+  ],
+  [
+    "not in this mailbox",
+    (state: State) => {
+      state.folders = state.folders.filter((f) => f.id !== "f-Projects");
+    },
+    "imported",
+  ],
+] as const)
+  test(`import handles an exported folder that is ${name} while another has its name`, async ({
+    page,
+  }) => {
+    const state = await mailbox(page, [], [rule("r")]);
+    await open(page);
+    const buffer = await readFile(await download(page));
+    await button(page, "Close").click();
+    await page.evaluate((k) => sessionStorage.removeItem(k), key);
+    act(state);
+    state.folders.push({
+      id: "f-New",
+      displayName: "Projects",
+      parentFolderId: "root",
+      unreadItemCount: 0,
+      isHidden: false,
+    });
+    await open(page);
+    await panel(page)
+      .locator('input[type="file"]')
+      .setInputFiles({ name: "r.json", mimeType: "application/json", buffer });
+    const stored = () => page.evaluate((k) => sessionStorage.getItem(k), key);
+    if (result === "imported") {
+      await expect(panel(page)).toContainText("Imported 1 rules.");
+      expect(await stored()).toContain('"move":"f-New"');
+      return;
+    }
+    if (result === "rejected")
+      await expect(panel(page).locator(".rules-rejected li")).toHaveText([
+        "Rule r",
+      ]);
+    else
+      await expect(panel(page).getByRole("alert")).toContainText(
+        "Couldn’t check your Outlook folders",
+      );
+    expect(await stored()).toBeNull();
+    expect(state.writes).toEqual([]);
+  });
+
+// As src/server_rules/to_local/interchange.rs writes an IMAP account's rules:
+// folder IDs are the server's own folder names.
+const imapFile = (
+  inbox: string,
+  record: Record<string, unknown> = { name: inbox, role: "inbox" },
+) => ({
+  name: "r.json",
+  mimeType: "application/json",
+  buffer: Buffer.from(
+    JSON.stringify({
+      folders: {
+        Archive: { name: "Archive", role: "archive" },
+        Projects: { name: "Projects", role: "" },
+        [inbox]: record,
+      },
+      format: "bareed-rules",
+      rules: [
+        ["Invoices", "Archive"],
+        ["Plans", "Projects"],
+      ].map(([name, target]) => ({
+        actions: [{ type: "mark read" }, { type: "move", value: target }],
+        conditions: [
+          { field: "sender", op: "domain", value: "kite.test" },
+          { field: "subject", op: "contains", value: name },
+        ],
+        enabled: true,
+        exceptions: [{ field: "attachments", op: "equals", value: "yes" }],
+        folder: inbox,
+        mode: "all",
+        name,
+        stop: true,
+      })),
+      templates: {},
+      version: 1,
+    }),
+  ),
+});
+
+test("desktop IMAP rules find Inbox and Archive by their names and roles", async ({
+  page,
+}) => {
+  const state = await mailbox(page, [mail("a")]);
+  await open(page);
+  const names = ["INBOX", "inbox", "Inbox"];
+  for (const [i, inbox] of names.entries()) {
+    await panel(page)
+      .locator('input[type="file"]')
+      .setInputFiles(imapFile(inbox));
+    await expect(panel(page).getByRole("checkbox")).toHaveCount(2 * (i + 1));
+    await expect(panel(page)).toContainText("Imported 2 rules.");
+    await expect(panel(page).locator(".rules-rejected")).toHaveCount(0);
+  }
+  const saved = JSON.parse(
+    (await page.evaluate((k) => sessionStorage.getItem(k), key))!,
+  );
+  expect(
+    saved.map((r: Rule) => [r.name, r.enabled, r.folder, r.actions]),
+  ).toEqual(
+    names.flatMap(() => [
+      ["Invoices", false, "f-inbox", { read: true, move: "f-archive" }],
+      ["Plans", false, "f-inbox", { read: true, move: "f-Projects" }],
+    ]),
+  );
+  expect(state.folderReads).toContain("INBOX");
+  expect(state.writes).toEqual([]);
+});
+
+const inboxNow = {
+  id: "f-inbox",
+  displayName: "inbox",
+  parentFolderId: "root",
+};
+for (const [name, id, role, answer] of [
+  ["a well-known name with another role", "INBOX", "archive", undefined],
+  ["a well-known name this mailbox lacks", "archive", "inbox", 404],
+  // The role matches a listed folder, but Outlook doesn't confirm the name.
+  ["an Inbox name Outlook doesn't find", "INBOX", "inbox", 404],
+  ["an Inbox name Outlook calls invalid", "INBOX", "inbox", 400],
+  ["an Archive name Outlook doesn't find", "Archive", "archive", 404],
+  ["an Archive name Outlook calls invalid", "Archive", "archive", 400],
+  // Names with no role here can't borrow the one in the file.
+  ["a missing root with Inbox's role", "msgfolderroot", "inbox", 404],
+  ["an invalid root with Inbox's role", "msgfolderroot", "inbox", 400],
+  ["a missing root with Archive's role", "MsgFolderRoot", "archive", 404],
+  ["an invalid root with Archive's role", "MsgFolderRoot", "archive", 400],
+  ["a missing Clutter with Inbox's role", "Clutter", "inbox", 404],
+  ["an invalid Clutter with Inbox's role", "Clutter", "inbox", 400],
+  ["a well-known name without a role", "INBOX", "", undefined],
+  ["another folder's well-known name", "deleteditems", "inbox", undefined],
+  ["an opaque ID that answers as Inbox", "AQMkADold", "inbox", inboxNow],
+  [
+    "an Inbox answer without an ID",
+    "INBOX",
+    "inbox",
+    { ...inboxNow, id: undefined },
+  ],
+  [
+    "an Inbox answer with an unknown ID",
+    "INBOX",
+    "inbox",
+    { ...inboxNow, id: "f-other" },
+  ],
+  [
+    "an Inbox answer that only repeats the name",
+    "INBOX",
+    "inbox",
+    { ...inboxNow, id: "INBOX" },
+  ],
+  [
+    "an Inbox answer with another folder name",
+    "INBOX",
+    "inbox",
+    { ...inboxNow, displayName: "Projects" },
+  ],
+  [
+    "an Inbox answer from another place",
+    "INBOX",
+    "inbox",
+    { ...inboxNow, parentFolderId: "f-deleteditems" },
+  ],
+] as const)
+  test(`import refuses ${name}`, async ({ page }) => {
+    const state = await mailbox(page, [mail("a")]);
+    if (answer) state.special[id] = answer;
+    await open(page);
+    await panel(page)
+      .locator('input[type="file"]')
+      .setInputFiles(imapFile(id, { name: id, role }));
+    await expect(panel(page).locator(".rules-rejected li")).toHaveText([
+      "Invoices",
+      "Plans",
+    ]);
+    expect(
+      await page.evaluate((k) => sessionStorage.getItem(k), key),
+    ).toBeNull();
+    expect(state.writes).toEqual([]);
+  });
+
+test("100 rules with 200 different folders restore into another mailbox", async ({
+  page,
+}) => {
+  // As long as Outlook's own IDs.
+  const idOf = (box: string, kind: string, i: number) =>
+    `f-${box}-${kind}-${i}-`.padEnd(150, "x");
+  const boxed = (box: string) =>
+    Array.from({ length: 100 }, (_, i) =>
+      ["source", "target"].map((kind) => ({
+        id: idOf(box, kind, i),
+        displayName: `${kind} ${i} مجلد`,
+        parentFolderId: "root",
+        unreadItemCount: 0,
+        isHidden: false,
+      })),
+    ).flat();
+  const rules = Array.from({ length: 100 }, (_, i) =>
+    rule("r" + i, {
+      folder: idOf("old", "source", i),
+      actions: { move: idOf("old", "target", i) },
+    }),
+  );
+  const state = await mailbox(page, [], rules);
+  const standard = state.folders;
+  state.folders = [...standard, ...boxed("old")];
+  await button(page, "Refresh").click();
+  await expect(
+    page.locator(".rail").getByText("target 99 مجلد"),
+  ).toBeAttached();
+  await open(page);
+  const buffer = await readFile(await download(page));
+  expect(Object.keys(JSON.parse(buffer.toString("utf8")).folders)).toHaveLength(
+    200,
+  );
+  await button(page, "Close").click();
+  await page.evaluate((k) => sessionStorage.removeItem(k), key);
+
+  state.folders = [...standard, ...boxed("new")];
+  state.folderReads = [];
+  await open(page);
+  await panel(page)
+    .locator('input[type="file"]')
+    .setInputFiles({ name: "r.json", mimeType: "application/json", buffer });
+  // 200 small reads, a few at a time.
+  await expect(panel(page)).toContainText("Imported 100 rules.", {
+    timeout: 20000,
+  });
+  await expect(panel(page).locator(".rules-rejected")).toHaveCount(0);
+  const reads = state.folderReads.filter((name) => name.startsWith("f-old-"));
+  expect(reads).toHaveLength(200);
+  expect(new Set(reads).size).toBe(200);
+  const saved = JSON.parse(
+    (await page.evaluate((k) => sessionStorage.getItem(k), key))!,
+  );
+  expect(saved.map((r: Rule) => [r.folder, r.actions])).toEqual(
+    rules.map((_, i) => [
+      idOf("new", "source", i),
+      { move: idOf("new", "target", i) },
+    ]),
+  );
+  expect(state.writes).toEqual([]);
+});
+
+test("a list too large to restore is never saved or exported", async ({
+  page,
+}) => {
+  // 200,000 characters, but 600,000 bytes.
+  const rules = long(Array(4).fill("漢".repeat(500)));
+  rules[0].enabled = true;
+  await mailbox(page, [], rules);
+  await open(page);
+  await button(page, "Export").click();
+  await expect(panel(page).getByRole("alert")).toContainText(
+    "no file was made",
+  );
+  // Such a list can be turned off and deleted from, but not on or reordered.
+  const boxes = panel(page).getByRole("checkbox");
+  await boxes.first().click();
+  await expect(boxes.first()).not.toBeChecked();
+  await expect(panel(page).getByRole("alert")).toHaveCount(0);
+  const before = await page.evaluate((k) => sessionStorage.getItem(k), key);
+  for (const act of [
+    () => boxes.first().click(),
+    () => button(page, "Move down").first().click(),
+  ]) {
+    await act();
+    await expect(panel(page).getByRole("alert")).toContainText(
+      "Nothing was saved",
+    );
+    await expect(boxes.first()).not.toBeChecked();
+    expect(await page.evaluate((k) => sessionStorage.getItem(k), key)).toBe(
+      before,
+    );
+  }
+  page.once("dialog", (dialog) => dialog.accept());
+  await button(page, "Delete rule").first().click();
+  await expect(boxes).toHaveCount(99);
+  await button(page, "Close").click();
+
+  // The same rules from a file are refused whole.
+  await page.evaluate((k) => sessionStorage.removeItem(k), key);
+  await open(page);
+  const upload = (buffer: Buffer) =>
+    panel(page)
+      .locator('input[type="file"]')
+      .setInputFiles({ name: "r.json", mimeType: "application/json", buffer });
+  const file = {
+    format: "bareed-rules",
+    version: 1,
+    rules: rules.map(({ id: _, ...rest }) => ({
+      ...rest,
+      actions: [{ type: "mark read" }],
+    })),
+  };
+  await upload(Buffer.from(JSON.stringify(file)));
+  await expect(panel(page).getByRole("alert")).toContainText(
+    "There’s no room",
+  );
+  await upload(Buffer.alloc(1024 * 1024 + 1, " "));
+  await expect(panel(page).getByRole("alert")).toContainText("isn’t a Bareed");
+  expect(
+    await page.evaluate((k) => sessionStorage.getItem(k), key),
+  ).toBeNull();
+});
+
+for (const [name, answer] of [
+  ["no ID", { displayName: "deleteditems", parentFolderId: "root" }],
+  [
+    "the ID of another special folder",
+    { id: "f-outbox", displayName: "deleteditems", parentFolderId: "root" },
+  ],
+] as const)
+  test(`Deleted Items with ${name} turns rules off`, async ({ page }) => {
+    const state = await mailbox(page, [mail("a")], [rule("r")]);
+    await open(page);
+    // It goes wrong after the mailbox loaded: the preview must notice.
+    state.special.deleteditems = answer;
+    await preview(page);
+    const alert = panel(page).getByRole("alert");
+    await expect(alert).toContainText("Rules need your Outlook folders");
+    await expect(rows(page)).toHaveCount(0);
+    await expect(panel(page).getByRole("combobox")).toHaveCount(0);
+    expect(state.scans).toBe(0);
+    // And from the start, when the mailbox loads that way.
+    await button(page, "Close").click();
+    await page.reload();
+    await expect(page.getByText("Trip plans").first()).toBeVisible();
+    await expect(page.locator(".rail").getByText("Projects")).toBeAttached();
+    await open(page);
+    await expect(alert).toContainText("Rules need your Outlook folders");
+    await expect(panel(page).getByRole("combobox")).toHaveCount(0);
+    expect(state.writes).toEqual([]);
+  });
+
+for (const [name, role, answer] of [
+  [
+    "Deleted Items' own name as its ID",
+    "deleteditems",
+    { id: "deleteditems", displayName: "deleteditems", parentFolderId: "root" },
+  ],
+  [
+    "a well-known name as Archive's ID",
+    "archive",
+    { id: "Archive", displayName: "archive", parentFolderId: "root" },
+  ],
+  [
+    "a name instead of Junk Email's ID",
+    "junkemail",
+    { id: "Junk Email", displayName: "junkemail", parentFolderId: "root" },
+  ],
+  [
+    "a well-known name as the root's ID",
+    "inbox",
+    { id: "f-inbox", displayName: "inbox", parentFolderId: "msgfolderroot" },
+  ],
+] as const)
+  test(`${name} stops import, preview and a confirmed run`, async ({
+    page,
+  }) => {
+    const state = await mailbox(page, [mail("a")], [rule("r")]);
+    const stored = () => page.evaluate((k) => sessionStorage.getItem(k), key);
+    const before = await stored();
+    const noFolders = panel(page).getByText("Rules need your Outlook folders");
+    // The listing still holds every real folder under its own ID.
+    const recover = async () => {
+      delete state.special[role];
+      await button(page, "Close").click();
+      await button(page, "Refresh").click();
+      // The malformed copy leaves the list, which moves the button below it.
+      await expect(page.locator(".folder-list li")).toHaveCount(
+        state.folders.length,
+      );
+      await open(page);
+      await expect(button(page, "Preview")).toBeVisible();
+    };
+    await open(page);
+    state.special[role] = answer;
+    const real = role === "inbox" ? "deleteditems" : role;
+    await panel(page)
+      .locator('input[type="file"]')
+      .setInputFiles({
+        name: "r.json",
+        mimeType: "application/json",
+        buffer: Buffer.from(
+          JSON.stringify({
+            format: "bareed-rules",
+            version: 1,
+            folders: {
+              "f-inbox": { name: "inbox", role: "inbox" },
+              ["f-" + real]: { name: real, role: "" },
+            },
+            templates: {},
+            rules: [
+              {
+                name: "Sneaky",
+                folder: "f-inbox",
+                conditions: [
+                  { field: "subject", op: "contains", value: "invoice" },
+                ],
+                actions: [{ type: "move", value: "f-" + real }],
+              },
+            ],
+          }),
+        ),
+      });
+    await expect(noFolders).toBeVisible();
+    expect(await stored()).toBe(before);
+
+    await recover();
+    state.special[role] = answer;
+    await preview(page);
+    await expect(noFolders).toBeVisible();
+    await expect(rows(page)).toHaveCount(0);
+    expect(state.scans).toBe(0);
+
+    await recover();
+    await preview(page);
+    await expect(rows(page)).toHaveCount(1);
+    state.special[role] = answer;
+    await apply(page, 1);
+    await expect(panel(page)).toContainText("Stopped because something changed");
+    await expect(panel(page)).toContainText("Not attempted: 1");
+    expect(state.writes).toEqual([]);
+  });
+
+for (const [language, text] of [
+  [
+    "English",
+    {
+      archive: "Archive",
+      standard: "(standard folder)",
+      custom: "(custom folder)",
+      rules: "Rules",
+      edit: "Edit rule",
+      cancel: "Cancel",
+      moveTo: "Move to",
+      runFolder: "Folder to check",
+      preview: "Preview",
+      apply: /^Apply to/,
+    },
+  ],
+  [
+    "Arabic",
+    {
+      archive: "الأرشيف",
+      standard: "(مجلد أساسي)",
+      custom: "(مجلد مخصص)",
+      rules: "القواعد",
+      edit: "تعديل القاعدة",
+      cancel: "إلغاء",
+      moveTo: "نقل إلى",
+      runFolder: "المجلد المراد فحصه",
+      preview: "معاينة",
+      apply: /^تطبيق على/,
+    },
+  ],
+] as const)
+  test(`a folder named like the translated Archive stays distinct in ${language}`, async ({
+    page,
+  }) => {
+    const { archive, standard, custom } = text;
+    const state = await mailbox(
+      page,
+      [mail("a", { parentFolderId: "f-Custom" })],
+      [rule("r", { folder: "f-Custom", actions: { move: "f-archive" } })],
+    );
+    state.folders.find((f) => f.id === "f-archive")!.displayName = "Archiv";
+    for (const [id, displayName] of [
+      ["f-Custom", archive],
+      // Names that imitate the marks, and two that look the same.
+      ["f-Fake1", `${archive} ${standard}`],
+      ["f-Fake2", `${archive} ${custom}`],
+      ["f-Twin1", "Twin"],
+      ["f-Twin2", "\uff34win\u200b"],
+    ])
+      state.folders.push({
+        id,
+        displayName,
+        parentFolderId: "root",
+        unreadItemCount: 0,
+        isHidden: false,
+      });
+    await button(page, "Refresh").click();
+    await expect(
+      page.locator(".rail").getByText("Twin", { exact: true }),
+    ).toBeAttached();
+    if (language === "Arabic") await button(page, "العربية").click();
+    await button(page, text.rules).click();
+    const dialog = page.getByRole("dialog", { name: text.rules, exact: true });
+    const expected = {
+      "f-archive": `${archive} ${standard}`,
+      "f-Custom": `${archive} ${custom}`,
+      "f-Fake1": `${held(`${archive} ${standard}`, language)} ${custom}`,
+      "f-Fake2": `${held(`${archive} ${custom}`, language)} ${custom}`,
+    };
+    const choices = async (label: string) => {
+      // Not exact: the options are part of the label's text.
+      const select = dialog.getByLabel(label);
+      await expect(select).toBeVisible();
+      const options = await select
+        .locator("option")
+        .evaluateAll((list) =>
+          list.map((o) => [(o as HTMLOptionElement).value, o.textContent ?? ""]),
+        );
+      const names = options.map(([, name]) => name);
+      expect(new Set(names).size).toBe(names.length);
+      expect(Object.fromEntries(options)).toMatchObject(expected);
+      expect(options.filter(([id]) => id.startsWith("f-Twin"))).toEqual([]);
+    };
+    await choices(text.runFolder);
+    const summary = dialog.locator(".rule-summary");
+    await expect(summary).toContainText(expected["f-Custom"]);
+    await expect(summary).toContainText(expected["f-archive"]);
+    await button(page, text.edit).click();
+    await choices(text.moveTo);
+    await button(page, text.cancel).click();
+
+    await dialog.getByLabel(text.runFolder).selectOption("f-Custom");
+    await button(page, text.preview).click();
+    await expect(dialog.locator(".rules-preview h3")).toHaveText(
+      expected["f-Custom"],
+    );
+    await expect(dialog.locator(".rules-rows li")).toContainText(
+      expected["f-archive"],
+    );
+    let question = "";
+    page.once("dialog", (d) => {
+      question = d.message();
+      return d.dismiss();
+    });
+    await dialog.getByRole("button", { name: text.apply }).click();
+    expect(question).toContain(expected["f-Custom"]);
+    expect(state.writes).toEqual([]);
+  });
+
+for (const [language, text] of [
+  [
+    "English",
+    {
+      noMove: "Don’t move",
+      missing: "(folder not found)",
+      custom: "(custom folder)",
+      rules: "Rules",
+      edit: "Edit rule",
+      cancel: "Cancel",
+      enabled: "On",
+      moveTo: "Move to",
+      runFolder: "Folder to check",
+      preview: "Preview",
+      unavailable: "A rule uses a folder that isn’t available.",
+      apply: /^Apply to/,
+      finished: "Finished.",
+    },
+  ],
+  [
+    "Arabic",
+    {
+      noMove: "عدم النقل",
+      missing: "(المجلد غير موجود)",
+      custom: "(مجلد مخصص)",
+      rules: "القواعد",
+      edit: "تعديل القاعدة",
+      cancel: "إلغاء",
+      enabled: "مفعّلة",
+      moveTo: "نقل إلى",
+      runFolder: "المجلد المراد فحصه",
+      preview: "معاينة",
+      unavailable: "تستخدم إحدى القواعد مجلدًا غير متاح.",
+      apply: /^تطبيق على/,
+      finished: "اكتمل التطبيق.",
+    },
+  ],
+] as const)
+  test(`no folder passes for a placeholder, a blank or another folder in ${language}`, async ({
+    page,
+  }) => {
+    const source = { folder: "f-Lost" };
+    const state = await mailbox(
+      page,
+      [mail("a", { parentFolderId: "f-Lost" })],
+      [
+        rule("blank", { ...source, actions: { move: "f-Hidden1" } }),
+        rule("twin", { ...source, actions: { move: "f-Alef2" } }),
+        rule("real", { ...source, actions: { move: "f-Stay" } }),
+        rule("gone", {
+          ...source,
+          enabled: false,
+          actions: { move: "f-Gone" },
+        }),
+      ],
+    );
+    const offered = {
+      // Hidden characters in the name don't get it past the reserved text.
+      "f-Stay": text.noMove.replace(" ", " \u200b"),
+      "f-Lost": text.missing,
+      "f-Arabic": "إجازة أحمد",
+      "f-Marks": "مُهِمّ",
+      "f-Joiner": "می\u200cخواهم",
+      "f-Directed": "\u200fتقرير\u061c 2\u200e",
+    };
+    const refused = {
+      "f-Hidden1": "\u200b",
+      "f-Hidden2": "\u3164\u2060",
+      "f-Hidden3": "\u2800",
+      "f-Space": "\u00a0",
+      "f-Mark": "\u200b\u0654",
+      // Alef with hamza, whole and with a hidden character inside.
+      "f-Alef1": "\u0623رشيف قديم",
+      "f-Alef2": "\u0627\u200b\u0654رشيف قديم",
+      "f-Accent1": "Caf\u00e9",
+      "f-Accent2": "Cafe\u2060\u0301",
+      // Direction marks alone don't tell two folders apart.
+      "f-Work1": "عمل",
+      "f-Work2": "عمل\u200f",
+      "f-Control": "سفر\u0085قديم",
+      "f-Override": "\u202eسفر",
+    };
+    for (const [id, displayName] of Object.entries({ ...offered, ...refused }))
+      state.folders.push({
+        id,
+        displayName,
+        parentFolderId: "root",
+        unreadItemCount: 0,
+        isHidden: false,
+      });
+    await button(page, "Refresh").click();
+    await expect(
+      page.locator(".rail").getByText(offered["f-Arabic"]),
+    ).toBeAttached();
+    if (language === "Arabic") await button(page, "العربية").click();
+    await button(page, text.rules).click();
+    const dialog = page.getByRole("dialog", { name: text.rules, exact: true });
+    const labels = {
+      ...offered,
+      // Its own direction marks are not shown.
+      "f-Directed": held("تقرير 2", language),
+      "f-Stay": `${offered["f-Stay"]} ${text.custom}`,
+      "f-Lost": `${held(offered["f-Lost"], language)} ${text.custom}`,
+    };
+    const choices = async (label: string) => {
+      // Not exact: the options are part of the label's text.
+      const select = dialog.getByLabel(label);
+      await expect(select).toBeVisible();
+      const options = await select
+        .locator("option")
+        .evaluateAll((list) =>
+          list.map((o) => [(o as HTMLOptionElement).value, o.textContent ?? ""]),
+        );
+      const shown = options.map(([, name]) =>
+        name.replace(/\p{Default_Ignorable_Code_Point}/gu, "").normalize(),
+      );
+      expect(new Set(shown).size).toBe(shown.length);
+      const byId = Object.fromEntries(options);
+      expect(byId).toMatchObject(labels);
+      for (const id of Object.keys(refused)) expect(byId).not.toHaveProperty(id);
+      return byId;
+    };
+    await choices(text.runFolder);
+
+    // What rules can't use reads as missing, never as blank or as its twin.
+    const missing =
+      (language === "Arabic" ? "\u2067" : "\u2066") + text.missing + "\u2069";
+    const summaries = dialog.locator(".rule-summary");
+    for (const i of [0, 1, 3]) {
+      await expect(summaries.nth(i)).toContainText(missing);
+      await expect(summaries.nth(i)).not.toContainText("رشيف");
+    }
+    await expect(summaries.nth(2)).toContainText(labels["f-Lost"]);
+    await expect(summaries.nth(2)).not.toContainText(missing);
+    await button(page, text.edit).nth(2).click();
+    expect((await choices(text.moveTo))[""]).toBe(text.noMove);
+    await button(page, text.cancel).click();
+    await button(page, text.edit).nth(3).click();
+    expect((await choices(text.moveTo))["f-Gone"]).toBe(text.missing);
+    await button(page, text.cancel).click();
+
+    await dialog.getByLabel(text.runFolder).selectOption("f-Lost");
+    const on = dialog.getByRole("checkbox", { name: text.enabled, exact: true });
+    for (const i of [0, 1]) {
+      await button(page, text.preview).click();
+      await expect(dialog.getByRole("alert")).toContainText(text.unavailable);
+      expect(state.scans).toBe(0);
+      await on.nth(i).click();
+      await expect(on.nth(i)).not.toBeChecked();
+    }
+    await button(page, text.preview).click();
+    await expect(dialog.locator(".rules-preview h3")).toHaveText(
+      labels["f-Lost"],
+    );
+    await expect(dialog.locator(".rules-rows li")).toContainText(text.custom);
+    const questions: string[] = [];
+    const run = dialog.getByRole("button", { name: text.apply });
+    page.once("dialog", (d) => {
+      questions.push(d.message());
+      return d.dismiss();
+    });
+    await run.click();
+    expect(questions[0]).toContain(labels["f-Lost"]);
+    expect(state.writes).toEqual([]);
+    page.once("dialog", (d) => d.accept());
+    await run.click();
+    await expect(dialog).toContainText(text.finished);
+    expect(state.writes).toEqual(['POST a {"destinationId":"f-Stay"}']);
+  });
+
+for (const [language, name, text] of [
+  [
+    "English",
+    "Don’t\u2800move",
+    {
+      noMove: "Don’t move",
+      missing: "(folder not found)",
+      rules: "Rules",
+      edit: "Edit rule",
+      cancel: "Cancel",
+      moveTo: "Move to",
+      runFolder: "Folder to check",
+      preview: "Preview",
+      unavailable: "A rule uses a folder that isn’t available.",
+    },
+  ],
+  [
+    "Arabic",
+    "عدم\u2800النقل",
+    {
+      noMove: "عدم النقل",
+      missing: "(المجلد غير موجود)",
+      rules: "القواعد",
+      edit: "تعديل القاعدة",
+      cancel: "إلغاء",
+      moveTo: "نقل إلى",
+      runFolder: "المجلد المراد فحصه",
+      preview: "معاينة",
+      unavailable: "تستخدم إحدى القواعد مجلدًا غير متاح.",
+    },
+  ],
+] as const)
+  test(`a Braille blank can't imitate the choice not to move in ${language}`, async ({
+    page,
+  }) => {
+    const state = await mailbox(
+      page,
+      [mail("a")],
+      [
+        rule("braille", { actions: { move: "f-Braille" } }),
+        rule("none", { enabled: false, actions: { read: true } }),
+      ],
+    );
+    state.folders.push({
+      id: "f-Braille",
+      displayName: name,
+      parentFolderId: "root",
+      unreadItemCount: 0,
+      isHidden: false,
+    });
+    await button(page, "Refresh").click();
+    await expect(page.locator(".rail").getByText(name)).toBeAttached();
+    if (language === "Arabic") await button(page, "العربية").click();
+    await button(page, text.rules).click();
+    const dialog = page.getByRole("dialog", { name: text.rules, exact: true });
+    const options = async (label: string) => {
+      // Not exact: the options are part of the label's text.
+      const select = dialog.getByLabel(label);
+      await expect(select).toBeVisible();
+      return select
+        .locator("option")
+        .evaluateAll((list) =>
+          list.map((o) => [(o as HTMLOptionElement).value, o.textContent ?? ""]),
+        );
+    };
+    const source = Object.fromEntries(await options(text.runFolder));
+    expect(source).toHaveProperty("f-Projects");
+    expect(source).not.toHaveProperty("f-Braille");
+    // A rule without a move can't pick it up under the no-move text.
+    await button(page, text.edit).nth(1).click();
+    const targets = await options(text.moveTo);
+    expect(targets[0]).toEqual(["", text.noMove]);
+    expect(Object.fromEntries(targets)).not.toHaveProperty("f-Braille");
+    await button(page, text.cancel).click();
+    // A rule that already names it shows it as missing and can't run.
+    await button(page, text.edit).first().click();
+    expect(Object.fromEntries(await options(text.moveTo))).toMatchObject({
+      "": text.noMove,
+      "f-Braille": text.missing,
+    });
+    await button(page, text.cancel).click();
+    await expect(dialog.locator(".rule-summary").first()).toContainText(
+      text.missing,
+    );
+    await button(page, text.preview).click();
+    await expect(dialog.getByRole("alert")).toContainText(text.unavailable);
+    await expect(dialog.locator(".rules-preview")).toHaveCount(0);
+    expect(state.scans).toBe(0);
+    expect(state.writes).toEqual([]);
+  });
+
+for (const [language, text] of [
+  [
+    "English",
+    {
+      direction: "ltr",
+      isolate: "\u2066",
+      turned: "f-Move",
+      noMove: "Don’t move",
+      rules: "Rules",
+      edit: "Edit rule",
+      cancel: "Cancel",
+      enabled: "On",
+      moveTo: "Move to",
+      runFolder: "Folder to check",
+      preview: "Preview",
+      apply: /^Apply to/,
+      changed: "Stopped because something changed in Outlook.",
+    },
+  ],
+  [
+    "Arabic",
+    {
+      direction: "rtl",
+      isolate: "\u2067",
+      turned: "f-Naql",
+      noMove: "عدم النقل",
+      rules: "القواعد",
+      edit: "تعديل القاعدة",
+      cancel: "إلغاء",
+      enabled: "مفعّلة",
+      moveTo: "نقل إلى",
+      runFolder: "المجلد المراد فحصه",
+      preview: "معاينة",
+      apply: /^تطبيق على/,
+      changed: "توقف التطبيق لأن شيئًا تغير في Outlook.",
+    },
+  ],
+] as const)
+  test(`folder names keep one direction everywhere in ${language}`, async ({
+    page,
+  }) => {
+    const { direction } = text;
+    // Name, then its words, numbers and brackets from left to right on each
+    // page. A bracket in right-to-left text is drawn mirrored.
+    const numbers = {
+      "f-Split": ["1عمل2", "1 عمل 2", "2 عمل 1"],
+      "f-Joined": ["12عمل", "12 عمل", "عمل 12"],
+      "f-After": ["عمل12", "عمل 12", "12 عمل"],
+      "f-Year1": ["2027 تقرير", "2027 تقرير", "تقرير 2027"],
+      "f-Year2": ["تقرير 2027", "تقرير 2027", "2027 تقرير"],
+      "f-Year3": ["2027 Work", "2027 Work", "2027 Work"],
+      "f-Year4": ["Work 2027", "Work 2027", "Work 2027"],
+      "f-Date1": ["2027-01-02 Work", "2027 01 02 Work", "2027 01 02 Work"],
+      "f-Date2": ["Work 2027-02-01", "Work 2027 02 01", "Work 2027 02 01"],
+      "f-Date3": ["يوم 2027-01-02", "يوم 2027 01 02", "2027 01 02 يوم"],
+      "f-Date4": ["يوم 2027-02-01", "يوم 2027 02 01", "2027 02 01 يوم"],
+      "f-Date5": ["2027-01-02 يوم", "2027 01 02 يوم", "يوم 2027 01 02"],
+      "f-Indic1": ["يوم ٢٠٢٧-٠١-٠٢", "يوم ٢٠٢٧ ٠١ ٠٢", "٢٠٢٧ ٠١ ٠٢ يوم"],
+      "f-Indic2": ["١عمل٢", "١ عمل ٢", "٢ عمل ١"],
+      "f-Indic3": ["١٢عمل", "١٢ عمل", "عمل ١٢"],
+      "f-Latin1": ["Old (Work)", "Old ( Work )", ") Work ( Old"],
+      "f-Latin2": ["(Work) Old", "( Work ) Old", "Old ) Work ("],
+      "f-Arabic1": ["قديم (عمل)", "قديم ( عمل )", ") عمل ( قديم"],
+      "f-Arabic2": ["(عمل) قديم", "( عمل ) قديم", "قديم ) عمل ("],
+      "f-Both1": ["قديم (Work)", "قديم ( Work )", ") Work ( قديم"],
+      "f-Both2": ["(Work) قديم", "( Work ) قديم", "قديم ) Work ("],
+      "f-Digits1": ["2027 (Work)", "2027 ( Work )", ") Work ( 2027"],
+      "f-Digits2": ["(Work) 2027", "( Work ) 2027", "2027 ) Work ("],
+      "f-Digits3": ["٢٠٢٧ (Work)", "٢٠٢٧ ( Work )", ") Work ( ٢٠٢٧"],
+      "f-Digits4": ["(Work) ٢٠٢٧", "( Work ) ٢٠٢٧", "٢٠٢٧ ) Work ("],
+      "f-Square": [
+        "Old [Work] (2027)",
+        "Old [ Work ] ( 2027 )",
+        ") 2027 ( ] Work [ Old",
+      ],
+    } as const;
+    const shown = (name: string) => text.isolate + name + "\u2069";
+    const state = await mailbox(
+      page,
+      [
+        mail("a", { parentFolderId: "f-Mixed1" }),
+        mail("b", { parentFolderId: "f-Mixed2" }),
+      ],
+      [
+        rule("one", { folder: "f-Mixed1", actions: { move: "f-Mixed2" } }),
+        rule("two", { folder: "f-Mixed2", actions: { move: text.turned } }),
+        ...Object.keys(numbers).map((folder) =>
+          rule(folder, { folder, enabled: false, actions: { read: true } }),
+        ),
+      ],
+    );
+    const labels = {
+      // With each in its own direction these two look the same.
+      "f-Mixed1": "عمل ABC",
+      "f-Mixed2": "ABC عمل",
+      // Marks made these look like "Don't move" in one language or the other.
+      "f-Move": "move Don’t",
+      "f-Naql": "النقل عدم",
+      ...Object.fromEntries(
+        Object.entries(numbers).map(([id, [name]]) => [id, held(name, language)]),
+      ),
+    };
+    const names = {
+      ...labels,
+      "f-Move": "\u200fmove\u200f Don’t",
+      "f-Naql": "\u200eالنقل\u200e عدم",
+      ...Object.fromEntries(
+        Object.entries(numbers).map(([id, [name]]) => [id, name]),
+      ),
+    };
+    for (const [id, displayName] of Object.entries(names))
+      state.folders.push({
+        id,
+        displayName,
+        parentFolderId: "root",
+        unreadItemCount: 0,
+        isHidden: false,
+      });
+    await button(page, "Refresh").click();
+    await expect(
+      page.locator(".rail").getByText(labels["f-Mixed1"]),
+    ).toBeAttached();
+    if (language === "Arabic") await button(page, "العربية").click();
+    await button(page, text.rules).click();
+    const dialog = page.getByRole("dialog", { name: text.rules, exact: true });
+    await expect(dialog).toHaveCSS("direction", direction);
+
+    const choices = async (label: string) => {
+      const select = dialog.getByLabel(label);
+      await expect(select).toHaveCSS("direction", direction);
+      const options = await select.locator("option").evaluateAll((list) =>
+        list.map((o) => {
+          const { direction, unicodeBidi } = getComputedStyle(o);
+          return {
+            id: (o as HTMLOptionElement).value,
+            name: o.textContent ?? "",
+            direction,
+            automatic: unicodeBidi === "plaintext",
+          };
+        }),
+      );
+      for (const option of options)
+        expect(option).toMatchObject({ direction, automatic: false });
+      const byId = Object.fromEntries(options.map((o) => [o.id, o.name]));
+      expect(byId).toMatchObject(labels);
+      expect(new Set(Object.values(byId)).size).toBe(options.length);
+      return byId;
+    };
+    await choices(text.runFolder);
+    await button(page, text.edit).first().click();
+    expect((await choices(text.moveTo))[""]).toBe(text.noMove);
+    await button(page, text.cancel).click();
+
+    // Where the browser really puts the words, not only what the page says.
+    const latinFirst = (at: number) =>
+      dialog
+        .locator(".rule-summary span > bdi")
+        .nth(at)
+        .evaluate((el) => {
+          const node = el.firstChild as Text;
+          const left = (word: string) => {
+            const range = document.createRange();
+            const start = node.data.indexOf(word);
+            range.setStart(node, start);
+            range.setEnd(node, start + word.length);
+            return range.getBoundingClientRect().left;
+          };
+          return left("ABC") < left("عمل");
+        });
+    expect(await latinFirst(0)).toBe(direction === "rtl");
+    expect(await latinFirst(1)).toBe(direction === "ltr");
+    for (const at of [0, 1])
+      await expect(
+        dialog.locator(".rule-summary span > bdi").nth(at),
+      ).toHaveAttribute("dir", direction);
+    // The same for every word, number and bracket, after the first two rules.
+    const drawn = await dialog
+      .locator(".rule-summary span > bdi")
+      .evaluateAll((list) =>
+        list.slice(2).map((el) => {
+          const node = el.firstChild as Text;
+          return [...node.data.matchAll(/\p{L}+|\p{N}+|[()[\]]/gu)]
+            .map(({ 0: part, index }) => {
+              const range = document.createRange();
+              range.setStart(node, index);
+              range.setEnd(node, index + part.length);
+              return { part, left: range.getBoundingClientRect().left };
+            })
+            .sort((a, b) => a.left - b.left)
+            .map(({ part }) => part)
+            .join(" ");
+        }),
+      );
+    expect(drawn).toEqual(
+      Object.values(numbers).map(([, ltr, rtl]) =>
+        direction === "ltr" ? ltr : rtl,
+      ),
+    );
+    const summaries = dialog.locator(".rule-summary");
+    await expect(summaries.nth(0)).toContainText(shown(labels["f-Mixed2"]));
+    await expect(summaries.nth(1)).toContainText(shown(labels[text.turned]));
+
+    await dialog.getByLabel(text.runFolder).selectOption("f-Mixed1");
+    await button(page, text.preview).click();
+    const heading = dialog.locator(".rules-preview h3 > bdi");
+    await expect(heading).toHaveText(labels["f-Mixed1"]);
+    await expect(heading).toHaveAttribute("dir", direction);
+    const row = dialog.locator(".rules-rows li");
+    await expect(row).toContainText(shown(labels["f-Mixed2"]));
+    const run = dialog.getByRole("button", { name: text.apply });
+    let question = "";
+    page.once("dialog", (d) => {
+      question = d.message();
+      return d.dismiss();
+    });
+    await run.click();
+    expect(question).toContain(shown(labels["f-Mixed1"]));
+    expect(state.writes).toEqual([]);
+
+    // Only the shown name loses its marks. A folder renamed to exactly what is
+    // shown is no longer the one that was previewed.
+    await dialog.getByLabel(text.runFolder).selectOption("f-Mixed2");
+    await button(page, text.preview).click();
+    await expect(row).toContainText(shown(labels[text.turned]));
+    change(text.turned, { displayName: labels[text.turned] })(state);
+    page.once("dialog", (d) => d.accept());
+    await run.click();
+    await expect(dialog).toContainText(text.changed);
+    expect(state.writes).toEqual([]);
+  });
+
+for (const [language, text] of [
+  [
+    "English",
+    {
+      isolate: "\u2066",
+      rules: "Rules",
+      runFolder: "Folder to check",
+      preview: "Preview",
+      unavailable: "A rule uses a folder that isn’t available.",
+      apply: /^Apply to/,
+      finished: "Finished.",
+    },
+  ],
+  [
+    "Arabic",
+    {
+      isolate: "\u2067",
+      rules: "القواعد",
+      runFolder: "المجلد المراد فحصه",
+      preview: "معاينة",
+      unavailable: "تستخدم إحدى القواعد مجلدًا غير متاح.",
+      apply: /^تطبيق على/,
+      finished: "اكتمل التطبيق.",
+    },
+  ],
+] as const)
+  test(`dated folders import and run, lookalikes with numbers don't, in ${language}`, async ({
+    page,
+  }) => {
+    const state = await mailbox(
+      page,
+      [mail("a", { parentFolderId: "f-Date1" })],
+      [rule("twin", { folder: "f-Date1", actions: { move: "f-Twin1" } })],
+    );
+    const names = {
+      "f-Date1": "2027-01-02 Work",
+      "f-Date2": "Work 2027-02-01",
+      "f-Joined": "12عمل",
+      // Only a hidden mark apart.
+      "f-Twin1": "1عمل2",
+      "f-Twin2": "1\u200fعمل2",
+    };
+    for (const [id, displayName] of Object.entries(names))
+      state.folders.push({
+        id,
+        displayName,
+        parentFolderId: "root",
+        unreadItemCount: 0,
+        isHidden: false,
+      });
+    await button(page, "Refresh").click();
+    await expect(
+      page.locator(".rail").getByText(names["f-Date1"]),
+    ).toBeAttached();
+    if (language === "Arabic") await button(page, "العربية").click();
+    await button(page, text.rules).click();
+    const dialog = page.getByRole("dialog", { name: text.rules, exact: true });
+    const source = dialog.getByLabel(text.runFolder);
+    for (const [id, offered] of [
+      ["f-Date1", 1],
+      ["f-Date2", 1],
+      ["f-Joined", 1],
+      ["f-Twin1", 0],
+      ["f-Twin2", 0],
+    ] as const)
+      await expect(source.locator(`option[value="${id}"]`)).toHaveCount(offered);
+
+    // A rule into a lookalike stops before any message is read.
+    await source.selectOption("f-Date1");
+    await button(page, text.preview).click();
+    await expect(dialog.getByRole("alert")).toContainText(text.unavailable);
+    expect(state.scans).toBe(0);
+    expect(state.writes).toEqual([]);
+    const boxes = dialog.getByRole("checkbox");
+    await boxes.first().click();
+    await expect(boxes.first()).not.toBeChecked();
+
+    // Another mailbox's IDs, so the names decide.
+    const entry = (name: string, target: string) => ({
+      name,
+      folder: "old-1",
+      conditions: [{ field: "subject", op: "contains", value: "invoice" }],
+      actions: [{ type: "move", value: target }],
+    });
+    await dialog.locator('input[type="file"]').setInputFiles({
+      name: "r.json",
+      mimeType: "application/json",
+      buffer: Buffer.from(
+        JSON.stringify({
+          format: "bareed-rules",
+          version: 1,
+          folders: {
+            "old-1": { name: names["f-Date1"], role: "" },
+            "old-2": { name: names["f-Date2"], role: "" },
+            "old-3": { name: names["f-Twin1"], role: "" },
+          },
+          templates: {},
+          rules: [entry("Dated", "old-2"), entry("Lookalike", "old-3")],
+        }),
+      ),
+    });
+    await expect(dialog.locator(".rules-rejected li")).toHaveText(["Lookalike"]);
+    await expect(boxes).toHaveCount(2);
+    await expect(boxes.nth(1)).not.toBeChecked();
+    await boxes.nth(1).click();
+    await expect(boxes.nth(1)).toBeChecked();
+
+    const shown = (name: string) => text.isolate + held(name, language) + "\u2069";
+    await button(page, text.preview).click();
+    await expect(dialog.locator(".rules-rows li")).toContainText(
+      shown(names["f-Date2"]),
+    );
+    const run = dialog.getByRole("button", { name: text.apply });
+    let question = "";
+    page.once("dialog", (d) => {
+      question = d.message();
+      return d.dismiss();
+    });
+    await run.click();
+    expect(question).toContain(shown(names["f-Date1"]));
+    expect(state.writes).toEqual([]);
+    page.once("dialog", (d) => d.accept());
+    await run.click();
+    await expect(dialog).toContainText(text.finished);
+    expect(state.writes).toEqual(['POST a {"destinationId":"f-Date2"}']);
+  });
+
+test("a large folder stops at 200 messages and says so", async ({ page }) => {
+  const state = await mailbox(
+    page,
+    Array.from({ length: 230 }, (_, i) => mail("m" + i)),
+    [rule("r")],
+  );
+  await open(page);
+  await preview(page);
+  await expect(panel(page)).toContainText("Checked 200 messages.");
+  await expect(panel(page)).toContainText("Older messages in this folder");
+  expect(state.scans).toBe(4);
+  expect(state.writes).toEqual([]);
+});
+
+test("sign-out warns about rules, deletes them and unreadable rules never run", async ({
+  page,
+}) => {
+  const state = await mailbox(page, [mail("a")], [
+    rule("good"),
+    rule("bad", { exceptions: [{ field: "sender", op: "regex", value: "(" }] }),
+  ]);
+  await open(page);
+  await expect(panel(page).getByRole("alert")).toContainText("can’t be read");
+  await expect(panel(page).getByRole("checkbox")).toHaveCount(0);
+  await button(page, "Close").click();
+  const stored = () =>
+    page.evaluate((k) => sessionStorage.getItem(k) !== null, key);
+  const messages: string[] = [];
+  page.once("dialog", (dialog) => {
+    messages.push(dialog.message());
+    return dialog.dismiss();
+  });
+  await button(page, "Sign out").click();
+  expect(await stored()).toBe(true);
+  page.once("dialog", (dialog) => dialog.accept());
+  await button(page, "Sign out").click();
+  await expect(button(page, "Sign in with Microsoft")).toBeEnabled();
+  expect(await stored()).toBe(false);
+  expect(messages.join()).toContain("delete the folder rules");
+  expect(state.writes).toEqual([]);
+});
+
+test("import takes whole rules only, leaves them off, and export reads back", async ({
+  page,
+}) => {
+  const state = await mailbox(page, [mail("a")]);
+  const desktop = (name: string, change: Record<string, unknown> = {}) => ({
+    name,
+    enabled: true,
+    mode: "all",
+    folder: "inbox-there",
+    conditions: [{ field: "subject", op: "contains", value: "invoice" }],
+    exceptions: [],
+    actions: [{ type: "mark read" }, { type: "move", value: "p" }],
+    stop: false,
+    ...change,
+  });
+  const upload = (rules: unknown[], version = 1) =>
+    panel(page)
+      .locator('input[type="file"]')
+      .setInputFiles({
+        name: "rules.json",
+        mimeType: "application/json",
+        buffer: Buffer.from(
+          JSON.stringify({
+            format: "bareed-rules",
+            version,
+            folders: {
+              "inbox-there": { name: "Posteingang", role: "inbox" },
+              p: { name: "Projects", role: "" },
+              trash: { name: "Deleted Items", role: "trash" },
+              crowd: { name: "Crowd", role: "" },
+            },
+            templates: {},
+            rules,
+          }),
+        ),
+      });
+  await open(page);
+  await upload([desktop("Newer")], 2);
+  await expect(panel(page).getByRole("alert")).toContainText("isn’t a Bareed");
+  await upload([
+    desktop("Good"),
+    desktop("Regex exception", {
+      exceptions: [{ field: "subject", op: "regex", value: "a|b" }],
+    }),
+    desktop("Any folder", { folder: "" }),
+    desktop("Deletes", { actions: [{ type: "move", value: "trash" }] }),
+    desktop("Forwards", {
+      actions: [{ type: "mark read" }, { type: "forward", value: "x@y.test" }],
+    }),
+    desktop("Future", { unknown: true }),
+    desktop("Crowd", {
+      actions: Array.from({ length: 500 }, () => ({
+        type: "move",
+        value: "crowd",
+      })),
+    }),
+    desktop("Long label", {
+      conditions: [{ field: "sender", op: "domain", value: label64 }],
+    }),
+    desktop("Dots", {
+      exceptions: [
+        { field: "sender", op: "equals", value: "bill..smith@kite.test" },
+      ],
+    }),
+  ]);
+  await expect(panel(page)).toContainText("Imported 1 rules.");
+  await expect(panel(page).locator(".rules-rejected li")).toHaveText([
+    "Regex exception",
+    "Any folder",
+    "Deletes",
+    "Forwards",
+    "Future",
+    "Crowd",
+    "Long label",
+    "Dots",
+  ]);
+  // A rule that can't be used never makes Bareed look its folders up.
+  expect(state.folderReads).not.toContain("crowd");
+  expect(state.folderReads).toContain("p");
+  await expect(panel(page).getByRole("checkbox")).not.toBeChecked();
+  const saving = page.waitForEvent("download");
+  await button(page, "Export").click();
+  const file = JSON.parse(await readFile(await (await saving).path(), "utf8"));
+  expect(file).toEqual({
+    format: "bareed-rules",
+    version: 1,
+    folders: {
+      "f-inbox": { name: "inbox", role: "inbox" },
+      "f-Projects": { name: "Projects", role: "" },
+    },
+    templates: {},
+    rules: [
+      desktop("Good", {
+        enabled: false,
+        folder: "f-inbox",
+        actions: [{ type: "mark read" }, { type: "move", value: "f-Projects" }],
+      }),
+    ],
+  });
+  expect(state.writes).toEqual([]);
+});
+
+for (const status of [400, 404])
+  test(`an opaque ID answered with ${status} still falls back to its role`, async ({
+    page,
+  }) => {
+    const state = await mailbox(page, [mail("a")]);
+    state.special.AQMkADold = status;
+    await open(page);
+    await panel(page)
+      .locator('input[type="file"]')
+      .setInputFiles(imapFile("AQMkADold", { name: "Inbox", role: "inbox" }));
+    await expect(panel(page)).toContainText("Imported 2 rules.");
+    await expect(panel(page).locator(".rules-rejected")).toHaveCount(0);
+    expect(state.folderReads).toContain("AQMkADold");
+    expect(state.writes).toEqual([]);
+  });
+
+test("folder rules, automatic Inbox rules and Cc/Bcc never share permissions", async ({
+  page,
+}) => {
+  const state = await mailbox(page, [mail("a")], [rule("r")]);
+  const { prompts } = state.provider;
+  const inboxRules = "/mailFolders/inbox/messageRules";
+  // An automatic rule in Outlook, with its own in-memory copy.
+  const automatic: Record<string, unknown> = {
+    id: "auto",
+    sequence: 1,
+    displayName: "Receipts",
+    isEnabled: true,
+    isReadOnly: false,
+    hasError: false,
+    conditions: { subjectContains: ["Receipt"] },
+    actions: { markAsRead: true },
+  };
+  const automaticCalls: string[] = [];
+  await page.context().route(
+    (url) => url.pathname.includes(inboxRules),
+    async (route) => {
+      const request = route.request();
+      const write = request.method() !== "GET";
+      automaticCalls.push(request.method());
+      expect(request.headers().authorization).toBe(
+        `Bearer MailboxSettings.${write ? "ReadWrite" : "Read"}-alex`,
+      );
+      if (write) Object.assign(automatic, request.postDataJSON());
+      return route.fulfill({
+        json: request.url().endsWith("/auto")
+          ? automatic
+          : { value: [automatic] },
+        headers: { "access-control-allow-origin": "*" },
+      });
+    },
+  );
+  // Everything else, folder rules and sending included, uses the mail token.
+  const mailTokens = new Set<string | undefined>();
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    if (
+      url.origin === "https://graph.microsoft.com" &&
+      request.method() !== "OPTIONS" &&
+      !url.pathname.includes(inboxRules)
+    )
+      mailTokens.add(request.headers().authorization);
+  });
+  const stored = () => page.evaluate((k) => sessionStorage.getItem(k), key);
+  const before = await stored();
+  const runFolderRules = async (id: string) => {
+    await open(page);
+    await preview(page);
+    await apply(page, 1);
+    await expect(panel(page)).toContainText("Finished.");
+    expect(state.writes.splice(0)).toEqual([
+      `PATCH ${id} {"isRead":true}`,
+      `POST ${id} {"destinationId":"f-Projects"}`,
+    ]);
+    await button(page, "Close").click();
+  };
+
+  // Signing in and running folder rules asks for mail access only.
+  await runFolderRules("a");
+  expect(prompts).toHaveLength(1);
+  expect(prompts[0].get("scope")?.split(" ")).toEqual(
+    expect.arrayContaining(["Mail.ReadWrite", "Mail.Send"]),
+  );
+  expect(prompts[0].get("scope")).not.toContain("MailboxSettings");
+
+  // Automatic rules ask on their own, one step at a time.
+  await button(page, "Outlook Inbox rules").click();
+  const server = page.getByRole("dialog", { name: "Outlook Inbox rules" });
+  await expect(button(page, "Allow reading rules")).toBeEnabled();
+  expect(prompts).toHaveLength(1);
+  expect(automaticCalls).toEqual([]);
+  await button(page, "Allow reading rules").click();
+  await expect(server.getByRole("listitem")).toContainText("Receipts");
+  await expect(button(page, "Disable")).toHaveCount(0);
+  await button(page, "Allow managing rules").click();
+  await button(page, "Disable").click();
+  await button(page, "Confirm in Outlook").click();
+  await expect(server.getByRole("status")).toContainText(
+    "Change verified in Outlook.",
+  );
+  expect(automatic.isEnabled).toBe(false);
+  expect(prompts).toHaveLength(3);
+  for (const [i, scope] of [
+    [1, "MailboxSettings.Read"],
+    [2, "MailboxSettings.ReadWrite"],
+  ] as const) {
+    const asked = prompts[i].get("scope")!.split(" ");
+    expect(asked).toContain(scope);
+    expect(asked.filter((s) => s.startsWith("Mail."))).toEqual([]);
+  }
+  // Managing them touched neither the folder rules nor any message.
+  expect(await stored()).toBe(before);
+  expect(state.writes).toEqual([]);
+  await button(page, "Close rules").click();
+
+  // Folder rules still run with the mail token and leave the others alone.
+  const calls = automaticCalls.length;
+  state.mails.push(mail("b"));
+  await runFolderRules("b");
+
+  await button(page, "New message").click();
+  for (const [label, name] of [
+    ["To", "friend"],
+    ["Cc", "copy"],
+    ["Bcc", "hidden"],
+  ])
+    await page
+      .getByLabel(label, { exact: true })
+      .fill(name + "@example.test");
+  await page.getByLabel("Message body").fill("Travel details");
+  await button(page, "Send").click();
+  await expect(page.getByText("Confirmed in Sent")).toBeVisible();
+  expect(state.provider.draft).toMatchObject({
+    toRecipients: [person("friend@example.test")],
+    ccRecipients: [person("copy@example.test")],
+    bccRecipients: [person("hidden@example.test")],
+  });
+
+  expect(automaticCalls).toHaveLength(calls);
+  expect(prompts).toHaveLength(3);
+  expect([...mailTokens]).toEqual(["Bearer synthetic-alex"]);
+  expect(state.provider.unexpected).toEqual([]);
+});
+
+test("Arabic rules fit a phone from the editor to the result", async ({
+  page,
+}, info) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const state = await mailbox(page, [mail("a")], [rule("r")]);
+  await button(page, "العربية").click();
+  await button(page, "القائمة").click();
+  await button(page, "القواعد").click();
+  const rules = page.getByRole("dialog", { name: "القواعد" });
+  const fits = () =>
+    rules
+      .locator(".rules-content")
+      .evaluate((el) => el.scrollWidth <= el.clientWidth);
+  await expect(rules).toHaveCSS("direction", "rtl");
+  // Latin text starts at the right edge, like the Arabic around it.
+  const startsRight = (selector: string) =>
+    rules.locator(selector).evaluate((el) => {
+      const edge = el.parentElement!.getBoundingClientRect().right;
+      return Math.abs(edge - el.getBoundingClientRect().right) < 1;
+    });
+  expect(await startsRight(".rule-summary > bdi")).toBe(true);
+  for (const menu of await rules.getByRole("combobox").all())
+    await expect(menu).toHaveCSS("appearance", "none");
+  await button(page, "تعديل القاعدة").click();
+  await button(page, "إضافة استثناء").click();
+  expect(await fits()).toBe(true);
+  await page.screenshot({ path: info.outputPath("arabic-rule-editor.png") });
+  // An incomplete exception can't be saved.
+  await button(page, "حفظ القاعدة").click();
+  await expect(rules.getByRole("alert")).toBeVisible();
+  await button(page, "إلغاء").click();
+  await button(page, "معاينة").click();
+  await expect(rules.locator(".rules-rows li")).toHaveCount(1);
+  expect(await startsRight(".rules-rows li > bdi")).toBe(true);
+  expect(await fits()).toBe(true);
+  page.once("dialog", (dialog) => dialog.accept());
+  await rules.getByRole("button", { name: /^تطبيق على/ }).click();
+  await expect(rules).toContainText("اكتمل التطبيق.");
+  await page.screenshot({ path: info.outputPath("arabic-rule-result.png") });
+  expect(state.writes).toHaveLength(2);
+});

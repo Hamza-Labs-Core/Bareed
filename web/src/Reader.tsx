@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { ArrowLeft, ArrowRight, FileText, Reply } from "lucide-react";
+import { ArrowLeft, ArrowRight, FileText, ListFilter, Reply } from "lucide-react";
 import {
   GraphError,
   type Graph,
@@ -44,8 +44,20 @@ interface Props {
   login: () => void;
   back: () => void;
   reply: (message: Message) => void;
+  createRule: (message: Message) => void;
+  createRuleLabel: string;
 }
-export function Reader({ id, graph, lang, t, login, back, reply }: Props) {
+export function Reader({
+  id,
+  graph,
+  lang,
+  t,
+  login,
+  back,
+  reply,
+  createRule,
+  createRuleLabel,
+}: Props) {
   const [message, setMessage] = useState<Message>();
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [error, setError] = useState<unknown>();
@@ -167,6 +179,15 @@ export function Reader({ id, graph, lang, t, login, back, reply }: Props) {
                     <Reply />
                     {t.reply}
                   </button>
+                  {message.from?.emailAddress.address && (
+                    <button
+                      className="top-chip"
+                      onClick={() => createRule(message)}
+                    >
+                      <ListFilter />
+                      {createRuleLabel}
+                    </button>
+                  )}
                 </div>
               )}
           </>

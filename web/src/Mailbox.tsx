@@ -5,6 +5,7 @@ import {
   FilePenLine,
   Folder as FolderIcon,
   Inbox,
+  ListFilter,
   LogOut,
   Menu,
   Paperclip,
@@ -29,6 +30,9 @@ import { Composer, recover } from "./Composer";
 import { ServerRules } from "./ServerRules";
 import { finishAbandonedConsent } from "./ruleAuth";
 import { Reader, sender, addresses, Failure } from "./Reader";
+import { Rules } from "./FolderRules";
+import { hasRules, rulesKey } from "./rule-engine";
+import { ruleLabels } from "./rules-labels";
 import type { Labels } from "./labels";
 
 const icons = {
@@ -64,6 +68,9 @@ export function Mailbox({
   const [initialDraft, setInitialDraft] = useState<Draft>();
   const [stored, setStored] = useState(true);
   const [open, setOpen] = useState(false);
+  const rules = rulesKey(account.homeAccountId);
+  const ruleText = lang === "ar" ? ruleLabels.ar : ruleLabels.en;
+  const [rulesOpen, setRulesOpen] = useState<{ source?: Message }>();
   const [busy, setBusy] = useState(false);
   const [drawer, setDrawer] = useState(false);
   const [toast, setToast] = useState<keyof Labels>();
@@ -188,11 +195,16 @@ export function Mailbox({
     setOpen(true);
   }
   async function signOut() {
-    if (busy || (draft && !confirm(t.confirmExit))) return;
+    const losses = [
+      draft && t.confirmExit,
+      hasRules(rules) && ruleText.confirmExit,
+    ].filter(Boolean);
+    if (busy || (losses.length && !confirm(losses.join("\n\n")))) return;
     setBusy(true);
     try {
       await finishAbandonedConsent(client);
       sessionStorage.removeItem(key);
+      sessionStorage.removeItem(rules);
       await client.clearCache({ account });
       location.replace("/");
     } catch {
@@ -322,6 +334,19 @@ export function Mailbox({
               );
             })}
           </ul>
+          <button
+            className="folder-item"
+            disabled={busy}
+            onClick={() => {
+              setDrawer(false);
+              setRulesOpen({});
+            }}
+          >
+            <span className="folder-label">
+              <ListFilter className="folder-icon" />
+              {ruleText.rules}
+            </span>
+          </button>
           {!!folderError && (
             <Failure
               error={folderError}
@@ -423,6 +448,10 @@ export function Mailbox({
             {...{ id, t, graph, lang, login }}
             back={() => select("")}
             reply={compose}
+            createRule={(source) => {
+              if (!busy) setRulesOpen({ source });
+            }}
+            createRuleLabel={ruleText.create}
           />
         ) : (
           <section className="reading-pane">
@@ -445,6 +474,19 @@ export function Mailbox({
             navigate("sentitems");
             refresh((n) => n + 1);
           }}
+        />
+      )}
+      {rulesOpen && (
+        <Rules
+          {...{ graph, t, lang, login, folders, folderName }}
+          {...{ setBusy, setFolders }}
+          r={ruleText}
+          storageKey={rules}
+          lockName={"bareed.rules." + account.homeAccountId}
+          current={current?.id}
+          source={rulesOpen.source}
+          close={() => setRulesOpen(undefined)}
+          refresh={() => navigate(folder, search)}
         />
       )}
       {toast && (

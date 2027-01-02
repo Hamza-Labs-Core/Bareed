@@ -8,6 +8,7 @@ import { Mailbox } from "./Mailbox";
 import logo from "../../website/logo.svg";
 import "./mail.css";
 import "./app.css";
+import "./rules.css";
 
 function App() {
   const [lang, setLang] = useState<"en" | "ar">(() =>
