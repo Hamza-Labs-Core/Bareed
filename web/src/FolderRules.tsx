@@ -10,7 +10,12 @@ import {
   X,
 } from "lucide-react";
 import { GraphError, type Folder, type Graph, type Message } from "./graph";
-import { folderLabels, hasUnlisted, withNested } from "./ruleFolders";
+import {
+  folderLabels,
+  hasUnlisted,
+  sameListing,
+  withNested,
+} from "./ruleFolders";
 import type { Labels } from "./labels";
 import type { RuleLabels } from "./rules-labels";
 import {
@@ -179,6 +184,10 @@ export function Rules({
   const [treeError, setTreeError] = useState<unknown>();
   const [attempt, retry] = useState(0);
   const walked = useRef<Folder[] | undefined>(undefined);
+  const walking = useRef<
+    | { graph: Graph; top: Folder[]; stop: AbortController; done: Promise<void> }
+    | undefined
+  >(undefined);
   const allFolders = tree ?? mailFolders;
   const folders = ruleFolders(allFolders);
   const usable = (id?: string) => folders.find((f) => f.id === id)?.id;
@@ -250,13 +259,26 @@ export function Rules({
   useEffect(() => {
     // A preview or import has just read all of these itself.
     if (walked.current === mailFolders) return;
-    let active = true;
+    const old = walking.current;
+    // A mailbox refresh can end while these are being read. If it says the
+    // same, don't read them all again.
+    if (old?.graph === graph && sameListing(old.top, mailFolders)) {
+      old.top = mailFolders;
+      return;
+    }
+    old?.stop.abort();
+    const stop = new AbortController();
+    const walk = { graph, top: mailFolders, stop, done: Promise.resolve() };
+    walking.current = walk;
     setLoading(true);
     setTreeError(undefined);
-    withNested(graph, mailFolders)
+    // Requests already on the way count towards the same limit. Let them end.
+    walk.done = (old?.done ?? Promise.resolve())
+      .then(() => withNested(graph, mailFolders, undefined, stop.signal))
       .then((all) => {
-        if (!active) return;
-        walked.current = mailFolders;
+        if (stop.signal.aborted) return;
+        walking.current = undefined;
+        walked.current = walk.top;
         setTree(all);
         // A message outside the offered folders starts a rule for the first.
         const offered = ruleFolders(all);
@@ -273,14 +295,19 @@ export function Rules({
         setLoading(false);
       })
       .catch((error) => {
-        if (!active) return;
+        if (stop.signal.aborted) return;
+        walking.current = undefined;
         setTreeError(error);
         setLoading(false);
       });
-    return () => {
-      active = false;
-    };
   }, [graph, mailFolders, attempt]);
+  useEffect(
+    () => () => {
+      walking.current?.stop.abort();
+      walking.current = undefined;
+    },
+    [],
+  );
   function remember(all: Folder[]) {
     const top = all.filter((f) => !f.listedIn);
     walked.current = top;

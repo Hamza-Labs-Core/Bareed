@@ -189,6 +189,29 @@ test("reply respects Reply-To, lost send response survives reload without retry"
   ).toBe("family@example.test");
 });
 
+test("changing the language loads nothing again", async ({ page }) => {
+  const provider = await outlook(page);
+  await login(page);
+  const named = (name: string) =>
+    page.getByRole("button", { name, exact: true });
+  await expect(named("Projects")).toBeVisible();
+  const before = provider.calls.length;
+  // A reload would show this folder and move what is below the list.
+  provider.extraFolders = { Late: "Late" };
+  await named("العربية").click();
+  await expect(page.locator("html")).toHaveAttribute("dir", "rtl");
+  await named("English").click();
+  await expect(page.locator("html")).toHaveAttribute("dir", "ltr");
+  await page.getByText("Trip plans").first().click();
+  await expect(page.getByText(/Travel notes/)).toBeVisible();
+  // Only the message that was opened.
+  const paths = provider.calls
+    .slice(before)
+    .map((r) => decodeURIComponent(new URL(r.url()).pathname));
+  expect(paths.filter((path) => !/\/messages\/msg\+1=/.test(path))).toEqual([]);
+  await expect(named("Late")).toHaveCount(0);
+});
+
 test("errors are private and recoverable, Arabic navigation fits phones", async ({
   page,
 }, info) => {

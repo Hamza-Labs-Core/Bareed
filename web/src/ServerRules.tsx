@@ -154,7 +154,8 @@ function RulesDialog({ account, client, graph, lang, t, close }:
       const fresh = await source.list();
       if (session.signal.aborted) return;
       try {
-        setFolders(await withNested(graph, await graph.folders(true)));
+        setFolders(await withNested(graph, await graph.folders(true),
+          undefined, session.signal));
         setRules(fresh);
       } catch {
         setNotice("mailFolders");
