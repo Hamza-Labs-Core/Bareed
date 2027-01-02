@@ -32,6 +32,11 @@ const excluded: readonly Role[] = [
 ];
 export const isSearchFolder = (f: Folder) =>
   f["@odata.type"] === "#microsoft.graph.mailSearchFolder";
+/** Whether two top-level lists are the same as far as rules can tell. */
+export const sameListing = (a: Folder[], b: Folder[]) =>
+  a.length === b.length && a.every((f, i) =>
+    sameFolder(f, b[i]) && f.role === b[i].role && f.unclear === b[i].unclear &&
+    f.childFolderCount === b[i].childFolderCount);
 /** An ordinary folder that Outlook says is visible. Silence doesn't count. */
 export function normalFolder(f: Folder) {
   return isFolderId(f.id) && f.isHidden === false &&
@@ -123,12 +128,14 @@ export function nestedChild(
  * Excluded folders are never opened. If the mailbox has more folders than the
  * limits allow, only the top level comes back. A list shorter than its parent's
  * count is left out. An answer that contradicts itself is an error. `through`
- * limits the walk to these folders.
+ * limits the walk to these folders. After an error, a limit or `signal`, no
+ * new request starts, and the walk ends once those on the way have answered.
  */
 export async function withNested(
   graph: Graph,
   top: Folder[],
   through?: ReadonlySet<string>,
+  signal?: AbortSignal,
 ): Promise<Folder[]> {
   const root = mailRoot(top);
   if (!root) return top;
@@ -137,19 +144,33 @@ export async function withNested(
   const wanted = (f: Folder) => opens(f) && (!through || through.has(f.id));
   let requests = 0;
   let nested = 0;
-  // Undefined once a limit is reached.
+  let ended = false;
+  // Undefined once a limit is reached or another list has failed.
   const list = async (parent: Folder) => {
     const found: unknown[] = [];
     let cursor: Cursor | undefined;
-    do {
-      if (++requests > maxRequests) return;
-      const page = await graph.childFolders(parent.id, cursor);
-      if (!Array.isArray(page.value)) throw new Error("Invalid folder list");
-      found.push(...page.value);
-      nested += page.value.length;
-      if (nested > maxNested) return;
-      cursor = page.next;
-    } while (cursor);
+    try {
+      do {
+        signal?.throwIfAborted();
+        if (ended || requests >= maxRequests) {
+          ended = true;
+          return;
+        }
+        requests++;
+        const page = await graph.childFolders(parent.id, cursor);
+        if (!Array.isArray(page.value)) throw new Error("Invalid folder list");
+        found.push(...page.value);
+        nested += page.value.length;
+        if (nested > maxNested) {
+          ended = true;
+          return;
+        }
+        cursor = page.next;
+      } while (cursor);
+    } catch (error) {
+      ended = true;
+      throw error;
+    }
     return found;
   };
   let level = top.filter((f) => f.parentFolderId === root && wanted(f));
@@ -158,7 +179,11 @@ export async function withNested(
     const next: Folder[] = [];
     for (let i = 0; i < level.length; i += atOnce) {
       const parents = level.slice(i, i + atOnce);
-      const lists = await Promise.all(parents.map(list));
+      const lists = (await Promise.allSettled(parents.map(list))).map((l) => {
+        if (l.status === "rejected") throw l.reason;
+        return l.value;
+      });
+      signal?.throwIfAborted();
       for (const [at, parent] of parents.entries()) {
         const found = lists[at];
         if (!found) return top;
