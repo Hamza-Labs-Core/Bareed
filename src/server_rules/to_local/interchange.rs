@@ -307,6 +307,17 @@ pub fn export_json(
                 o.remove(key);
             }
         }
+        let malformed_scope = rule
+            .get("folder")
+            .is_some_and(|v| !v.is_null() && !v.is_string());
+        let malformed_action = rule["actions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|a| {
+                matches!(a["type"].as_str(), Some("move" | "copy"))
+                    && a.get("value").is_some_and(|v| !v.is_string())
+            });
         let mut ids = vec![];
         let scope = val(&rule, "/folder");
         if !matches!(scope.as_str(), "" | "*") {
@@ -320,6 +331,9 @@ pub fn export_json(
         }
         if outlook {
             let mut gaps = vec![];
+            if malformed_scope || malformed_action {
+                gaps.push(gap("folder_ambiguous", "", "", ""));
+            }
             for id in &ids {
                 if matches!(check_outlook_tree(folders, id), TreeCheck::DuplicateOrCycle) {
                     let label = folders
@@ -346,9 +360,11 @@ pub fn export_json(
             }
         }
         for id in ids {
-            // Never emit portable role/name/path metadata for mounted shared
-            // mailbox references: they must only match an exact qualified ID.
-            if !is_own_id(&id) {
+            // On Outlook, never emit portable role/name/path metadata for
+            // mounted shared-mailbox IDs: they must only match an exact
+            // qualified ID. On IMAP, folder names starting with `v1:shared:`
+            // are genuine folder names and keep their normal record.
+            if outlook && !is_own_id(&id) {
                 continue;
             }
             if outlook {
@@ -371,10 +387,87 @@ pub fn to_json(rules: &[Value], folders: &[Folder], templates: &Value, outlook: 
     export_json(rules, folders, templates, outlook).0
 }
 
-enum Placed<'a> {
+pub(super) enum Placed<'a> {
     Found(&'a Folder),
     Missing,
     Ambiguous,
+}
+
+/// Safe folder lookup for plain or edited Sieve `fileinto` targets on an
+/// Outlook account. Fails closed on path-like names (which carry no segment
+/// metadata in Sieve), contradictory duplicate IDs (leaf or ancestor), missing
+/// mounted shared-mailbox IDs, and ambiguous names or roles.
+pub(super) fn place_outlook_sieve<'a>(target: &str, cx: &'a Context) -> Placed<'a> {
+    if target.is_empty() {
+        return Placed::Missing;
+    }
+    match check_outlook_tree(cx.folders, target) {
+        TreeCheck::DuplicateOrCycle => return Placed::Ambiguous,
+        TreeCheck::Unique(f) => return Placed::Found(f),
+        TreeCheck::Missing => {}
+    }
+    if !is_own_id(target) {
+        return Placed::Missing;
+    }
+    if reads_as_path(target) {
+        return Placed::Ambiguous;
+    }
+    let mut found: Option<&'a Folder> = None;
+    let mut saw_duplicate = false;
+    for f in cx
+        .folders
+        .iter()
+        .filter(|f| is_own_folder(*f) && f.parent_id.as_deref().is_none_or(str::is_empty))
+    {
+        if f.name != target {
+            continue;
+        }
+        if matches!(
+            check_outlook_tree(cx.folders, &f.id),
+            TreeCheck::DuplicateOrCycle
+        ) {
+            saw_duplicate = true;
+            continue;
+        }
+        if found.is_some() {
+            return Placed::Ambiguous;
+        }
+        found = Some(f);
+    }
+    if saw_duplicate {
+        return Placed::Ambiguous;
+    }
+    if let Some(f) = found {
+        return Placed::Found(f);
+    }
+    let role = match target.to_ascii_lowercase().as_str() {
+        "trash" => "trash",
+        "archive" => "archive",
+        "spam" | "junk" => "junk",
+        "inbox" => "inbox",
+        _ => return Placed::Missing,
+    };
+    let custom_collision = cx.folders.iter().any(|f| {
+        is_own_folder(f)
+            && f.role.is_empty()
+            && f.parent_id.as_deref().is_none_or(str::is_empty)
+            && f.name.eq_ignore_ascii_case(target)
+    });
+    if custom_collision {
+        return Placed::Ambiguous;
+    }
+    let mut matches = cx
+        .folders
+        .iter()
+        .filter(|f| is_own_folder(*f) && f.role == role);
+    match (matches.next(), matches.next()) {
+        (Some(f), None) => match check_outlook_tree(cx.folders, &f.id) {
+            TreeCheck::Unique(u) => Placed::Found(u),
+            _ => Placed::Ambiguous,
+        },
+        (Some(_), Some(_)) => Placed::Ambiguous,
+        (None, _) => Placed::Missing,
+    }
 }
 
 /// This account's folder for `id` in the file.
@@ -382,13 +475,22 @@ fn place<'a>(named: &Value, id: &str, cx: &'a Context) -> Placed<'a> {
     if cx.outlook {
         return place_outlook(named, id, cx);
     }
-    // Mounted shared-mailbox IDs belong to Outlook mounts only and must never
-    // fall back to personal folders on another provider.
-    if !is_own_id(id) {
-        return Placed::Missing;
-    }
     let known = &named[id];
     let (name, role) = (val(known, "/name"), val(known, "/role"));
+    // IDs shaped like Outlook mounted shared-mailbox IDs (`v1:shared:...`) can
+    // still be genuine IMAP folder names, so allow an exact ID+name match on
+    // non-Outlook accounts while forbidding role/path fallback to personal
+    // folders.
+    if !is_own_id(id) {
+        return match cx
+            .folders
+            .iter()
+            .find(|f| f.id == id && (known.is_null() || f.name == name))
+        {
+            Some(f) => Placed::Found(f),
+            None => Placed::Missing,
+        };
+    }
     match cx
         .folders
         .iter()
@@ -652,32 +754,39 @@ fn one(written: &Value, file: &Value, cx: &Context) -> Brought {
     for mut a in written.unwrap_or_default() {
         let (kind, value) = (val(&a, "/type"), val(&a, "/value"));
         match kind.as_str() {
-            "move" | "copy" => match place(&file["folders"], &value, cx) {
-                // Only what is in Trash is ever deleted for good.
-                Placed::Found(f) if a["purgeAfterMove"] != true || f.role == "trash" => {
-                    a["value"] = json!(f.id);
-                    if let Some(o) = a.as_object_mut() {
-                        o.remove("archiveAll");
-                    }
-                    if kind == "move" && cx.imap && f.role == "all" {
-                        a["archiveAll"] = json!(true);
-                    }
-                }
-                Placed::Ambiguous => {
-                    let label = folder_label(&file["folders"], &value);
-                    push_gap(&mut gaps, gap("folder_ambiguous", "", "", &label));
+            "move" | "copy" => {
+                if cx.outlook && a.get("value").is_some_and(|v| !v.is_string()) {
+                    push_gap(&mut gaps, gap("folder_ambiguous", "", "", ""));
                     refused = true;
                     continue;
                 }
-                _ => {
-                    let label = folder_label(&file["folders"], &value);
-                    push_gap(&mut gaps, gap("folder", "", "", &label));
-                    if cx.outlook || !is_own_id(&value) {
-                        refused = true;
+                match place(&file["folders"], &value, cx) {
+                    // Only what is in Trash is ever deleted for good.
+                    Placed::Found(f) if a["purgeAfterMove"] != true || f.role == "trash" => {
+                        a["value"] = json!(f.id);
+                        if let Some(o) = a.as_object_mut() {
+                            o.remove("archiveAll");
+                        }
+                        if kind == "move" && cx.imap && f.role == "all" {
+                            a["archiveAll"] = json!(true);
+                        }
                     }
-                    continue;
+                    Placed::Ambiguous => {
+                        let label = folder_label(&file["folders"], &value);
+                        push_gap(&mut gaps, gap("folder_ambiguous", "", "", &label));
+                        refused = true;
+                        continue;
+                    }
+                    _ => {
+                        let label = folder_label(&file["folders"], &value);
+                        push_gap(&mut gaps, gap("folder", "", "", &label));
+                        if cx.outlook || !is_own_id(&value) {
+                            refused = true;
+                        }
+                        continue;
+                    }
                 }
-            },
+            }
             "reply" => {
                 let template = &file["templates"][&value];
                 if !template.is_object() {
@@ -694,22 +803,31 @@ fn one(written: &Value, file: &Value, cx: &Context) -> Brought {
         }
         actions.push(a);
     }
-    let folder = val(&rule, "/folder");
-    if !matches!(folder.as_str(), "" | "*") {
-        match place(&file["folders"], &folder, cx) {
-            Placed::Found(f) => rule["folder"] = json!(f.id),
-            Placed::Ambiguous => {
-                let label = folder_label(&file["folders"], &folder);
-                push_gap(&mut gaps, gap("folder_ambiguous", "", "", &label));
-                refused = true;
-            }
-            Placed::Missing => {
-                let label = folder_label(&file["folders"], &folder);
-                push_gap(&mut gaps, gap("folder", "", "", &label));
-                if cx.outlook || !is_own_id(&folder) {
+    let malformed_scope = cx.outlook
+        && rule
+            .get("folder")
+            .is_some_and(|v| !v.is_null() && !v.is_string());
+    if malformed_scope {
+        push_gap(&mut gaps, gap("folder_ambiguous", "", "", ""));
+        refused = true;
+    } else {
+        let folder = val(&rule, "/folder");
+        if !matches!(folder.as_str(), "" | "*") {
+            match place(&file["folders"], &folder, cx) {
+                Placed::Found(f) => rule["folder"] = json!(f.id),
+                Placed::Ambiguous => {
+                    let label = folder_label(&file["folders"], &folder);
+                    push_gap(&mut gaps, gap("folder_ambiguous", "", "", &label));
                     refused = true;
-                } else {
-                    rule["folder"] = json!("");
+                }
+                Placed::Missing => {
+                    let label = folder_label(&file["folders"], &folder);
+                    push_gap(&mut gaps, gap("folder", "", "", &label));
+                    if cx.outlook || !is_own_id(&folder) {
+                        refused = true;
+                    } else {
+                        rule["folder"] = json!("");
+                    }
                 }
             }
         }
@@ -833,8 +951,12 @@ fn commands(
             "mark unread" => flag("removeflag", "Seen"),
             "flag" => flag("addflag", "Flagged"),
             "unflag" => flag("removeflag", "Flagged"),
-            "move" if a["purgeAfterMove"] == true => files.push("discard;".to_owned()),
             "move" | "copy" => {
+                if outlook && a.get("value").is_some_and(|v| !v.is_string()) {
+                    gaps.push(gap("folder_ambiguous", "", "", ""));
+                    continue;
+                }
+                let purge = kind == "move" && a["purgeAfterMove"] == true;
                 let resolved = if outlook {
                     match check_outlook_tree(folders, &value) {
                         TreeCheck::Unique(f) => Some(f),
@@ -852,8 +974,15 @@ fn commands(
                     folders.iter().find(|f| f.id == value)
                 };
                 match resolved {
-                    Some(f) if !is_own_folder(f) => {
+                    Some(f) if outlook && !is_own_folder(f) => {
                         gaps.push(gap("scope", "", "", ""));
+                    }
+                    Some(f) if purge => {
+                        if f.role == "trash" {
+                            files.push("discard;".to_owned());
+                        } else {
+                            gaps.push(gap("folder", "", "", &f.name));
+                        }
                     }
                     Some(f) => {
                         let path = quote(if imap { &f.id } else { &f.name });
@@ -902,20 +1031,30 @@ pub fn to_sieve(
         if rule["enabled"] != true {
             gaps.push(gap("off", "", "", ""));
         }
+        let malformed_scope = outlook
+            && rule
+                .get("folder")
+                .is_some_and(|v| !v.is_null() && !v.is_string());
         let scope = crate::rules::rule_folder_scope(&rule);
-        if outlook
-            && !matches!(scope.as_str(), "" | "*")
-            && matches!(check_outlook_tree(folders, &scope), TreeCheck::DuplicateOrCycle)
-        {
-            let label = folders
-                .iter()
-                .find(|f| f.id == scope && !f.name.is_empty())
-                .map_or(scope.as_str(), |f| f.name.as_str());
-            gaps.push(gap("folder_ambiguous", "", "", label));
+        if malformed_scope {
+            gaps.push(gap("folder_ambiguous", "", "", ""));
+        } else if outlook && !matches!(scope.as_str(), "" | "*") {
+            match check_outlook_tree(folders, &scope) {
+                TreeCheck::DuplicateOrCycle => {
+                    let label = folders
+                        .iter()
+                        .find(|f| f.id == scope && !f.name.is_empty())
+                        .map_or(scope.as_str(), |f| f.name.as_str());
+                    gaps.push(gap("folder_ambiguous", "", "", label));
+                }
+                TreeCheck::Unique(f) if is_own_folder(f) && f.role == "inbox" => {}
+                TreeCheck::Unique(_) => gaps.push(gap("scope", "", "", "")),
+                TreeCheck::Missing => gaps.push(gap("folder", "", "", &scope)),
+            }
         } else {
-            let inbox = folders
-                .iter()
-                .any(|f| is_own_folder(f) && f.id == scope && f.role == "inbox");
+            let inbox = folders.iter().any(|f| {
+                (!outlook || is_own_folder(f)) && f.id == scope && f.role == "inbox"
+            });
             if !(scope.is_empty() || inbox) {
                 gaps.push(gap("scope", "", "", ""));
             }

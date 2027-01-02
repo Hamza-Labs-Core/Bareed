@@ -1584,3 +1584,494 @@ fn outlook_contradictory_duplicate_ids_are_rejected_on_import_and_export() {
     assert_eq!(role_left.len(), 1);
     assert_eq!(role_left[0].1[0]["t"], "folder_ambiguous");
 }
+
+#[test]
+fn outlook_plain_and_edited_sieve_fail_closed_on_ambiguous_or_missing_folders() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(tmp.path()).unwrap();
+    store
+        .save_config(
+            "out",
+            &json!({
+                "id": "out",
+                "email": "me@outlook.test",
+                "provider": "outlook",
+                "folders": [
+                    {"id": "d-in", "name": "Inbox", "role": "inbox", "parentFolderId": ""},
+                    {"id": "d-arch", "name": "الأرشيف", "role": "archive", "parentFolderId": ""},
+                    {"id": "d-ship", "name": "Shipping", "role": "", "parentFolderId": ""},
+                    {"id": "d-sales-proj", "name": "Sales / Projects", "role": "", "parentFolderId": ""},
+                    {"id": "d-clients", "name": "Clients", "role": "", "parentFolderId": ""},
+                    {"id": "d-c27", "name": "Clients / 2027", "role": "", "parentFolderId": "d-clients"},
+                    {"id": "d-flat-c27", "name": "Clients / 2027", "role": "", "parentFolderId": ""},
+                    {"id": "dup-id", "name": "Dup", "role": "", "parentFolderId": ""},
+                    {"id": "dup-id", "name": "DupOther", "role": "", "parentFolderId": ""},
+                    {"id": "dup-par", "name": "Parent", "role": "", "parentFolderId": ""},
+                    {"id": "dup-par", "name": "ParentOther", "role": "", "parentFolderId": ""},
+                    {"id": "dup-child", "name": "Parent / Child", "role": "", "parentFolderId": "dup-par"},
+                ]
+            }),
+        )
+        .unwrap();
+
+    // Plain Sieve with flag + fileinto must refuse the entire rule for path-like,
+    // missing mounted, missing simple, or duplicate-ID destinations (never saving
+    // a disabled mark-read partial rule or targeting personal "Sales / Projects").
+    let unsafe_sieve = concat!(
+        "require [\"fileinto\", \"imap4flags\"];\r\n",
+        "if header :contains \"subject\" \"sales\" {\r\n",
+        "  addflag \"\\\\Seen\";\r\n",
+        "  fileinto \"Sales / Projects\";\r\n",
+        "}\r\n",
+        "if header :contains \"subject\" \"clients\" {\r\n",
+        "  addflag \"\\\\Seen\";\r\n",
+        "  fileinto \"Clients / 2027\";\r\n",
+        "}\r\n",
+        "if header :contains \"subject\" \"dots\" {\r\n",
+        "  addflag \"\\\\Seen\";\r\n",
+        "  fileinto \"INBOX.Travel\";\r\n",
+        "}\r\n",
+        "if header :contains \"subject\" \"mounted\" {\r\n",
+        "  addflag \"\\\\Seen\";\r\n",
+        "  fileinto \"v1:shared:m1:proj\";\r\n",
+        "}\r\n",
+        "if header :contains \"subject\" \"missing\" {\r\n",
+        "  addflag \"\\\\Seen\";\r\n",
+        "  fileinto \"Nowhere\";\r\n",
+        "}\r\n",
+        "if header :contains \"subject\" \"dupleaf\" {\r\n",
+        "  addflag \"\\\\Seen\";\r\n",
+        "  fileinto \"dup-id\";\r\n",
+        "}\r\n",
+        "if header :contains \"subject\" \"dupanc\" {\r\n",
+        "  addflag \"\\\\Seen\";\r\n",
+        "  fileinto \"dup-child\";\r\n",
+        "}\r\n",
+    );
+    let report = crate::jobs::import_rules(
+        &store,
+        "out",
+        unsafe_sieve.as_bytes(),
+        chrono::Utc::now(),
+    )
+    .unwrap();
+    assert_eq!(report["added"], 0, "{report}");
+    assert!(store.rules("out").unwrap().is_empty());
+    let left = report["left"].as_array().unwrap();
+    assert_eq!(left.len(), 7, "{left:?}");
+    assert_eq!(left[0]["gaps"][0]["t"], "folder_ambiguous");
+    assert_eq!(left[1]["gaps"][0]["t"], "folder_ambiguous");
+    assert_eq!(left[2]["gaps"][0]["t"], "folder_ambiguous");
+    assert_eq!(left[3]["gaps"][0]["t"], "folder");
+    assert_eq!(left[4]["gaps"][0]["t"], "folder");
+    assert_eq!(left[5]["gaps"][0]["t"], "folder_ambiguous");
+    assert_eq!(left[6]["gaps"][0]["t"], "folder_ambiguous");
+    let en = {
+        let _en = ScopedLang::new(Lang::En);
+        gap_text(&left[0]["gaps"][0], &|k| k.to_owned())
+    };
+    assert_eq!(
+        en,
+        "The folder Sales / Projects couldn't be matched unambiguously on this account"
+    );
+    {
+        let _ar = ScopedLang::new(Lang::Ar);
+        let ar = gap_text(&left[0]["gaps"][0], &|k| k.to_owned());
+        assert!(ar.contains("Sales / Projects"), "{ar}");
+        assert_ne!(ar, en);
+    }
+
+    // Safe simple-name and unique localized role imports still succeed cleanly.
+    let safe_sieve = concat!(
+        "require [\"fileinto\", \"imap4flags\"];\r\n",
+        "if header :contains \"subject\" \"ship\" {\r\n",
+        "  addflag \"\\\\Seen\";\r\n",
+        "  fileinto \"Shipping\";\r\n",
+        "}\r\n",
+        "if header :contains \"subject\" \"old\" {\r\n",
+        "  fileinto \"Archive\";\r\n",
+        "}\r\n",
+    );
+    let report =
+        crate::jobs::import_rules(&store, "out", safe_sieve.as_bytes(), chrono::Utc::now())
+            .unwrap();
+    assert_eq!(report["added"], 2, "{report}");
+    assert_eq!(report["left"], json!([]));
+    let rules = store.rules("out").unwrap();
+    let ship = rules
+        .iter()
+        .find(|r| r["conditions"][0]["value"] == "ship")
+        .unwrap();
+    assert_eq!(
+        ship["actions"],
+        json!([{"type": "mark read"}, {"type": "move", "value": "d-ship"}])
+    );
+    let arch = rules
+        .iter()
+        .find(|r| r["conditions"][0]["value"] == "old")
+        .unwrap();
+    assert_eq!(arch["actions"], json!([{"type": "move", "value": "d-arch"}]));
+
+    // Edited Bareed-exported Sieve (checksum mismatch falls back to plain Sieve)
+    // must fail closed on a path-like fileinto instead of matching personal folders.
+    let export_folders = vec![
+        outlook_folder("d-in", "Inbox", "inbox", ""),
+        outlook_folder("d-clients", "Clients", "", ""),
+        outlook_folder("d-c27", "Clients / 2027", "", "d-clients"),
+    ];
+    let (sieve_text, _) = to_sieve(
+        &[move_rule("Year", "d-in", "d-c27")],
+        &export_folders,
+        &json!({}),
+        false,
+        true,
+    );
+    let edited = sieve_text.replace("\"Year\"", "\"Year edited\"");
+    assert_ne!(edited, sieve_text);
+    let out_folders = super::super::folders(&store.config("out").unwrap());
+    let (_, brought) =
+        with_outlook(&out_folders, |cx| read(edited.as_bytes(), "me@outlook.test", cx)).unwrap();
+    assert_eq!(brought.len(), 1);
+    assert!(brought[0].rule.is_null());
+    assert_eq!(brought[0].gaps[0]["t"], "folder_ambiguous");
+
+    // Role alias colliding with a custom folder of the same name fails closed.
+    let colliding_archive = vec![
+        outlook_folder("d-in", "Inbox", "inbox", ""),
+        outlook_folder("d-arch", "الأرشيف", "archive", ""),
+        outlook_folder("d-custom-arch", "archive", "", ""),
+    ];
+    let arch_sieve = "require [\"fileinto\"];\r\nif header :contains \"subject\" \"a\" { fileinto \"Archive\"; }\r\n";
+    let (_, brought) = with_outlook(&colliding_archive, |cx| {
+        read(arch_sieve.as_bytes(), "me@outlook.test", cx)
+    })
+    .unwrap();
+    assert!(brought[0].rule.is_null());
+    assert_eq!(brought[0].gaps[0]["t"], "folder_ambiguous");
+}
+
+#[test]
+fn outlook_sieve_permanent_delete_validates_destination_and_scope_before_discard() {
+    let folders = vec![
+        outlook_folder("d-in", "Inbox", "inbox", ""),
+        outlook_folder("d-trash", "Deleted Items", "trash", ""),
+        outlook_folder("d-ship", "Shipping", "", ""),
+        outlook_folder("v1:shared:m1:trash", "Sales / Deleted Items", "trash", ""),
+        outlook_folder("dup-trash", "Deleted Items", "trash", ""),
+        outlook_folder("dup-trash", "Other", "", ""),
+        outlook_folder("dup-par", "Parent", "", ""),
+        outlook_folder("dup-par", "OtherParent", "", ""),
+        outlook_folder("child-trash", "Parent / Trash", "trash", "dup-par"),
+    ];
+    let purge_rule = |name: &str, scope: Value, dest: &str| {
+        json!({
+            "name": name,
+            "enabled": true,
+            "folder": scope,
+            "mode": "all",
+            "stop": false,
+            "conditions": [{"field": "subject", "op": "contains", "value": name}],
+            "exceptions": [],
+            "actions": [{"type": "move", "value": dest, "purgeAfterMove": true}],
+        })
+    };
+    let rules = vec![
+        purge_rule("Mounted trash", json!("d-in"), "v1:shared:m1:trash"),
+        purge_rule("Dup trash", json!("d-in"), "dup-trash"),
+        purge_rule("Dup ancestor trash", json!("d-in"), "child-trash"),
+        purge_rule("Missing trash", json!("d-in"), "gone-trash"),
+        purge_rule("Non-trash dest", json!("d-in"), "d-ship"),
+        purge_rule("Malformed scope purge", json!(42), "d-trash"),
+        purge_rule("Valid personal trash", json!("d-in"), "d-trash"),
+    ];
+    let (script, left) = to_sieve(&rules, &folders, &json!({}), false, true);
+    let executable = code(&script);
+    // Only "Valid personal trash" may emit executable `discard;`.
+    assert_eq!(executable.matches("discard;").count(), 1, "{executable}");
+    assert!(executable.contains("\"Valid personal trash\""), "{executable}");
+    for unsafe_name in [
+        "Mounted trash",
+        "Dup trash",
+        "Dup ancestor trash",
+        "Missing trash",
+        "Non-trash dest",
+        "Malformed scope purge",
+    ] {
+        assert!(!executable.contains(unsafe_name), "{unsafe_name}\n{executable}");
+        assert!(
+            left.iter().any(|(n, _)| n == unsafe_name),
+            "expected {unsafe_name} in left: {left:?}"
+        );
+    }
+    assert_eq!(left.len(), 6, "{left:?}");
+
+    // Embedded JSON is consistent: duplicate and malformed rules are omitted,
+    // mounted trash has no portable folder metadata, and valid personal trash is kept.
+    let (exported, json_left) = export_json(&rules, &folders, &json!({}), true);
+    let exported_names: Vec<&str> = exported["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["name"].as_str().unwrap())
+        .collect();
+    assert!(!exported_names.contains(&"Dup trash"));
+    assert!(!exported_names.contains(&"Dup ancestor trash"));
+    assert!(!exported_names.contains(&"Malformed scope purge"));
+    assert!(exported_names.contains(&"Valid personal trash"));
+    assert!(exported["folders"].get("v1:shared:m1:trash").is_none());
+    assert!(exported["folders"].get("dup-trash").is_none());
+    assert!(exported["folders"].get("child-trash").is_none());
+    assert_eq!(json_left.len(), 3, "{json_left:?}");
+}
+
+#[test]
+fn outlook_malformed_explicit_scope_is_rejected_while_absent_and_null_preserved() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(tmp.path()).unwrap();
+    store
+        .save_config(
+            "out",
+            &json!({
+                "id": "out",
+                "email": "me@outlook.test",
+                "provider": "outlook",
+                "folders": [
+                    {"id": "d-in", "name": "Inbox", "role": "inbox", "parentFolderId": ""},
+                    {"id": "d-ship", "name": "Shipping", "role": "", "parentFolderId": ""},
+                ]
+            }),
+        )
+        .unwrap();
+
+    let file = json!({
+        "format": "bareed-rules",
+        "version": 1,
+        "folders": {
+            "old-in": {"name": "Inbox", "role": "inbox"},
+        },
+        "templates": {},
+        "rules": [
+            {
+                "name": "Numeric scope",
+                "enabled": true,
+                "folder": 42,
+                "mode": "all",
+                "stop": false,
+                "conditions": [{"field": "subject", "op": "contains", "value": "num"}],
+                "exceptions": [],
+                "actions": [{"type": "mark read"}],
+            },
+            {
+                "name": "Bool scope",
+                "enabled": true,
+                "folder": true,
+                "mode": "all",
+                "stop": false,
+                "conditions": [{"field": "subject", "op": "contains", "value": "bool"}],
+                "exceptions": [],
+                "actions": [{"type": "mark read"}],
+            },
+            {
+                "name": "Object scope",
+                "enabled": true,
+                "folder": {"id": "old-in"},
+                "mode": "all",
+                "stop": false,
+                "conditions": [{"field": "subject", "op": "contains", "value": "obj"}],
+                "exceptions": [],
+                "actions": [{"type": "mark read"}],
+            },
+            {
+                "name": "Array scope",
+                "enabled": true,
+                "folder": ["old-in"],
+                "mode": "all",
+                "stop": false,
+                "conditions": [{"field": "subject", "op": "contains", "value": "arr"}],
+                "exceptions": [],
+                "actions": [{"type": "mark read"}],
+            },
+            {
+                "name": "Numeric move value",
+                "enabled": true,
+                "folder": "old-in",
+                "mode": "all",
+                "stop": false,
+                "conditions": [{"field": "subject", "op": "contains", "value": "mv"}],
+                "exceptions": [],
+                "actions": [{"type": "mark read"}, {"type": "move", "value": 99}],
+            },
+            {
+                "name": "Absent scope",
+                "enabled": true,
+                "mode": "all",
+                "stop": false,
+                "conditions": [{"field": "subject", "op": "contains", "value": "absent"}],
+                "exceptions": [],
+                "actions": [{"type": "mark read"}],
+            },
+            {
+                "name": "Null scope",
+                "enabled": true,
+                "folder": null,
+                "mode": "all",
+                "stop": false,
+                "conditions": [{"field": "subject", "op": "contains", "value": "null"}],
+                "exceptions": [],
+                "actions": [{"type": "mark read"}],
+            },
+            {
+                "name": "Empty scope",
+                "enabled": true,
+                "folder": "",
+                "mode": "all",
+                "stop": false,
+                "conditions": [{"field": "subject", "op": "contains", "value": "empty"}],
+                "exceptions": [],
+                "actions": [{"type": "mark read"}],
+            },
+            {
+                "name": "Wildcard scope",
+                "enabled": true,
+                "folder": "*",
+                "mode": "all",
+                "stop": false,
+                "conditions": [{"field": "subject", "op": "contains", "value": "star"}],
+                "exceptions": [],
+                "actions": [{"type": "mark read"}],
+            },
+        ]
+    });
+
+    let bytes = serde_json::to_vec(&file).unwrap();
+    let report = crate::jobs::import_rules(&store, "out", &bytes, chrono::Utc::now()).unwrap();
+    assert_eq!(report["added"], 4, "{report}");
+    let saved = store.rules("out").unwrap();
+    let saved_names: Vec<&str> = saved.iter().map(|r| r["name"].as_str().unwrap()).collect();
+    for ok in ["Absent scope", "Null scope", "Empty scope", "Wildcard scope"] {
+        assert!(saved_names.contains(&ok), "missing {ok}: {saved_names:?}");
+    }
+    let left = report["left"].as_array().unwrap();
+    assert_eq!(left.len(), 5, "{left:?}");
+    for bad in [
+        "Numeric scope",
+        "Bool scope",
+        "Object scope",
+        "Array scope",
+        "Numeric move value",
+    ] {
+        let entry = left.iter().find(|e| e["label"] == bad).unwrap();
+        assert_eq!(entry["gaps"][0]["t"], "folder_ambiguous", "{bad}");
+    }
+
+    // Export also refuses malformed explicit scope on Outlook.
+    let out_folders = super::super::folders(&store.config("out").unwrap());
+    let (exported, exp_left) = export_json(
+        &[json!({
+            "name": "Malformed export scope",
+            "enabled": true,
+            "folder": 42,
+            "mode": "all",
+            "stop": false,
+            "conditions": [{"field": "subject", "op": "contains", "value": "x"}],
+            "exceptions": [],
+            "actions": [{"type": "mark read"}],
+        })],
+        &out_folders,
+        &json!({}),
+        true,
+    );
+    assert!(exported["rules"].as_array().unwrap().is_empty());
+    assert_eq!(exp_left.len(), 1);
+    assert_eq!(exp_left[0].1[0]["t"], "folder_ambiguous");
+}
+
+#[test]
+fn imap_literal_v1_shared_folder_names_are_preserved_without_outlook_fallback() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(tmp.path()).unwrap();
+    store
+        .save_config(
+            "imap1",
+            &json!({
+                "id": "imap1",
+                "email": "me@imap.test",
+                "provider": "imap",
+                "folders": [
+                    {"id": "INBOX", "name": "Inbox", "role": "inbox", "parentFolderId": ""},
+                    {"id": "v1:shared:m1:proj", "name": "v1:shared:m1:proj", "role": "", "parentFolderId": ""},
+                    {"id": "Sales / Projects", "name": "Sales / Projects", "role": "", "parentFolderId": ""},
+                ]
+            }),
+        )
+        .unwrap();
+    store
+        .save_item(
+            "imap1",
+            "Rules",
+            move_rule("Real IMAP literal", "INBOX", "v1:shared:m1:proj"),
+        )
+        .unwrap();
+
+    // 1. Real IMAP folder named "v1:shared:m1:proj" exports normally in JSON and Sieve.
+    let (json_text, json_left) = crate::jobs::export_rules(&store, "imap1", false)
+        .unwrap()
+        .unwrap();
+    assert!(json_left.is_empty());
+    let exported: Value = serde_json::from_str(&json_text).unwrap();
+    assert_eq!(
+        exported["folders"]["v1:shared:m1:proj"],
+        json!({"name": "v1:shared:m1:proj", "role": ""})
+    );
+    let (sieve_text, sieve_left) = crate::jobs::export_rules(&store, "imap1", true)
+        .unwrap()
+        .unwrap();
+    assert!(sieve_left.is_empty(), "{sieve_left:?}");
+    assert!(
+        code(&sieve_text).contains("fileinto \"v1:shared:m1:proj\";"),
+        "{sieve_text}"
+    );
+
+    // 2. Importing into another IMAP account with the same literal folder preserves it.
+    let imap_folders = super::super::folders(&store.config("imap1").unwrap());
+    let brought = with(&imap_folders, true, |cx| from_json(&exported, cx)).unwrap();
+    assert!(brought[0].gaps.is_empty());
+    assert_eq!(brought[0].rule["actions"][0]["value"], "v1:shared:m1:proj");
+
+    // 3. Previously exported Outlook mounted records NEVER fall back to IMAP INBOX,
+    // personal "Sales / Projects", or even a literal IMAP folder whose name disagrees.
+    let mounted_outlook = json!({
+        "format": "bareed-rules",
+        "version": 1,
+        "folders": {
+            "v1:shared:m1:inbox": {"name": "Sales / Inbox", "role": "inbox"},
+            "v1:shared:m1:proj": {"name": "Sales / Projects", "role": "", "path": ["Sales / Projects"], "topRole": ""},
+        },
+        "templates": {},
+        "rules": [
+            {
+                "name": "Mounted Outlook inbox",
+                "enabled": true,
+                "folder": "v1:shared:m1:inbox",
+                "mode": "all",
+                "stop": false,
+                "conditions": [{"field": "subject", "op": "contains", "value": "a"}],
+                "exceptions": [],
+                "actions": [{"type": "mark read"}],
+            },
+            {
+                "name": "Mounted Outlook proj",
+                "enabled": true,
+                "folder": "INBOX",
+                "mode": "all",
+                "stop": false,
+                "conditions": [{"field": "subject", "op": "contains", "value": "b"}],
+                "exceptions": [],
+                "actions": [{"type": "mark read"}, {"type": "move", "value": "v1:shared:m1:proj"}],
+            },
+        ]
+    });
+    let brought = with(&imap_folders, true, |cx| from_json(&mounted_outlook, cx)).unwrap();
+    assert!(brought[0].rule.is_null(), "mounted Outlook inbox must not fall back to IMAP INBOX");
+    assert!(brought[1].rule.is_null(), "mounted Outlook proj must not match mismatched literal or personal folder");
+}

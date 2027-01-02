@@ -869,6 +869,9 @@ struct Draft {
     inexact: bool,
     /// A condition or an exception of the server rule was left out.
     lossy: bool,
+    /// An Outlook folder lookup failed or was ambiguous; refuse the whole rule
+    /// instead of saving a partial rule with only remaining flag actions.
+    refused: bool,
 }
 impl Draft {
     fn finish(
@@ -929,7 +932,7 @@ impl Draft {
             && !conditions.iter().any(|c| c["field"] == "category")
             && (conditions.len() == 1 || mode == "any"))
             .then(|| conditions.clone());
-        let fit = if conditions.is_empty() || self.actions.is_empty() {
+        let fit = if self.refused || conditions.is_empty() || self.actions.is_empty() {
             Fit::None
         } else if self.gaps.is_empty() {
             Fit::Full
@@ -1680,9 +1683,23 @@ fn sieve_commands(ast: &Script, ids: &[usize], vars: bool, cx: &Context, d: &mut
             {
                 d.moved = true;
                 let path = &o.lists[0][0];
-                match by_path(cx, path) {
-                    Some(f) => d.actions.push(move_to(cx, f)),
-                    None => d.gaps.push(gap("folder", "", "", path)),
+                if cx.outlook {
+                    match interchange::place_outlook_sieve(path, cx) {
+                        interchange::Placed::Found(f) => d.actions.push(move_to(cx, f)),
+                        interchange::Placed::Ambiguous => {
+                            d.gaps.push(gap("folder_ambiguous", "", "", path));
+                            d.refused = true;
+                        }
+                        interchange::Placed::Missing => {
+                            d.gaps.push(gap("folder", "", "", path));
+                            d.refused = true;
+                        }
+                    }
+                } else {
+                    match by_path(cx, path) {
+                        Some(f) => d.actions.push(move_to(cx, f)),
+                        None => d.gaps.push(gap("folder", "", "", path)),
+                    }
                 }
             }
             "addflag" | "setflag" | "removeflag"
